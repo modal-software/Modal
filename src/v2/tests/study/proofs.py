@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+# proofs.py: the claims of docs/study.md about this compiler, each one as a program that checks it.
+#
+#   make study                    every proof
+#   make study P=arms-count       one proof (or several: P="arms-count captures")
+#   make study MD=docs/study-proofs.md   also write the report as markdown
+#
+# A proof runs the programs of the study (the fixed ones in this folder, the families made here)
+# with the compiler at BIN, on every backend the study used: the C it emits built by gcc and by
+# clang, and the x86-64 ELF it writes. Each check prints what the study recorded and what this
+# compiler did. A proof "holds" when every check agrees. When one does not, the compiler changed
+# a fact the study builds on: fix the study (or the compiler) and the expected value here.
+#
+# Times are checked by growth only (how much a phase grows when the input grows 4x), never by
+# milliseconds, so a proof holds on any machine. Counts and sizes are checked exactly.
+import os
+import platform
+import re
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.abspath(os.path.join(ROOT, os.environ.get("BIN", "./modal")))
+WORK = tempfile.mkdtemp(prefix="modal-study-", dir=os.environ.get("TMPDIR"))
+ELF = platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
+CCS = [cc for cc in ("gcc", "clang") if shutil.which(cc)]
+
+
+def sh(cmd, cwd=None, env=None, timeout=300):
+    """Run cmd; give (status, stdout and stderr together)."""
+    e = dict(os.environ)
+    e.update(env or {})
+    try:
+        p = subprocess.run(cmd, cwd=cwd or WORK, env=e, timeout=timeout,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    except subprocess.TimeoutExpired:
+        return 124, "<timeout>"
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def write(name, text):
+    path = os.path.join(WORK, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+    return path
+
+
+def first_error(log):
+    for line in log.splitlines():
+        if line.startswith(("error", "fatal")) or ": error:" in line:
+            return re.sub(r"^error \[[^\]]*\]: ", "", line).strip()
+    return ""
+
+
+def flat(out):
+    return " ".join(out.split())
+
+
+def stem(src):
+    return os.path.join(WORK, os.path.splitext(os.path.basename(src))[0])
+
+
+def emit_c(src):
+    """The C of src: (path or None, compiler log)."""
+    c = stem(src) + ".c"
+    st, log = sh([BIN, "-o", c, src])
+    return (c if st == 0 else None), log
+
+
+def run_c(src, cc):
+    """src through the C backend and cc: its output, or the first error."""
+    c, log = emit_c(src)
+    if not c:
+        return "modal: " + first_error(log)
+    exe = stem(src) + "." + cc
+    st, log = sh([cc, "-O2", "-w", "-o", exe, c])
+    if st != 0:
+        return cc + ": " + first_error(log)
+    return sh([exe])[1]
+
+
+def build_elf(src, regs=True, cpu="x86_64"):
+    """src as a Linux ELF: (path or None, compiler log)."""
+    exe = stem(src) + (".elf" if regs else ".stencils") + ("" if cpu == "x86_64" else "." + cpu)
+    env = {} if regs else {"MODAL_REGS": "0"}
+    st, log = sh([BIN, "--target", cpu + "-linux", "-o", exe, src], env=env)
+    return (exe if st == 0 else None), log
+
+
+def run_elf(src, regs=True):
+    exe, log = build_elf(src, regs)
+    if not exe:
+        return "modal: " + first_error(log)
+    return sh([exe])[1]
+
+
+def backends(src, stencils=False):
+    """{backend: output} for every backend this machine has."""
+    out = {cc: run_c(src, cc) for cc in CCS}
+    if ELF:
+        out["elf"] = run_elf(src)
+        if stencils:
+            out["elf stencils"] = run_elf(src, regs=False)
+    return out
+
+
+def best_phase(src, phase, repeat):
+    """The time of one phase, in ms, from the fastest of `repeat` runs in one process."""
+    st, log = sh([BIN, "--time", "--repeat", str(repeat), src])
+    m = re.search(r"^%s\s+([0-9.]+) ms" % phase, log, re.M)
+    return float(m.group(1)) if m else float("nan")
+
+
+def peak_kb(src, region):
+    st, log = sh([BIN, "--stats", src])
+    m = re.search(r"^  %s\s+([0-9.]+) KB peak" % region, log, re.M)
+    return float(m.group(1)) if m else float("nan")
+
+
+# --- the proofs ------------------------------------------------------------------------------
+
+PROOFS = []
+
+
+def proof(pid, section, claim):
+    def register(fn):
+        PROOFS.append((pid, section, claim, fn))
+        return fn
+    return register
+
+
+class Checks:
+    def __init__(self):
+        self.rows = []  # (what, expected, observed, verdict) verdict: ok / FAIL / skip / info
+
+    def eq(self, what, expected, observed):
+        self.rows.append((what, expected, observed, "ok" if expected == observed else "FAIL"))
+
+    def has(self, what, expected, observed):
+        self.rows.append((what, expected, observed, "ok" if expected in observed else "FAIL"))
+
+    def at_least(self, what, bound, value, unit="x"):
+        self.rows.append((what, ">= %g%s" % (bound, unit), "%.1f%s" % (value, unit),
+                          "ok" if value >= bound else "FAIL"))
+
+    def at_most(self, what, bound, value, unit="x"):
+        self.rows.append((what, "<= %g%s" % (bound, unit), "%.1f%s" % (value, unit),
+                          "ok" if value <= bound else "FAIL"))
+
+    def info(self, what, observed):
+        self.rows.append((what, "", observed, "info"))
+
+    def skip(self, what, why):
+        self.rows.append((what, "", why, "skip"))
+
+    def outputs(self, what, expected, src, stencils=False):
+        for b, out in backends(src, stencils).items():
+            self.eq("%s, %s" % (what, b), expected, flat(out))
+        if not ELF:
+            self.skip(what + ", elf", "needs Linux x86-64")
+
+
+def fixed(name):
+    return os.path.join(HERE, name)
+
+
+@proof("stages", "§1.1",
+       "Um estágio alimenta, sequencia ou continua um braço conforme a forma do que está nele.")
+def _(c):
+    c.outputs("feed, sequence, open(5), open(6), closed(5), closed(6)",
+              "left f 3 left f 2 f 20 f 20 f 99 4 3 21 99 21 100", fixed("stages.modal"))
+
+
+@proof("arms", "§1.2",
+       "Braços agrupados e encadeados, braço como instrução e como expressão, `x.(x + 2)` e "
+       "`x.(-2)`: mesma saída em GCC, Clang e ELF.")
+def _(c):
+    c.outputs("arms12.modal",
+              "é dois nunca foi dois só o dois 10 21 11 21 7 3 5 -2", fixed("arms12.modal"))
+
+
+@proof("proposals-rejected", "§1.2, §1.6",
+       "A branch rejeita `.(+ 2)`, `else:` e `.(par campo: f)`, as três sintaxes propostas.")
+def _(c):
+    for name, msg in (("plus", "expected an expression"),
+                      ("else", "expected a pattern"),
+                      ("par", "expected ')' after the stage")):
+        st, log = sh([BIN, fixed("rejected/%s.modal" % name)])
+        c.has("rejected/%s.modal" % name, msg, first_error(log))
+
+
+@proof("eval-order", "§1.3",
+       "O C emitido deixa a ordem dos argumentos ao compilador C: GCC avalia da direita para a "
+       "esquerda, Clang e o ELF seguem o fonte.")
+def _(c):
+    want = {"gcc": "right left 5", "clang": "left right 5", "elf": "left right 5"}
+    for b, out in backends(fixed("order.modal")).items():
+        c.eq("pair(left(), right()), " + b, want[b], flat(out))
+    want = {"gcc": "92", "clang": "12", "elf": "12"}
+    for b, out in backends(fixed("alias.modal")).items():
+        c.eq("pair(p.v, change(&p)), " + b, want[b], flat(out))
+
+
+def arms_program(n):
+    arms = ["0: u64(10)"] + ["%d: u64(%d)" % (i, i + 100) for i in range(1, n - 1)] + ["_: u64(7)"]
+    return ('print := import("std").io.print\n\n'
+            "u64 f(u64 x) { return x + 50 }\n\n"
+            "u64 g(u64 n) {\n    return n.(" + ", ".join(arms) + ").(f)\n}\n\n"
+            "main(): u8 {\n    print(g(0), g(100000))\n    return 0\n}\n")
+
+
+@proof("arms-count", "§1.4",
+       "`led_stage` guarda a contagem de braços em 8 bits: com 256 braços o estágio seguinte "
+       "consome o match inteiro, com 257 continua só o último braço, e o ciclo se repete a cada 256.")
+def _(c):
+    several = "this stage would continue several arms"
+    want = {2: several, 255: several, 256: "60 57", 257: "10 57", 258: several,
+            512: "60 57", 513: "10 57"}
+    for n, expected in want.items():
+        src = write("arms%d.modal" % n, arms_program(n))
+        if expected == several:
+            st, log = sh([BIN, src])
+            c.has("%d braços" % n, several, first_error(log))
+            continue
+        for b, out in backends(src).items():
+            c.eq("%d braços, %s" % (n, b), expected, flat(out))
+
+
+def chain_program(n, mode):
+    arms = ["%d: u64(%d)" % (i, i) for i in range(n)] + ["_: u64(0)"]
+    body = ("n.(" + ", ".join(arms) + ")" if mode == "list"
+            else "n" + "".join(".(%s)" % a for a in arms))
+    return ('print := import("std").io.print\n\n'
+            "u64 g(u64 n) {\n    return " + body + "\n}\n\n"
+            "main(): u8 {\n    print(g(3))\n    return 0\n}\n")
+
+
+@proof("arms-quadratic", "§1.4",
+       "Um estágio por braço copia a lista anterior a cada estágio: o trabalho do parser cresce "
+       "com N², enquanto uma lista só cresce com N.")
+def _(c):
+    small, big = 1024, 4096
+    for mode in ("list", "chain"):
+        a = write("%s%d.modal" % (mode, small), chain_program(small, mode))
+        b = write("%s%d.modal" % (mode, big), chain_program(big, mode))
+        nodes = peak_kb(b, "nodes") / peak_kb(a, "nodes")
+        parse = best_phase(b, "parse", 4) / best_phase(a, "parse", 4)
+        name = "lista" if mode == "list" else "cadeia"
+        c.info("pico de nós, %s, %d braços" % (name, big), "%.0f KB" % peak_kb(b, "nodes"))
+        # The node region grows by doubling, so its peak moves in steps: about 4x for a linear
+        # parse, about 9x here for the chain. The parse time shows the 16x of N² directly.
+        if mode == "list":
+            c.at_most("pico de nós, lista, %d/%d" % (big, small), 5, nodes)
+            c.at_most("fase parse, lista, %d/%d" % (big, small), 8, parse)
+        else:
+            c.at_least("pico de nós, cadeia, %d/%d" % (big, small), 6, nodes)
+            c.at_least("fase parse, cadeia, %d/%d" % (big, small), 8, parse)
+
+
+def captures_program(n):
+    return ('print := import("std").io.print\n\nmain(): u8 {\n'
+            + "".join("    u64 v%d = 1\n" % i for i in range(n))
+            + "    soma := (): u64 (" + " + ".join("v%d" % i for i in range(n)) + ")\n"
+            + "    print(soma())\n    return 0\n}\n")
+
+
+@proof("captures", "§2.5",
+       "Os backends veem no máximo 64 capturas por literal: com 65 o Modal aceita e emite C que "
+       "não compila (`v_v64`), e o nativo recusa a closure.")
+def _(c):
+    for n in (2, 63, 64):
+        src = write("captures%d.modal" % n, captures_program(n))
+        for b, out in backends(src).items():
+            c.eq("%d capturas, %s" % (n, b), str(n), flat(out))
+    for n in (65, 66):
+        src = write("captures%d.modal" % n, captures_program(n))
+        path, log = emit_c(src)
+        c.eq("%d capturas, modal emite C" % n, "sim", "sim" if path else "não")
+        for cc in CCS:
+            c.has("%d capturas, %s" % (n, cc), "v_v64", run_c(src, cc))
+        if ELF:
+            c.has("%d capturas, elf" % n, "(a closure) is not supported yet", run_elf(src))
+
+
+def generic_program(n):
+    t = string.ascii_uppercase[:n]
+    params = ", ".join("%s: type" % x for x in t) + ", " + ", ".join(
+        "%s: %s" % (x.lower(), x) for x in t)
+    args = ", ".join("u64" for _ in t) + ", " + ", ".join("u64(%d)" % (i + 1) for i in range(n))
+    return ('print := import("std").io.print\ntype := import("std").type\n\n'
+            "A first(%s): a\n\nmain(): u8 {\n    print(first(%s))\n    return 0\n}\n"
+            % (params, args))
+
+
+@proof("generic-arity", "§3.4",
+       "Uma especialização guarda até 8 parâmetros (`SPEC_MAX_BOUND`): o nono tipo formal sai "
+       "como `unknown type`, embora declarado.")
+def _(c):
+    src = write("generic8.modal", generic_program(8))
+    for b, out in backends(src).items():
+        c.eq("8 tipos formais, " + b, "1", flat(out))
+    for n, names in ((9, "I"), (12, "IJKL")):
+        st, log = sh([BIN, write("generic%d.modal" % n, generic_program(n))])
+        got = "".join(re.findall(r"unknown type '(\w)'", log))
+        c.eq("%d tipos formais: tipos desconhecidos" % n, names, got)
+
+
+@proof("unit-ceiling", "§3.3",
+       "O build carrega no máximo 1.024 arquivos: 1.023 imports mais a entrada passam, 1.024 "
+       "saem com status 2.")
+def _(c):
+    for n, want in ((1023, (0, "1024 files")), (1024, (2, "too many source files (limit is 1024)"))):
+        d = os.path.join(WORK, "imports%d" % n)
+        os.makedirs(d, exist_ok=True)
+        lines = []
+        for i in range(n):
+            with open(os.path.join(d, "m%d.modal" % i), "w") as f:
+                f.write("u8 k%d = %d\n" % (i, i % 200))
+            lines.append('m%d := import("./m%d")' % (i, i))
+        main = os.path.join(d, "main.modal")
+        with open(main, "w") as f:
+            f.write("\n".join(lines) + "\nmain(): u8 { return 0 }\n")
+        st, log = sh([BIN, main])
+        c.eq("%d imports: status" % n, want[0], st)
+        c.has("%d imports: mensagem" % n, want[1], log)
+
+
+def descriptors_program(n):
+    return ('print := import("std").io.print\ntype := import("std").type\n\n'
+            + "".join("S%d: struct { u32 a }\nu64 o%d = typeof(S%d).at(0).offset\n" % (i, i, i)
+                      for i in range(n))
+            + "\nmain(): u8 {\n    print(o0, o%d)\n    return 0\n}\n" % (n - 1))
+
+
+@proof("vm-descriptors", "§4.2",
+       "A VM de comptime guarda 256 descritores (`CT_DESCS`), um deles o de `u32`: 255 structs "
+       "passam, a 256ª falha.")
+def _(c):
+    src = write("descriptors255.modal", descriptors_program(255))
+    for b, out in backends(src).items():
+        c.eq("255 structs, " + b, "0 0", flat(out))
+    st, log = sh([BIN, write("descriptors256.modal", descriptors_program(256))])
+    c.has("256 structs", "'o255' cannot be computed by the compiler: describes more types than "
+          "the compiler keeps", first_error(log))
+
+
+def retry_program(depth):
+    return ('print := import("std").io.print\n\n'
+            "u64 deep(u64 n) {\n    if n == 0 { return 0 }\n    return deep(n - 1) + 1\n}\n\n"
+            'u64 build() {\n    print("evaluation")\n    return deep(%d)\n}\n\n'
+            "u64 value = build()\n\n"
+            "main(): u8 {\n    print(value)\n    return 0\n}\n" % depth)
+
+
+@proof("vm-retry-output", "§4.2",
+       "Quando a pilha da VM cresce, `evaluate_value` repete a avaliação e a saída da tentativa "
+       "anterior já foi publicada: `evaluation` sai duas vezes a partir da profundidade 255.")
+def _(c):
+    for depth, lines in ((254, 1), (255, 2), (999, 2)):
+        src = write("retry%d.modal" % depth, retry_program(depth))
+        exe, log = build_elf(src) if ELF else (None, sh([BIN, src])[1])
+        c.eq("profundidade %d: linhas `evaluation` no build" % depth, lines,
+             log.count("evaluation"))
+        if exe:
+            c.eq("profundidade %d: valor no programa" % depth, str(depth), flat(sh([exe])[1]))
+
+
+def types_program(n, distinct):
+    return ("".join("Record%d: struct { [%d]u8 content }\n" % (i, i + 1 if distinct else 1)
+                    for i in range(n)) + "\nmain(): u8 { return 0 }\n")
+
+
+@proof("interner-lengths", "Apêndice: trabalho superlinear",
+       "`type_slot` não mistura `len` no hash: arrays do mesmo elemento com comprimentos "
+       "distintos caem no mesmo bucket e a checagem cresce com N².")
+def _(c):
+    small, big = 1024, 4096
+    for distinct, name in ((False, "mesmo comprimento"), (True, "comprimentos distintos")):
+        a = write("types%s%d.modal" % (distinct, small), types_program(small, distinct))
+        b = write("types%s%d.modal" % (distinct, big), types_program(big, distinct))
+        tb = best_phase(b, "check", 7)
+        ratio = tb / best_phase(a, "check", 7)
+        c.info("fase check, %s, %d structs" % (name, big), "%.3f ms" % tb)
+        if distinct:
+            c.at_least("fase check, %s, %d/%d" % (name, big, small), 8, ratio)
+        else:
+            c.at_most("fase check, %s, %d/%d" % (name, big, small), 8, ratio)
+
+
+@proof("cache-kinds", "§2.1",
+       "O cache pula as fases que produzem os fatos de efeito: `--cache --sig` mostra "
+       "`run time (prints, ...)` na execução fria e perde o motivo nas quentes.")
+def _(c):
+    d = os.path.join(WORK, "cache-kinds")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write('print := import("std").io.print\nmain(): u8 { print("oi"); return 0 }\n')
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    for run, want in (("fria", "run time  (prints, main.modal:2)"), ("quente", ""), ("quente", "")):
+        st, log = sh([BIN, "--cache", "--sig", "main.modal"], cwd=d, env=env)
+        line = next((l.strip() for l in log.splitlines() if l.strip().startswith("main()")), "")
+        got = line.split("u8", 1)[1].strip() if "u8" in line else line
+        c.eq("execução %s: motivo de main" % run, want, got)
+
+
+@proof("cache-stale-comptime", "§2.1",
+       "Mudar o corpo de uma dependência não invalida o cache: com o cache quente, uma divisão "
+       "por zero em comptime passa a ser aceita.")
+def _(c):
+    d = os.path.join(WORK, "cache-stale")
+    os.makedirs(d, exist_ok=True)
+    dep, main = os.path.join(d, "dep.modal"), os.path.join(d, "main.modal")
+    with open(main, "w") as f:
+        f.write('d := import("./dep")\nu64 v = d.k(0)\nmain(): u8 { return 0 }\n')
+    with open(dep, "w") as f:
+        f.write("u64 k(u64 a) { return 10 / (a + 1) }\n")
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    st, _ = sh([BIN, "--cache", "main.modal"], cwd=d, env=env)
+    c.eq("antes da edição, cache frio: status", 0, st)
+    with open(dep, "w") as f:
+        f.write("u64 k(u64 a) { return 10 / a }\n")
+    st, log = sh([BIN, "--cache", "main.modal"], cwd=d, env=env)
+    c.eq("depois da edição, cache quente: status", 0, st)
+    st, log = sh([BIN, "main.modal"], cwd=d)
+    c.eq("depois da edição, sem cache: status", 1, st)
+    c.has("depois da edição, sem cache: erro", "'k' divides by zero", first_error(log))
+
+
+@proof("par-serial", "§1.6",
+       "A referência serial da pipe paralela roda igual nos três caminhos; duas referências "
+       "alcançam a mesma célula; `par` já é um nome válido de função.")
+def _(c):
+    c.outputs("par16.modal", "3 9 11 3", fixed("par16.modal"))
+
+
+@proof("callback-producer", "§2.4",
+       "Um produtor com callback que interrompe o percurso: imprime 4, 9 e a contagem 2.")
+def _(c):
+    c.outputs("visitar.modal", "4 9 2", fixed("visitar.modal"))
+
+
+@proof("junction", "§5.9",
+       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 974 bytes com registradores "
+       "e 1.270 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
+def _(c):
+    c.outputs("choose.modal", "9 4", fixed("choose.modal"), stencils=True)
+    c.outputs("visits.modal", "9 1 4 11", fixed("visits.modal"), stencils=True)
+    for regs, size in ((True, 974), (False, 1270)):
+        exe, log = build_elf(fixed("choose.modal"), regs)
+        c.eq("bytes do ELF, " + ("registradores" if regs else "stencils"), size,
+             os.path.getsize(exe) if exe else first_error(log))
+
+
+@proof("reentry", "§5.10",
+       "Reentrar no mesmo produtor preserva a captura de cada ativação: "
+       "outer 97 → inner 105 → outer 98 → inner 105.")
+def _(c):
+    c.outputs("reentry.modal", "outer 97 inner 105 outer 98 inner 105", fixed("reentry.modal"),
+              stencils=True)
+    exe, log = build_elf(fixed("reentry.modal"), cpu="arm64")
+    c.eq("ELF arm64 é gerado", "sim", "sim" if exe else first_error(log))
+
+
+@proof("native-sizes", "§5.7",
+       "Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três "
+       "executáveis concordam; só `loops` diverge da fixture.")
+def _(c):
+    if not ELF:
+        c.skip("native-sizes", "needs Linux x86-64")
+        return
+    table = {"generic_loop": (826, 962, True), "loops": (1510, 2110, False),
+             "map_fold": (3270, 6070, True), "matching": (5114, 8202, True)}
+    for ex, (regs, stencils, fixture) in table.items():
+        src = os.path.join(ROOT, "examples", "run", ex + ".modal")
+        outs = []
+        for use_regs, size in ((True, regs), (False, stencils)):
+            exe, log = build_elf(src, use_regs)
+            c.eq("%s, bytes %s" % (ex, "registradores" if use_regs else "stencils"), size,
+                 os.path.getsize(exe) if exe else first_error(log))
+            outs.append(sh([exe])[1] if exe else "")
+        if CCS:
+            outs.append(run_c(src, CCS[0]))
+            exe = stem(src) + "." + CCS[0]
+            c.info("%s, bytes C (%s -O2, depende da toolchain)" % (ex, CCS[0]),
+                   str(os.path.getsize(exe)) if os.path.exists(exe) else "-")
+        c.eq("%s, executáveis concordam" % ex, "sim", "sim" if len(set(outs)) == 1 else "não")
+        with open(os.path.join(ROOT, "examples", "run", ex + ".expected")) as f:
+            same = f.read() == outs[0]
+        c.eq("%s, saída igual à fixture" % ex, "sim" if fixture else "não",
+             "sim" if same else "não")
+
+
+# --- the report ------------------------------------------------------------------------------
+
+def main(argv):
+    md = None
+    wanted = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--md" and i + 1 < len(argv):
+            md = argv[i + 1]
+            i += 2
+            continue
+        wanted += argv[i].split()
+        i += 1
+    if not os.path.exists(BIN):
+        print("no compiler at %s: run `make` first" % BIN, file=sys.stderr)
+        return 2
+    known = [p[0] for p in PROOFS]
+    for w in wanted:
+        if w not in known:
+            print("unknown proof '%s'. Known: %s" % (w, " ".join(known)), file=sys.stderr)
+            return 2
+    head = sh(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT)[1].strip()
+    dirty = sh(["git", "diff", "--quiet", "HEAD", "--", "src/v2/compiler", "src/v2/main.c", "std"],
+               cwd=ROOT)[0] != 0
+    where = "%s%s, %s %s, backends: %s" % (head, " (compiler modified)" if dirty else "",
+                                          platform.system(), platform.machine(),
+                                          ", ".join(CCS + (["elf"] if ELF else [])))
+    print("study proofs on " + where)
+    results = []
+    for pid, section, claim, fn in PROOFS:
+        if wanted and pid not in wanted:
+            continue
+        c = Checks()
+        fn(c)
+        verdicts = [r[3] for r in c.rows]
+        holds = "FAIL" not in verdicts and "ok" in verdicts
+        status = "holds" if holds else ("CHANGED" if "FAIL" in verdicts else "skipped")
+        print("%-8s %-22s %s" % (status, pid, section))
+        for what, expected, observed, v in c.rows:
+            if v in ("FAIL", "skip"):
+                print("         %-5s %s: expected %r, observed %r" % (v, what, expected, observed))
+        results.append((pid, section, claim, status, c.rows))
+    changed = [r[0] for r in results if r[3] == "CHANGED"]
+    print("%d proofs, %d hold, %d changed%s" % (
+        len(results), sum(r[3] == "holds" for r in results), len(changed),
+        (": " + " ".join(changed)) if changed else ""))
+    if md:
+        write_md(md, where, results)
+        print("report: " + md)
+    shutil.rmtree(WORK, ignore_errors=True)
+    return 1 if changed else 0
+
+
+def cell(v):
+    return str(v).replace("|", "\\|").replace("\n", " ") if v != "" else "—"
+
+
+STATUS_PT = {"holds": "confirmada", "CHANGED": "**mudou**", "skipped": "não executada"}
+
+
+def write_md(path, where, results):
+    out = ["# Provas executáveis de docs/study.md", "",
+           "Gerado por `make study MD=%s`. Não edite à mão: rode de novo." % path, "",
+           "Execução: %s." % where, "",
+           "Cada prova roda os programas descritos no estudo com o compilador desta árvore e "
+           "compara o que o estudo registrou (*esperado*) com o que o compilador fez "
+           "(*observado*). Tempos são checados só pela razão de crescimento quando a entrada "
+           "quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos "
+           "estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.", "",
+           "| Prova | Seção | Estado | Afirmação |", "|---|---|---|---|"]
+    for pid, section, claim, status, rows in results:
+        out.append("| [`%s`](#%s) | %s | %s | %s |" % (pid, pid, section, STATUS_PT[status],
+                                                       cell(claim)))
+    for pid, section, claim, status, rows in results:
+        out += ["", '<a id="%s"></a>' % pid, "", "## `%s` (%s): %s" % (pid, section, STATUS_PT[status]),
+                "", claim, "", "Reproduzir: `make study P=%s`" % pid, "",
+                "| Verificação | Esperado | Observado | |", "|---|---|---|---|"]
+        for what, expected, observed, v in rows:
+            out.append("| %s | %s | %s | %s |" % (cell(what), cell(expected), cell(observed), v))
+    with open(os.path.join(ROOT, path) if not os.path.isabs(path) else path, "w") as f:
+        f.write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

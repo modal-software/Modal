@@ -1,0 +1,24 @@
+-- study §1.1: what a stage does with the value that reaches it. `left().(f)` feeds f;
+-- `left().(f(2))` runs left, drops its 3 and calls f(2); an open arm is continued by the next
+-- stage while `_` still belongs to the first subject; parentheses close the match.
+
+print := import("std").io.print
+
+u64 left() { print("left"); return 3 }
+u64 f(u64 x) { print("f", x); return x + 1 }
+
+u64 feed() { return left().(f) }
+u64 sequence() { return left().(f(2)) }
+u64 open(u64 x) { return x.(5: u64(20)).(f).(_: u64(99)) }
+u64 closed(u64 x) { return (x.(5: u64(20), _: u64(99))).(f) }
+
+main(): u8 {
+    a := feed()
+    b := sequence()
+    c := open(5)
+    d := open(6)
+    e := closed(5)
+    g := closed(6)
+    print(a, b, c, d, e, g)
+    return 0
+}

@@ -64,6 +64,11 @@ bench: modal
 fuzz: modal
 	python3 -I ./src/v2/tools/fuzz.py $(or $(N),100) $(or $(SEED),1)
 
+# The claims of docs/study.md about this compiler, each checked by a program
+# (src/v2/tests/study/proofs.py). P=id runs one proof; MD=file also writes the report.
+study: modal
+	python3 -I ./src/v2/tests/study/proofs.py $(P) $(if $(MD),--md $(MD))
+
 # One program on every backend: each line must show the same status and output hash.
 backends: modal
 	sh ./src/v2/tools/backends.sh $(F)

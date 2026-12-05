@@ -1,0 +1,13 @@
+-- study §1.3: the C emitter passes calls straight as C arguments, whose order C leaves to
+-- the compiler. GCC prints right before left; Clang and the ELF follow the source.
+
+print := import("std").io.print
+
+u64 left() { print("left"); return 2 }
+u64 right() { print("right"); return 3 }
+u64 pair(u64 a, u64 b) { return a + b }
+
+main(): u8 {
+    print(pair(left(), right()))
+    return 0
+}
