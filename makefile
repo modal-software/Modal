@@ -8,7 +8,9 @@ NATIVE = ./src/v2/compiler/backend/native
 HDRS = $(wildcard ./src/v2/compiler/*.h ./src/v2/compiler/*/*.h ./src/v2/compiler/*/*/*.h)
 # -flto: the sources are optimized as one program (about 7% faster: hot helpers inline
 # across files, as in TCC's one-source build).
-CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src
+# _GNU_SOURCE: on glibc, -std=c17 hides the POSIX names the driver uses (realpath, PATH_MAX,
+# sigaltstack, memmem, strdup); macOS shows them without it.
+CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src -D_GNU_SOURCE
 OBJS = $(SRCS:.c=.o)
 
 OUT_DIR := ./out

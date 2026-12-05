@@ -11,6 +11,7 @@
 // Bodies are not resolved yet; that needs types and is the next phase.
 #include "v2/compiler/cx.h"
 #include <string.h>
+#include <stdlib.h>
 
 static void redeclared(Unit *u, uint32_t tok, SymId previous, const char *hint)
 {
