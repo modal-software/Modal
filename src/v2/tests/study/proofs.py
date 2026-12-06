@@ -340,21 +340,22 @@ def _(c):
 
 def descriptors_program(n):
     return ('print := import("std").io.print\ntype := import("std").type\n\n'
-            + "".join("S%d: struct { u32 a }\nu64 o%d = typeof(S%d).at(0).offset\n" % (i, i, i)
+            + "".join("S%d: struct { u8 a, u32 b }\nu64 o%d = typeof(S%d).at(0).offset\n" % (i, i, i)
                       for i in range(n))
             + "\nmain(): u8 {\n    print(o0, o%d)\n    return 0\n}\n" % (n - 1))
 
 
 @proof("vm-descriptors", "§4.2",
-       "A VM de comptime guarda 256 descritores (`CT_DESCS`), um deles o de `u32`: 255 structs "
-       "passam, a 256ª falha.")
+       "A tabela de descritores da VM de comptime cresce, com índice hash por tipo: 256 e 3.000 "
+       "structs consultadas em comptime passam. Antes da correção, ela guardava 256 descritores "
+       "(`CT_DESCS`), um deles o de `u32`, e a 256ª struct falhava.")
 def _(c):
-    src = write("descriptors255.modal", descriptors_program(255))
-    for b, out in backends(src).items():
-        c.eq("255 structs, " + b, "0 0", flat(out))
-    st, log = sh([BIN, write("descriptors256.modal", descriptors_program(256))])
-    c.has("256 structs", "'o255' cannot be computed by the compiler: describes more types than "
-          "the compiler keeps", first_error(log))
+    for n in (255, 256, 3000):
+        src = write("descriptors%d.modal" % n, descriptors_program(n))
+        for b, out in backends(src).items():
+            c.eq("%d structs, %s" % (n, b), "4 4", flat(out))
+    st, log = sh([BIN, "--repeat", "3", os.path.join(WORK, "descriptors3000.modal")])
+    c.eq("3.000 structs com --repeat 3 (tabela refeita a cada compilação): status", 0, st)
 
 
 def retry_program(depth):
