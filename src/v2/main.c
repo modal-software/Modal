@@ -547,6 +547,15 @@ int main(int argc, char **argv)
         }
         printf("files %u  source %zu B  tokens %zu  nodes kept %zu  symbols %zu\n", cx.nunits,
                source, tokens, nodes, cx.syms.size - 1);
+        if (cx.cache)
+        {
+            uint32_t cached = 0;
+            for (uint32_t i = 0; i < cx.nunits; i++)
+            {
+                cached += cx.units[i].cached;
+            }
+            printf("cache: %u of %u files skipped (unchanged, and so is what they reach)\n", cached, cx.nunits);
+        }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);
         regions_print(stdout);

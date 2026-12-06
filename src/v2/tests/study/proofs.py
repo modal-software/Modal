@@ -1152,6 +1152,71 @@ def _(c):
     c.eq("os mais antigos saem primeiro", True, "old00.cache" not in left and "old05.cache" in left)
 
 
+
+@proof("cache-measure", "§6 (etapa F: F5)",
+       "Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. "
+       "Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz "
+       "checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a "
+       "std); uma declaração nova na std, todos os que a carregam.")
+def _(c):
+    d = os.path.join(WORK, "cache-measure")
+    shutil.rmtree(d, ignore_errors=True)
+    std = os.path.join(d, "std")
+    shutil.copytree(os.path.join(ROOT, "std"), std)
+    progs = []
+    for name in sorted(os.listdir(os.path.join(ROOT, "examples", "run"))):
+        if name.endswith(".modal"):
+            shutil.copy(os.path.join(ROOT, "examples", "run", name), os.path.join(d, name))
+            progs.append(name)
+    env = {"MODAL_STD": std, "MODAL_CACHE": os.path.join(d, "cache")}
+
+    def run_all(edited):
+        """(programs checked again beyond the `edited` files, programs loading more than their
+        own file, check ms over all, programs that check)"""
+        again, loaders, total, good = 0, 0, 0.0, 0
+        for p in progs:
+            st, log = sh([BIN, "--cache", "--time", "--stats", p], cwd=d, env=env)
+            m = re.search(r"^cache: (\d+) of (\d+) files skipped", log, re.M)
+            t = re.search(r"^check\s+([0-9.]+) ms", log, re.M)
+            if st != 0 or not m:
+                continue
+            good += 1
+            total += float(t.group(1)) if t else 0.0
+            skipped, files = int(m.group(1)), int(m.group(2))
+            loaders += files > 1
+            again += files - skipped > (edited if files > 1 else 0)
+        return again, loaders, total, good
+
+    def edit(path, old, new):
+        with open(path) as f:
+            text = f.read()
+        assert old in text, old
+        with open(path, "w") as f:
+            f.write(text.replace(old, new))
+
+    again, loaders, cold, good = run_all(0)
+    c.eq("programas medidos (checam e dizem o que o cache pulou)", len(progs), good)
+    c.info("programas que carregam a std", "%d" % loaders)
+    c.info("frio: check somado", "%.1f ms" % cold)
+    again, _, warm, _ = run_all(0)
+    c.eq("quente: programas checados de novo", 0, again)
+    c.info("quente: check somado", "%.1f ms" % warm)
+    # the edited std file is always checked again where it is loaded: counted apart
+    edit(os.path.join(std, "array.modal"), "_: fold_from(xs, i + 1, f(acc, xs[i]), f)",
+         "_: fold_from(xs, i + 1, f(acc, xs[i]), f) -- one more")
+    again, _, t, _ = run_all(1)
+    c.info("corpo de fold_from (genérico) editado: checados de novo", "%d de %d (check %.1f ms)" % (again, loaders, t))
+    c.at_most("corpo de fold_from editado: fração dos que carregam a std", 0.5, again / float(max(loaders, 1)), unit="")
+    run_all(0)
+    edit(os.path.join(std, "debug.modal"), 'false: trap(site, " is false\\n")', 'false: trap(site, " was false\\n")')
+    again, _, t, _ = run_all(1)
+    c.info("corpo de assert editado (type.at o chama): checados de novo", "%d de %d (check %.1f ms)" % (again, loaders, t))
+    run_all(0)
+    edit(os.path.join(std, "debug.modal"), "assert(bool ok, site: site) {",
+         "u64 unused_here(u64 x) { return x }\nassert(bool ok, site: site) {")
+    again, _, t, _ = run_all(1)
+    c.eq("declaração nova na std: todos os que a carregam checam de novo", loaders, again)
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
