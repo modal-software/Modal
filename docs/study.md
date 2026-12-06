@@ -49,19 +49,20 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 | `arms-count` | §1.4 | Um estágio de expressão depois de 2, 255, 256, 257, 258, 512 ou 513 braços é diagnosticado. Antes, a contagem em 8 bits fazia 256 e 512 consumirem o match inteiro. |
 | `arms-quadratic` | §1.4 | Ao quadruplicar os braços, cadeia e lista crescem ≤ 8× na fase `parse` e ≤ 5× no pico de nós. Antes, a cadeia crescia 16×. |
 | `cache-kinds` | §2.1 | `--cache --sig` mostra `run time (prints, main.modal:2)` também nas execuções quentes. |
-| `cache-stale-comptime` | §2.1 | Editar só o corpo da dependência invalida o cache, e o build quente encontra a divisão por zero; sem edição, o cache acerta (check ≥ 10× mais rápido). |
+| `cache-stale-comptime` | §2.1 | Editar só o corpo da dependência, ou de uma dependência dela, invalida o cache, e o build quente encontra a divisão por zero; sem edição, o cache acerta (check ≥ 10× mais rápido). |
+| `cache-unrelated-edit` | §3.3 | Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache (check ≥ 5× mais rápido que o frio); editar um arquivo de um ciclo checa o ciclo e quem o importa; mudar `implicit_self` no `mod.modal` alcança o arquivo em cache. Antes: 0,8× e 1,1×, tudo checado de novo. |
 | `cache-warm-linear` | §2.1, §6 B | `check` quente com 4.401 arquivos ≤ 6× o de 1.101 (antes: 15,8× entre 256 e 1.021). |
 | `callback-producer` | §2.4 | `visitar` imprime 4, 9 e devolve 2. |
-| `captures` | §2.5 | 2 a 200 capturas rodam nos três caminhos, e um callback com 70 também; com 300, o C roda e o nativo diz `a call that passes more than 256 values`. Antes, 65 capturas geravam C inválido. |
-| `unit-ceiling` | §3.3 | 16.383 imports passam e 16.384 saem com status 2; 2.000 pastas (um domínio cada) rodam; `link` com 4.081 arquivos ≤ 6× o de 1.021. Antes: 1.024 arquivos, 256 pastas, 11×. |
-| `generic-arity` | §3.4 | 8 tipos formais rodam; o nono é diagnosticado no próprio parâmetro, com o limite. Antes: `unknown type 'I'` onde o tipo era usado. |
+| `captures` | §2.5 | 2 a 200 capturas rodam nos três caminhos; callbacks com 70 e 300, 300 e 1.000 capturas e uma chamada de 300 argumentos (inline e chamada) rodam no nativo. Antes, 65 capturas geravam C inválido, e depois o nativo recusava mais de 256 valores. |
+| `unit-ceiling` | §3.3 | 70.000 imports (C e ELF), 70.000 pastas (um domínio cada) e uma cadeia de 20.000 imports rodam; `link` com 4.081 arquivos ≤ 6× o de 1.021. Antes: 1.024 arquivos, 256 pastas, 11×; depois, 16.384 arquivos. |
+| `generic-arity` | §3.4 | 8, 9, 26 e 100 tipos formais com outros tantos valores, 12 funções e 12 comprimentos, e um literal de 20 parâmetros sem tipo rodam em todos os backends. Antes: `unknown type 'I'` no nono, e depois um limite de 8. |
 | `vm-descriptors` | §4.2 | 255, 256 e 3.000 structs consultadas em comptime dão `4 4`. Antes, a 256ª falhava. |
 | `vm-retry-output` | §4.2 | `evaluation` sai uma vez nas profundidades 254, 255, 999 e 1000 (esta com erro). Antes, duas vezes a partir de 255. |
 | `par-serial` | §1.6 | A referência serial imprime `3 9 11 3` nos três caminhos. |
 | `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching`: 826/962, 1.510/2.110, 3.270/6.070 e 5.114/8.202 bytes; os executáveis concordam; só `loops` diverge da fixture. |
 | `junction` | §5.9 | `choose` dá `9 4` em quatro caminhos, com ELF de 974 e 1.270 bytes; com efeito por braço, `9 1` e `4 11`. |
 | `reentry` | §5.10 | `outer 97 → inner 105 → outer 98 → inner 105` em GCC, Clang, ELF e stencils; o ELF arm64 é gerado. |
-| `method-receiver` | §5.11 | Um método altera a struct global ou o campo de uma local que o chama, inlinado ou não (`17 17 7 1 7 237`). Um método que usa a mesma global pelo nome é recusado no nativo; o C dá 111. |
+| `method-receiver` | §5.11 | Um método altera a struct global ou o campo de uma local que o chama, inlinado ou não (`17 17 7 1 7 237`). Um método que também usa a mesma global pelo nome dá 111 em todos os caminhos; globais aninhadas, `&g.campo` e cópias inteiras rodam com stencils. |
 | `interner-lengths` | Apêndice | Ao quadruplicar as structs, a fase `check` cresce ≤ 8× com comprimentos distintos e fica ≤ 3× do caso com o mesmo comprimento. Antes, crescia 16×. |
 
 **O que a consolidação acrescentou.** Rodar as provas em vez de descrever as sondagens deu quatro fatos novos, todos já corrigidos (ver [Implementação](#implementação)):
@@ -81,35 +82,36 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 |---|---|---|---|
 | A | A contagem de braços de uma cadeia satura em vez de dar a volta em 256, e os braços são dispostos uma vez. | `arms-count`, `arms-quadratic` | `773606e` |
 | A | O C avalia receptor e argumentos da esquerda para a direita quando mais de um valor pode chamar algo; `musttail` continua valendo. | `eval-order` | `28d9410` |
-| A | Todos os backends leem a lista inteira de capturas; acima de 256 valores, o nativo diz o limite. | `captures` | `1aeda25` |
-| A | O nono parâmetro conhecido em compilação é diagnosticado no lugar, com o limite. | `generic-arity` | `ef5cc1a` |
+| A | Todos os backends leem a lista inteira de capturas. Uma chamada nativa passa quantos valores tiver, e um especializado guarda todas as suas funções. | `captures` | `1aeda25`, `43b3193` |
+| A | Uma função toma quantos parâmetros conhecidos em compilação precisar (antes, o nono virava `unknown type` e depois era recusado), e um `function(...)` tipa quantos parâmetros tiver. | `generic-arity` | `ef5cc1a`, `3b0c825`, `43b3193` |
 | A | A tabela de descritores da VM cresce, com índice por `TypeId`. | `vm-descriptors` | `5ea0ea3` |
 | A | A saída de comptime vai para um diário por tentativa; só a última é publicada. | `vm-retry-output` | `6fa4c29` |
 | A | A chave de cache cobre os outros arquivos inteiros; `--sig` e `--audit` checam todos os corpos. | `cache-stale-comptime`, `cache-kinds` | `e7d8759` |
 | B | O interner mistura `len` no hash. | `interner-lengths` | `b124000` |
-| B | A chave de cache tira o próprio termo de um XOR mantido durante o carregamento. As entradas do cache são achadas por índice. | `cache-warm-linear` | `958bd72`, `284dabd` |
-| B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice. Teto: 16.384 arquivos, uma pasta cada. | `unit-ceiling` | `bf80c71` |
+| B | As chaves de cache saem de uma passada só (antes: um XOR mantido durante o carregamento). As entradas do cache são achadas por índice. | `cache-warm-linear` | `958bd72`, `284dabd`, `95815b1` |
+| B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `bf80c71`, `a080ed9` |
+| B | A chave de cache de um arquivo é uma árvore de Merkle sobre o que ele importa e o `mod.modal` do domínio, com um ciclo como um nó só. Editar um arquivo não invalida quem não depende dele. | `cache-unrelated-edit`, `cache-stale-comptime` | `95815b1` |
 | D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `491c633` |
 
 **Correções encontradas durante a implementação.** Três defeitos apareceram fora da lista do estudo:
 
-- **Método em struct global ou aninhada no nativo** (`a5327a5`, `956c6e3`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora a cópia é carregada depois dos argumentos e guardada de volta depois da chamada. Um método grande demais para inline terminava em segfault, porque o otimizador calculava o endereço do bloco direto na janela da chamada; agora cada cópia toma o endereço de novo.
+- **Método em struct global ou aninhada no nativo** (`a5327a5`, `956c6e3`, `b8bd7ce`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas.
 - **Ponteiros nulos com tamanho zero** (`284dabd`, `712ec0a`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
 - **Build em glibc** (`7944bad`, `5c39f03`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
 
-**O que continua limitado, de propósito.**
+**Os limites que restavam foram removidos** (`b8bd7ce`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`). O alias de receptor global no nativo, os tetos de representação e a chave de cache conservadora não existem mais. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica é escolha de desenho, não teto:
 
-- **Alias de receptor global no nativo.** Uma global de struct não tem endereço no MIR: seus campos são slots globais. A cópia preserva as escritas do próprio método, mas um método que também usa a mesma global pelo nome, direto ou pelo que chama, perderia uma escrita. Depois de emitir todas as funções, o nativo procura esse caso no grafo de chamadas e recusa o programa. O C passa um ponteiro real e dá o resultado esperado (`111`). Dar endereço a globais de struct, com o layout real, elimina a recusa.
-- **Tetos de representação.** O ID de unidade é `uint16_t` (16.384 arquivos), um especializado guarda 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`) e uma chamada nativa passa até 256 valores. Os três tetos são agora diagnosticados no ponto em que são atingidos.
-- **A chave de cache é conservadora.** Qualquer edição em outro arquivo invalida o cache de todos. Invalidar só quem consultou o produto alterado é a etapa F.
+- **Um teto de arquivos ainda existe, alto.** 1.048.576 arquivos: o `Symbol` guarda o arquivo em 20 bits para continuar com 24 bytes. A tabela de arquivos é espaço de endereçamento reservado (`MAP_NORESERVE`, sem huge pages), e só o que carrega é tocado: a partida não ficou mais lenta.
+- **Um arquivo com `import` num corpo não entra no cache**, nem quem depende dele: seu corpo pode depender de arquivos que nenhuma declaração nomeia. A std não tem nenhum.
+- **A granularidade do cache é o arquivo.** Editar o corpo de uma dependência invalida quem a importa, mesmo que esse corpo nunca seja lido em comptime nem inlinado. Invalidar só quem consultou o produto alterado (assinatura, valor de comptime, corpo inline) é a etapa F.
 
 **Roteiro das etapas C, E, F e G.** São desenho de longo prazo: cada uma fixa um contrato que os três caminhos (C, VM e nativo) precisam respeitar, e o primeiro passo de cada uma é uma prova que ainda não pode passar.
 
 | Etapa | O que já existe | Primeiro passo verificável |
 |---|---|---|
-| C. Contratos comuns | `--sig` registra efeitos por função (`run time (prints, …)`), `--audit` registra dependências e paradas, e a checagem de receptor deste branch já monta um grafo de chamadas sobre o MIR emitido. | Um resumo de efeitos único, calculado uma vez e lido por `--sig`, `--audit`, VM e nativo. A prova compara, para cada função de `examples/run`, o resumo com o comportamento observado nos três caminhos. |
+| C. Contratos comuns | `--sig` registra efeitos por função (`run time (prints, …)`), e `--audit` registra dependências e paradas. | Um resumo de efeitos único, calculado uma vez e lido por `--sig`, `--audit`, VM e nativo. A prova compara, para cada função de `examples/run`, o resumo com o comportamento observado nos três caminhos. |
 | E. Metaprogramação | Reflexão por `typeof(T).at(i)` na VM, com descritores agora sem limite. | Manifesto das entradas que uma avaliação de comptime leu (arquivos, descritores, configuração do domínio) e chave de cache derivada dele. A prova edita uma entrada não lida e mostra que o resultado é reaproveitado. |
-| F. Escala de produção | Cache por arquivo com chave conservadora; índices lineares em unidades, pastas, manifestos e entradas. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
+| F. Escala de produção | Cache por arquivo, com chave de Merkle sobre as dependências; índices que crescem com o build em unidades, pastas, manifestos e entradas; até 1.048.576 arquivos. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
 | G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
 
 ## 1. Pipes, UFCS e o custo de uma cadeia

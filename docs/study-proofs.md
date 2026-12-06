@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 712ec0a, Linux x86_64, backends: gcc, clang, elf.
+Execução: 95815b1, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -14,20 +14,21 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`eval-order`](#eval-order) | §1.3 | confirmada | Uma chamada avalia os argumentos da esquerda para a direita em todos os backends. Antes da correção, o C emitido deixava a ordem ao compilador C, e o GCC avaliava da direita para a esquerda. |
 | [`arms-count`](#arms-count) | §1.4 | confirmada | Um estágio depois de um grupo de vários braços é recusado para qualquer número de braços. Antes da correção, a contagem ficava em 8 bits: com 256 braços o estágio consumia o match inteiro e com 257 continuava só o último, a cada 256. |
 | [`arms-quadratic`](#arms-quadratic) | §1.4 | confirmada | Uma cadeia de N estágios de um braço custa o mesmo que uma lista de N braços: os braços de todos os estágios são juntados e dispostos uma vez. Antes da correção, cada estágio copiava a lista anterior e o parser crescia com N². |
-| [`captures`](#captures) | §2.5 | confirmada | A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um literal, em todos os backends. O nativo só recusa quando a chamada passaria mais de 256 valores, com um diagnóstico na chamada. Antes da correção, os consumidores copiavam no máximo 64: com 65, o C emitido não compilava (`v_v64`) e o nativo recusava a closure. |
-| [`generic-arity`](#generic-arity) | §3.4 | confirmada | Uma especialização guarda até 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`). O nono é diagnosticado no próprio parâmetro, com o limite. Antes, o erro aparecia depois, como `unknown type 'I'` onde o tipo era usado, embora declarado. |
-| [`unit-ceiling`](#unit-ceiling) | §3.3 | confirmada | O build carrega até 16.384 arquivos, e uma pasta por arquivo (um domínio cada). Arquivos, inodes, domínios e manifestos são achados por índice, e a fase `link` cresce linearmente. Antes, o teto era 1.024 arquivos e 256 pastas, e cada busca percorria todas as unidades: 4× mais arquivos custavam 11× em `link`. |
+| [`captures`](#captures) | §2.5 | confirmada | A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um literal, em todos os backends, e o nativo passa quantos valores a chamada tiver: argumentos e capturas vão em vetores do tamanho da chamada. Antes, os consumidores copiavam no máximo 64 capturas (com 65, o C não compilava: `v_v64`), e depois o nativo recusava a chamada que passasse mais de 256 valores. |
+| [`generic-arity`](#generic-arity) | §3.4 | confirmada | Uma função toma quantos parâmetros conhecidos em compilação precisar: tipos, valores, funções e comprimentos. A especialização guarda as ligações em vetores do seu tamanho, e um `function(...)` tipa quantos parâmetros tiver. Antes, `SPEC_MAX_BOUND` limitava as ligações a 8 (o nono era recusado ou virava `unknown type`), e um literal só recebia os tipos dos 16 primeiros parâmetros. |
+| [`unit-ceiling`](#unit-ceiling) | §3.3 | confirmada | O build carrega quantos arquivos tiver, até 1.048.576 (ids de 20 bits num `Symbol` de 24 bytes): 70.000 imports, 70.000 pastas e uma cadeia de 20.000 imports compilam e rodam. A tabela de arquivos é espaço reservado, tocado só à medida que eles carregam, e os índices de arquivos, inodes, domínios e do cache crescem com o build. A fase `link` cresce linearmente. Antes, o teto era 1.024 arquivos e 256 pastas, com buscas que percorriam todas as unidades (4× mais arquivos custavam 11× em `link`); depois, 16.384, com ids de 16 bits. |
 | [`vm-descriptors`](#vm-descriptors) | §4.2 | confirmada | A tabela de descritores da VM de comptime cresce, com índice hash por tipo: 256 e 3.000 structs consultadas em comptime passam. Antes da correção, ela guardava 256 descritores (`CT_DESCS`), um deles o de `u32`, e a 256ª struct falhava. |
 | [`vm-retry-output`](#vm-retry-output) | §4.2 | confirmada | Quando a pilha da VM cresce, `evaluate_value` repete a avaliação, e a saída da tentativa abandonada é descartada: `evaluation` sai uma vez em qualquer profundidade, inclusive quando a tentativa final termina em erro. Antes da correção, a saída da tentativa anterior já tinha sido publicada, e a linha saía duas vezes a partir da profundidade 255. |
 | [`interner-lengths`](#interner-lengths) | Apêndice: trabalho superlinear | confirmada | O hash do interner mistura `(kind, ref, len)`, os mesmos campos que a igualdade compara: arrays do mesmo elemento com comprimentos distintos se espalham pela tabela, e a checagem cresce com N. Antes da correção, `type_slot` ignorava `len`, todos caíam no mesmo bucket e a checagem crescia com N². |
 | [`cache-kinds`](#cache-kinds) | §2.1 | confirmada | `--cache --sig` mostra o motivo `run time (prints, ...)` também nas execuções quentes: enquanto os fatos de efeito não são guardados no cache, `--sig` e `--audit` checam todos os corpos. Antes da correção, o acerto pulava os corpos e o motivo sumia. |
-| [`cache-stale-comptime`](#cache-stale-comptime) | §2.1 | confirmada | A chave de cache de um arquivo inclui o fonte inteiro dos outros: editar só o corpo de uma dependência faz o build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o build quente aceitava o erro. |
-| [`cache-warm-linear`](#cache-warm-linear) | §2.1, §6 (etapa B) | confirmada | No build quente, a fase `check` cresce linearmente com o número de arquivos: a chave de cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam, e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache. |
+| [`cache-stale-comptime`](#cache-stale-comptime) | §2.1 | confirmada | A chave de cache de um arquivo inclui o fonte inteiro do que ele importa, direta ou indiretamente: editar só o corpo de uma dependência, ou de uma dependência dela, faz o build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o build quente aceitava o erro. |
+| [`cache-unrelated-edit`](#cache-unrelated-edit) | §3.3 | confirmada | A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo. |
+| [`cache-warm-linear`](#cache-warm-linear) | §2.1, §6 (etapa B) | confirmada | No build quente, a fase `check` cresce linearmente com o número de arquivos: as chaves saem de uma passada só pelo grafo de imports (componentes de Tarjan, de baixo para cima), e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache. |
 | [`par-serial`](#par-serial) | §1.6 | confirmada | A referência serial da pipe paralela roda igual nos três caminhos; duas referências alcançam a mesma célula; `par` já é um nome válido de função. |
 | [`callback-producer`](#callback-producer) | §2.4 | confirmada | Um produtor com callback que interrompe o percurso: imprime 4, 9 e a contagem 2. |
 | [`junction`](#junction) | §5.9 | confirmada | A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 974 bytes com registradores e 1.270 com stencils; com um efeito por braço sai `9 1`, depois `4 11`. |
 | [`reentry`](#reentry) | §5.10 | confirmada | Reentrar no mesmo produtor preserva a captura de cada ativação: outer 97 → inner 105 → outer 98 → inner 105. |
-| [`method-receiver`](#method-receiver) | §5.11 (consolidação) | confirmada | Um método altera a struct que o chama mesmo quando ela é global ou campo de uma struct local, inlinado ou não, e um argumento que altera a global antes da chamada é visto pelo método. No nativo o método recebe uma cópia da global, guardada de volta depois. Um método que também usa a global pelo nome, mesmo por uma função auxiliar, perderia uma escrita, e o nativo recusa esse programa. O C passa um ponteiro real e dá 111. Antes da correção, as escritas se perdiam; um método grande demais para inline terminava em segfault. |
+| [`method-receiver`](#method-receiver) | §5.11 (consolidação) | confirmada | Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia uma cópia, as escritas se perdiam e um método grande demais para inline terminava em segfault. |
 | [`native-sizes`](#native-sizes) | §5.7 | confirmada | Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três executáveis concordam; só `loops` diverge da fixture. |
 
 <a id="stages"></a>
@@ -127,10 +128,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.6x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 3.8x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.1x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -142,7 +143,7 @@ Reproduzir: `make study P=arms-quadratic`
 
 ## `captures` (§2.5): confirmada
 
-A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um literal, em todos os backends. O nativo só recusa quando a chamada passaria mais de 256 valores, com um diagnóstico na chamada. Antes da correção, os consumidores copiavam no máximo 64: com 65, o C emitido não compilava (`v_v64`) e o nativo recusava a closure.
+A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um literal, em todos os backends, e o nativo passa quantos valores a chamada tiver: argumentos e capturas vão em vetores do tamanho da chamada. Antes, os consumidores copiavam no máximo 64 capturas (com 65, o C não compilava: `v_v64`), e depois o nativo recusava a chamada que passasse mais de 256 valores.
 
 Reproduzir: `make study P=captures`
 
@@ -170,43 +171,68 @@ Reproduzir: `make study P=captures`
 | callback especializado com 70 capturas, clang | 150 | 150 | ok |
 | callback especializado com 70 capturas, elf | 150 | 150 | ok |
 | callback especializado com 70 capturas, elf stencils | 150 | 150 | ok |
+| callback especializado com 300 capturas, gcc | 610 | 610 | ok |
+| callback especializado com 300 capturas, elf | 610 | 610 | ok |
+| callback especializado com 300 capturas, elf stencils | 610 | 610 | ok |
 | 300 capturas, gcc | 300 | 300 | ok |
-| 300 capturas, elf | a call that passes more than 256 values | modal: backend native: a call that passes more than 256 values (its arguments and the locals its function literal reads) is not supported yet (in 'main') | ok |
+| 300 capturas, elf | 300 | 300 | ok |
+| 300 capturas, elf stencils | 300 | 300 | ok |
+| 1.000 capturas, elf | 1000 | 1000 | ok |
+| 300 argumentos (inline e chamada), gcc | 449 10262810309099456774 | 449 10262810309099456774 | ok |
+| 300 argumentos (inline e chamada), clang | 449 10262810309099456774 | 449 10262810309099456774 | ok |
+| 300 argumentos (inline e chamada), elf | 449 10262810309099456774 | 449 10262810309099456774 | ok |
+| 300 argumentos (inline e chamada), elf stencils | 449 10262810309099456774 | 449 10262810309099456774 | ok |
 
 <a id="generic-arity"></a>
 
 ## `generic-arity` (§3.4): confirmada
 
-Uma especialização guarda até 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`). O nono é diagnosticado no próprio parâmetro, com o limite. Antes, o erro aparecia depois, como `unknown type 'I'` onde o tipo era usado, embora declarado.
+Uma função toma quantos parâmetros conhecidos em compilação precisar: tipos, valores, funções e comprimentos. A especialização guarda as ligações em vetores do seu tamanho, e um `function(...)` tipa quantos parâmetros tiver. Antes, `SPEC_MAX_BOUND` limitava as ligações a 8 (o nono era recusado ou virava `unknown type`), e um literal só recebia os tipos dos 16 primeiros parâmetros.
 
 Reproduzir: `make study P=generic-arity`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| 8 tipos formais, gcc | 1 | 1 | ok |
-| 8 tipos formais, clang | 1 | 1 | ok |
-| 8 tipos formais, elf | 1 | 1 | ok |
-| 9 tipos formais: primeiro erro | 'I' is one type parameter too many: a function takes at most 8 | 'I' is one type parameter too many: a function takes at most 8 parameters known while compiling | ok |
-| 12 tipos formais: primeiro erro | 'I' is one type parameter too many: a function takes at most 8 | 'I' is one type parameter too many: a function takes at most 8 parameters known while compiling | ok |
+| 8 tipos formais e 8 valores, gcc | 9 | 9 | ok |
+| 8 tipos formais e 8 valores, clang | 9 | 9 | ok |
+| 8 tipos formais e 8 valores, elf | 9 | 9 | ok |
+| 9 tipos formais e 9 valores, gcc | 10 | 10 | ok |
+| 9 tipos formais e 9 valores, clang | 10 | 10 | ok |
+| 9 tipos formais e 9 valores, elf | 10 | 10 | ok |
+| 26 tipos formais e 26 valores, gcc | 27 | 27 | ok |
+| 26 tipos formais e 26 valores, clang | 27 | 27 | ok |
+| 26 tipos formais e 26 valores, elf | 27 | 27 | ok |
+| 100 tipos formais e 100 valores, gcc | 101 | 101 | ok |
+| 100 tipos formais e 100 valores, clang | 101 | 101 | ok |
+| 100 tipos formais e 100 valores, elf | 101 | 101 | ok |
+| 100 tipos formais e 100 valores, elf stencils | 101 | 101 | ok |
+| 12 funções e 12 comprimentos, gcc | 572 24 | 572 24 | ok |
+| 12 funções e 12 comprimentos, clang | 572 24 | 572 24 | ok |
+| 12 funções e 12 comprimentos, elf | 572 24 | 572 24 | ok |
+| 12 funções e 12 comprimentos, elf stencils | 572 24 | 572 24 | ok |
+| um literal de 20 parâmetros sem tipo, gcc | 19 | 19 | ok |
+| um literal de 20 parâmetros sem tipo, clang | 19 | 19 | ok |
+| um literal de 20 parâmetros sem tipo, elf | 19 | 19 | ok |
+| um literal de 20 parâmetros sem tipo, elf stencils | 19 | 19 | ok |
 
 <a id="unit-ceiling"></a>
 
 ## `unit-ceiling` (§3.3): confirmada
 
-O build carrega até 16.384 arquivos, e uma pasta por arquivo (um domínio cada). Arquivos, inodes, domínios e manifestos são achados por índice, e a fase `link` cresce linearmente. Antes, o teto era 1.024 arquivos e 256 pastas, e cada busca percorria todas as unidades: 4× mais arquivos custavam 11× em `link`.
+O build carrega quantos arquivos tiver, até 1.048.576 (ids de 20 bits num `Symbol` de 24 bytes): 70.000 imports, 70.000 pastas e uma cadeia de 20.000 imports compilam e rodam. A tabela de arquivos é espaço reservado, tocado só à medida que eles carregam, e os índices de arquivos, inodes, domínios e do cache crescem com o build. A fase `link` cresce linearmente. Antes, o teto era 1.024 arquivos e 256 pastas, com buscas que percorriam todas as unidades (4× mais arquivos custavam 11× em `link`); depois, 16.384, com ids de 16 bits.
 
 Reproduzir: `make study P=unit-ceiling`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| 2.000 pastas (um domínio cada), C | 2000 3 | 2000 3 | ok |
-| 2.000 pastas, elf | 2000 3 | 2000 3 | ok |
-| 16383 imports: status | 0 | 0 | ok |
-| 16383 imports: mensagem | 16384 files | ok: /tmp/modal-study-0z3no03z/imports16383/main.modal: 16384 files, 32768 declarations, 3 invocations and 16385 names resolved  | ok |
-| 16384 imports: status | 2 | 2 | ok |
-| 16384 imports: mensagem | too many source files (limit is 16384) | fatal: too many source files (limit is 16384)  | ok |
-| fase link, 4.081 arquivos | — | 9.839 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.7x | ok |
+| 70.000 imports: status | 0 | 0 | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-1jb31nff/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports, C | 70000 3 | 70000 3 | ok |
+| 70.000 imports, elf | 70000 3 | 70000 3 | ok |
+| 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
+| uma cadeia de 20.000 imports, C | 2 | 2 | ok |
+| fase link, 4.081 arquivos | — | 9.933 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -258,11 +284,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.356 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.6x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.486 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.304 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.470 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 2.6x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -282,7 +308,7 @@ Reproduzir: `make study P=cache-kinds`
 
 ## `cache-stale-comptime` (§2.1): confirmada
 
-A chave de cache de um arquivo inclui o fonte inteiro dos outros: editar só o corpo de uma dependência faz o build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o build quente aceitava o erro.
+A chave de cache de um arquivo inclui o fonte inteiro do que ele importa, direta ou indiretamente: editar só o corpo de uma dependência, ou de uma dependência dela, faz o build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o build quente aceitava o erro.
 
 Reproduzir: `make study P=cache-stale-comptime`
 
@@ -290,24 +316,49 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 919.5x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 36.2x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
+| transitiva, sem edição: status | 0 | 0 | ok |
+| transitiva, depois de editar o arquivo que mid importa: status | 1 | 1 | ok |
+| transitiva: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
+
+<a id="cache-unrelated-edit"></a>
+
+## `cache-unrelated-edit` (§3.3): confirmada
+
+A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo.
+
+Reproduzir: `make study P=cache-unrelated-edit`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: status | 0 | 0 | ok |
+| check frio | — | 1.868 ms | info |
+| light editado: status | 0 | 0 | ok |
+| check depois de editar light | — | 0.207 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 9.0x | ok |
+| light editado: o cache volta a acertar | >= 5x | 77.8x | ok |
+| y (num ciclo com x) editado: status | 0 | 0 | ok |
+| y editado: check frio/depois da edição | >= 5x | 9.2x | ok |
+| y editado: o cache volta a acertar | >= 5x | 74.7x | ok |
+| mod.modal com implicit_self: status | 0 | 0 | ok |
+| implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
 <a id="cache-warm-linear"></a>
 
 ## `cache-warm-linear` (§2.1, §6 (etapa B)): confirmada
 
-No build quente, a fase `check` cresce linearmente com o número de arquivos: a chave de cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam, e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache.
+No build quente, a fase `check` cresce linearmente com o número de arquivos: as chaves saem de uma passada só pelo grafo de imports (componentes de Tarjan, de baixo para cima), e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache.
 
 Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.126 ms | info |
-| check quente, 4401 arquivos | — | 0.518 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.1x | ok |
+| check quente, 1101 arquivos | — | 0.144 ms | info |
+| check quente, 4401 arquivos | — | 0.695 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.8x | ok |
 
 <a id="par-serial"></a>
 
@@ -378,7 +429,7 @@ Reproduzir: `make study P=reentry`
 
 ## `method-receiver` (§5.11 (consolidação)): confirmada
 
-Um método altera a struct que o chama mesmo quando ela é global ou campo de uma struct local, inlinado ou não, e um argumento que altera a global antes da chamada é visto pelo método. No nativo o método recebe uma cópia da global, guardada de volta depois. Um método que também usa a global pelo nome, mesmo por uma função auxiliar, perderia uma escrita, e o nativo recusa esse programa. O C passa um ponteiro real e dá 111. Antes da correção, as escritas se perdiam; um método grande demais para inline terminava em segfault.
+Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia uma cópia, as escritas se perdiam e um método grande demais para inline terminava em segfault.
 
 Reproduzir: `make study P=method-receiver`
 
@@ -394,7 +445,12 @@ Reproduzir: `make study P=method-receiver`
 | método sem inline (80 instruções), elf stencils | 17 17 | 17 17 | ok |
 | método que usa a global pelo nome, gcc | 111 | 111 | ok |
 | método que usa a global pelo nome, clang | 111 | 111 | ok |
-| método que usa a global pelo nome, elf | native code calls 'bump' on a copy of the module-level 'g', and 'poke' uses 'g' | native code calls 'bump' on a copy of the module-level 'g', and 'poke' uses 'g' by name during the call: one of the two writes would be lost. Keep 'g' out of the method, or call it on a local and assign the local back | ok |
+| método que usa a global pelo nome, elf | 111 | 111 | ok |
+| método que usa a global pelo nome, elf stencils | 111 | 111 | ok |
+| globals.modal, gcc | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | ok |
+| globals.modal, clang | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | ok |
+| globals.modal, elf | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | ok |
+| globals.modal, elf stencils | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | 7 4 5 8 -3 1 84 13 84 13 8 -4 84 | ok |
 
 <a id="native-sizes"></a>
 
