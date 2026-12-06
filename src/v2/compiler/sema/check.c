@@ -300,6 +300,7 @@ typedef struct
     // other way may reach (all of them)
     uint32_t pw_self, pw_global, pw_any, pw_all;
     int pw_fork; // checking a branch of a fork: its calls are held to reading what they share
+    TypeId expect; // the type of the place the next expression goes (`summary s = bytes.{ ... }`)
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -5843,6 +5844,7 @@ static void check_return(Check *c, NodeId id, NodeId value)
     {
         c->handled = value; // `return find(k)` in a function that says `, nil`: its nil passes through
     }
+    c->expect = value ? c->ret : T_NONE;
     TypeId got = value ? check_expr(c, value) : T_VOID;
     c->handled = saved_handled;
     c->returning_ref = 0;
@@ -7385,31 +7387,62 @@ static void fork_method(Check *c, NodeId value, uint32_t lit_tok)
 // `point{ x, y: e }`. Every field is given (no field starts at a value nobody wrote), each once.
 // It is built where point's fields are seen: in its methods, or anywhere when its face shows
 // every field.
-static TypeId check_struct_lit(Check *c, NodeId id)
+static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
 {
     Unit *u = c->u;
     const AstNode *n = NODE(u, id);
-    const Token *tname = TOK(u, n->tok);
     SymId s;
-    TypeId found;
-    NameKind kind = find_name(c, tname, &s, &found);
-    if (kind == NAME_MISSING)
+    int tl; // the struct's name, for the messages
+    const char *tn;
+    if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
     {
-        report_missing(c, n->tok, 0);
-        return T_NONE;
+        s = type_kind(want) == T_STRUCT ? type_ref(want) : 0;
+        if (!s)
+        {
+            char w[64];
+            if (want == T_NONE)
+            {
+                diag_at(u, n->tok, "error",
+                        "this fork has no struct to make: it makes the struct of the place it goes, and no "
+                        "type is known here. Give one, `summary s = bytes.{ ... }`, or write it, "
+                        "`bytes.summary{ ... }`");
+            }
+            else
+            {
+                diag_at(u, n->tok, "error",
+                        "this fork makes the struct of the place it goes, and that is %s here, not a "
+                        "struct: write the struct, `bytes.summary{ ... }`",
+                        type_str(want, w, sizeof(w)));
+            }
+            return T_NONE;
+        }
+        tn = symbol_name(s, &tl);
     }
-    if (s && SYM(s)->kind == SYM_IMPORT) // `point := import("./geo").shapes.point`
+    else
     {
-        s = module_binding_target(s);
-    }
-    if (!s || SYM(s)->kind != SYM_STRUCT)
-    {
-        diag_at(u, n->tok, "error", "'%.*s' is not a struct: a literal `name{ ... }` builds a struct", tname->len,
-                TSTART(tname));
-        return T_NONE;
+        const Token *tname = TOK(u, n->tok);
+        TypeId found;
+        NameKind kind = find_name(c, tname, &s, &found);
+        if (kind == NAME_MISSING)
+        {
+            report_missing(c, n->tok, 0);
+            return T_NONE;
+        }
+        if (s && SYM(s)->kind == SYM_IMPORT) // `point := import("./geo").shapes.point`
+        {
+            s = module_binding_target(s);
+        }
+        if (!s || SYM(s)->kind != SYM_STRUCT)
+        {
+            diag_at(u, n->tok, "error", "'%.*s' is not a struct: a literal `name{ ... }` builds a struct",
+                    tname->len, TSTART(tname));
+            return T_NONE;
+        }
+        tn = TSTART(tname);
+        tl = (int)tname->len;
     }
     const Unit *home = &cx.units[SYM(s)->unit];
-    int fork = n->aux == 1; // `bytes.summary{ crc: crc32 }` (parse_fork)
+    int fork = n->aux != 0; // `bytes.summary{ crc: crc32 }`, `bytes.{ crc: crc32 }` (parse_fork)
     for (NodeId f = n->a; f; f = NEXT(u, f))
     {
         const AstNode *fn = NODE(u, f);
@@ -7420,12 +7453,12 @@ static TypeId check_struct_lit(Check *c, NodeId id)
             fork_method(c, fn->a, n->tok);
         }
         c->pw_fork += fork; // a branch: it only reads what it shares
+        c->expect = field ? symbol_type(c, field) : T_NONE; // `outer{ inner: v.{ ... } }`
         TypeId vt = check_expr(c, fn->a);
         c->pw_fork -= fork;
         if (!field)
         {
-            diag_at(u, fn->tok, "error", "'%.*s' has no field '%.*s'", tname->len, TSTART(tname), fname->len,
-                    TSTART(fname));
+            diag_at(u, fn->tok, "error", "'%.*s' has no field '%.*s'", tl, tn, fname->len, TSTART(fname));
             continue;
         }
         for (NodeId g = n->a; g != f; g = NEXT(u, g))
@@ -7465,7 +7498,7 @@ static TypeId check_struct_lit(Check *c, NodeId id)
         {
             const Token *missing = TOK(home, NODE(home, m)->tok);
             diag_at(u, n->tok, "error", "'%.*s' is not given: a literal gives every field (`%.*s{ ..., %.*s: 0 }`)",
-                    missing->len, TSTART(missing), tname->len, TSTART(tname), missing->len, TSTART(missing));
+                    missing->len, TSTART(missing), tl, tn, missing->len, TSTART(missing));
         }
     }
     return type_make(T_STRUCT, s);
@@ -7473,6 +7506,8 @@ static TypeId check_struct_lit(Check *c, NodeId id)
 
 static TypeId check_expr(Check *c, NodeId id)
 {
+    TypeId want = c->expect; // for this expression only, not for those inside it
+    c->expect = T_NONE;
     if (!id)
     {
         return T_VOID;
@@ -7610,10 +7645,11 @@ static TypeId check_expr(Check *c, NodeId id)
         break;
     }
     case AST_PAREN_GROUP:
+        c->expect = want;
         type = check_expr(c, n->a);
         break;
     case AST_STRUCT_LIT:
-        type = check_struct_lit(c, id);
+        type = check_struct_lit(c, id, want);
         break;
     case AST_MATCH:
         type = (n->aux & MATCH_STAGE) && n->a && !NEXT(u, n->a) && NODE(u, n->a)->kind == AST_CALL &&
@@ -7706,6 +7742,7 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_ASSIGN:
     {
         TypeId target = check_expr(c, n->a);
+        c->expect = target;
         TypeId value = check_expr(c, n->b);
         pw_assign(c, n->a, n->b, n->tok);
         const AstNode *t = NODE(u, n->a);
@@ -7962,6 +7999,7 @@ static TypeId check_expr(Check *c, NodeId id)
         if (n->b)
         {
             c->local_ref = frame == 1;
+            c->expect = declared;
             TypeId init = check_expr(c, n->b);
             c->local_ref = 0;
             if (!fits(init, declared))

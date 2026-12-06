@@ -608,7 +608,9 @@ static NodeId led_stage(Parser *p, NodeId left)
 // (`crc: crc32` is `crc: crc32(bytes)`, `crc32` alone is `crc32: crc32(bytes)`), any other
 // expression is computed as written. The result is the struct summary, its members computed in
 // the order written (the serial reference: a parallel executor may only change the time, G6).
-// First step: the value is a name, so the stages read it and nothing else computes it.
+// Without its type, `bytes.{ ... }` makes the struct of the place it goes (a local's type, the
+// result's, a field's): the checker finds it. The value is a name, so the stages read it and
+// nothing else computes it.
 static NodeId parse_fork(Parser *p, NodeId left, const Token *type)
 {
     Unit *u = p->unit;
@@ -618,7 +620,10 @@ static NodeId parse_fork(Parser *p, NodeId left, const Token *type)
                                  "`b.summary{ crc: crc32 }`");
         return 0;
     }
-    parser_advance(p); // the struct's name: parse_struct_literal is at its '{'
+    if (type->kind != TOK_LBRACE)
+    {
+        parser_advance(p); // the struct's name: parse_struct_literal is at its '{'
+    }
     NodeId lit = parse_struct_literal(p, type);
     if (!lit)
     {
@@ -636,7 +641,8 @@ static NodeId parse_fork(Parser *p, NodeId left, const Token *type)
         NodeId head = list_finish(u, &args);
         NODE(u, init)->a = node_new(u, AST_CALL, NODE(u, value)->tok, value, head);
     }
-    NODE(u, lit)->aux = 1; // a fork (the checker's words for it)
+    // a fork (the checker's words for it); 2: without its type, the one its value is given to
+    NODE(u, lit)->aux = type->kind == TOK_LBRACE ? 2 : 1;
     return lit;
 }
 
@@ -663,10 +669,19 @@ static NodeId led_dot(Parser *p, NodeId left)
         parser_advance(p);
         return node_new(u, AST_SELECTOR, tok_idx(p, t), left, 0);
     }
+    if (t->kind == TOK_LBRACE && !ast_import_root(u, left) && !p->no_literal && t[-1].off + t[-1].len == t->off)
+    {
+        return parse_fork(p, left, t); // `bytes.{ crc: crc32 }`: the struct of where it goes
+    }
+    if (t->kind == TOK_LBRACE && !ast_import_root(u, left) && !p->no_literal)
+    {
+        parser_error_at(p, t, "a fork is written with its brace right after the dot: `bytes.{ crc: crc32 }`");
+        return 0;
+    }
     if (t->kind == TOK_LBRACE && !ast_import_root(u, left))
     {
-        parser_error_at(p, t, "write the struct the fork makes: `bytes.summary{ crc: crc32 }` (a fork "
-                              "without its type is not supported yet)");
+        parser_error_at(p, t, "a fork here would be read as a block: put it in parentheses, "
+                              "`(bytes.{ crc: crc32 })`");
         return 0;
     }
 

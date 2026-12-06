@@ -1363,8 +1363,9 @@ def _(c):
        "escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e "
        "dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e "
        "stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é "
-       "esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são "
-       "erros.")
+       "esse método sobre o valor. Sem o tipo (`text.{ size, first }`), o garfo faz a struct do "
+       "lugar para onde vai: o tipo da declaração, do resultado, da atribuição ou do campo. Sem "
+       "tipo conhecido, com um tipo que não é struct, ou sobre algo que não é um nome, é erro.")
 def _(c):
     c.outputs("fork16.modal = par16.modal", "3 9 11 3", fixed("fork16.modal"), stencils=True)
     src = write("fork/main.modal",
@@ -1385,12 +1386,26 @@ def _(c):
                 "main(): u8 {\n    v := point{ x: 3, y: 4 }\n"
                 "    r := v.pair{ a: lx, b: twice }\n    print(r.a, r.b)\n    return 0\n}\n")
     c.outputs("um nome que é método do valor (`lx(self: point)`)", "3 8", src, stencils=True)
+    src = write("fork_untyped/main.modal",
+                "print := import(\"std\").io.print\n"
+                "summary: struct { u64 size, u64 first }\nbox: struct { summary s, u64 n }\n"
+                "u64 size(text: []u8): text.len\nu64 first(text: []u8): u64(text[0])\n"
+                "summary of(text: []u8) {\n    return text.{ size, first }\n}\n"
+                "main(): u8 {\n    text := \"abc\"\n    summary a = text.{ size, first }\n"
+                "    b: summary = text.{ first: size, size: first }\n    summary c\n"
+                "    c = text.{ size, first }\n    d := box{ s: text.{ size, first }, n: 1 }\n"
+                "    e := of(text)\n"
+                "    print(a.size, a.first, b.size, c.first, d.s.size, e.first)\n    return 0\n}\n")
+    c.outputs("sem o tipo, o da declaração, do resultado, da atribuição e do campo", "3 97 97 97 3 97", src,
+              stencils=True)
     def refused(name, line, expected):
         bad = write("fork_" + name + "/main.modal",
                     "summary: struct { u64 size }\nu64 size(text: []u8): text.len\n"
                     "main(): u8 {\n    " + line + "\n    return 0\n}\n")
         c.has(name, expected, compiles(bad)[1])
-    refused("sem-tipo", "t := \"ab\"\n    s := t.{ size }", "write the struct the fork makes")
+    refused("sem-tipo-nenhum", "t := \"ab\"\n    s := t.{ size }", "this fork has no struct to make")
+    refused("sem-tipo-nao-struct", "t := \"ab\"\n    u64 s = t.{ size }",
+            "this fork makes the struct of the place it goes, and that is u64 here")
     refused("sem-nome", "s := \"ab\".summary{ size }", "a fork starts from a name")
 
 

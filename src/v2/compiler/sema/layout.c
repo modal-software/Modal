@@ -263,9 +263,11 @@ static void scan_facts(const Token *t, size_t n)
             fact_fit(k->match);
             F.bits[k->match] |= FN_ZEROED;
         }
-        else if (k->kind == TOK_IDENTIFIER && t[i + 1].kind == TOK_LBRACE && t[i + 1].off == k->off + k->len &&
-                 t[i + 1].match > i + 1) // `T{ ... }`, the brace right after the name: a literal
+        else if ((k->kind == TOK_IDENTIFIER || k->kind == TOK_DOT) && t[i + 1].kind == TOK_LBRACE &&
+                 t[i + 1].off == k->off + k->len && t[i + 1].match > i + 1)
         {
+            // `T{ ... }`, the brace right after the name: a literal; `v.{ ... }`, a fork without its
+            // type, makes one too (of the struct of the place it goes: its names are fields)
             size_t close = t[i + 1].match;
             for (size_t j = i + 2; j < close;)
             {
