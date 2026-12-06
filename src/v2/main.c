@@ -2,7 +2,9 @@
 //
 //   modal-v2 [options] file.modal
 #include <stdint.h>
+#ifndef _XOPEN_SOURCE // _GNU_SOURCE (the makefile, on glibc) already gives it
 #define _XOPEN_SOURCE 700
+#endif
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/cx.h"
 #include <limits.h>
