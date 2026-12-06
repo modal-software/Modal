@@ -1670,6 +1670,7 @@ static MirSlot element_addr(NodeId id, uint32_t *off);
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
 static MirSlot array_addr(NodeId arr, uint32_t tok);
 static void lower_struct_into(NodeId id, MirSlot dst);
+static MirSlot lower_error_match(NodeId id, TypeId want);
 
 static int is_self_ident(NodeId id)
 {
@@ -2974,6 +2975,11 @@ static void lower_struct_into(NodeId id, MirSlot dst)
     if (n->kind == AST_CALL)
     {
         copy_slots(dst, lower_call(id), k); // the result is in the window: taken at once
+        return;
+    }
+    if (n->kind == AST_MATCH && (n->aux & MATCH_ERRORS)) // `edge(k).(error: point{ ... })`
+    {
+        copy_slots(dst, lower_error_match(id, t), k);
         return;
     }
     SymId gvar;
@@ -5566,11 +5572,21 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
     MirSlot v0 = lower_expr(subject);
     MirSlot err0 = L.handled_error ? L.handled_error : emit_const(0);
     L.handled_call = saved;
-    MirSlot val = temp(), err = temp();
-    into(v0, val);
+    // a struct value takes its slots (`edge(k).(error: point{ ... })`)
+    uint32_t vk = vt == T_VOID || vt == T_NONE ? 1 : slots_of(vt);
+    MirSlot val = vk > 1 ? temp_n(vk) : temp(), err = temp();
+    if (vk > 1)
+    {
+        copy_slots(val, v0, vk);
+    }
+    else
+    {
+        into(v0, val);
+    }
     into(err0, err);
     int value = !(m->aux & MATCH_STATEMENT) && want != T_VOID && want != T_NONE;
-    MirSlot r = value ? temp() : 0;
+    uint32_t rk = value ? slots_of(want) : 1;
+    MirSlot r = value ? (rk > 1 ? temp_n(rk) : temp()) : 0;
     uint32_t end = new_label(), top = L.top;
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
@@ -5607,12 +5623,27 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
                           : 0;
         if (given) // `u64: double`: the function is given the value
         {
-            into(val, SLOT_WIN | 0);
+            if (vk > 1)
+            {
+                copy_slots(SLOT_WIN | 0, val, vk);
+            }
+            else
+            {
+                into(val, SLOT_WIN | 0);
+            }
             inst(MIR_CALL)->imm = given;
-            if (value)
+            if (value && rk > 1)
+            {
+                copy_slots(r, SLOT_WIN | 0, rk);
+            }
+            else if (value)
             {
                 into(SLOT_WIN | 0, r);
             }
+        }
+        else if (value && rk > 1)
+        {
+            lower_struct_into(res, r);
         }
         else if (value)
         {
@@ -5630,7 +5661,11 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
     {
         error_up(err); // an error no arm took
     }
-    if (value)
+    if (value && rk > 1)
+    {
+        copy_slots(r, val, rk); // a value no arm took goes on
+    }
+    else if (value)
     {
         into(val, r); // a value no arm took goes on
     }

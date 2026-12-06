@@ -1685,6 +1685,8 @@ static void emit_error_match(Emit *e, NodeId id)
     TypeId vt = u->types[subject], type = u->types[id];
     int handled = e->handled == id;
     int value = !(m->aux & MATCH_STATEMENT) && type != T_VOID && type != T_NONE;
+    // a scalar value is converted to the stage's type; a string or a struct is assigned as it is
+    int scalar = type_kind(type) != T_STRUCT && type != T_STR && type_kind(type) != T_ARRAY;
     char s[32], r[32], sv[40], se[40];
     snprintf(s, sizeof(s), "m_s%u", (unsigned)id);
     snprintf(r, sizeof(r), "m_r%u", (unsigned)id);
@@ -1705,7 +1707,7 @@ static void emit_error_match(Emit *e, NodeId id)
         out_type(e, type, m->tok);
         put(e, " ");
         put(e, r);
-        PUT(e, " = 0; ");
+        PUT(e, " = {0}; "); // (a string or a struct too)
     }
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
@@ -1756,8 +1758,11 @@ static void emit_error_match(Emit *e, NodeId id)
         {
             put(e, r);
             PUT(e, " = (");
-            out_type(e, type, m->tok);
-            PUT(e, ")(");
+            if (scalar)
+            {
+                out_type(e, type, m->tok);
+                PUT(e, ")(");
+            }
         }
         if (given)
         {
@@ -1789,8 +1794,11 @@ static void emit_error_match(Emit *e, NodeId id)
     {
         put(e, r);
         PUT(e, " = (");
-        out_type(e, type, m->tok);
-        PUT(e, ")(");
+        if (scalar)
+        {
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+        }
         put(e, sv);
         PUT(e, "); ");
     }

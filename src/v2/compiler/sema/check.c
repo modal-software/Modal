@@ -5845,7 +5845,25 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
 static int call_fails(Check *c, NodeId call)
 {
     const AstNode *cn = NODE(c->u, NODE(c->u, call)->a);
-    if (cn->kind != AST_IDENT)
+    if (cn->kind == AST_SELECTOR) // `b.grow(4)`: a method of the receiver's struct, or a function (UFCS)
+    {
+        Local *l = NODE(c->u, cn->a)->kind == AST_IDENT ? local_named(c, cn->a) : NULL;
+        TypeId rt = l ? l->type : T_NONE;
+        if (type_kind(rt) == T_PTR)
+        {
+            rt = type_ref(rt);
+        }
+        if (type_kind(rt) != T_STRUCT)
+        {
+            return 0;
+        }
+        SymId m = scope_find_token(struct_scope(type_ref(rt)), TOK(c->u, cn->tok));
+        if (m)
+        {
+            return SYM(m)->kind == SYM_METHOD && sema_fn_fails(m);
+        }
+    }
+    else if (cn->kind != AST_IDENT)
     {
         return 0;
     }

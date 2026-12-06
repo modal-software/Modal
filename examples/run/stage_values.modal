@@ -1,0 +1,33 @@
+-- A stage whose value is a string or a struct, on a function or a method: a struct value takes
+-- its slots, and a string or a struct is assigned as it is (C converted it with a cast).
+print := import("std").io.print
+point: struct { u64 x, u64 y }
+box: struct { u64 size }
+bad: error
+label(u64 k): []u8, error {
+    if k {
+        1: return "one"
+        _: return bad
+    }
+}
+edge(u64 k): point, error {
+    if k > 10 {
+        return bad
+    }
+    return point{ x: k, y: k * 2 }
+}
+shrink(self: box, u64 by): u64, error {
+    if by > self.size {
+        return bad
+    }
+    return self.size - by
+}
+main(): u8 {
+    print(label(1).(error: "none"), label(5).(error: "none"))
+    b := box{ size: 3 }
+    print(b.shrink(1).(error: 99), b.shrink(5).(error: 99))
+    r := edge(4).(error: point{ x: 0, y: 0 })
+    t := edge(40).(error: point{ x: 8, y: 8 })
+    print(r.x, r.y, t.x, t.y)
+    return 0
+}
