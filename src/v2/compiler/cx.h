@@ -112,6 +112,7 @@ struct Unit
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
     uint64_t src_hash;   // --cache: the whole file
     uint64_t path_hash;  // --cache: its canonical path (the entry it has in the cache)
+    uint64_t inputs_hash; // --cache: the files its module-level embed(...) read (0: none)
     int errors;
 };
 
@@ -389,6 +390,7 @@ int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out);
 void module_each_method(Unit *u, NodeId method, NodeId binding);
 void sema_declare_method(Unit *u, NodeId decl, SymId owner); // resolve.c
 void sema_method_self_error(Unit *u, NodeId decl);
+int module_std_build_fn(SymId fn, const char *name); // std's build.modal function of that name
 
 // cache.c: Go's build cache, at the granularity of a file. Check-only runs.
 uint64_t hash_bytes(const void *data, size_t len, uint64_t seed);

@@ -116,6 +116,10 @@ val (file as f, print as p): import(std).io
   - `flash_origin`, `flash_size`, `ram_origin`, `ram_size`
   - `comptime_steps`, `comptime_depth`
   - `net := build.domain("net").allow("prints")`, with `build := import("std").build`
+  - `data := build.read("data")`: a folder (or a file) the compiler may read while compiling. At
+    module level, `config := embed("data/config.json")` (`embed := import("std").embed`) is that
+    file's bytes, a string; nothing else is read, no environment, no clock. With `--cache`, the
+    bytes read are part of the file's key; a build.modal without limits keeps the cache on.
   Written in a mod.modal, a setting of the build is an error that says where it goes.
 
 ## 5. Context parameters: `out`, `arena`

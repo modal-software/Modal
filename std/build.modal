@@ -37,3 +37,22 @@ allow(self: limit, effect: []u8, site: site): limit {
     }
     return self
 }
+
+-- A folder (or a file) the compiler may read while compiling, a path from build.modal's folder
+-- (study E1): `data := build.read("data")`. Nothing else is read: no other file, no variable of
+-- the environment, no clock.
+input: struct {
+    []u8 path,
+}
+
+read(path: []u8): input {
+    return input{ path: path }
+}
+
+-- The bytes of a file the build reads, a string known while compiling. Bound at module level,
+-- `config := embed("data/config.json")`, the compiler reads it before any body is checked; a
+-- call in a body is an error.
+embed(path: []u8): []u8 {
+    trap("embed reads a file while compiling: bind it at module level, `config := embed(\"data/config.json\")`\n")
+    return path
+}

@@ -1624,7 +1624,206 @@ int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out)
     return 0;
 }
 
-// Makes the structs of the type.each bindings of the units loaded since the last time.
+// ---- embed: a file's bytes, read while compiling (study E1) ------------------------------------
+//
+// `config := embed("data/config.json")` at module level binds a string, the file's bytes. The
+// compiler reads only files under a folder (or a file) the build.modal declares,
+// `data := build.read("data")`, both paths from the build.modal's folder, never absolute and
+// never through `..`; nothing of the environment or the clock. The binding becomes
+// `config := "..."` in its own file, before any body is checked, and the file's bytes are part of
+// that file's cache key: an edit to a file it did not read changes nothing.
+static uint32_t build_at;
+int module_std_build_fn(SymId fn, const char *name);
+
+// The function a call's callee names when it is one of std's build.modal, by name; 0 otherwise.
+static int std_build_call(Unit *u, NodeId call, const char *name)
+{
+    const AstNode *c = NODE(u, call);
+    if (c->kind != AST_CALL)
+    {
+        return 0;
+    }
+    const AstNode *callee = NODE(u, c->a);
+    SymId s = callee->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, callee->tok)))
+              : callee->kind == AST_SELECTOR ? module_member(u, callee->a, callee->tok)
+                                             : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    return module_std_build_fn(s, name);
+}
+
+// A path written in a string literal, between its quotes (no escapes in a path).
+static int literal_path(Unit *u, NodeId e, char *out, size_t cap)
+{
+    const AstNode *n = NODE(u, e);
+    if (n->kind != AST_STRING_LIT)
+    {
+        return 0;
+    }
+    const Token *t = TOK(u, n->tok);
+    if (t->len < 3 || t->len - 2 >= cap || memchr(TSTART(t), '\\', t->len))
+    {
+        return 0;
+    }
+    memcpy(out, TSTART(t) + 1, t->len - 2);
+    out[t->len - 2] = 0;
+    return 1;
+}
+
+// Relative and without `..` (nor `.` segments): a path inside the project.
+static int inside_path(const char *p)
+{
+    if (!*p || *p == '/')
+    {
+        return 0;
+    }
+    for (const char *seg = p; *seg;)
+    {
+        const char *end = strchr(seg, '/');
+        size_t n = end ? (size_t)(end - seg) : strlen(seg);
+        if (n == 0 || (n == 1 && seg[0] == '.') || (n == 2 && seg[0] == '.' && seg[1] == '.'))
+        {
+            return 0;
+        }
+        seg += n + (end ? 1 : 0);
+    }
+    return 1;
+}
+
+// The folder build.modal is in, with a '/' (or "" for the working folder).
+static void build_dir(char *out, size_t cap)
+{
+    const Unit *b = build_at ? &cx.units[build_at - 1] : NULL;
+    const char *slash = b ? strrchr(b->path, '/') : NULL;
+    snprintf(out, cap, "%.*s", slash ? (int)(slash - b->path + 1) : 0, slash ? b->path : "");
+}
+
+// Does the build.modal let the compiler read path? (`x := build.read("data")`: path is data, or
+// under it)
+static int build_reads(const char *path)
+{
+    if (!build_at || cx.units[build_at - 1].broken)
+    {
+        return 0;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    for (NodeId d = NODE(b, b->root)->a; d; d = NEXT(b, d))
+    {
+        const AstNode *dn = NODE(b, d);
+        char grant[PATH_MAX];
+        if (dn->kind != AST_DEFINE || !std_build_call(b, dn->a, "read") || !NODE(b, dn->a)->b ||
+            !literal_path(b, NODE(b, dn->a)->b, grant, sizeof(grant)) || !inside_path(grant))
+        {
+            continue;
+        }
+        size_t n = strlen(grant);
+        if (strncmp(path, grant, n) == 0 && (path[n] == 0 || path[n] == '/'))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#define EMBED_MAX ((size_t)8 << 20) // bytes: a literal of the made unit is one token (16 MB at most)
+
+// Is fn std's build.modal function of that name (`embed`)?
+int module_std_build_fn(SymId fn, const char *name)
+{
+    if (!fn || SYM(fn)->kind != SYM_METHOD || SYM(fn)->owner)
+    {
+        return 0;
+    }
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    size_t len = strlen(home->canon);
+    int nl;
+    const char *sn = symbol_name(fn, &nl);
+    return len >= 16 && strcmp(home->canon + len - 16, "/std/build.modal") == 0 && (size_t)nl == strlen(name) &&
+           memcmp(sn, name, (size_t)nl) == 0;
+}
+
+// Makes the string of the binding d (`config := embed("data/config.json")`).
+static void embed_expand(Unit *u, NodeId d)
+{
+    const AstNode *dn = NODE(u, d);
+    const AstNode *call = NODE(u, dn->a);
+    char rel[PATH_MAX];
+    if (!call->b || NEXT(u, call->b) || !literal_path(u, call->b, rel, sizeof(rel)))
+    {
+        diag_at(u, call->tok, "error", "embed takes the path of one file, as a string literal: `embed(\"data/config.json\")`");
+        return;
+    }
+    if (!inside_path(rel))
+    {
+        diag_at(u, NODE(u, call->b)->tok, "error",
+                "embed reads a file of the project: a path from the build.modal's folder, not absolute, "
+                "without `.` or `..`");
+        return;
+    }
+    if (!build_reads(rel))
+    {
+        const char *slash = strchr(rel, '/');
+        diag_at(u, NODE(u, call->b)->tok, "error",
+                "the build does not read '%s': declare its folder or the file in build.modal, "
+                "`data := build.read(\"%.*s\")`",
+                rel, slash ? (int)(slash - rel) : (int)strlen(rel), rel);
+        return;
+    }
+    char dir[PATH_MAX], full[PATH_MAX * 2];
+    build_dir(dir, sizeof(dir));
+    snprintf(full, sizeof(full), "%s%s", dir, rel);
+    FILE *f = fopen(full, "rb");
+    if (!f)
+    {
+        diag_at(u, NODE(u, call->b)->tok, "error", "embed: cannot read '%s'", rel);
+        return;
+    }
+    char *bytes = (char *)malloc(EMBED_MAX + 1);
+    size_t n = fread(bytes, 1, EMBED_MAX + 1, f);
+    fclose(f);
+    if (n > EMBED_MAX)
+    {
+        free(bytes);
+        diag_at(u, NODE(u, call->b)->tok, "error", "embed: '%s' has more than %zu bytes", rel, EMBED_MAX);
+        return;
+    }
+
+    // The literal, quotes and all, in the arena with every source: the path's token is pointed
+    // at it, and the binding's value is that literal. `config := "..."` is then an ordinary
+    // module-level string of this file.
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    text_put(&text, &len, &cap, "\"", 1);
+    for (size_t i = 0; i < n; i++)
+    {
+        char ch = bytes[i];
+        const char *esc = ch == '\\' ? "\\\\" : ch == '"' ? "\\\"" : ch == '\n' ? "\\n" : ch == '\r' ? "\\r"
+                          : ch == '\t' ? "\\t" : ch == '\0' ? "\\0" : NULL;
+        if (esc)
+        {
+            text_put(&text, &len, &cap, esc, 2);
+        }
+        else
+        {
+            text_put(&text, &len, &cap, &ch, 1);
+        }
+    }
+    text_put(&text, &len, &cap, "\"", 1);
+    u->inputs_hash = hash_bytes(bytes, n, hash_bytes(rel, strlen(rel), u->inputs_hash ^ 0x9e3779b97f4a7c15ull));
+    free(bytes);
+    char *lit = (char *)arena_alloc(len + 1);
+    memcpy(lit, text, len + 1);
+    free(text);
+    Token *t = &u->tokens.data[NODE(u, call->b)->tok];
+    t->off = (uint32_t)(lit - token_base);
+    t->len = (uint32_t)len;
+    NODE(u, d)->a = call->b;
+}
+
+// Makes the structs of the type.each bindings, and the strings of the embed bindings, of the units
+// loaded since the last time.
 static void each_expand_new(void)
 {
     while (each_scanned < cx.nunits)
@@ -1639,6 +1838,10 @@ static void each_expand_new(void)
             if (NODE(u, d)->kind == AST_DEFINE && std_each_call(u, NODE(u, d)->a))
             {
                 each_expand(u, d, 0);
+            }
+            else if (NODE(u, d)->kind == AST_DEFINE && !u->is_build && std_build_call(u, NODE(u, d)->a, "embed"))
+            {
+                embed_expand(u, d);
             }
         }
     }
@@ -1691,7 +1894,7 @@ static void link_new_units(void)
         cx.phase_ns[PHASE_LINK] += clock_ns() - t -
                                    (cx.phase_ns[PHASE_SCAN] + cx.phase_ns[PHASE_PARSE] +
                                     cx.phase_ns[PHASE_DECLARE] - loading);
-    }    if (each_scanned < cx.nunits && (sema_std_type() || each_nmethods))
+    }    if (each_scanned < cx.nunits)
     {
         each_expand_new(); // the units it makes have no imports: nothing more to link
         cx.linked = cx.nunits;
@@ -1820,7 +2023,7 @@ static void unit_order(uint32_t root, uint32_t n, uint8_t *state, uint32_t *orde
 // one of its functions whose effect card has an effect the limit does not allow is an error, at
 // the limit: the build that declared it is the one it breaks. Without a limit, --audit says what
 // each domain brings in.
-static uint32_t build_at; // 1 + the unit of build.modal; 0: none
+// build_at: 1 + the unit of build.modal; 0: none (declared with embed, which reads it)
 typedef struct
 {
     uint32_t domain;
@@ -1860,8 +2063,16 @@ static void build_load(void)
     b->bound = 1;
     build_at = b->id + 1;
     // The limits need every card, and a file the cache skips is not checked: no cache until
-    // cards are kept in it (stage F).
-    cx.cache = 0;
+    // cards are kept in it (stage F). A build.modal with no limit keeps it: its text is in every
+    // key (its settings bound what comptime computes). A function of it might make a limit.
+    for (size_t k = 0; k < b->tokens.size && cx.cache; k++)
+    {
+        const Token *t = &b->tokens.data[k];
+        if (t->kind == TOK_BODY || (t->kind == TOK_IDENTIFIER && t->len == 6 && memcmp(TSTART(t), "domain", 6) == 0))
+        {
+            cx.cache = 0;
+        }
+    }
 }
 
 // The build's settings (config_keys marked build), read from what build.modal computed: one
@@ -1883,6 +2094,7 @@ uint64_t build_config_int(const char *key, uint64_t fallback)
 }
 
 static int is_build_limit(SymId st);
+static int is_build_input(SymId st);
 
 // Every value build.modal binds is a setting of the build or a limit; anything else is a typo or
 // a helper value, and is said so (a helper is written as a function).
@@ -1906,7 +2118,7 @@ static void build_settings(void)
             continue;
         }
         TypeId t = sema_value_type(b, id);
-        if (type_kind(t) == T_STRUCT && is_build_limit(type_ref(t)))
+        if (type_kind(t) == T_STRUCT && (is_build_limit(type_ref(t)) || is_build_input(type_ref(t))))
         {
             continue;
         }
@@ -1923,8 +2135,8 @@ static void build_settings(void)
         {
             diag_at(b, tok, "error",
                     "'%.*s' is neither a setting of the build (max_code, max_ram, stack, output_buffer, "
-                    "comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size) nor a "
-                    "limit (build.domain(...)); a value used to compute them is written as a function",
+                    "comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size), a "
+                    "limit (build.domain(...)) nor a folder read (build.read(...)); a value used to compute them is written as a function",
                     len, name);
             continue;
         }
@@ -1979,6 +2191,14 @@ static int is_build_limit(SymId st)
     int nl;
     const char *name = symbol_name(st, &nl);
     return module_build_struct(st) && nl == 5 && memcmp(name, "limit", 5) == 0;
+}
+
+// Is st std's build.input (`build.read("data")`)?
+static int is_build_input(SymId st)
+{
+    int nl;
+    const char *name = symbol_name(st, &nl);
+    return module_build_struct(st) && nl == 5 && memcmp(name, "input", 5) == 0;
 }
 
 static void build_limits(void)

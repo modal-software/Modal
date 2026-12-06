@@ -15,5 +15,6 @@ T := import("./type").T
 field := import("./type").field
 panic := import("./panic")
 build := import("./build")
+embed := import("./build").embed
 map := import(array).map
 fold := import(array).fold

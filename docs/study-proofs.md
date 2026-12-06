@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: d71ea15 (compiler modified), Linux x86_64, backends: gcc, clang, elf.
+Execução: 011aa1a (compiler modified), Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -39,6 +39,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
+| [`comptime-inputs`](#comptime-inputs) | §4.2, §4.4, §6 (etapa E: E1, E3) | confirmada | `config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava. |
 
 <a id="stages"></a>
 
@@ -137,7 +138,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.8x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
@@ -235,13 +236,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-hau0uopd/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-aod1axbk/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 10.707 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.1x | ok |
+| fase link, 4.081 arquivos | — | 9.893 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -293,11 +294,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.313 ms | info |
+| fase check, mesmo comprimento, 4096 structs | — | 0.309 ms | info |
 | fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.522 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.7x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.546 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.8x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.8x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -325,7 +326,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 40.5x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 42.7x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -344,14 +345,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.493 ms | info |
+| check frio | — | 2.434 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.178 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.0x | ok |
-| light editado: o cache volta a acertar | >= 5x | 41.5x | ok |
+| check depois de editar light | — | 0.164 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.8x | ok |
+| light editado: o cache volta a acertar | >= 5x | 40.6x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 11.4x | ok |
-| y editado: o cache volta a acertar | >= 5x | 42.3x | ok |
+| y editado: check frio/depois da edição | >= 5x | 14.1x | ok |
+| y editado: o cache volta a acertar | >= 5x | 39.3x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -365,9 +366,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.211 ms | info |
-| check quente, 4401 arquivos | — | 1.156 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.5x | ok |
+| check quente, 1101 arquivos | — | 0.219 ms | info |
+| check quente, 4401 arquivos | — | 1.181 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
 
 <a id="par-serial"></a>
 
@@ -619,7 +620,7 @@ Reproduzir: `make study P=build-settings`
 | sem build.modal, o padrão, clang | — | — | ok |
 | sem build.modal, o padrão, elf | — | — | ok |
 | no mod.modal, recusado | mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ./mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ok |
-| um nome que não é configuração do build | build.modal:1:1: 'max_rom' is neither a setting of the build | build.modal:1:1: 'max_rom' is neither a setting of the build (max_code, max_ram, stack, output_buffer, comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size) nor a limit (build.domain(...)); a value used to compute them is written as a function | ok |
+| um nome que não é configuração do build | build.modal:1:1: 'max_rom' is neither a setting of the build | build.modal:1:1: 'max_rom' is neither a setting of the build (max_code, max_ram, stack, output_buffer, comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size), a limit (build.domain(...)) nor a folder read (build.read(...)); a value used to compute them is written as a function | ok |
 | max_code calculado, no nativo | over max_code = 20 (build.modal) |  error [main.modal:2:1]: the program's code is 58 bytes, over max_code = 20 (build.modal)    2 \| main(): u8 {      \| ^  1 error  | ok |
 
 <a id="optional-result"></a>
@@ -652,9 +653,9 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 41.1x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 43.4x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 11.9x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.9x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
@@ -690,10 +691,10 @@ Reproduzir: `make study P=cache-measure`
 |---|---|---|---|
 | programas medidos (checam e dizem o que o cache pulou) | 63 | 63 | ok |
 | programas que carregam a std | — | 23 | info |
-| frio: check somado | — | 7.7 ms | info |
+| frio: check somado | — | 7.3 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
 | quente: check somado | — | 0.7 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.1 ms) | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.4 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
 | corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.4 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
@@ -731,3 +732,27 @@ Reproduzir: `make study P=comptime-budget-where`
 |---|---|---|---|
 | passos | takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | ok |
 | profundidade | calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | ok |
+
+<a id="comptime-inputs"></a>
+
+## `comptime-inputs` (§4.2, §4.4, §6 (etapa E: E1, E3)): confirmada
+
+`config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava.
+
+Reproduzir: `make study P=comptime-inputs`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| os bytes do arquivo, gcc | hello "world" line2 tab\ 25 | hello "world" line2 tab\ 25 | ok |
+| os bytes do arquivo, clang | hello "world" line2 tab\ 25 | hello "world" line2 tab\ 25 | ok |
+| os bytes do arquivo, elf | hello "world" line2 tab\ 25 | hello "world" line2 tab\ 25 | ok |
+| fora | the build does not read 'top.txt' | main.modal:2:12: the build does not read 'top.txt': declare its folder or the file in build.modal, `data := build.read("top.txt")` | ok |
+| ponto-ponto | not absolute, without `.` or `..` | main.modal:2:12: embed reads a file of the project: a path from the build.modal's folder, not absolute, without `.` or `..` | ok |
+| absoluto | not absolute, without `.` or `..` | main.modal:2:12: embed reads a file of the project: a path from the build.modal's folder, not absolute, without `.` or `..` | ok |
+| num-corpo | embed reads a file while compiling: bind it at module level | main.modal:3:10: embed reads a file while compiling: bind it at module level, `config := embed("data/config.json")`, and use `config` | ok |
+| sem build.modal | the build does not read 'a.txt' | main.modal:2:12: the build does not read 'a.txt': declare its folder or the file in build.modal, `data := build.read("a.txt")` | ok |
+| quente: só o build.modal checa de novo | 8 | 8 | ok |
+| b.txt (não lido) editado: os mesmos pulados | 8 | 8 | ok |
+| a.txt (lido) editado: main checa de novo | 7 | 7 | ok |
+| e o assert de módulo acha a mudança | assert(config.len == 25) is false (6 == 25) | assert(config.len == 25) is false (6 == 25) | ok |
+| build.modal editado: nada pulado | 0 | 0 | ok |

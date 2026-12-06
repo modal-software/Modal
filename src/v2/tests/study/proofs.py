@@ -1300,6 +1300,62 @@ def _(c):
         c.has(name, expected, compiles(src)[1])
 
 
+@proof("comptime-inputs", "§4.2, §4.4, §6 (etapa E: E1, E3)",
+       "`config := embed(\"data/a.txt\")` no nível de módulo é uma string com os bytes do arquivo, "
+       "lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := "
+       "build.read(\"data\")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou "
+       "a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra "
+       "na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no "
+       "cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o "
+       "`build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava.")
+def _(c):
+    d = os.path.join(WORK, "inputs")
+    shutil.rmtree(d, ignore_errors=True)
+    write("inputs/data/a.txt", 'hello "world"\nline2\ttab\\\n')
+    write("inputs/data/b.txt", "other\n")
+    write("inputs/top.txt", "secret\n")
+    write("inputs/build.modal", 'build := import("std").build\ndata := build.read("data")\n')
+    src = write("inputs/main.modal",
+                'print := import("std").io.print\nembed := import("std").embed\n'
+                'assert := import("std").assert\nconfig := embed("data/a.txt")\n'
+                "assert(config.len == 25)\nmain(): u8 {\n    print(config)\n    print(config.len)\n"
+                "    return 0\n}\n")
+    c.outputs("os bytes do arquivo", 'hello "world" line2 tab\\ 25', src)
+    def refused(name, line, expected):
+        bad = write("inputs_" + name + "/main.modal",
+                    'embed := import("std").embed\n' + line + "\nmain(): u8 { return 0 }\n")
+        write("inputs_" + name + "/build.modal", 'build := import("std").build\ndata := build.read("data")\n')
+        c.has(name, expected, compiles(bad)[1])
+    refused("fora", 'x := embed("top.txt")', "the build does not read 'top.txt'")
+    refused("ponto-ponto", 'x := embed("data/../top.txt")', "not absolute, without `.` or `..`")
+    refused("absoluto", 'x := embed("/etc/hostname")', "not absolute, without `.` or `..`")
+    refused("num-corpo", 'f(): u64 {\n    x := embed("data/a.txt")\n    return x.len\n}',
+            "embed reads a file while compiling: bind it at module level")
+    bare = write("inputs_sem_build/main.modal", 'embed := import("std").embed\nx := embed("a.txt")\nmain(): u8 { return 0 }\n')
+    write("inputs_sem_build/a.txt", "hi\n")
+    c.has("sem build.modal", "the build does not read 'a.txt'", compiles(bare)[1])
+
+    def skipped():
+        st, log = sh([BIN, "--cache", "--stats", "main.modal"], cwd=d)
+        m = re.search(r"^cache: (\d+) of (\d+) files skipped", log, re.M)
+        return (int(m.group(1)), int(m.group(2))) if m else (-1, -1), first_error(log)
+    shutil.rmtree(os.path.join(d, ".modal-cache"), ignore_errors=True)
+    skipped()
+    (k, n), _ = skipped()
+    c.eq("quente: só o build.modal checa de novo", n - 1, k)
+    write("inputs/data/b.txt", "changed\n")
+    (k2, _), err = skipped()
+    c.eq("b.txt (não lido) editado: os mesmos pulados", k, k2)
+    write("inputs/data/a.txt", "short\n")
+    (k3, _), err = skipped()
+    c.eq("a.txt (lido) editado: main checa de novo", k - 1, k3)
+    c.has("e o assert de módulo acha a mudança", "assert(config.len == 25) is false (6 == 25)", err)
+    with open(os.path.join(d, "build.modal"), "a") as f:
+        f.write("comptime_steps := 2000000\n")
+    (k4, _), _ = skipped()
+    c.eq("build.modal editado: nada pulado", 0, k4)
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

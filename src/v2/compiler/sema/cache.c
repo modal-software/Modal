@@ -416,6 +416,20 @@ static uint64_t unit_key(const Unit *u)
     const char *target = target_get()->name; // sizes and layouts: what comptime computes
     key = hash_bytes(target, strlen(target), key);
     key = hash_bytes(&dep_key[u->id], 8, key);
+    key = hash_bytes(&u->inputs_hash, 8, key); // the files its embed(...) read, as they were
+    // build.modal's settings bound what comptime computes. It is loaded before any lookup, so
+    // it is looked for once.
+    static uint8_t looked;
+    static uint32_t build_unit; // + 1; 0: none
+    for (uint32_t i = 0; !looked && i < cx.nunits; i++)
+    {
+        build_unit = cx.units[i].is_build && !build_unit ? i + 1 : build_unit;
+    }
+    looked = 1;
+    if (build_unit)
+    {
+        key = hash_bytes(&cx.units[build_unit - 1].src_hash, 8, key);
+    }
     return key ? key : 1;
 }
 

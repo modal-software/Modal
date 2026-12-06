@@ -4805,6 +4805,15 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
         c->u->refs[id] = 0;
         return T_NONE;
     }
+    if (fn && module_std_build_fn(fn, "embed") && !c->u->is_build && (c->fn || !c->u->errors))
+    {
+        // a module-level binding of it became the file's bytes before checking (module.c)
+        diag_at(c->u, at, "error",
+                "embed reads a file while compiling: bind it at module level, "
+                "`config := embed(\"data/config.json\")`, and use `config`");
+        c->u->refs[id] = 0;
+        return T_NONE;
+    }
     if (fn && sema_is_generic(fn))
     {
         fn = specialize(c, fn, args, at); // `soma(point, p)`: soma made for point
