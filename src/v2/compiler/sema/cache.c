@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CACHE_MAGIC 0x31454843444f4dull // "MODCHE1"
+#define CACHE_MAGIC 0x32454843444f4dull // "MODCHE2": keys cover the other files whole
 #define CACHE_MAX 4096
 
 typedef struct
@@ -64,22 +64,6 @@ void cache_unit_loaded(Unit *u)
         return;
     }
     u->src_hash = hash_bytes(u->src, u->len, 1);
-    // The declarations as the other files see them: the text between deferred bodies, hashed
-    // in large runs (a body counts only by its position). Comments and spacing outside bodies
-    // are included, which can only make the cache miss, never hit wrongly.
-    uint64_t h = 2;
-    const char *from = u->src;
-    for (size_t i = 0; i < u->tokens.size; i++)
-    {
-        const Token *t = &u->tokens.data[i];
-        if (t->kind == TOK_BODY)
-        {
-            h = hash_bytes(from, (size_t)(TSTART(t) - from), h);
-            from = TSTART(t) + t->len;
-        }
-    }
-    h = hash_bytes(from, (size_t)(u->src + u->len - from), h);
-    u->decl_hash = h;
 }
 
 static uint64_t path_hash(const Unit *u)
@@ -91,14 +75,17 @@ static uint64_t unit_key(const Unit *u)
 {
     uint64_t key = hash_bytes(MODAL_VERSION, sizeof(MODAL_VERSION) - 1, u->src_hash);
     key = hash_bytes(&(uint32_t){cx.eager}, 4, key);
-    // Order-free (the same files may load in another order): XOR of each file's term.
+    // Order-free (the same files may load in another order): XOR of each file's term. Each other
+    // file counts whole, bodies too: checking this one may run their bodies while compiling, inline
+    // them or specialize them, so an edit to a body there can change a result here (study §2.1:
+    // with declarations only, a body edit hid a division by zero a module-level value computes).
     uint64_t others = 0;
     for (uint16_t i = 0; i < cx.nunits; i++)
     {
         const Unit *v = &cx.units[i];
         if (v != u)
         {
-            others ^= hash_bytes(&v->decl_hash, 8, path_hash(v));
+            others ^= hash_bytes(&v->src_hash, 8, path_hash(v));
         }
     }
     return hash_bytes(&others, 8, key);
@@ -145,7 +132,9 @@ static CacheEntry *find_entry(uint64_t path)
 
 int cache_lookup(Unit *u)
 {
-    if (!cx.cache)
+    // A hit skips the bodies, and with them the facts --sig and --audit report (what a function
+    // does, what it reaches): those runs check every body until the facts are kept in the cache.
+    if (!cx.cache || cx.kinds || cx.audit)
     {
         return 0;
     }

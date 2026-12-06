@@ -407,42 +407,58 @@ def _(c):
 
 
 @proof("cache-kinds", "§2.1",
-       "O cache pula as fases que produzem os fatos de efeito: `--cache --sig` mostra "
-       "`run time (prints, ...)` na execução fria e perde o motivo nas quentes.")
+       "`--cache --sig` mostra o motivo `run time (prints, ...)` também nas execuções quentes: "
+       "enquanto os fatos de efeito não são guardados no cache, `--sig` e `--audit` checam todos os "
+       "corpos. Antes da correção, o acerto pulava os corpos e o motivo sumia.")
 def _(c):
     d = os.path.join(WORK, "cache-kinds")
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "main.modal"), "w") as f:
         f.write('print := import("std").io.print\nmain(): u8 { print("oi"); return 0 }\n')
     env = {"MODAL_CACHE": os.path.join(d, "cache")}
-    for run, want in (("fria", "run time  (prints, main.modal:2)"), ("quente", ""), ("quente", "")):
+    for run in ("fria", "quente", "quente"):
         st, log = sh([BIN, "--cache", "--sig", "main.modal"], cwd=d, env=env)
         line = next((l.strip() for l in log.splitlines() if l.strip().startswith("main()")), "")
         got = line.split("u8", 1)[1].strip() if "u8" in line else line
-        c.eq("execução %s: motivo de main" % run, want, got)
+        c.eq("execução %s: motivo de main" % run, "run time  (prints, main.modal:2)", got)
+
+
+def check_ms(cwd, env, args):
+    st, log = sh([BIN, "--cache", "--time"] + args, cwd=cwd, env=env)
+    m = re.search(r"^check\s+([0-9.]+) ms", log, re.M)
+    return st, log, float(m.group(1)) if m else float("nan")
 
 
 @proof("cache-stale-comptime", "§2.1",
-       "Mudar o corpo de uma dependência não invalida o cache: com o cache quente, uma divisão "
-       "por zero em comptime passa a ser aceita.")
+       "A chave de cache de um arquivo inclui o fonte inteiro dos outros: editar só o corpo de uma "
+       "dependência faz o build quente checar de novo e encontrar a divisão por zero em comptime. "
+       "Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos "
+       "outros, e o build quente aceitava o erro.")
 def _(c):
     d = os.path.join(WORK, "cache-stale")
     os.makedirs(d, exist_ok=True)
     dep, main = os.path.join(d, "dep.modal"), os.path.join(d, "main.modal")
     with open(main, "w") as f:
-        f.write('d := import("./dep")\nu64 v = d.k(0)\nmain(): u8 { return 0 }\n')
+        f.write('d := import("./dep")\nu64 v = d.k(0)\n'
+                + "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x }\n" % (i, i)
+                          for i in range(3000))
+                + "main(): u8 { return 0 }\n")
     with open(dep, "w") as f:
         f.write("u64 k(u64 a) { return 10 / (a + 1) }\n")
     env = {"MODAL_CACHE": os.path.join(d, "cache")}
-    st, _ = sh([BIN, "--cache", "main.modal"], cwd=d, env=env)
+    st, _, cold = check_ms(d, env, ["main.modal"])
     c.eq("antes da edição, cache frio: status", 0, st)
+    st, _, warm = check_ms(d, env, ["main.modal"])
+    c.eq("sem edição, cache quente: status", 0, st)
+    c.at_least("sem edição, cache quente: fase check frio/quente", 10,
+               cold / max(warm, 0.001))
     with open(dep, "w") as f:
         f.write("u64 k(u64 a) { return 10 / a }\n")
-    st, log = sh([BIN, "--cache", "main.modal"], cwd=d, env=env)
-    c.eq("depois da edição, cache quente: status", 0, st)
+    st, log, _ = check_ms(d, env, ["main.modal"])
+    c.eq("depois da edição, cache quente: status", 1, st)
+    c.has("depois da edição, cache quente: erro", "'k' divides by zero", first_error(log))
     st, log = sh([BIN, "main.modal"], cwd=d)
     c.eq("depois da edição, sem cache: status", 1, st)
-    c.has("depois da edição, sem cache: erro", "'k' divides by zero", first_error(log))
 
 
 @proof("par-serial", "§1.6",

@@ -104,7 +104,6 @@ struct Unit
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
     uint64_t src_hash;   // --cache: the whole file
-    uint64_t decl_hash;  // --cache: its declarations only, bodies left out: what others see
     int errors;
 };
 
