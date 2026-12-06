@@ -34,7 +34,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CACHE_MAGIC 0x34454843444f4dull // "MODCHE4": reach by function bodies (F1)
+#define CACHE_MAGIC 0x35454843444f4dull // "MODCHE5": reach by function bodies (F1)
 
 // Node ids are below 2^32: these name the other two kinds of node of the graph of calls.
 #define ID_MODULE (1ull << 40) // a file's module-level values and one-line bodies
@@ -51,8 +51,9 @@ typedef struct
 
 typedef struct
 {
-    uint64_t from;          // a node of the entry's file
-    uint64_t to_path, to_id; // a node of any file
+    uint64_t from_path, from_id; // a node of the entry's file, or a generic function its checking
+                                 // specialized (whose calls depend on the types it was given)
+    uint64_t to_path, to_id;     // a node of any file
 } CacheEdge;
 
 typedef struct
@@ -89,10 +90,12 @@ static CacheEntry *find_entry(uint64_t path);
 // What this run's checking named: (file, node) -> function, in the order seen.
 typedef struct
 {
-    uint32_t unit;
+    uint32_t unit;  // the node that names
     uint64_t id;
-    SymId to;
+    SymId to;       // the function named
+    uint32_t maker; // the file being checked when it was seen
 } NotePair;
+static uint32_t maker = UINT32_MAX; // (cache_note_begin)
 static NotePair *notes;
 static size_t nnotes, notes_cap;
 static uint8_t *unit_checked; // per unit: checked in this run (its calls are the notes)
@@ -656,7 +659,7 @@ static void note(uint32_t unit, uint64_t id, SymId to)
         notes_cap = notes_cap ? notes_cap * 2 : 1024;
         notes = (NotePair *)cache_grow(notes, notes_cap * sizeof(NotePair));
     }
-    notes[nnotes++] = (NotePair){unit, id, to};
+    notes[nnotes++] = (NotePair){unit, id, to, maker == UINT32_MAX ? unit : maker};
 }
 
 typedef struct
@@ -677,6 +680,11 @@ static int note_refs(Unit *u, NodeId id, uint32_t depth, void *ctx)
     return VISIT_CONTINUE;
 }
 
+void cache_note_begin(Unit *u)
+{
+    maker = u ? u->id : UINT32_MAX;
+}
+
 void cache_note_body(Unit *u, NodeId body, SymId fn)
 {
     if (!cx.cache || !body || dep_n <= u->id)
@@ -685,6 +693,7 @@ void cache_note_body(Unit *u, NodeId body, SymId fn)
     }
     NoteCtx nc;
     fn_ident(fn, &nc.unit, &nc.id);
+    note(nc.unit, nc.id, 0); // seen: a body that names nothing is known too (to 0 goes nowhere)
     walk_ast_iterative(u, body, note_refs, &nc);
 }
 
@@ -707,12 +716,22 @@ void cache_note_unit(Unit *u)
     }
     unit_checked[u->id] = 1;
     // its declarations as they are now (the bodies were given back): what module-level values
-    // and one-line bodies name
+    // and one-line bodies name. A name bound to a function (`map := import(array).map`, `f :=
+    // double`) runs nothing: only the values that compute do.
     NoteCtx nc = {u->id, ID_MODULE};
-    uint32_t n = decl_nodes[u->id] < u->nodes.size ? decl_nodes[u->id] : (uint32_t)u->nodes.size;
-    for (NodeId id = 1; id < n; id++)
+    if (!u->root || u->root >= u->nodes.size)
     {
-        note_refs(u, id, 0, &nc);
+        return;
+    }
+    for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+    {
+        const AstNode *n = NODE(u, d);
+        if (n->kind == AST_DEFINE && n->a &&
+            (NODE(u, n->a)->kind == AST_IDENT || NODE(u, n->a)->kind == AST_SELECTOR))
+        {
+            continue;
+        }
+        walk_ast_iterative(u, d, note_refs, &nc);
     }
 }
 
@@ -783,8 +802,19 @@ static int note_cmp(const void *a, const void *b)
     {
         return x->unit < y->unit ? -1 : 1;
     }
-    return x->id < y->id ? -1 : x->id > y->id ? 1 : 0;
+    if (x->id != y->id)
+    {
+        return x->id < y->id ? -1 : 1;
+    }
+    if (x->to != y->to)
+    {
+        return x->to < y->to ? -1 : 1;
+    }
+    return x->maker < y->maker ? -1 : x->maker > y->maker;
 }
+
+// The notes by the file that made them: by_maker[maker_at[m] .. maker_at[m + 1]) (counting sort).
+static uint32_t *by_maker, *maker_at;
 
 // The graph's nodes reached so far, in a set: (unit, id) packed in two words.
 typedef struct
@@ -891,56 +921,123 @@ static void fresh_reach(uint64_t path, uint64_t id, uint64_t hash)
     fr_reach[fr_nreach++] = (CacheReach){path, id, hash};
 }
 
-static void fresh_edge(uint64_t from, uint64_t to_path, uint64_t to_id)
+static void fresh_edge(uint64_t from_path, uint64_t from, uint64_t to_path, uint64_t to_id)
 {
     if (fr_nedges == fr_edges_cap)
     {
         fr_edges_cap = fr_edges_cap ? fr_edges_cap * 2 : 1024;
         fr_edges = (CacheEdge *)cache_grow(fr_edges, fr_edges_cap * sizeof(CacheEdge));
     }
-    fr_edges[fr_nedges++] = (CacheEdge){from, to_path, to_id};
+    fr_edges[fr_nedges++] = (CacheEdge){from_path, from, to_path, to_id};
 }
 
-// Where the walk goes from node (unit, id): what this run's checking saw it name (every body of a
-// file checked now; of a skipped one, the specializations of its generic functions made here),
-// and for a skipped file, the calls its entry kept. A skipped file with no entry is reached whole.
+// The loaded edges by the node they leave: indices into ld_edges, sorted by (from_path, from_id).
+static uint32_t *ld_from;
+static size_t ld_from_n;
+
+static int from_cmp(const void *a, const void *b)
+{
+    const CacheEdge *x = &ld_edges[*(const uint32_t *)a], *y = &ld_edges[*(const uint32_t *)b];
+    if (x->from_path != y->from_path)
+    {
+        return x->from_path < y->from_path ? -1 : 1;
+    }
+    return x->from_id < y->from_id ? -1 : x->from_id > y->from_id ? 1 : 0;
+}
+
+// The loaded edges that leave (path, id) (id ID_WHOLE: any node of the file): [*lo, *hi) in ld_from.
+static void loaded_from(uint64_t path, uint64_t id, size_t *lo_out, size_t *hi_out)
+{
+    if (ld_from_n != ld_nedges)
+    {
+        ld_from = (uint32_t *)cache_grow(ld_from, (ld_nedges + 1) * sizeof(uint32_t));
+        for (size_t k = 0; k < ld_nedges; k++)
+        {
+            ld_from[k] = (uint32_t)k;
+        }
+        if (ld_nedges)
+        {
+            qsort(ld_from, ld_nedges, sizeof(uint32_t), from_cmp);
+        }
+        ld_from_n = ld_nedges;
+    }
+    int whole = id == ID_WHOLE;
+    size_t lo = 0, hi = ld_nedges;
+    while (lo < hi) // the first at or after (path, id) (or (path, anything))
+    {
+        size_t mid = (lo + hi) / 2;
+        const CacheEdge *e = &ld_edges[ld_from[mid]];
+        if (e->from_path < path || (e->from_path == path && !whole && e->from_id < id))
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    size_t end = lo;
+    while (end < ld_nedges && ld_edges[ld_from[end]].from_path == path &&
+           (whole || ld_edges[ld_from[end]].from_id == id))
+    {
+        end++;
+    }
+    *lo_out = lo;
+    *hi_out = end;
+}
+
 static void import_closure(uint32_t from, NodeSet *seen, size_t *nq, uint64_t as);
 
+// Where the walk goes from node (unit, id): what this run's checking saw it name, and what the
+// loaded entries kept. A file checked in this run was seen whole: its notes are all. A file
+// skipped keeps its calls in its entry (with no entry: reached whole). A generic function is
+// checked only as its specializations, where they are made: its calls are those this run's
+// specializations saw and those the entries of the files that made earlier ones kept (a file
+// whose checking made one keeps the calls it saw; it is checked again when the generic's body
+// changes, as it reaches it). Known nowhere, a generic brings its file and its imports whole.
 static void expand(NodeSet *seen, size_t *nq, uint32_t unit, uint64_t id)
 {
-    if (id & ID_GENERIC)
-    {
-        // A generic function is checked only as its specializations, where they are made: what its
-        // body calls may be seen nowhere in this run. Reached, it brings its file and every file
-        // that file depends on, whole.
-        import_closure(unit, seen, nq, ID_WHOLE);
-    }
     size_t end, k = id == ID_WHOLE ? notes_from(unit, 0, &end) : notes_from(unit, id, &end);
+    int known = 0;
     for (; k < nnotes && notes[k].unit == unit && (id == ID_WHOLE || k < end); k++)
     {
+        known = 1;
+        if (!notes[k].to)
+        {
+            continue;
+        }
         uint32_t w;
         uint64_t to;
         fn_ident(notes[k].to, &w, &to);
         push(seen, nq, w, to);
     }
-    if (unit < unit_checked_cap && unit_checked[unit])
+    int generic = id != ID_WHOLE && (id & ID_GENERIC);
+    int checked = unit < unit_checked_cap && unit_checked[unit];
+    if (checked && !generic)
     {
         return;
     }
-    const CacheEntry *e = find_entry(cx.units[unit].path_hash);
-    if (!e || e->fresh)
+    size_t lo, hi;
+    loaded_from(cx.units[unit].path_hash, id, &lo, &hi);
+    for (size_t r = lo; r < hi; r++)
     {
-        push(seen, nq, unit, ID_WHOLE);
-        return;
-    }
-    for (size_t r = 0; r < e->h.nedges; r++)
-    {
-        const CacheEdge *edge = &ld_edges[e->edge_at + r];
+        const CacheEdge *edge = &ld_edges[ld_from[r]];
         uint32_t w;
-        if ((edge->from == id || id == ID_WHOLE) && unit_by_path(edge->to_path, &w))
+        known = 1;
+        if (edge->to_id && unit_by_path(edge->to_path, &w))
         {
             push(seen, nq, w, edge->to_id);
         }
+    }
+    if (generic && !known)
+    {
+        import_closure(unit, seen, nq, ID_WHOLE);
+        return;
+    }
+    const CacheEntry *e = checked ? NULL : find_entry(cx.units[unit].path_hash);
+    if (!checked && (!e || e->fresh))
+    {
+        push(seen, nq, unit, ID_WHOLE);
     }
 }
 
@@ -1012,18 +1109,21 @@ static void reach_of(uint32_t x, CacheEntry *e)
         }
     }
     e->h.nreach = (uint32_t)(fr_nreach - e->reach_at);
-    // its own calls, for the files that reach it while it is skipped
+    // the calls its checking saw (its own bodies', and those of the generics it specialized), for
+    // the files that reach them while it is skipped
     e->edge_at = fr_nedges;
-    for (size_t k = notes_from(x, 0, &end); k < nnotes && notes[k].unit == x; k++)
+    for (size_t m = maker_at[x]; m < maker_at[x + 1]; m++)
     {
-        if (k && notes[k - 1].unit == x && notes[k - 1].id == notes[k].id && notes[k - 1].to == notes[k].to)
+        size_t k = by_maker[m];
+        if (!notes[k].to)
         {
+            fresh_edge(cx.units[notes[k].unit].path_hash, notes[k].id, 0, 0); // seen, names nothing
             continue;
         }
         uint32_t w;
         uint64_t to;
         fn_ident(notes[k].to, &w, &to);
-        fresh_edge(notes[k].id, cx.units[w].path_hash, to);
+        fresh_edge(cx.units[notes[k].unit].path_hash, notes[k].id, cx.units[w].path_hash, to);
     }
     e->h.nedges = (uint32_t)(fr_nedges - e->edge_at);
 }
@@ -1113,7 +1213,36 @@ void cache_save(void)
     if (nnotes)
     {
         qsort(notes, nnotes, sizeof(NotePair), note_cmp);
+        size_t kept = 1; // each (node, function, maker) once: a body names print many times
+        for (size_t k = 1; k < nnotes; k++)
+        {
+            if (note_cmp(&notes[k], &notes[kept - 1]) != 0)
+            {
+                notes[kept++] = notes[k];
+            }
+        }
+        nnotes = kept;
     }
+    by_maker = (uint32_t *)cache_grow(by_maker, (nnotes + 1) * sizeof(uint32_t));
+    maker_at = (uint32_t *)cache_grow(maker_at, ((size_t)cx.nunits + 2) * sizeof(uint32_t));
+    memset(maker_at, 0, ((size_t)cx.nunits + 2) * sizeof(uint32_t));
+    for (size_t k = 0; k < nnotes; k++)
+    {
+        maker_at[notes[k].maker + 1]++;
+    }
+    for (uint32_t m = 0; m < cx.nunits; m++)
+    {
+        maker_at[m + 1] += maker_at[m];
+    }
+    for (size_t k = 0; k < nnotes; k++)
+    {
+        by_maker[maker_at[notes[k].maker]++] = (uint32_t)k;
+    }
+    for (uint32_t m = cx.nunits; m > 0; m--) // the cursors ran to the next start: back by one
+    {
+        maker_at[m] = maker_at[m - 1];
+    }
+    maker_at[0] = 0;
     fr_nedges = fr_nreach = 0;
     for (size_t k = 0; k < nentries; k++)
     {

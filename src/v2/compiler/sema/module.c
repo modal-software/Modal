@@ -1815,6 +1815,7 @@ void modules_link(void)
             continue;
         }
         uint32_t n0 = cx.names_resolved, c0 = cx.calls_resolved;
+        cache_note_begin(u); // what checking sees from here is this file's doing
         sema_check_decls(u);
         decl_names[i] = cx.names_resolved - n0;
         decl_calls[i] = cx.calls_resolved - c0;
@@ -1835,6 +1836,7 @@ void modules_link(void)
     {
         Unit *entry = &cx.units[0];
         entry->valued = 1;
+        cache_note_begin(entry);
         if (!entry->errors)
         {
             comptime_unit(entry); // C writes its module values at the start
@@ -1860,6 +1862,7 @@ void modules_link(void)
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
         uint32_t units = cx.nunits;
+        cache_note_begin(u);
         sema_check_bodies(u);
         cache_note_unit(u); // what its declarations name, for the reach of the files that depend on it
         if (!u->errors && cx.nunits == units) // clean, and no body brought in another file
@@ -1893,6 +1896,7 @@ void modules_link(void)
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
         uint32_t units = cx.nunits;
+        cache_note_begin(u);
         sema_check(u);
         cache_note_unit(u);
         if (!u->errors && cx.nunits == units)
@@ -1902,6 +1906,7 @@ void modules_link(void)
         cx.phase_ns[PHASE_CHECK] +=
             clock_ns() - t - (cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT] - inside);
     }
+    cache_note_begin(NULL);
     sema_errors_finish(); // the errors each function can give are known now
     build_limits();       // and every function's card: the build's limits are held to them
 }
