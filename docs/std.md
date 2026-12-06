@@ -355,6 +355,17 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
+- **Methods (study, I1):** `xs.f(args)` on an array (`[N]T`, `*[N]T`, a `[]T` parameter) is
+  `f(xs, args)` of std/array.modal, which the compiler loads when a program first calls one (the
+  `print` of `import("std").io` alone does not load std). The index is the method's own: no
+  caller passes it.
+  - `xs.each(x: ...)`, `xs.each((i, x): ...)`: f of each element, in order; with two parameters
+    it gets the index too (the literal's parameters choose the definition).
+  - `xs.map(x: ...)`, a new array; `xs.fold(acc, (a, x): ...)`, one value.
+  - `xs.find(x: cond)`: the first element taken, or nil (`xs.find(x: x > 3).(nil: 0)`).
+  - `xs.walk((i, x): n)`: a cursor for steps that vary (a token, a record). The step says how many
+    elements to move on from i; 0 stops, and so does the end, so every turn moves on or ends.
+  - A literal's body may be a block, `(i, x): { ... }`, when it gives nothing.
 - **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
   out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`
   (or `r := ...` of one), an array parameter, or a call with an array result; a call of the

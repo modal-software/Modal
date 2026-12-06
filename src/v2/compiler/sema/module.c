@@ -1927,6 +1927,21 @@ SymId module_binding_function(SymId binding)
     return t && SYM(t)->kind == SYM_METHOD ? t : 0;
 }
 
+// std's file `name` (`array`: std/array.modal), loaded and linked if no import brought it yet: the
+// methods of an array are its functions (study, I1). NULL without a std folder.
+Unit *module_std_file(const char *name)
+{
+    char path[PATH_MAX];
+    int n = cx.std_dir ? snprintf(path, sizeof(path), "%s/%s.modal", cx.std_dir, name) : -1;
+    if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+        return NULL;
+    }
+    Unit *u = unit_load(path);
+    link_new_units();
+    return u;
+}
+
 // What `base.name` names when `base` leads to a module (an import binding, or a path through
 // them): its declaration there, or 0. Visibility is checked separately (module_check_paths).
 SymId module_member(Unit *u, NodeId base, uint32_t name_tok)

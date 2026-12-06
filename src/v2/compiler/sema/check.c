@@ -5340,13 +5340,58 @@ static void check_waiting_literal(Check *c, SymId lit, NodeId args)
     }
 }
 
+// Overloads of one count told apart by the function they are given (study, I1): a literal of
+// one parameter fits `function(T)`, one of two `function(u64, T)` (`xs.each(x: ...)`,
+// `xs.each((i, x): ...)`). The first definition, in the order written, every literal fits; 0
+// when no argument is a literal given to a `function(...)`, or none fits (the usual way decides).
+static SymId select_by_literals(Check *c, NodeId args, SymId first, int argc)
+{
+    Unit *u = c->u;
+    int literals = 0;
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        literals += NODE(u, a)->kind == AST_FN_LIT;
+    }
+    if (!literals || !SYM(first)->next_overload)
+    {
+        return 0;
+    }
+    for (SymId s = first; s; s = SYM(s)->kind == SYM_METHOD ? SYM(s)->next_overload : 0)
+    {
+        if (SYM(s)->kind != SYM_METHOD || arity_of(s) != argc)
+        {
+            continue;
+        }
+        const Unit *home = &cx.units[SYM(s)->unit];
+        int ok = 1, told = 0;
+        NodeId p = fn_params(home, s);
+        for (NodeId a = args; a && p && ok; a = NEXT(u, a), p = NEXT(home, p))
+        {
+            NodeId pt = NODE(home, p)->a;
+            if (NODE(u, a)->kind != AST_FN_LIT || !pt || NODE(home, pt)->kind != AST_TYPE_FUNC)
+            {
+                continue;
+            }
+            told = 1;
+            ok = count_list(u, NODE(u, a)->a) == count_list(home, NODE(home, pt)->a);
+        }
+        if (ok && told)
+        {
+            return s;
+        }
+    }
+    return 0;
+}
+
 static void error_goes_up(Check *c, uint32_t at, SymId fn);
 static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
 {
     NodeId args = NODE(c->u, id)->b;
     int argc = count_list(c->u, args);
-    SymId fn = typed_overloads(first, argc) ? select_by_types(c, at, args, first, argc)
-                                            : select_overload(c, at, first, argc);
+    SymId by_literal = select_by_literals(c, args, first, argc);
+    SymId fn = by_literal                      ? by_literal
+               : typed_overloads(first, argc) ? select_by_types(c, at, args, first, argc)
+                                              : select_overload(c, at, first, argc);
     if (!fn && c->pretyped == 0 && typed_overloads(first, argc))
     {
         c->u->refs[id] = 0;
@@ -5468,6 +5513,62 @@ static SymId find_member(Check *c, SymId s, uint32_t name_tok, int is_call)
     }
     note_use(c, member);
     return member;
+}
+
+// ---- array methods (study, I1) ------------------------------------------------------------------
+//
+// `xs.f(args)` on an array is `f(xs, args)`, f a function of std/array.modal: the methods of an
+// array are written in Modal, in std, and a program reaches them when it imports std.
+
+static int array_receiver(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    return type_kind(t) == T_ARRAY || type_kind(t) == T_SLICE;
+}
+
+static const Unit *std_array_unit(void)
+{
+    static uint32_t id = UINT32_MAX; // loaded once (unit_load also knows it by its path)
+    if (id == UINT32_MAX)
+    {
+        Unit *a = module_std_file("array");
+        id = a && !a->broken && a->scope ? a->id : UINT32_MAX - 1;
+    }
+    return id < cx.nunits ? &cx.units[id] : NULL;
+}
+
+static SymId std_array_function(const Token *name)
+{
+    const Unit *a = std_array_unit();
+    SymId s = a ? scope_find_token(a->scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+// The call's arguments laid out again as consecutive nodes, `receiver` first (the old ones are
+// left inert).
+static void receiver_first(Check *c, NodeId call, NodeId receiver)
+{
+    Unit *u = c->u;
+    AstNode args[257];
+    int n = 0;
+    args[n++] = *NODE(u, receiver);
+    for (NodeId a = NODE(u, call)->b; a && n < 257; a = NEXT(u, a))
+    {
+        args[n++] = *NODE(u, a);
+    }
+    NodeId first = (NodeId)u->nodes.size;
+    for (int i = 0; i < n; i++)
+    {
+        args[i].flags = (uint8_t)((args[i].flags & ~AST_F_LAST) | (i + 1 == n ? AST_F_LAST : 0));
+        node_append(u, args[i]);
+    }
+    NODE(u, call)->b = first;
+    side_tables(u, first);
+    u->types[first] = u->types[receiver]; // checked already
+    u->refs[first] = u->refs[receiver];
 }
 
 // The struct a value of this type gives access to, or 0.
@@ -5701,6 +5802,26 @@ static TypeId check_call(Check *c, NodeId id)
                 set_type(c, callee, type_make(T_FUNC, member));
                 return call_function(c, id, cn->tok, member);
             }
+        }
+        else if (base != T_NONE && array_receiver(base))
+        {
+            SymId fn = std_array_function(name);
+            if (fn) // `xs.map(f)`: std's array function, xs its first argument (study, I1)
+            {
+                receiver_first(c, id, cn->a);
+                NODE(u, callee)->kind = AST_IDENT; // the call is `map(xs, f)` from here on
+                NODE(u, callee)->a = 0;
+                u->refs[callee] = fn;
+                set_type(c, callee, type_make(T_FUNC, fn));
+                return call_function(c, id, cn->tok, fn);
+            }
+            char got[64];
+            diag_at(u, cn->tok, "error",
+                    std_array_unit() ? "a value of type %s has no method '%.*s' (an array's are std/array.modal's "
+                                       "functions: each, map, fold, find, walk, ...)"
+                                     : "a value of type %s has no method '%.*s' (an array's methods are std's, "
+                                       "and there is no std folder)",
+                    type_str(base, got, sizeof(got)), name->len, TSTART(name));
         }
         else if (base != T_NONE)
         {
@@ -6821,6 +6942,9 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
     return 0;
 }
 
+static int array_receiver(TypeId t);
+static SymId std_array_function(const Token *name);
+
 // Is `call` (not checked yet) a call to a function that says `, error` (or, with call_with, that
 // `is` says)? Its callee is looked up by name, as check_call will.
 static int call_with(Check *c, NodeId call, int (*is)(SymId))
@@ -6830,6 +6954,18 @@ static int call_with(Check *c, NodeId call, int (*is)(SymId))
     {
         Local *l = NODE(c->u, cn->a)->kind == AST_IDENT ? local_named(c, cn->a) : NULL;
         TypeId rt = l ? l->type : T_NONE;
+        if (array_receiver(rt)) // `xs.find(f)`: std's array function (study, I1)
+        {
+            SymId m = std_array_function(TOK(c->u, cn->tok));
+            for (; m; m = SYM(m)->next_overload)
+            {
+                if (SYM(m)->kind == SYM_METHOD && is(m))
+                {
+                    return 1;
+                }
+            }
+            return 0;
+        }
         if (type_kind(rt) == T_PTR)
         {
             rt = type_ref(rt);

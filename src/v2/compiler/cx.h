@@ -364,6 +364,7 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
 
 // module.c
 Unit *unit_load(const char *path); // read + scan + parse + declare; cached by canonical path
+Unit *module_std_file(const char *name); // std/<name>.modal, loaded and linked (array methods)
 void modules_link(void);           // load imports, read mod.modal, check visibility and bodies
 // A function body was just parsed into nodes [from, size): resolve the imports written in it
 // and check its module paths.

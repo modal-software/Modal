@@ -36,3 +36,66 @@ fold_from(xs: []T, u64 i, acc: A, f: function(A, T): A): A {
         _: fold_from(xs, i + 1, f(acc, xs[i]), f)
     }
 }
+
+-- each: f of each element, in order. `xs.each(x: print(x))`; with two parameters f also gets the
+-- index, `xs.each((i, x): ...)`. The index is each's own: no caller passes it.
+nil each(xs: []T, f: function(T)) {
+    each_from(xs, 0, f)
+}
+
+nil each(xs: []T, f: function(u64, T)) {
+    each_at(xs, 0, f)
+}
+
+nil each_from(xs: []T, u64 i, f: function(T)) {
+    if i {
+        xs.len: return,
+        _: {
+            f(xs[i])
+            each_from(xs, i + 1, f)
+        }
+    }
+}
+
+nil each_at(xs: []T, u64 i, f: function(u64, T)) {
+    if i {
+        xs.len: return,
+        _: {
+            f(i, xs[i])
+            each_at(xs, i + 1, f)
+        }
+    }
+}
+
+-- find: the first element f takes, or nil. `xs.find(x: x > 3).(nil: 0)`
+find(xs: []T, f: function(T): bool): T, nil {
+    return find_from(xs, 0, f)
+}
+
+find_from(xs: []T, u64 i, f: function(T): bool): T, nil {
+    if i >= xs.len {
+        return nil
+    }
+    if f(xs[i]) {
+        return xs[i]
+    }
+    return find_from(xs, i + 1, f)
+}
+
+-- walk: a cursor over xs, for a step that varies (a token, a record). step(i, x) says how many
+-- elements to move on from i; 0 stops, and so does the end. The position is walk's own: no
+-- caller passes it, and every turn moves on or ends.
+nil walk(xs: []T, step: function(u64, T): u64) {
+    walk_from(xs, 0, step)
+}
+
+nil walk_from(xs: []T, u64 i, step: function(u64, T): u64) {
+    if i >= xs.len {
+        return
+    }
+    n := step(i, xs[i])
+    if n {
+        0: return,
+        _: walk_from(xs, i + n, step)
+    }
+}
