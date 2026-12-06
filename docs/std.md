@@ -46,6 +46,9 @@ std/
   mod.modal      -- the domain, and its face: assert := import("./debug").assert
   debug.modal    -- assert
   build.modal    -- build.domain(...).allow(...): a domain's effect limit, for a build.modal
+  io.modal       -- io.file (io.print is still the compiler's, §4)
+  file.modal     -- file.read(path, &buf): Linux, over sys.call
+  array.modal    -- an array's methods: each, map, fold, find, walk (§9)
 ```
 
 - **`std.build`** (study C2, `docs/study.md`): what a project's own `build.modal` uses. That file
@@ -53,7 +56,8 @@ std/
   module-level values and reads each `build.limit` among them; nothing of it is generated.
   `net := build.domain("net").allow("prints").allow("stops")` says that the functions of domain
   `net` called from outside it may print and stop the program, and nothing else (the effects are
-  those of a function's card in `--sig`: prints, device, global, error, stops, allocates). A call
+  those of a function's card in `--sig`: prints, device, global, error, stops, allocates, system;
+  system is a Linux call through `std.sys.call`). A call
   into net whose function does more is an error at the limit, with the chain of calls to the
   effect (`examples/errors/limit`). The fields of `limit` keep their bytes though no Modal code
   reads them: the compiler does, as with std's `type`. While a build.modal is present the cache
@@ -98,10 +102,13 @@ bool assert(bool ok, site: site) {
 |---|---|---|
 | `print` (and `write`) formatting numbers, bools and strings | variadic over types; and a number formatted in Modal is 2.1× the C stencil without arrays (§6; speed first) | arrays, under the speed gate below (tail calls, the inline sink and constant division are done, §28); then §7 for `print` itself |
 | `std.sys.put` | the target's byte sink: the end of every output path | stays a target primitive |
+| `std.sys.call` | a Linux system call (number, then up to six arguments; an i64 back), the effect `system` | stays a target primitive; std.io.file is written over it |
 | the native runtime's `rt_write_*`, the C prelude's `m_write_*`, the generated `sink_*` MIR | formatting, as above | the same step as `print` |
 
-`import("std").io.print` and `import("std").sys.put` keep their paths. `std.io` and `std.sys` are
-the compiler's namespaces, so no std file is read for them (`compiler_namespace` in `module.c`).
+`import("std").io.print`, `import("std").sys.put` and `import("std").sys.call` keep their paths.
+`std.io` and `std.sys` are the compiler's namespaces, so no std file is read for them
+(`compiler_namespace` in `module.c`), except `import("std").io.file`, which is std/io.modal's
+(study, I4).
 
 **The speed gate** for moving formatting into Modal:
 - `make bench` exec times, plus an output-heavy example (many numbers printed), must match the

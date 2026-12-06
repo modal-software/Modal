@@ -166,7 +166,16 @@ u8(300)             -- 44: a conversion between integer types wraps, as a C cast
 trap("why: ", msg)  -- its strings to the error output, then status 1
 assert := import("std").assert    -- std: assert(n < 4) prints `f.modal:9:5: assert(n < 4) is false`
 print := import("std").io.print   -- still the compiler's (variadic), by this path
+file := import("std").io.file     -- std/file.modal: n, e := file.read("notes.txt", &buf)
+call := import("std").sys.call    -- a Linux system call: call(n, a, b, ...) gives an i64
 ```
+
+`file.read(path, &buf)` puts the file's first bytes in `buf` (an array of bytes) and gives how
+many, or an error: `file.missing`, `file.denied`, `file.too_long`, `file.failed`. It is written
+in Modal over `sys.call`, so it is Linux only, and today the C backend's (native has no system
+calls yet). `sys.call` takes the call's number and up to six integer or pointer arguments; a
+function that makes one has the effect `system` on its card (`--sig`), and a target other than
+Linux is a compile error.
 
 At module level, `assert(...)` or any call is a statement the compiler runs, and a false assert is
 a compile error there.

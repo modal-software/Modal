@@ -1472,7 +1472,7 @@ static BinPlan plan_binop(NodeId id)
     Unit *u = L.u;
     const AstNode *n = NODE(u, id);
     const Token *t = TOK(u, n->tok);
-    BinPlan p = {-1, -1, -1};
+    BinPlan p = {-1, -1, -1, 0};
     for (size_t i = 0; i < sizeof(binops) / sizeof(binops[0]); i++)
     {
         // (strncmp stops at the table text's end, so text[len] is in bounds when it matched)

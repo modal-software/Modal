@@ -1,0 +1,5 @@
+-- io: input and output (study, I4). `print` is still the compiler's (`import("std").io.print`,
+-- docs/std.md §4); what is written in Modal is here.
+--
+--   file := import("std").io.file
+file := import("./file")

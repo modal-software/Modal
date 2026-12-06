@@ -4,7 +4,7 @@
 --
 -- Two names are still the compiler's, reached by their old paths until Modal can write them
 -- (docs/std.md §4): `import("std").io.print` (variadic over types) and `import("std").sys.put`
--- (the target's byte sink).
+-- (the target's byte sink). The rest of io is here: `import("std").io.file` (std/io.modal).
 version := "0.1.0"
 
 assert := import("./debug").assert
@@ -14,7 +14,7 @@ type := import("./type").type
 T := import("./type").T
 field := import("./type").field
 panic := import("./panic")
-file := import("./file")
+io := import("./io") -- io.file; io.print is still the compiler's
 build := import("./build")
 embed := import("./build").embed
 map := import(array).map

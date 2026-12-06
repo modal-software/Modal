@@ -877,8 +877,14 @@ static int compiler_namespace(const Unit *u, NodeId import)
         if (n->kind == AST_SELECTOR && n->a == import)
         {
             const Token *t = TOK(u, n->tok);
-            return (t->len == 2 && memcmp(TSTART(t), "io", 2) == 0) ||
-                   (t->len == 3 && memcmp(TSTART(t), "sys", 3) == 0);
+            if (t->len == 2 && memcmp(TSTART(t), "io", 2) == 0)
+            {
+                // `import("std").io.file`: std's, in Modal (std/io.modal; study, I4)
+                const AstNode *next = id + 1 < u->nodes.size ? NODE(u, id + 1) : NULL;
+                const Token *m = next && next->kind == AST_SELECTOR && next->a == id ? TOK(u, next->tok) : NULL;
+                return !(m && m->len == 4 && memcmp(TSTART(m), "file", 4) == 0);
+            }
+            return t->len == 3 && memcmp(TSTART(t), "sys", 3) == 0;
         }
     }
     return 0;

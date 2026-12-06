@@ -1390,7 +1390,7 @@ def _(c):
 
 
 @proof("file-read", "Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito)",
-       "`file := import(\"std\").file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` "
+       "`file := import(\"std\").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` "
        "põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. "
        "É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só "
        "`&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo "
@@ -1405,7 +1405,7 @@ def _(c):
     os.makedirs(os.path.join(folder, "adir"), exist_ok=True)
     def at(name):
         return os.path.join(folder, name)
-    head = "print := import(\"std\").io.print\nfile := import(\"std\").file\n"
+    head = "print := import(\"std\").io.print\nfile := import(\"std\").io.file\n"
     show = ("show(e: error) {\n    if e {\n        nil: print(\"ok\")\n        file.missing: print(\"missing\")\n"
             "        file.denied: print(\"denied\")\n        file.too_long: print(\"too_long\")\n"
             "        file.failed: print(\"failed\")\n        _: print(\"other\", e)\n    }\n}\n")

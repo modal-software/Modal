@@ -1,7 +1,7 @@
--- file: files the program reads while it runs (study "Arquivos"), in Modal over std.sys.call:
--- Linux only (elsewhere, sys.call says so). (Not `io`: std.io is still the compiler's, for print.)
+-- file: files the program reads while it runs (study "Arquivos", I4), in Modal over
+-- std.sys.call: Linux only (elsewhere, sys.call says so). Reached as std.io.file (std/io.modal).
 --
---   file := import("std").file
+--   file := import("std").io.file
 --   [4096]u8 buf
 --   n, e := file.read("notes.txt", &buf)   -- the file's first bytes are in buf: n of them
 --   if e { nil: ..., file.missing: ..., _: ... }
