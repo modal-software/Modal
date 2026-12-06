@@ -9,7 +9,7 @@
 - [Provas executáveis](#provas-executáveis): cada afirmação sobre o Modal e o programa que a verifica
 - [Implementação](#implementação): o que já foi feito no branch `study/proofs`
   - [Estado por etapa](#estado-por-etapa)
-  - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão) e [à espera do dono: U2](#à-espera-do-dono-u2)
+  - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão), [à espera do dono: o tipo array da std](#à-espera-do-dono-o-tipo-array-da-std) e [U2](#à-espera-do-dono-u2)
   - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
   - [Desempenho: diferenças medidas, a resolver depois](#desempenho-diferenças-medidas-a-resolver-depois)
 - [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
@@ -283,6 +283,20 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R37 | I1 | O dono separou: o tipo array tem os métodos (`xs.each(...)`), e um `[]u8`, que não é o tipo array, usa o estágio (`s.(each(...))`). As funções de `[]u8` ficam em std/bytes.modal (`each` nas duas formas, `fold`, `find`, `walk`), uma função só para todo `[]u8`, porque o comprimento é conhecido só ao rodar; as de array.modal são feitas uma vez por comprimento e não servem a ele. `s.each(...)` é erro que indica o estágio. Ainda sem `map` para `[]u8`, cujo resultado teria comprimento conhecido só ao rodar. O cache carrega bytes.modal junto com array.modal quando o alcance de um arquivo pulado aponta para eles. | `599e39f` |
 | R38 | Arquivos (R27) | Um `assert` de std no corpo de uma função feita uma vez por tipo, cuja condição o compilador sabe calcular para aquela especialização (`assert(sizeof(B) == 1)` com B ligado), é verificado na compilação: falso é erro **na chamada que fez a especialização**, de onde veio o tipo errado, com a condição, os tipos ligados e o lugar do assert. Vale para comparações (`== != < > <= >=`) entre valores exatos (números, `sizeof`, constantes, valores ligados) e para `true`/`false`. Assim `read` continua aceitando qualquer array de bytes e recusa `[4]u32` ao compilar, sem regra nova na linguagem: o assert que já estava em `file.modal` passa a valer antes. Um assert que depende de valores do programa continua rodando ao rodar. | `3c9fcba` |
 | R39 | I1 | **Decisão do dono:** os arrays da linguagem (`[N]T`, `[]T`, `[]u8`) são crus, sem métodos. `xs.each(...)` num deles é erro que aponta o estágio, e as funções de std/array.modal e std/bytes.modal chegam a eles só pelo estágio, `xs.(each(...))`. Os métodos vão ser de um tipo da std, em std/array.modal, para quem usa a std; o desenho dele está [à espera do dono](#à-espera-do-dono-o-tipo-array-da-std). | — |
+
+### À espera do dono: o tipo array da std
+
+Decidido pelo dono (2026-12-06), depois de R39:
+
+- **`[..]T` é um array cujo tamanho só se sabe ao rodar** (endereço e tamanho). `[N]T` continua sendo o tamanho escrito, e `[]T` o parâmetro cujo tamanho vem do argumento, na compilação (a função é feita uma vez por tamanho). O `[]u8` de hoje é um caso desse tipo, ainda com representação própria.
+- **O modo (cresce, encolhe, os dois) é dito por nome, sem sintaxe de símbolos** como `[>..<]T`, `[..>]T` ou `[<..]T`. Não precisa ser uma chamada de método (`array.grows(u32, arena)` foi só um exemplo): pode haver açúcar sintático por cima.
+- **Dois tipos da std, `array` e `vec`, são modalidades diferentes**, em std/array.modal, com os métodos (`each`, `map`, `fold`, `find`, `walk`, ...). Os arrays crus da linguagem continuam sem métodos (R39).
+
+Ainda em aberto, com a proposta de Claude:
+
+1. *Qual modalidade é de qual tipo.* Proposta: `array` não usa alocador (capacidade fixa, guardada no lugar, tamanho de 0 até ela: pode encolher e voltar a crescer até a capacidade), e `vec` usa um alocador (o contexto `arena`) e cresce além de qualquer capacidade. O "só cresce" e o "só encolhe" seriam o modo de cada um, dito na criação.
+2. *O açúcar da criação.* Proposta: a forma longa é uma chamada da std (`vec(u32, arena)`), e o açúcar fica para quando o uso mostrar qual repetição cansa.
+3. *Struct genérica.* Os dois tipos precisam de uma struct com `T` (`array: struct { [..]T items, u64 cap }`), que a linguagem ainda não tem: hoje só funções são feitas uma vez por tipo. É o próximo passo depois do `[..]T`.
 
 ### À espera do dono: U2
 
