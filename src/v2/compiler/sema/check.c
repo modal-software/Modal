@@ -43,6 +43,8 @@ typedef struct
     uint8_t failed;                 // a type of its signature could not be computed: reported
     uint32_t index;                 // its place: SPEC_AT(index) is this one
     uint32_t depth;                 // specializations made inside one another down to this one
+    uint32_t call_unit, call_tok;   // the call that made it: where a false constant assert is shown
+    uint8_t assert_told;            // (one such report for it)
 } Spec;
 // 0 a type, 1 a value, 2 a function (its symbol in values); is_value NULL: all types.
 #define SPEC_IS_VALUE(sp, i) ((sp)->is_value ? (sp)->is_value[i] : 0)
@@ -5253,6 +5255,8 @@ static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, cons
         memset(sp, 0, sizeof(*sp));
         sp->index = nspecs++;
         sp->depth = depth;
+        sp->call_unit = c->u->id;
+        sp->call_tok = at;
         sp->of = fn;
         sp->n = (uint32_t)k;
         spec_bindings_alloc(sp, k);
@@ -5462,6 +5466,80 @@ static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc
     return 0;
 }
 
+// `assert(cond)` in the body of a function made once per type, cond known while compiling under
+// what this one was made for (`assert(sizeof(B) == 1)` with B a u32): false is a compile error at
+// the call that made it, which is where the wrong type came from (study, R27). (At run time the
+// assert would stop the program, or a `, e` would take it as panic.assert.)
+static int constant_bool(const Unit *u, NodeId id, int *out)
+{
+    const AstNode *n = NODE(u, id);
+    const Token *t = TOK(u, n->tok);
+    if (n->kind == AST_PAREN_GROUP)
+    {
+        return constant_bool(u, n->a, out);
+    }
+    if (n->kind == AST_IDENT && (text_is(t, "true") || text_is(t, "false")) && !u->refs[id])
+    {
+        *out = text_is(t, "true");
+        return 1;
+    }
+    Exact a, b;
+    if (n->kind != AST_BIN_OP || !exact_value(u, n->a, &a) || !exact_value(u, n->b, &b))
+    {
+        return 0;
+    }
+    switch (t->kind)
+    {
+    case TOK_CMP: *out = a == b; return 1;
+    case TOK_NEQ: *out = a != b; return 1;
+    case TOK_LT: *out = a < b; return 1;
+    case TOK_GT: *out = a > b; return 1;
+    case TOK_LE: *out = a <= b; return 1;
+    case TOK_GE: *out = a >= b; return 1;
+    default: return 0;
+    }
+}
+
+static void constant_assert(Check *c, NodeId call, SymId fn)
+{
+    Spec *sp = c->fn ? (Spec *)spec_of(c->fn) : NULL;
+    int len;
+    const char *name = symbol_name(fn, &len);
+    Unit *u = c->u;
+    NodeId cond = NODE(u, call)->b;
+    int ok;
+    if (!sp || sp->assert_told || !cond || len != 6 || memcmp(name, "assert", 6) != 0 ||
+        !strstr(cx.units[SYM(fn)->unit].path, "std/") || !constant_bool(u, cond, &ok) || ok)
+    {
+        return;
+    }
+    sp->assert_told = 1;
+    const Token *open = TOK(u, NODE(u, call)->a ? NODE(u, NODE(u, call)->a)->tok + 1 : NODE(u, call)->tok);
+    const Token *close = open->kind == TOK_LPAREN && open->match ? TOK(u, open->match) : NULL;
+    const char *from = TSTART(open) + 1;
+    int text = close && TSTART(close) > from ? (int)(TSTART(close) - from) : 0;
+    char bound[160];
+    size_t at = 0;
+    bound[0] = 0;
+    for (uint32_t i = 0; i < sp->n && at < sizeof(bound) - 40; i++)
+    {
+        if (sp->is_value[i])
+        {
+            continue;
+        }
+        char ty[64];
+        const Name *nm = name_at(sp->names[i]);
+        at += (size_t)snprintf(bound + at, sizeof(bound) - at, "%s%.*s is %s", at ? ", " : "", (int)nm->len,
+                               nm->start, type_str(sp->types[i], ty, sizeof(ty)));
+    }
+    int fl, line, col;
+    const char *of = symbol_name(sp->of, &fl);
+    source_pos(u->src, TSTART(TOK(u, NODE(u, call)->tok)), &line, &col);
+    Unit *caller = &cx.units[sp->call_unit];
+    diag_at(caller, sp->call_tok, "error", "'%.*s' asserts `%.*s`, which is false for this call%s%s (%s:%d)", fl, of,
+            text, from, bound[0] ? ": " : "", bound, u->path, line);
+}
+
 static void error_goes_up(Check *c, uint32_t at, SymId fn);
 static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
 {
@@ -5535,6 +5613,10 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
     }
     check_args(c, args, fn);
     c->u->refs[id] = fn;
+    if (fn)
+    {
+        constant_assert(c, id, fn);
+    }
     pw_call(c, id, fn);
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {

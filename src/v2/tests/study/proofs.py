@@ -1397,7 +1397,8 @@ def _(c):
        "que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, "
        "um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz "
        "`system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que "
-       "não é de bytes (`[4]u32`) passa na checagem e dá `panic.assert` ao rodar.")
+       "não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` "
+       "é constante para cada tipo, e falso para u32 (R27).")
 def _(c):
     folder = os.path.join(WORK, "fileread")
     write("fileread/notes.txt", "hello file\nline two\n")
@@ -1435,7 +1436,9 @@ def _(c):
                      "main(): u8 {\n    [4]u32 w\n    n, e := file.read(\"%s\", &w)\n"
                      "    if e {\n        nil: print(\"ok\", n)\n        _: print(\"error\", e)\n    }\n"
                      "    return 0\n}\n" % at("notes.txt"))
-        c.outputs("um buffer de u32", "error panic.assert", wide, stencils=True)
+        c.has("um buffer de u32: erro de compilação na chamada",
+              "main.modal:5:18: 'read' asserts `sizeof(B) == 1`, which is false for this call: B is u32",
+              compiles(wide)[1])
 
 
 @proof("domain-face-call", "§2.1, §6 (etapa C: C3)",

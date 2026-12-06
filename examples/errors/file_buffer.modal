@@ -1,0 +1,9 @@
+-- file.read takes an array of bytes: another element is a compile error at the call (study, R27).
+print := import("std").io.print
+file := import("std").io.file
+main(): u8 {
+    [4]u32 buf
+    n, e := file.read("examples/run/for_loops.expected", &buf)
+    if e { nil: print(n), _: print("err") }
+    return 0
+}
