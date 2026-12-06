@@ -2314,6 +2314,15 @@ static void emit_expr(Emit *e, NodeId id)
         else if (s && SYM(s)->kind == SYM_CONST && emit_unsized(e, id))
         {
         }
+        else if (s && SYM(s)->kind == SYM_CONST && SYM(s)->unit != 0 && type == T_ERROR &&
+                 sema_comptime_value(s, &bound_v))
+        {
+            // an error of an imported file (`missing`, in std/file): its number, as the loop over
+            // imported files declares no global for it (unit 0, the program's, has g_<name>)
+            char num[32];
+            snprintf(num, sizeof(num), "%lluull", (unsigned long long)bound_v);
+            put(e, num);
+        }
         else if (s && SYM(s)->kind == SYM_CONST)
         {
             PUT(e, "g_");
@@ -3947,6 +3956,10 @@ static void backend_c_begin(const BackendJob *job)
             if (value && vs && sema_value_type(m, vs) == T_ERROR && sema_comptime_value(vs, &ev))
             {
                 continue; // `division: error`: a number, written where it is used
+            }
+            if (value && vs && sema_value_type(m, vs) == T_INT_LIT)
+            {
+                continue; // `limit := 5`: an unsized constant, written where it is used (emit_unsized)
             }
             if (value)
             {

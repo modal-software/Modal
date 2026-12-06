@@ -1432,6 +1432,27 @@ def _(c):
     c.outputs("campo, elemento e genérica, por valor e por referência", "7 8 7 8 5 6 30 4 1", src, stencils=True)
 
 
+@proof("imported-constants", "§1.3 (paridade entre backends), §6 (etapa E)",
+       "Um arquivo importado tem constantes sem tipo (`limit := 5`, `neg := -100`), uma constante "
+       "que um `if` em nível de módulo escolhe pelo alvo (`n := if target.arch { \"arm64\": 63, _: 7 }`) "
+       "e erros que as suas funções devolvem (`return bad`): a mesma saída em GCC, Clang, ELF e "
+       "stencils, e o erro chega a quem chama pelo nome (`util.bad:`). Antes, o C recusava "
+       "qualquer valor de nível de módulo num arquivo importado e escrevia o erro como uma variável "
+       "que não existe (`g_bad`), e a constante do `if` era recusada como `too large for any integer "
+       "type`.")
+def _(c):
+    write("constants/util.modal",
+          "target := import(\"target\")\nlimit := 5\nneg := -100\n"
+          "n := if target.arch { \"arm64\": 63, _: 7 }\nbad: error\n"
+          "scaled(u64 v): u64, error {\n    if v {\n        0: return bad\n        _: return v * limit\n    }\n}\n")
+    src = write("constants/main.modal",
+                "print := import(\"std\").io.print\nutil := import(\"./util\")\n"
+                "main(): u8 {\n    a, e := util.scaled(0)\n    if e {\n        nil: print(\"none\")\n"
+                "        util.bad: print(\"bad\")\n        _: print(\"other\")\n    }\n"
+                "    b, e2 := util.scaled(3)\n    print(a, b, util.limit, util.neg, util.n)\n    return 0\n}\n")
+    c.outputs("constantes, constante por alvo e erro de um arquivo importado", "bad 0 15 5 -100 7", src, stencils=True)
+
+
 @proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",
        "Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), "
        "o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a "

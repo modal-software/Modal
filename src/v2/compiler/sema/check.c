@@ -1465,12 +1465,96 @@ static int unsized_const(SymId s, const Unit **home, NodeId *init)
     return 1;
 }
 
+// The string literal a name of a constant is bound to (`target.arch`, `arch := "arm64"`): its
+// token, in *home. NULL for anything else.
+static const Token *const_text(const Unit *u, NodeId id, const Unit **home)
+{
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_STRING_LIT)
+    {
+        *home = u;
+        return TOK(u, n->tok);
+    }
+    if ((n->kind != AST_IDENT && n->kind != AST_SELECTOR) || !u->refs)
+    {
+        return NULL;
+    }
+    SymId s = u->refs[id];
+    if (!s || SYM(s)->kind != SYM_CONST || SYM(s)->owner || !SYM(s)->decl)
+    {
+        return NULL;
+    }
+    const Unit *h = &cx.units[SYM(s)->unit];
+    const AstNode *decl = NODE(h, SYM(s)->decl);
+    if (decl->kind != AST_DEFINE || !decl->a || NODE(h, decl->a)->kind != AST_STRING_LIT)
+    {
+        return NULL;
+    }
+    *home = h;
+    return TOK(h, NODE(h, decl->a)->tok);
+}
+
 static int exact_value(const Unit *u, NodeId id, Exact *out)
 {
     const AstNode *n = NODE(u, id);
     const Token *t = TOK(u, n->tok);
     switch (n->kind)
     {
+    case AST_MATCH:
+    {
+        // `n := if target.arch { "arm64": 63, _: 7 }`: the arm a subject the compiler knows takes
+        // (a number, or a string a constant is bound to), and that arm's value when it is exact
+        if (!n->a || NEXT(u, n->a))
+        {
+            return 0;
+        }
+        Exact num = 0;
+        int is_num = exact_value(u, n->a, &num);
+        const Unit *th = NULL;
+        const Token *text = is_num ? NULL : const_text(u, n->a, &th);
+        if (!is_num && !text)
+        {
+            return 0;
+        }
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            const AstNode *a = NODE(u, arm);
+            if (a->kind != AST_ARM || !a->a || NEXT(u, a->a) || NODE(u, a->a)->kind != AST_PATTERN)
+            {
+                return 0;
+            }
+            const AstNode *pn = NODE(u, a->a);
+            const Token *pt = TOK(u, pn->tok);
+            int hit;
+            if (pn->aux & PAT_ANY)
+            {
+                hit = 1;
+            }
+            else if (pn->aux & (PAT_NAME | PAT_ENDS | PAT_COND | PAT_RANGE))
+            {
+                return 0;
+            }
+            else if (text)
+            {
+                hit = pt->kind == TOK_STRING && pt->len == text->len && memcmp(TSTART(pt), TSTART(text), pt->len) == 0;
+            }
+            else
+            {
+                uint64_t v;
+                int overflow;
+                if (pt->kind != TOK_NUMBER || !number_value(TSTART(pt), pt->len, &v, &overflow) || overflow)
+                {
+                    return 0;
+                }
+                hit = num == (Exact)v;
+            }
+            if (hit)
+            {
+                return a->b && exact_value(u, a->b, out);
+            }
+        }
+        return 0;
+    }
     case AST_IDENT:
     case AST_SELECTOR:
     {
