@@ -1,0 +1,20 @@
+-- A stage arm whose pattern names a function is that function given the value, then the arm's:
+-- `xs.(find: f)` is `find(xs, f)` (the owner, after R40). A name of a value stays a pattern:
+-- `n.(limit: 0)` takes n when it equals limit. `.(nil: 0)` after it takes find's nil.
+print := import("std").io.print
+limit := 3
+u64 add(a: u64, b: u64): a + b
+u64 twice(x: u32): u64(x) * 2
+main(): u8 {
+    n := u64(3)
+    print(n.(limit: 0), n.(add: 4))
+    [3]u32 xs
+    xs[1] = 5
+    print(xs.(find: (v): v > 1).(nil: 0))
+    ys := xs.(map: twice)
+    print(ys[1])
+    xs.(each: (i, v): print(i, v))
+    s := "ab"
+    s.(each: (c): print(c))
+    return 0
+}

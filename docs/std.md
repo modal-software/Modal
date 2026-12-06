@@ -382,6 +382,10 @@ at compile time, so what the program does at run time is known before it runs:
   compiler loads std/array.modal (std/bytes.modal for a []u8) when a program first names one (the
   `print` of `import("std").io` alone does not load std). The index is the function's own: no
   caller passes it.
+  - **The owner's stage form** (R41): `xs.(push: v)` is `push(xs, v)`, and `xs.(pop)` is
+    `pop(xs)`: an arm whose pattern names a function, not a value, calls it with the stage's value
+    first. `xs.(find: (v): v > 1).(nil: 0)`, `xs.(map: twice)`, `xs.(each: (i, v): ...)`. A name of a
+    value stays a pattern (`n.(limit: 0)`), and `error`/`nil` keep their meaning.
   - `xs.(each(x: ...))`, `xs.(each((i, x): ...))`: f of each element, in order; with two
     parameters it gets the index too (the literal's parameters choose the definition).
   - `xs.(map(x: ...))`, a new array; `xs.(fold(acc, (a, x): ...))`, one value.

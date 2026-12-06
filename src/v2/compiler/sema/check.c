@@ -5826,6 +5826,73 @@ static int stage_method(Check *c, NodeId id)
     return 1;
 }
 
+// `xs.(push: v)`: a stage of one arm whose pattern names a function, not a value, is that
+// function given the stage's value and then the arm's, `push(xs, v)` (the owner, after R40; a
+// name alone, `xs.(pop)`, is already `pop(xs)`). A name of a value stays a pattern:
+// `n.(limit: 0)` takes n when it equals limit. The function is a free one, or std's for the
+// value's type (array.modal's, bytes.modal's), as for `xs.(each(f))`.
+static int stage_call_arm(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (!(n->aux & MATCH_STAGE) || !n->a || NEXT(u, n->a) || !n->b)
+    {
+        return 0;
+    }
+    const AstNode *arm = NODE(u, n->b);
+    if (arm->kind != AST_ARM || !arm->a || NEXT(u, arm->a) || !arm->b)
+    {
+        return 0;
+    }
+    const AstNode *pn = NODE(u, arm->a);
+    if (pn->kind != AST_PATTERN || pn->aux != PAT_NAME || !pn->a || NODE(u, pn->a)->kind != AST_IDENT)
+    {
+        return 0;
+    }
+    const Token *name = TOK(u, NODE(u, pn->a)->tok);
+    SymId sym;
+    TypeId type;
+    NameKind k = find_name(c, name, &sym, &type);
+    if (k == NAME_SYMBOL && SYM(sym)->kind == SYM_IMPORT && module_binding_function(sym))
+    {
+        sym = module_binding_function(sym);
+    }
+    int function = (k == NAME_SYMBOL || k == NAME_MEMBER) && SYM(sym)->kind == SYM_METHOD;
+    NodeId value = n->a;
+    // std's, by its name alone: the value is not checked here, since an arm after it may be what
+    // takes its error (`parse(s).(error: 5)`); `error` and `nil` are the patterns of those arms
+    if (!function && !(k == NAME_MISSING && !text_is(name, "error") && !text_is(name, "nil") &&
+                       (std_array_function(name) || std_bytes_function(name))))
+    {
+        return 0;
+    }
+    check_expr(c, value);
+    NodeId given = arm->b;
+    NodeId callee = node_append(u, (AstNode){.kind = AST_IDENT, .tok = NODE(u, pn->a)->tok, .flags = AST_F_LAST});
+    AstNode first = *NODE(u, value), second = *NODE(u, given);
+    first.flags = (uint8_t)(first.flags & ~AST_F_LAST);
+    second.flags = (uint8_t)(second.flags | AST_F_LAST);
+    NodeId args = node_append(u, first);
+    node_append(u, second);
+    side_tables(u, callee);
+    u->types[args] = u->types[value]; // checked already
+    u->refs[args] = u->refs[value];
+    AstNode call = {.kind = AST_CALL, .flags = AST_F_LAST, .tok = NODE(u, pn->a)->tok, .a = callee, .b = args};
+    NodeId rest = NEXT(u, n->b);
+    if (rest) // `xs.(find: f).(nil: 0)`: the chain's other arms take the call's value
+    {
+        NodeId made = node_append(u, call);
+        side_tables(u, made);
+        NODE(u, id)->a = made;
+        NODE(u, id)->b = rest;
+        return 2;
+    }
+    AstNode *g = NODE(u, id); // the call, in the match's place
+    call.flags = g->flags & AST_F_LAST;
+    *g = call;
+    return 1;
+}
+
 static TypeId check_call(Check *c, NodeId id)
 {
     Unit *u = c->u;
@@ -8585,7 +8652,8 @@ static TypeId check_expr(Check *c, NodeId id)
         type = check_struct_lit(c, id, want);
         break;
     case AST_MATCH:
-        if (stage_method(c, id))
+        int arm_call = stage_method(c, id) ? 1 : stage_call_arm(c, id);
+        if (arm_call == 1)
         {
             type = check_expr(c, id);
             break;
