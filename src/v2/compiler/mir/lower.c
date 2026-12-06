@@ -4751,13 +4751,13 @@ static void error_up(MirSlot err)
     j->a = err;
     j->imm = ok;
     uint32_t k = L.fails && L.ret != T_VOID ? slots_of(L.ret) : 0;
+    into(err, k); // first: err may be one of the value's slots, which are zeroed next
     if (k)
     {
         MirInst *z = inst(MIR_ZERO);
         z->a = 0;
         z->imm = k;
     }
-    into(err, k);
     inst(MIR_RET);
     place_label(ok);
 }
@@ -4772,13 +4772,13 @@ static void lower_return(NodeId value)
         {
             MirSlot err = temp();
             into(lower_as(value, T_ERROR), err);
+            into(err, k); // first: err may be one of the value's slots, which are zeroed next
             if (k)
             {
                 MirInst *z = inst(MIR_ZERO);
                 z->a = 0;
                 z->imm = k;
             }
-            into(err, k);
         }
         else
         {
