@@ -1,0 +1,5 @@
+-- memory budgets for this folder's programs, checked when they are compiled: they are the
+-- build's (study C2), so they are here, beside the entry files, and not in mod.modal
+max_code := 1200
+max_ram := 512
+output_buffer := 64

@@ -911,29 +911,32 @@ typedef enum
 
 // The closed set of behaviour switches. A name outside it is an error, so a typo never
 // silently does nothing.
+// `build` marks the build's own (study C2): they go in build.modal, beside the entry file, and a
+// mod.modal that sets one is told so. The others are the domain's.
 static const struct
 {
     const char *name;
     ConfigKind kind;
+    uint8_t build;
 } config_keys[] = {
-    {"implicit_self", CONFIG_BOOL}, // may `n1` stand for `self.n1` in a method body
-    {"nil_return", CONFIG_BOOL},    // the compiler adds the implicit nil to return types
-    {"profile", CONFIG_STRING},     // which function declaration forms the domain accepts
-    {"version", CONFIG_STRING},     // version of the domain's contract
+    {"implicit_self", CONFIG_BOOL, 0}, // may `n1` stand for `self.n1` in a method body
+    {"nil_return", CONFIG_BOOL, 0},    // the compiler adds the implicit nil to return types
+    {"profile", CONFIG_STRING, 0},     // which function declaration forms the domain accepts
+    {"version", CONFIG_STRING, 0},     // version of the domain's contract
     // Memory budgets, checked when the program is compiled (native backend):
-    {"max_code", CONFIG_INT}, // bytes of machine code the program may take (flash)
-    {"max_ram", CONFIG_INT},  // bytes of memory it may use at run time: stacks and buffers
-    {"stack", CONFIG_INT},    // bytes of value stack for a program whose depth is not known
-    {"output_buffer", CONFIG_INT}, // bytes buffered before the system output is written
+    {"max_code", CONFIG_INT, 1}, // bytes of machine code the program may take (flash)
+    {"max_ram", CONFIG_INT, 1},  // bytes of memory it may use at run time: stacks and buffers
+    {"stack", CONFIG_INT, 1},    // bytes of value stack for a program whose depth is not known
+    {"output_buffer", CONFIG_INT, 1}, // bytes buffered before the system output is written
     // Compile time (docs/comptime.md §4): what one evaluation may take.
-    {"comptime_steps", CONFIG_INT}, // MIR instructions (1,000,000 by default)
-    {"comptime_depth", CONFIG_INT}, // nested calls (1,000 by default)
+    {"comptime_steps", CONFIG_INT, 1}, // MIR instructions (1,000,000 by default)
+    {"comptime_depth", CONFIG_INT, 1}, // nested calls (1,000 by default)
     // The memory map of a bare-metal target (`--target arm64-none`): where the image goes and
     // where the stack is. flash_size and ram_size are also the default max_code and max_ram.
-    {"flash_origin", CONFIG_INT},
-    {"flash_size", CONFIG_INT},
-    {"ram_origin", CONFIG_INT},
-    {"ram_size", CONFIG_INT},
+    {"flash_origin", CONFIG_INT, 1},
+    {"flash_size", CONFIG_INT, 1},
+    {"ram_origin", CONFIG_INT, 1},
+    {"ram_size", CONFIG_INT, 1},
 };
 
 // In a manifest, `name := <literal>` is configuration; `name := import(...)` binds a module.
@@ -956,6 +959,13 @@ static void check_config(Unit *u, NodeId decl)
         {
             continue;
         }
+        if (config_keys[i].build)
+        {
+            diag_at(u, NODE(u, decl)->tok, "error",
+                    "'%.*s' is the build's, not the domain's: write it in build.modal, beside the entry file",
+                    name->len, TSTART(name));
+            return;
+        }
         int is_bool =
             value->kind == AST_IDENT && ((vt->len == 4 && !memcmp(TSTART(vt), "true", 4)) ||
                                          (vt->len == 5 && !memcmp(TSTART(vt), "false", 5)));
@@ -974,8 +984,7 @@ static void check_config(Unit *u, NodeId decl)
     }
     diag_at(u, NODE(u, decl)->tok, "error",
             "'%.*s' is not a known configuration of a domain (known: implicit_self, nil_return, "
-            "profile, version, max_code, max_ram, stack, output_buffer, comptime_steps, "
-            "comptime_depth, flash_origin, flash_size, ram_origin, ram_size)",
+            "profile, version; the build's own go in build.modal)",
             name->len, TSTART(name));
 }
 
@@ -1511,6 +1520,94 @@ static void build_load(void)
     cx.cache = 0;
 }
 
+// The build's settings (config_keys marked build), read from what build.modal computed: one
+// binding each, named as the setting, whose value is a whole number (`stack := 64 * 1024`).
+#define NCONFIG (sizeof(config_keys) / sizeof(config_keys[0]))
+static uint64_t build_value[NCONFIG];
+static uint8_t build_has[NCONFIG];
+
+uint64_t build_config_int(const char *key, uint64_t fallback)
+{
+    for (size_t i = 0; i < NCONFIG; i++)
+    {
+        if (config_keys[i].build && strcmp(config_keys[i].name, key) == 0)
+        {
+            return build_has[i] ? build_value[i] : fallback;
+        }
+    }
+    return fallback;
+}
+
+static int is_build_limit(SymId st);
+
+// Every value build.modal binds is a setting of the build or a limit; anything else is a typo or
+// a helper value, and is said so (a helper is written as a function).
+static void build_settings(void)
+{
+    memset(build_has, 0, sizeof(build_has));
+    if (!build_at)
+    {
+        return;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    if (b->broken)
+    {
+        return;
+    }
+    for (SymId id = 1; id < cx.syms.size; id++)
+    {
+        const Symbol *s = SYM(id);
+        if (s->unit != b->id || s->owner || (s->kind != SYM_FIELD && s->kind != SYM_CONST))
+        {
+            continue;
+        }
+        TypeId t = sema_value_type(b, id);
+        if (type_kind(t) == T_STRUCT && is_build_limit(type_ref(t)))
+        {
+            continue;
+        }
+        int len;
+        const char *name = symbol_name(id, &len);
+        uint32_t tok = NODE(b, s->decl)->tok;
+        size_t k = 0;
+        while (k < NCONFIG && !(config_keys[k].build && strlen(config_keys[k].name) == (size_t)len &&
+                                memcmp(config_keys[k].name, name, (size_t)len) == 0))
+        {
+            k++;
+        }
+        if (k == NCONFIG)
+        {
+            diag_at(b, tok, "error",
+                    "'%.*s' is neither a setting of the build (max_code, max_ram, stack, output_buffer, "
+                    "comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size) nor a "
+                    "limit (build.domain(...)); a value used to compute them is written as a function",
+                    len, name);
+            continue;
+        }
+        uint64_t v;
+        if (!(type_is_int(t) || type_kind(t) == T_INT_LIT))
+        {
+            diag_at(b, tok, "error", "'%.*s' is a whole number of bytes", len, name);
+            continue;
+        }
+        // A computed value is the VM's; an unsized one (`stack := 64 * 1024`) or a literal, the
+        // checker's exact value.
+        const AstNode *dn = NODE(b, s->decl);
+        NodeId init = dn->kind == AST_DEFINE ? dn->a : dn->kind == AST_FIELD_DECL ? dn->b : 0;
+        int negative = 0;
+        int known = sema_comptime_value(id, &v) || (init && sema_exact_value(b, init, &v, &negative));
+        if (negative)
+        {
+            diag_at(b, tok, "error", "'%.*s' is a whole number of bytes, not negative", len, name);
+        }
+        else if (known)
+        {
+            build_value[k] = v;
+            build_has[k] = 1;
+        }
+    }
+}
+
 int module_domain_limit(uint32_t domain)
 {
     for (uint32_t i = 0; i < nlimits; i++)
@@ -1723,6 +1820,17 @@ void modules_link(void)
         decl_calls[i] = cx.calls_resolved - c0;
         phase_end(PHASE_CHECK, t);
     }
+    if (build_at && build_at - 1 < first && !skip[build_at - 1])
+    {
+        // build.modal before every other file: its values (its settings bound the evaluation of
+        // everyone else's) and its bodies, which are few.
+        Unit *b = &cx.units[build_at - 1];
+        uint64_t t = clock_ns();
+        sema_check_bodies(b);
+        skip[build_at - 1] = 1;
+        phase_end(PHASE_CHECK, t);
+    }
+    build_settings();
     if (first && !skip[0])
     {
         Unit *entry = &cx.units[0];

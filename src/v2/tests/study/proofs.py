@@ -996,6 +996,40 @@ def _(c):
          "the limit would hold nothing"), compiles(src))
 
 
+
+@proof("build-settings", "§6 (etapa C: C2)",
+       "As configurações do build (orçamentos, pilha, saída, mapa de memória, orçamentos de comptime) "
+       "saem do mod.modal para o build.modal, como valores calculados em Modal. O mod.modal que traz "
+       "uma delas é recusado com a indicação de onde ela vai.")
+def _(c):
+    def project(name, mod, build, main):
+        root = os.path.join(WORK, name)
+        if os.path.isdir(root):
+            shutil.rmtree(root)
+        write(name + "/mod.modal", mod)
+        if build is not None:
+            write(name + "/build.modal", build)
+        return write(name + "/main.modal", main)
+    deep = ("u64 down(u64 0): 0\nu64 down(u64 n): down(n - 1) + 1\nx := down(100)\n"
+            "main(): u8 {\n    return u8(x)\n}\n")
+    src = project("bs_depth", "version := \"0.1.0\"\n", "comptime_depth := 2 + 3\n", deep)
+    c.has("comptime_depth calculado no build.modal", "calls nest deeper than comptime_depth = 5 (build.modal) allows",
+          compiles(src)[1])
+    src = project("bs_free", "version := \"0.1.0\"\n", None, deep)
+    c.outputs("sem build.modal, o padrão", "", src)
+    src = project("bs_mod", "max_ram := 4096\n", None, deep)
+    c.has("no mod.modal, recusado", "mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in "
+          "build.modal, beside the entry file", compiles(src)[1])
+    src = project("bs_typo", "version := \"0.1.0\"\n", "max_rom := 4096\n", deep)
+    c.has("um nome que não é configuração do build", "build.modal:1:1: 'max_rom' is neither a setting of the build",
+          compiles(src)[1])
+    if ELF:
+        src = project("bs_code", "version := \"0.1.0\"\n", "max_code := 10 * 2\n",
+                      "print := import(\"std\").io.print\nmain(): u8 {\n    print(\"hi\")\n    return 0\n}\n")
+        st, log = sh([BIN, "--target", "x86_64-linux", "-o", stem(src) + ".elf", "main.modal"], cwd=os.path.dirname(src))
+        c.has("max_code calculado, no nativo", "over max_code = 20 (build.modal)", log)
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

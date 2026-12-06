@@ -105,12 +105,18 @@ val (file as f, print as p): import(std).io
 - **A folder is a domain:** its `mod.modal` is its public face and its configuration.
 - **Visibility:** what a file declares is visible to its domain. What `mod.modal` binds is
   visible outside it.
-- **`mod.modal` keys:**
+- **`mod.modal` keys** (the domain's):
   - `implicit_self`
+  - `version`, `profile`, `nil_return` (these are accepted but not used yet)
+- **`build.modal`**, beside the entry file, is the build's, in Modal: its values are computed
+  while compiling and nothing of it is in the program. A value named as a setting sets it
+  (`stack := 64 * 1024`); a value of `build.domain(...)` limits what a domain's functions may do:
   - `stack`, `output_buffer`
   - `max_code`, `max_ram`
   - `flash_origin`, `flash_size`, `ram_origin`, `ram_size`
-  - `version`, `profile`, `nil_return` (these are accepted but not used yet)
+  - `comptime_steps`, `comptime_depth`
+  - `net := build.domain("net").allow("prints")`, with `build := import("std").build`
+  Written in a mod.modal, a setting of the build is an error that says where it goes.
 
 ## 5. Context parameters: `out`, `arena`
 
@@ -163,7 +169,9 @@ Compile-time values are read at module level only (a body that reads one is an e
 target := import("target")      -- the machine compiled for
 words := target.ptr_size * 8    -- also word_size, arch ("arm64"), os ("macos", "linux", "none"),
                                 -- has_output, big_endian
-budget := max_ram / 2           -- the domain's mod.modal values, by name
+release := version              -- the domain's mod.modal values, by name
+build := import("./build")       -- build.modal is a file like any other
+budget := build.max_ram / 2
 assert(target.ptr_size == 8)
 ```
 

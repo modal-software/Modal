@@ -1,1 +1,1 @@
-max_ram := 4096
+version := "2.1"

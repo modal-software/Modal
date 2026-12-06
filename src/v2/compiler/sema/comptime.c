@@ -8,7 +8,7 @@
 //
 // Compile time is a machine without capabilities: output, a device register, a mutable module
 // variable, a trap (a division by zero) stop the evaluation with an error that says which
-// function did it. Budgets in mod.modal bound it: `comptime_steps` instructions (1,000,000 by
+// function did it. Budgets in build.modal bound it: `comptime_steps` instructions (1,000,000 by
 // default) and `comptime_depth` nested calls (1,000).
 //
 // A function the evaluation calls is checked again, quietly (it is checked and reported in its
@@ -614,7 +614,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         const MirInst *in = &f->code[k];
         if (++vm->steps > vm->max_steps)
         {
-            return stopf(vm, 0, "takes more steps than comptime_steps = %llu (mod.modal) allows",
+            return stopf(vm, 0, "takes more steps than comptime_steps = %llu (build.modal) allows",
                          (unsigned long long)vm->max_steps);
         }
         uint64_t r;
@@ -733,7 +733,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             }
             if (depth + 1 > vm->max_depth)
             {
-                return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (mod.modal) allows", vm->max_depth);
+                return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (build.modal) allows", vm->max_depth);
             }
             size_t callee_fp = fp + f->frame_size;
             if (callee_fp + g->uses + 1 > vm->cap)
@@ -944,8 +944,9 @@ static void vm_ready(Vm *vm, const Unit *u)
     {
         vm->cap = VM_FIRST_SLOTS;
         vm->stack = (uint64_t *)arena_alloc(vm->cap * 8);
-        vm->max_steps = domain_config_int(u->domain, "comptime_steps", 1000000);
-        vm->max_depth = (uint32_t)domain_config_int(u->domain, "comptime_depth", 1000);
+        vm->max_steps = build_config_int("comptime_steps", 1000000);
+        vm->max_depth = (uint32_t)build_config_int("comptime_depth", 1000);
+        (void)u;
     }
     vm->steps = 0;
     vm->why[0] = 0;

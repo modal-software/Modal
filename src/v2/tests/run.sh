@@ -595,7 +595,7 @@ expect_output "a nil clause set may leave values (a warning)" "clauses_disjoint.
 expect_no_output "an error before the bodies gives no stray '{' reports" "expected '\{' to start a block" $EX/errors/clauses_disjoint.modal
 expect_output "arms: a range with names at its ends takes values" "arm_forms.modal:51:.*this range takes no value" $EX/errors/arm_forms.modal
 expect_output "comptime_depth is configuration of the domain" "budget_ct/main.modal:3:.*nest deeper than comptime_depth = 5" $EX/errors/budget_ct/main.modal
-expect_output "configuration is a compile-time value" "ctvalues/main.modal:3:.*'max_ram' is configuration of the domain, a compile-time value" $EX/errors/ctvalues/main.modal
+expect_output "configuration is a compile-time value" "ctvalues/main.modal:3:.*'version' is configuration of the domain, a compile-time value" $EX/errors/ctvalues/main.modal
 expect_output "a target fact is a compile-time value" "ctvalues/main.modal:6:.*'ptr_size' is a fact of the target" $EX/errors/ctvalues/main.modal
 for backend in c native x86_64; do
     [ $backend = native ] && ! { [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; } && continue
@@ -630,10 +630,11 @@ expect_output "the value stack is sized exactly from the call graph" "^memory .*
 expect_output "a recursive program says which function has no known depth" "'fact' calls itself" $EX/run/patterns.modal --backend native -o "$BG" --stats
 expect_output "a program within its budgets compiles" "^ok: .*small.modal" $EX/budget/small.modal --backend native -o "$BG"
 expect_output "code over max_code is an error" "deep.modal:21:.*code is [0-9]* bytes, over max_code = 1200" $EX/budget/deep.modal --backend native -o "$BG"
-expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (mod.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
+expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (build.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
 rm -f "$BG"
 BM=${TMPDIR:-/tmp}/modal-test-bare-$$
-expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its mod.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
+expect_output "a setting of the build is refused in mod.modal" "build_key/mod.modal:2:.*'max_ram' is the build's, not the domain's: write it in build.modal" $EX/errors/build_key/main.modal
+expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its build.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
 expect_output "bare metal has no system output: print needs an out" "hello.modal:5:.*arm64-none has no system output" $EX/run/hello.modal --target arm64-none -o "$BM"
 expect_output "the memory map is the budget" "^memory .*ram 1376 B" $EX/board/blink.modal --target arm64-none -o "$BM" --stats
 rm -f "$BM"

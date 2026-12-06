@@ -205,7 +205,7 @@ tables()                       -- a call at module level runs for the asserts in
 - **On-demand MIR:** a compile-time call may name a function further down the file. Its body
   (already a deferred token range) is parsed, checked and lowered out of order, and its MIR is
   kept while compile time can call it. A cycle is an error that shows the cycle.
-- **Budgets** in `mod.modal`: `comptime_steps` (MIR instructions executed) and
+- **Budgets** in `build.modal` (the build's, study C2): `comptime_steps` (MIR instructions executed) and
   `comptime_depth` (calls). Meeting one is an error naming the call; it never stops silently
   (zenc skips silently; revo has no limit).
 - **Errors that a running program would hit are compile errors**, with the chain of calls:

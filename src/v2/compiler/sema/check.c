@@ -2551,6 +2551,19 @@ int sema_unsized_value(const Unit *u, NodeId id, uint64_t *bits, int *negative)
 }
 
 
+// The exact value of an expression the checker can compute (`64 * 1024`): 1 if it fits 64 bits.
+int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative)
+{
+    Exact v;
+    if (!exact_value(u, id, &v) || v < -(Exact)0x8000000000000000ull || v > (Exact)UINT64_MAX)
+    {
+        return 0;
+    }
+    *negative = v < 0;
+    *bits = (uint64_t)v;
+    return 1;
+}
+
 int sema_site_text(const Unit *u, NodeId site, char *text, size_t cap)
 {
     const Token *callee = TOK(u, NODE(u, site)->tok), *open = callee + 1;

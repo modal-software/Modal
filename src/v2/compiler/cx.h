@@ -547,6 +547,8 @@ int sema_effect_reason(SymId fn, int fx, char *buf, size_t size);
 int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee);
 // build.modal (study C2): the effects a domain's limit allows (EFFECT_ bits), or -1: no limit.
 int module_domain_limit(uint32_t domain);
+uint64_t build_config_int(const char *key, uint64_t fallback); // a setting of build.modal
+int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative); // `64 * 1024`
 int module_build_struct(SymId st); // a struct of std/build.modal: the compiler reads its values
 void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
