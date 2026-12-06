@@ -355,6 +355,13 @@ expect_output "the kind follows the calls" "step(n: u8): u8 *run time  (prints, 
 expect_output "a mutable module variable is run time" "count(): u8 *run time  (a mutable module variable, kinds.modal:19)" $EX/kinds.modal --sig
 expect_output "a cycle of calls has one kind" "u8 down(u8 0) *run time  (prints, through 'down'" $EX/kinds.modal --sig
 expect_output "a device register is run time" "send(self: pl011, b: u8) *run time  (a device register, device.modal:19)" $EX/run/device.modal --sig
+# A panic comes up through the next clause: `within` calls `check`, whose second clause traps.
+if $BIN --sig $EX/run/primitives.modal 2>&1 | grep -A1 "^  within(" | grep -q "errors: panic.raised"; then
+    echo "ok    a panic comes up through the next clause"
+else
+    echo "FAIL  a panic comes up through the next clause"
+    fail=1
+fi
 CT=$EX/errors/comptime.modal
 expect_output "compile time prints in the build (a module-level value)" "^n 3$" $CT
 expect_output "compile time sees only the first value of a mutable variable" "comptime.modal:15:.*'count' uses a mutable module variable" $CT

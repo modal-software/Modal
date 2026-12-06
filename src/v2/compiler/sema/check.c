@@ -4862,6 +4862,7 @@ static TypeId check_call(Check *c, NodeId id)
             u->refs[id] = fn;
             NODE(u, id)->aux = PRIM_BOUND;
             note_call(c, fn);
+            note_edge(c, fn, EE_CALLS | EE_PANICS); // what it raises comes up
             return fn_ret_type(u, fn);
         }
         else if (kind == NAME_LOCAL && type_kind(type) == T_FUNC)
@@ -5893,6 +5894,7 @@ static TypeId check_error_match(Check *c, NodeId id)
                         "takes one parameter of that type", type_str(vt, x, sizeof(x)));
             }
             note_call(c, f);
+            note_edge(c, f, EE_CALLS | EE_PANICS); // a function named in an arm: what it raises comes up
             t = fn_ret_type(u, f);
         }
         if (is_statement(u, r) || t == T_VOID)
@@ -6455,6 +6457,12 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     if (sym)
     {
         note_seen(sym); // its body: what it can raise is noted as it is checked
+        if (SYM(sym)->kind == SYM_METHOD)
+        {
+            // A pattern that does not match goes on to the next clause: what it raises and lets
+            // fail, the call does.
+            note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
+        }
     }
     if (sym && cx.kinds)
     {
