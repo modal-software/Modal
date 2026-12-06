@@ -5867,6 +5867,7 @@ static TypeId check_match(Check *c, NodeId id)
     }
     TypeId result = T_NONE;
     int value_arms = 1, index = 0, all_names_last = 0;
+    uint32_t takes_all = 0; // the arm with `_` in each place (or `else:`): an arm after it never runs
     NodeId last_arm = 0;
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm), index++)
     {
@@ -5944,8 +5945,12 @@ static TypeId check_match(Check *c, NodeId id)
         }
         else if (all_names_last)
         {
-            diag_at(u, a->tok, "error", "this arm never runs: an arm above takes every value (`_` in each "
-                                        "place). Move it above that arm, or remove it");
+            const Token *all = TOK(u, takes_all);
+            int line, col;
+            source_pos(u->src, TSTART(all), &line, &col);
+            diag_at(u, a->tok, "error", "this arm never runs: the arm at line %d (%s) takes every value. "
+                                        "Move it above that arm, or remove it",
+                    line, all->kind == TOK_ELSE ? "`else:`" : "`_` in each place");
         }
         else if (runtime)
         {
@@ -5963,6 +5968,7 @@ static TypeId check_match(Check *c, NodeId id)
             if (literals == 0)
             {
                 all_names_last = 1;
+                takes_all = a->tok;
                 int full = ns == 1 && cover_full(&covers[0]);
                 if (full)
                 {

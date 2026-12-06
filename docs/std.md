@@ -486,6 +486,8 @@ The owner's notes in run/arms.modal and decisions (2026-11-14). No word, no oper
 word := c.(48..57: "a digit", _: "not a digit")   -- a match as a stage
 x := u64(5).(double).(double)                     -- x.(f) is f(x): 20
 n.(0..10: n + 1).(seven()).(print).(_: print("big"))
+u8 y = read().(+ 2).(double)                      -- the value on the left: (read() + 2) * 2
+x.(2: print("two"), else: print("not two"))       -- `else:` takes the rest
 ```
 
 - **A stage of arms** is a match on the value before it.
@@ -497,6 +499,15 @@ n.(0..10: n + 1).(seven()).(print).(_: print("big"))
   (`.(seven())`). Before any arm it applies to the value itself. After a stage of several
   arms it is an error (which arm?): put it inside the arm. A match on an intermediate value
   goes inside the function, by convention, or in a nested chain (`f(n).(0: ..., _: ...)`).
+- **An operator first takes the value on its left** (study §1.2): `x.(+ 2)` is `x + 2`,
+  `read().(+ 2)` reads once, `x.(double).(+ 2)` adds to `double`'s result, and after an open
+  arm it continues that arm (`x.(2: 7).(+ 1)`). The operator is any binary one that cannot
+  start a value: `+ / < > <= >= == != and or`; the rest binds as written (`.(+ 2 * 3)` adds 6).
+  `-` and `*` start a value (`x.(-2)` is −2, `x.(*p)` reads p): write `x.(x - 2)`.
+- **`else:` is the last arm** (study §1.2): a wildcard like `_`, in a stage, a chain
+  (`x.(2: a).(else: b)`) or a block of arms (`if c { 1: a, else: b }`). An arm after it never
+  runs, and the error names the line of the `else:`. `_` stays for a place in several values
+  (`(0, _): ...`).
 - **A stage is partial:** what no arm takes goes on, as the stage's value (it must fit the
   arms' type, or end with `_`), or nothing for a statement. `if value { arms }` stays
   exhaustive.

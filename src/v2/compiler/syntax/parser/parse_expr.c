@@ -35,20 +35,10 @@ typedef struct
 
 static const ParseRule rules[TOK__COUNT];
 
-static NodeId parse_precedence(Parser *p, int prec)
+// The operators that follow a value, from `left` on, while they bind tighter than prec.
+static NodeId parse_infix(Parser *p, NodeId left, int prec)
 {
-    const ParseRule *rule = &rules[p->current->kind];
-    if (!rule->nud)
-    {
-        parser_error_at(p, p->current, "expected an expression");
-        return 0;
-    }
-    if (!parser_enter(p))
-    {
-        return 0;
-    }
-
-    NodeId left = rule->nud(p);
+    const ParseRule *rule;
     while (left)
     {
         const Token *t = p->current;
@@ -64,7 +54,22 @@ static NodeId parse_precedence(Parser *p, int prec)
         }
         left = rule->led(p, left);
     }
+    return left;
+}
 
+static NodeId parse_precedence(Parser *p, int prec)
+{
+    const ParseRule *rule = &rules[p->current->kind];
+    if (!rule->nud)
+    {
+        parser_error_at(p, p->current, "expected an expression");
+        return 0;
+    }
+    if (!parser_enter(p))
+    {
+        return 0;
+    }
+    NodeId left = parse_infix(p, rule->nud(p), prec);
     parser_leave(p);
     return left;
 }
@@ -512,6 +517,41 @@ static NodeId led_stage(Parser *p, NodeId left)
             arm_ids_add(u, &arms, list);
             lists++;
             open = count;
+        }
+        else if (rules[p->current->kind].led == led_binary && !rules[p->current->kind].nud)
+        {
+            // `.(+ 2)`: an operator with nothing before it takes, on its left, the value the
+            // stage would be given: the open arm's result, or the chain so far, evaluated once
+            // (study §1.2). `-` and `*` start a value of their own (`x.(-2)` is -2) and stay so.
+            if (match && open != 1 && open)
+            {
+                parser_error_at(p, open_tok, "this stage would continue several arms: put it inside the arm it is for");
+                free(arms.at);
+                return 0;
+            }
+            int in_arm = match && open;
+            if (match && !open)
+            {
+                stage_close(u, match, &arms, lists, open);
+                left = match;
+                match = 0;
+                lists = 0;
+            }
+            NodeId e = parse_infix(p, in_arm ? NODE(u, arms.at[arms.n - 1])->b : left, PREC_NONE);
+            p->paren_depth--;
+            if (!e || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage"))
+            {
+                free(arms.at);
+                return 0;
+            }
+            if (in_arm)
+            {
+                NODE(u, arms.at[arms.n - 1])->b = e;
+            }
+            else
+            {
+                left = e;
+            }
         }
         else
         {

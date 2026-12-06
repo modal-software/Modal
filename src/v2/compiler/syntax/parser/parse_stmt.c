@@ -223,6 +223,10 @@ static int cond_len(const Token *t)
 
 int arm_at(const Token *t)
 {
+    if (t->kind == TOK_ELSE && t[1].kind == TOK_COLON) // `else:`, the last arm
+    {
+        return 1;
+    }
     if (t->kind == TOK_LPAREN) // (p, p, ...):
     {
         const Token *k = t + 1;
@@ -273,7 +277,9 @@ static NodeId parse_pattern(Parser *p)
         NODE(u, n)->aux = PAT_COND;
         return n;
     }
-    if (is_any_token(t))
+    // `else:` takes what the arms before it did not: a wildcard, kept with its own token so the
+    // checker can say an arm after it never runs (study §1.2).
+    if (is_any_token(t) || (t->kind == TOK_ELSE && t[1].kind == TOK_COLON))
     {
         parser_advance(p);
         NodeId n = node_new(u, AST_PATTERN, tok_idx(p, t), 0, 0);
@@ -595,7 +601,7 @@ NodeId parse_if(Parser *p, int value)
         NodeId match = parse_arm_block(p, subject);
         if (match && p->current->kind == TOK_ELSE && !p->if_then)
         {
-            parser_error_at(p, p->current, "arms take no 'else': end them with `_: ...`, which takes the rest");
+            parser_error_at(p, p->current, "arms take no 'else' after them: end them with `else: ...` inside, which takes the rest");
             return 0;
         }
         if (match && !value) // a statement: it may leave values untaken (std.md §8)
@@ -625,7 +631,7 @@ NodeId parse_if(Parser *p, int value)
         return 0;
     }
     NodeId other = 0;
-    if (p->current->kind == TOK_ELSE)
+    if (p->current->kind == TOK_ELSE && p->current[1].kind != TOK_COLON) // (`else:` is an arm's)
     {
         parser_advance(p);
         other = parse_branch(p);

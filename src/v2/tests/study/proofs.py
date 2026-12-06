@@ -184,14 +184,21 @@ def _(c):
               "é dois nunca foi dois só o dois 10 21 11 21 7 3 5 -2", fixed("arms12.modal"))
 
 
-@proof("proposals-rejected", "§1.2, §1.6",
-       "A branch rejeita `.(+ 2)`, `else:` e `.(par campo: f)`, as três sintaxes propostas.")
+@proof("proposals", "§1.2, §1.6",
+       "`.(+ 2)` e `else:` foram implementados. Um estágio que começa por operador binário sem forma "
+       "prefixa recebe à esquerda o valor que chega, avaliado uma vez; `x.(-2)` continua −2. "
+       "`else:` é o último braço, agrupado ou encadeado, em pipe ou em bloco de `if`, e um braço "
+       "depois dele aponta a linha do `else:`. `.(par campo: f)` (§1.6) continua rejeitado.")
 def _(c):
-    for name, msg in (("plus", "expected an expression"),
-                      ("else", "expected a pattern"),
-                      ("par", "expected ')' after the stage")):
-        st, log = sh([BIN, fixed("rejected/%s.modal" % name)])
-        c.has("rejected/%s.modal" % name, msg, first_error(log))
+    c.outputs("f(1), g(3), h() (ler roda uma vez), 1+2*3, 3+1>4, 4+1>4, arm(2), arm(3), -2",
+              "3 8 ler 10 7 false true 8 3 -2", fixed("plus.modal"))
+    c.outputs("grupo, cadeia, valor, bloco if, if dentro de braço",
+              "a b c d 7 9 um outro e f", fixed("else.modal"))
+    st, log = sh([BIN, fixed("rejected/after_else.modal")])
+    c.has("braço depois de else:", "this arm never runs: the arm at line 5 (`else:`) takes every value",
+          first_error(log))
+    st, log = sh([BIN, fixed("rejected/par.modal")])
+    c.has("rejected/par.modal", "expected ')' after the stage", first_error(log))
 
 
 @proof("eval-order", "§1.3",
