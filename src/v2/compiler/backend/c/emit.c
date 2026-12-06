@@ -40,6 +40,7 @@ typedef struct
     int tail;       // the statement being written is a void function's last act (a call there: M_TAIL)
     // An array result is written in the caller's place: the function takes it as `m_ret` (sret).
     const char *dest; // emit_call: that place for the call being written, or NULL: a temporary
+    int musttail;     // emit_call: the call is written as a tail call (M_TAIL before it)
     NameId result;    // the local the function returns, which lives in m_ret itself (0: none)
     int piece_open; // a piece is being written: started at piece_at
     size_t piece_at;
@@ -1150,6 +1151,52 @@ static int emit_unsized(Emit *e, NodeId id)
     return 1;
 }
 
+// Can evaluating `id` call a function (and so run effects another argument could observe)?
+// Conservative: a node it does not look into counts as a call.
+static int c_may_call(const Unit *u, NodeId id)
+{
+    if (!id)
+    {
+        return 0;
+    }
+    const AstNode *n = NODE(u, id);
+    switch (n->kind)
+    {
+    case AST_IDENT:
+    case AST_NUMBER_LIT:
+    case AST_STRING_LIT:
+    case AST_SITE:
+    case AST_TYPE_EXPR:
+    case AST_FN_LIT:
+        return 0;
+    case AST_CALL:
+        if (sema_primitive(u, id) == PRIM_CONVERT) // u64(x): x's own calls
+        {
+            return c_may_call(u, n->b);
+        }
+        return 1;
+    case AST_BIN_OP:
+    case AST_INDEX:
+        return c_may_call(u, n->a) || c_may_call(u, n->b);
+    case AST_UNARY_OP:
+    case AST_PAREN_GROUP:
+    case AST_SELECTOR:
+    case AST_FIELD_INIT:
+        return c_may_call(u, n->a);
+    case AST_STRUCT_LIT:
+        for (NodeId f = n->a; f; f = NEXT(u, f))
+        {
+            if (c_may_call(u, f))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    default:
+        return 1;
+    }
+}
+
 static void emit_call(Emit *e, NodeId id)
 {
     Unit *u = e->u;
@@ -1158,6 +1205,8 @@ static void emit_call(Emit *e, NodeId id)
     SymId fn = u->refs[id];
     const char *dest = e->dest; // (taken here: the arguments' own calls have none)
     e->dest = NULL;
+    int musttail = e->musttail;
+    e->musttail = 0;
     char tmp_arr[32];
     int into = returns_array(fn) && (sema_primitive(u, id) == PRIM_NONE || sema_primitive(u, id) == PRIM_BOUND);
     if (into && !dest) // a value: a temporary the call writes, then its struct
@@ -1323,6 +1372,59 @@ static void emit_call(Emit *e, NodeId id)
         return;
     }
 
+    // C leaves the order of a call's arguments to its compiler (C11 §6.5.2.2: GCC goes right
+    // to left). A Modal call evaluates its receiver, then its arguments, left to right (study
+    // §1.3): when two or more are computed and one of them may call something, each goes to a
+    // temporary first, in the source's order, and the call takes the temporaries.
+    Unit *home = &cx.units[SYM(fn)->unit];
+    int receiver = SYM(fn)->owner && callee->kind == AST_SELECTOR &&
+                   type_kind(u->types[callee->a]) != T_TYPE;
+    int values = receiver, calls = receiver && c_may_call(u, callee->a);
+    {
+        NodeId param = sema_fn_params(home, fn);
+        for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
+        {
+            if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
+                sema_bound_type(fn, token_name(TOK(home, NODE(home, param)->tok))) != T_NONE)
+            {
+                continue;
+            }
+            values++;
+            calls |= c_may_call(u, a);
+        }
+    }
+    int ordered = e->fn && values > 1 && calls; // a statement expression needs a function body
+    char argname[48];
+    if (ordered)
+    {
+        put(e, musttail ? "{ " : "({ "); // a tail call: the temporaries are statements before it
+        if (receiver)
+        {
+            snprintf(argname, sizeof(argname), "__auto_type m_o%u_r = ", (unsigned)id);
+            put(e, argname);
+            emit_as(e, callee->a, type_make(T_PTR, type_make(T_STRUCT, SYM(fn)->owner)));
+            PUT(e, "; ");
+        }
+        int k = 0;
+        NodeId param = sema_fn_params(home, fn);
+        for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
+        {
+            if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
+                sema_bound_type(fn, token_name(TOK(home, NODE(home, param)->tok))) != T_NONE)
+            {
+                continue;
+            }
+            snprintf(argname, sizeof(argname), "__auto_type m_o%u_%d = ", (unsigned)id, k++);
+            put(e, argname);
+            emit_as(e, a, sema_param_type(home, fn, param));
+            PUT(e, "; ");
+        }
+    }
+
+    if (musttail)
+    {
+        PUT(e, "M_TAIL ");
+    }
     int wrap = sema_fn_fails(fn) && e->handled != id; // `n := f()`: its error goes up
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "m_t%u", (unsigned)id);
@@ -1346,7 +1448,12 @@ static void emit_call(Emit *e, NodeId id)
     if (SYM(fn)->owner) // a method: the receiver is the first C argument
     {
         put(e, first ? "" : ", ");
-        if (callee->kind == AST_SELECTOR)
+        if (ordered && receiver)
+        {
+            snprintf(argname, sizeof(argname), "m_o%u_r", (unsigned)id);
+            put(e, argname);
+        }
+        else if (callee->kind == AST_SELECTOR)
         {
             TypeId base = u->types[callee->a];
             if (type_kind(base) == T_TYPE) // T.m(...): a fresh zero value
@@ -1367,8 +1474,8 @@ static void emit_call(Emit *e, NodeId id)
         first = 0;
     }
 
-    Unit *home = &cx.units[SYM(fn)->unit];
     NodeId param = sema_fn_params(home, fn);
+    int k = 0;
     for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
     {
         if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
@@ -1377,7 +1484,15 @@ static void emit_call(Emit *e, NodeId id)
             continue; // the function given, or the type a specialization is for: it names them itself
         }
         put(e, first ? "" : ", ");
-        emit_as(e, a, sema_param_type(home, fn, param));
+        if (ordered)
+        {
+            snprintf(argname, sizeof(argname), "m_o%u_%d", (unsigned)id, k++);
+            put(e, argname);
+        }
+        else
+        {
+            emit_as(e, a, sema_param_type(home, fn, param));
+        }
         first = 0;
     }
     {
@@ -1428,6 +1543,10 @@ static void emit_call(Emit *e, NodeId id)
         {
             PUT(e, "(void)0; })");
         }
+    }
+    if (ordered)
+    {
+        put(e, musttail ? "; }" : "; })");
     }
 }
 
@@ -2552,7 +2671,7 @@ static int tail_call(Emit *e, NodeId id)
 static void emit_tail(Emit *e, NodeId call)
 {
     out_indent(e);
-    PUT(e, "M_TAIL ");
+    e->musttail = 1;
     e->dest = returns_array(e->fn) ? "m_ret" : NULL; // an array: m_ret passed on
     emit_call(e, call);
     PUT(e, ";\n");
@@ -2575,7 +2694,7 @@ static void emit_array_return(Emit *e, NodeId v, TypeId ret)
     {
         if (tail_call(e, v))
         {
-            PUT(e, "M_TAIL ");
+            e->musttail = 1;
             e->dest = "m_ret";
             emit_call(e, v);
             PUT(e, ";\n");

@@ -195,15 +195,13 @@ def _(c):
 
 
 @proof("eval-order", "§1.3",
-       "O C emitido deixa a ordem dos argumentos ao compilador C: GCC avalia da direita para a "
-       "esquerda, Clang e o ELF seguem o fonte.")
+       "Uma chamada avalia os argumentos da esquerda para a direita em todos os backends. Antes da "
+       "correção, o C emitido deixava a ordem ao compilador C, e o GCC avaliava da direita para a "
+       "esquerda.")
 def _(c):
-    want = {"gcc": "right left 5", "clang": "left right 5", "elf": "left right 5"}
-    for b, out in backends(fixed("order.modal")).items():
-        c.eq("pair(left(), right()), " + b, want[b], flat(out))
-    want = {"gcc": "92", "clang": "12", "elf": "12"}
-    for b, out in backends(fixed("alias.modal")).items():
-        c.eq("pair(p.v, change(&p)), " + b, want[b], flat(out))
+    c.outputs("pair(left(), right()) e pair(pair(left(), right()), right())",
+              "left right 5 left right right 8", fixed("order.modal"))
+    c.outputs("pair(p.v, change(&p))", "12", fixed("alias.modal"))
 
 
 def arms_program(n):

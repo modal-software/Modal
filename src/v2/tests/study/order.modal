@@ -1,5 +1,6 @@
--- study §1.3: the C emitter passes calls straight as C arguments, whose order C leaves to
--- the compiler. GCC prints right before left; Clang and the ELF follow the source.
+-- study §1.3: a call evaluates its arguments left to right on every backend. The C backend
+-- computes them into temporaries in that order (C itself leaves the order to its compiler, and
+-- GCC went right to left), so a nested call keeps the source's order too.
 
 print := import("std").io.print
 
@@ -9,5 +10,6 @@ u64 pair(u64 a, u64 b) { return a + b }
 
 main(): u8 {
     print(pair(left(), right()))
+    print(pair(pair(left(), right()), right()))
     return 0
 }
