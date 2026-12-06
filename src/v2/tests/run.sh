@@ -573,12 +573,12 @@ expect_output "file.read: a buffer of bytes, at compile time" "file_buffer.modal
 expect_output "a raw array has no methods" "raw_array_method.modal:5:.*\[3\]u32 is one of the language's arrays, which have no methods" $EX/errors/raw_array_method.modal
 expect_output "a []u8 has no methods" "raw_array_method.modal:7:.*\[\]u8 is one of the language's arrays" $EX/errors/raw_array_method.modal
 DA=$EX/errors/dyn_arrays.modal
-expect_output "[..]T is read only" "dyn_arrays.modal:3:.*a \[..\]T is read only" $DA
-expect_output "[..]T: not a result yet" "dyn_arrays.modal:5:.*\[..\]T is, for now, the type of an immutable parameter only" $DA
-expect_output "[..]T: not a local yet" "dyn_arrays.modal:7:.*\[..\]T is, for now" $DA
-expect_output "[..]T: not bound by := yet" "dyn_arrays.modal:8:.*\[..\]T is, for now" $DA
-expect_output "[..]T: not a mutable parameter" "dyn_arrays.modal:10:.*\[..\]T is, for now" $DA
-expect_output "[..]T: not a field yet" "dyn_arrays.modal:12:.*\[..\]T is, for now" $DA
+expect_output "[..]T is read only" "dyn_arrays.modal:3:.*a slice (\[..\]T) is read only" $DA
+expect_output "[..]T: not a result yet" "dyn_arrays.modal:5:.*a slice (\[..\]T) is, for now, the type of an immutable parameter only" $DA
+expect_output "[..]T: not a local yet" "dyn_arrays.modal:7:.*a slice (\[..\]T) is, for now" $DA
+expect_output "[..]T: not bound by := yet" "dyn_arrays.modal:8:.*a slice (\[..\]T) is, for now" $DA
+expect_output "[..]T: not a mutable parameter" "dyn_arrays.modal:10:.*a slice (\[..\]T) is, for now" $DA
+expect_output "[..]T: not a field yet" "dyn_arrays.modal:12:.*a slice (\[..\]T) is, for now" $DA
 BC=$EX/errors/bound.modal
 expect_output "bound: a bound call takes no arguments" "bound.modal:7:.*holds a call with its arguments already given" $BC
 expect_output "bound: a bound call is not its result" "bound.modal:8:.*cannot be applied to function inc and int" $BC

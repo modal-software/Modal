@@ -8012,7 +8012,7 @@ static int is_arena(TypeId t)
 static void dyn_only_param(Unit *u, uint32_t tok)
 {
     diag_at(u, tok, "error",
-            "[..]T is, for now, the type of an immutable parameter only (`xs: [..]u32`): it reads the "
+            "a slice ([..]T) is, for now, the type of an immutable parameter only (`xs: [..]u32`): it reads the "
             "caller's array in place. A local, a result, a field or a mutable one is not built yet");
 }
 
@@ -8760,7 +8760,7 @@ static TypeId check_expr(Check *c, NodeId id)
             diag_at(u, n->tok, "error",
                     u->types[t->a] == T_STR ? "a []u8 is read only: its bytes cannot be assigned"
                     : type_kind(u->types[t->a]) == T_DYN
-                        ? "a [..]T is read only: it reads the caller's array, and its elements cannot be assigned"
+                        ? "a slice ([..]T) is read only: it reads the caller's array, and its elements cannot be assigned"
                         : "only the elements of an array local, parameter or field can be assigned");
         }
         else if (t->kind == AST_INDEX)

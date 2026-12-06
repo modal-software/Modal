@@ -1727,7 +1727,7 @@ static MirSlot dyn_slots(NodeId id)
     {
         return slot;
     }
-    unsupported(n->tok, "a [..]T that is not a parameter's name");
+    unsupported(n->tok, "a slice ([..]T) that is not a parameter's name");
     return temp_n(2);
 }
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);

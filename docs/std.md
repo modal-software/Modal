@@ -363,7 +363,11 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
-- **`[..]T`: a length only the run knows** (the owner, R40). `sum(xs: [..]u32)` is one function
+- **`[..]T`, a slice: a length only the run knows** (the owner, R40). The owner's names: `[N]T` an
+  array of a written length; `[..]T` a slice; `[]T` a raw array whose length the compiler measures
+  from what the program does (it grows when an expression grows it, and shrinks when one shrinks
+  it; today, a parameter whose length its argument gives); arrays that only grow or only shrink
+  have no syntax yet, and will not be symbols (study, "À espera do dono: o tipo array da std"). `sum(xs: [..]u32)` is one function
   for every length: it takes a `[4]u32`, a `[7]u32` or `&a`, as an address and a length (two
   words), where `xs: []T` makes one function per length. `xs[i]` is checked against `xs.len`
   when it runs, `for x: xs` walks it, and it is passed on as it is; a type variable works
