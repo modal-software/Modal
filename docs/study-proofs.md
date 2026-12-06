@@ -1,8 +1,8 @@
 # Provas executáveis de docs/study.md
 
-Gerado por `make study MD=/tmp/claude-1000/s/271064977374/scratchpad/wt/docs/study-proofs.md`. Não edite à mão: rode de novo.
+Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: fd7fe11, Linux x86_64, backends: gcc, clang, elf.
+Execução: ac94f6f, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -40,7 +40,9 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
 | [`comptime-inputs`](#comptime-inputs) | §4.2, §4.4, §6 (etapa E: E1, E3) | confirmada | `config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava. |
-| [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros. |
+| [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros. |
+| [`fork-reads`](#fork-reads) | §1.6, §6 (etapa G: G1) | confirmada | Os ramos de um garfo só leem o que compartilham. O checker anota, para cada função, os parâmetros pelos quais ela escreve memória de quem a chamou (um campo de `self`, um elemento ou campo atrás de um ponteiro), também pelas funções que ela chama e pelos locais que apontam para o mesmo lugar, e as variáveis de módulo que ela escreve. Um ramo que escreve no valor do garfo, ou numa variável de módulo, é erro, com o lugar da escrita. Ler (o ponteiro, uma variável de módulo) e escrever na própria cópia (um parâmetro por valor) continuam valendo. Com `--cache`, o erro aparece igual nas execuções quentes: o corpo de um arquivo que o cache pulou é checado quando um ramo o alcança. |
+| [`cache-late-errors`](#cache-late-errors) | §2.1, §6 (etapa F: F1) | confirmada | Um erro que o checker só acha depois de checar todos os corpos (um `if e` que não toma todo o conjunto de erros da chamada, um garfo cujo ramo escreve) aparece também na segunda execução com `--cache`. Antes, o arquivo era guardado como limpo antes desse erro, e a execução quente dizia `ok`. |
 
 <a id="stages"></a>
 
@@ -139,7 +141,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 6.9x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
@@ -237,13 +239,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-bm_jt2fb/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-91b7rntb/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.961 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.5x | ok |
+| fase link, 4.081 arquivos | — | 10.008 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.8x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -295,11 +297,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.339 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.6x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.576 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 5.1x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.7x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.391 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 5.4x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.494 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.3x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -327,7 +329,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 29.3x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 41.7x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -346,14 +348,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.291 ms | info |
+| check frio | — | 2.443 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.171 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 13.4x | ok |
-| light editado: o cache volta a acertar | >= 5x | 38.2x | ok |
+| check depois de editar light | — | 0.173 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.1x | ok |
+| light editado: o cache volta a acertar | >= 5x | 41.4x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 13.8x | ok |
-| y editado: o cache volta a acertar | >= 5x | 38.8x | ok |
+| y editado: check frio/depois da edição | >= 5x | 14.5x | ok |
+| y editado: o cache volta a acertar | >= 5x | 41.4x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -367,9 +369,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.226 ms | info |
-| check quente, 4401 arquivos | — | 1.193 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.3x | ok |
+| check quente, 1101 arquivos | — | 0.215 ms | info |
+| check quente, 4401 arquivos | — | 1.171 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
 
 <a id="par-serial"></a>
 
@@ -654,14 +656,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 40.8x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 42.4x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.2x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 10.7x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 0.8x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -692,12 +694,12 @@ Reproduzir: `make study P=cache-measure`
 |---|---|---|---|
 | programas medidos (checam e dizem o que o cache pulou) | 63 | 63 | ok |
 | programas que carregam a std | — | 23 | info |
-| frio: check somado | — | 7.8 ms | info |
+| frio: check somado | — | 8.5 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 1.1 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.2 ms) | info |
+| quente: check somado | — | 0.8 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.3 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.8 ms) | info |
+| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.9 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
 
 <a id="type-each"></a>
@@ -762,7 +764,7 @@ Reproduzir: `make study P=comptime-inputs`
 
 ## `fork-struct` (§1.6, §6 (etapa G: G7, G4, G6)): confirmada
 
-O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros.
+O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros.
 
 Reproduzir: `make study P=fork-struct`
 
@@ -776,5 +778,45 @@ Reproduzir: `make study P=fork-struct`
 | nome sozinho, nome: e expressão, clang | 14 3 28 | 14 3 28 | ok |
 | nome sozinho, nome: e expressão, elf | 14 3 28 | 14 3 28 | ok |
 | nome sozinho, nome: e expressão, elf stencils | 14 3 28 | 14 3 28 | ok |
+| um nome que é método do valor (`lx(self: point)`), gcc | 3 8 | 3 8 | ok |
+| um nome que é método do valor (`lx(self: point)`), clang | 3 8 | 3 8 | ok |
+| um nome que é método do valor (`lx(self: point)`), elf | 3 8 | 3 8 | ok |
+| um nome que é método do valor (`lx(self: point)`), elf stencils | 3 8 | 3 8 | ok |
 | sem-tipo | write the struct the fork makes | main.modal:5:12: write the struct the fork makes: `bytes.summary{ crc: crc32 }` (a fork without its type is not supported yet) | ok |
 | sem-nome | a fork starts from a name | main.modal:4:15: a fork starts from a name: bind the value first, `b := ...` then `b.summary{ crc: crc32 }` | ok |
+
+<a id="fork-reads"></a>
+
+## `fork-reads` (§1.6, §6 (etapa G: G1)): confirmada
+
+Os ramos de um garfo só leem o que compartilham. O checker anota, para cada função, os parâmetros pelos quais ela escreve memória de quem a chamou (um campo de `self`, um elemento ou campo atrás de um ponteiro), também pelas funções que ela chama e pelos locais que apontam para o mesmo lugar, e as variáveis de módulo que ela escreve. Um ramo que escreve no valor do garfo, ou numa variável de módulo, é erro, com o lugar da escrita. Ler (o ponteiro, uma variável de módulo) e escrever na própria cópia (um parâmetro por valor) continuam valendo. Com `--cache`, o erro aparece igual nas execuções quentes: o corpo de um arquivo que o cache pulou é checado quando um ramo o alcança.
+
+Reproduzir: `make study P=fork-reads`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| ponteiro | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
+| cadeia | (1, "main.modal:26:34: the branches of a fork only read what they share, and 'cadeia' writes through 'q' (its parameter 'p', through 'ajuda', util.modal:6): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:34: the branches of a fork only read what they share, and 'cadeia' writes through 'q' (its parameter 'p', through 'ajuda', util.modal:6): give this branch a copy of its own, or write after the fork") | ok |
+| self | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'setx' writes through 'v' (its parameter 'self', main.modal:6): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'setx' writes through 'v' (its parameter 'self', main.modal:6): give this branch a copy of its own, or write after the fork") | ok |
+| modulo | (1, "main.modal:26:20: the branches of a fork only read what they share, and 'conta' writes a module variable (main.modal:16): write it after the fork") | (1, "main.modal:26:20: the branches of a fork only read what they share, and 'conta' writes a module variable (main.modal:16): write it after the fork") | ok |
+| ramos que leem, e um que escreve na própria cópia, gcc | 1 7 1 1 | 1 7 1 1 | ok |
+| ramos que leem, e um que escreve na própria cópia, clang | 1 7 1 1 | 1 7 1 1 | ok |
+| ramos que leem, e um que escreve na própria cópia, elf | 1 7 1 1 | 1 7 1 1 | ok |
+| ramos que leem, e um que escreve na própria cópia, elf stencils | 1 7 1 1 | 1 7 1 1 | ok |
+| --cache, quente | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
+| --cache, main.modal editado: util.modal pulado | cache: 1 of 2 files skipped |  error [main.modal:26:22]: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork   26 \|     r := q.par{ a: u.escreve(q), b: u.le(q) }      \|                      ^  1 error files 2  source 741 B  tokens 145  nodes kept 90  symbols 19 cache: 1 of 2 files skipped (unchanged, and so is what they reach) memory: 20.4 KB in use, 48.0 KB taken from the system at peak   arena               6.1 KB peak        8.0 KB resident   tokens              4.7 KB peak        8.0 KB resident   nodes               5.5 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size        4.0 KB resident  | ok |
+| --cache, main.modal editado: o mesmo erro | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
+
+<a id="cache-late-errors"></a>
+
+## `cache-late-errors` (§2.1, §6 (etapa F: F1)): confirmada
+
+Um erro que o checker só acha depois de checar todos os corpos (um `if e` que não toma todo o conjunto de erros da chamada, um garfo cujo ramo escreve) aparece também na segunda execução com `--cache`. Antes, o arquivo era guardado como limpo antes desse erro, e a execução quente dizia `ok`.
+
+Reproduzir: `make study P=cache-late-errors`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| sem cache | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |
+| --cache, fria | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |
+| --cache, quente | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |

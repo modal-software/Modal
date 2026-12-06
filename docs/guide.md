@@ -209,6 +209,21 @@ m := find(5).(nil: 1)                         -- 10 goes on
 - A value of `T, nil` lives only where it is called (no local holds both sides yet), and the
   second side is `error` or `nil`: `A, B` of any two types is the next step (study.md §6).
 
+## 5d. A fork: several stages of one value, into a struct
+
+`v.T{ a: f, b: expr }` computes each field from the value `v`: a name alone is a function given
+`v` (or a method of `v`'s struct), any other expression is computed as written. The result is a
+`T`. It runs in series, in the order written; a parallel executor may change only the time
+(study.md §1.6). So the branches only read what they share: one that writes through `v` (a field
+of `self`, memory behind a pointer), writes a module variable or touches a device register is an
+error, with the place of the write.
+
+```
+summary: struct { u64 size, u64 lines }
+s := text.summary{ size, lines: count_lines }   -- size(text), count_lines(text)
+r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 9`, util.modal:2
+```
+
 ## 6. Known gaps (what to expect)
 
 - **Control flow:** pattern clauses, arms (`if value { ... }`, a body of arms), `if` / `else`,
