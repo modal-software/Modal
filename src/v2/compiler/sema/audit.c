@@ -277,7 +277,10 @@ void audit_print(void)
 
     // 1. Dependencies: domain -> domain, with what is used.
     printf("dependencies (what each domain uses of another; std.md §10: public by this use)\n");
-    qsort(A.uses, A.nuses, sizeof(*A.uses), by_domain_then_member);
+    if (A.nuses) // (none: no array, and qsort is not given NULL)
+    {
+        qsort(A.uses, A.nuses, sizeof(*A.uses), by_domain_then_member);
+    }
     size_t shown = 0;
     for (size_t i = 0; i < A.nuses; i++)
     {
