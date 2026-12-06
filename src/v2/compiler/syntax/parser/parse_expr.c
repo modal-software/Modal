@@ -237,7 +237,11 @@ static NodeId parse_fn_literal(Parser *p)
     {
         return 0;
     }
-    if (p->current->kind == TOK_COLON && !lit_result_type_at(p->current + 1))
+    if (p->current->kind == TOK_COLON && p->current[1].kind == TOK_LBRACE)
+    {
+        parser_advance(p); // `(i, v): { ... }`: a body that gives nothing (study, I1)
+    }
+    else if (p->current->kind == TOK_COLON && !lit_result_type_at(p->current + 1))
     {
         parser_advance(p); // `(k: u64): k * limit`: one line, the result is its value
         NodeId body = parse_expression(p);
@@ -351,6 +355,24 @@ static NodeId led_call(Parser *p, NodeId left)
             NodeId param = node_new(u, AST_PARAM, tok_idx(p, t), 0, 0);
             // `F: [1024]F`: a literal whose body is a type, a rule from a type to a type
             // (type.each, std.md §11); no expression starts with '['
+            if (p->current->kind == TOK_LBRACE) // `v: { ... }`: a body that gives nothing (study, I1)
+            {
+                int deferred = 0;
+                NodeId body = parse_body(p, &deferred);
+                if (!body)
+                {
+                    break;
+                }
+                arg = node_new_fn(u, AST_FN_LIT, tok_idx(p, t), param, 0, body);
+                NODE(u, arg)->flags |= (uint8_t)(deferred ? AST_F_LAZY : 0);
+                NODE(u, NODE(u, arg)->b)->flags |= deferred ? AST_F_LAZY : 0;
+                node_list_push(u, &args, arg);
+                if (!parser_match(p, TOK_COMMA))
+                {
+                    break;
+                }
+                continue;
+            }
             NodeId body = p->current->kind == TOK_LBRACKET ? parse_type(p) : parse_precedence(p, PREC_ASSIGN);
             if (!body)
             {
