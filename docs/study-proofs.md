@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: e7f2ba1, Linux x86_64, backends: gcc, clang, elf.
+Execução: eee465c, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -33,6 +33,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`effect-card`](#effect-card) | §2.1, §6 (etapa C) | confirmada | Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM observam está na ficha. |
 | [`effect-limit`](#effect-limit) | §2.1, §6 (etapa C: C2, C3) | confirmada | Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio (`build.domain("net").allow("prints")`). Uma chamada de fora do domínio a uma função cuja ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário. |
 | [`build-settings`](#build-settings) | §6 (etapa C: C2) | confirmada | As configurações do build (orçamentos, pilha, saída, mapa de memória, orçamentos de comptime) saem do mod.modal para o build.modal, como valores calculados em Modal. O mod.modal que traz uma delas é recusado com a indicação de onde ela vai. |
+| [`optional-result`](#optional-result) | §6 (uniões gerais: U1) | confirmada | Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF (registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação. |
 
 <a id="stages"></a>
 
@@ -134,7 +135,7 @@ Reproduzir: `make study P=arms-quadratic`
 | fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 3.9x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 3.3x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -229,13 +230,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-zgj7k08x/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-58pcvzdx/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.973 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.7x | ok |
+| fase link, 4.081 arquivos | — | 10.676 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 3.9x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -287,11 +288,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.313 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.474 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.6x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.359 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 5.0x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.497 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -319,7 +320,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 101.8x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 60.3x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -338,14 +339,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 1.978 ms | info |
+| check frio | — | 1.926 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.130 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 15.2x | ok |
-| light editado: o cache volta a acertar | >= 5x | 68.2x | ok |
+| check depois de editar light | — | 0.137 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.1x | ok |
+| light editado: o cache volta a acertar | >= 5x | 77.0x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 14.1x | ok |
-| y editado: o cache volta a acertar | >= 5x | 82.4x | ok |
+| y editado: check frio/depois da edição | >= 5x | 13.4x | ok |
+| y editado: o cache volta a acertar | >= 5x | 74.1x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -359,9 +360,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.144 ms | info |
-| check quente, 4401 arquivos | — | 0.695 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.8x | ok |
+| check quente, 1101 arquivos | — | 0.172 ms | info |
+| check quente, 4401 arquivos | — | 0.735 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.3x | ok |
 
 <a id="par-serial"></a>
 
@@ -570,7 +571,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 232.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 244.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -615,3 +616,22 @@ Reproduzir: `make study P=build-settings`
 | no mod.modal, recusado | mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ./mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ok |
 | um nome que não é configuração do build | build.modal:1:1: 'max_rom' is neither a setting of the build | build.modal:1:1: 'max_rom' is neither a setting of the build (max_code, max_ram, stack, output_buffer, comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size) nor a limit (build.domain(...)); a value used to compute them is written as a function | ok |
 | max_code calculado, no nativo | over max_code = 20 (build.modal) |  error [main.modal:2:1]: the program's code is 58 bytes, over max_code = 20 (build.modal)    2 \| main(): u8 {      \| ^  1 error  | ok |
+
+<a id="optional-result"></a>
+
+## `optional-result` (§6 (uniões gerais: U1)): confirmada
+
+Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF (registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação.
+
+Reproduzir: `make study P=optional-result`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| valor, nil, passado adiante, struct, na compilação, gcc | 12 9 8 1 7 8 5 | 12 9 8 1 7 8 5 | ok |
+| valor, nil, passado adiante, struct, na compilação, clang | 12 9 8 1 7 8 5 | 12 9 8 1 7 8 5 | ok |
+| valor, nil, passado adiante, struct, na compilação, elf | 12 9 8 1 7 8 5 | 12 9 8 1 7 8 5 | ok |
+| valor, nil, passado adiante, struct, na compilação, elf stencils | 12 9 8 1 7 8 5 | 12 9 8 1 7 8 5 | ok |
+| nil-sem-braco | 'find' can give nil, and no arm takes it | main.modal:8:18: 'find' can give nil, and no arm takes it: add `nil: ...` (or `_: ...`) | ok |
+| nil-sem-estagio | 'find' gives a value or nil, and nothing here takes its nil | main.modal:8:10: 'find' gives a value or nil, and nothing here takes its nil: take it where it is called, `find(...).(nil: ...)`, or return it from a function that says `, nil` too | ok |
+| braco-de-erro | 'find' gives a value or nil, never an error | main.modal:8:19: 'find' gives a value or nil, never an error: its other side is `nil:` | ok |
+| fronteira | 'find' gives a value or nil, not an error | main.modal:8:8: 'find' gives a value or nil, not an error: `, e` would be nothing to take. Take its nil where it is called, `find(...).(nil: ...)` | ok |
