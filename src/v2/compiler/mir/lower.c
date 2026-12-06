@@ -2877,6 +2877,21 @@ static int typeof_into(NodeId id, MirSlot dst, uint32_t k)
 
 static void lower_struct_into(NodeId id, MirSlot dst)
 {
+    // The result's slots (dst 0) hold the parameters (and self) until the value is made: a struct
+    // copied out of memory a parameter leads to (an element, a field, a load) is made in a block
+    // of its own, then moved there. Copied straight in, its first field overwrote the address
+    // its next ones are read through.
+    const AstNode *top = NODE(L.u, id);
+    SymId top_field = top->kind == AST_SELECTOR ? L.u->refs[id] : 0;
+    if (dst == 0 && (top->kind == AST_INDEX || (top_field && SYM(top_field)->kind == SYM_FIELD) ||
+                     (top->kind == AST_CALL && sema_primitive(L.u, id) == PRIM_LOAD)))
+    {
+        uint32_t k = slots_of(L.u->types[id]);
+        MirSlot blk = temp_n(k);
+        lower_struct_into(id, blk);
+        copy_slots(dst, blk, k);
+        return;
+    }
     if (NODE(L.u, id)->kind == AST_INDEX) // an element of an array of structs: copied out, field by field
     {
         TypeId et = L.u->types[id];

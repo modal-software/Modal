@@ -1412,6 +1412,26 @@ def _(c):
          "(main.modal), has it (prints, say.modal:3)", compiles(project("face_limit", "io := build.domain(\"io\")\n"))[1])
 
 
+@proof("struct-result", "§1.3 (paridade entre backends)",
+       "Uma função cujo resultado é uma struct de mais de um slot, copiada de memória a que um "
+       "parâmetro leva (`return xs[1]`, `return b.corner` por valor ou por `*box`, e a genérica "
+       "`T first(xs: []T): xs[0]` de examples/run/type_vars.modal), dá o mesmo valor em GCC, Clang, ELF "
+       "e stencils. Antes, o nativo escrevia o primeiro campo por cima do endereço de onde lia os "
+       "seguintes e caía (segfault); `type_vars` só escapava porque o `y` de `point` não era lido, e "
+       "a struct ficava com um slot.")
+def _(c):
+    src = write("result/main.modal",
+                "print := import(\"std\").io.print\nT := import(\"std\").T\n"
+                "point: struct { u64 x, u64 y }\nbox: struct { u64 tag, point corner }\n"
+                "point corner_of(b: box) { return b.corner }\npoint corner_at(b: *box) { return b.corner }\n"
+                "point second(xs: [2]point) { return xs[1] }\nT first(xs: []T): xs[0]\n"
+                "main(): u8 {\n    box b = box{ tag: 1, corner: point{ x: 7, y: 8 } }\n    [2]point ps\n"
+                "    ps[0].x = 30\n    ps[0].y = 4\n    ps[1].x = 5\n    ps[1].y = 6\n"
+                "    c := corner_of(b)\n    d := corner_at(&b)\n    e := second(ps)\n    f := first(ps)\n"
+                "    print(c.x, c.y, d.x, d.y, e.x, e.y, f.x, f.y, b.tag)\n    return 0\n}\n")
+    c.outputs("campo, elemento e genérica, por valor e por referência", "7 8 7 8 5 6 30 4 1", src, stencils=True)
+
+
 @proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",
        "Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), "
        "o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a "
