@@ -128,8 +128,8 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | F3 | Cache local, com formato versionado e sem caminhos absolutos. |
 | F4 | Tamanho máximo, padrão **50 MB**; quando enche, sai o usado há mais tempo. |
 | F5 | O projeto de medição é montado a partir de `examples/` e da std. |
-| E1 | O comptime lê arquivos do projeto declarados explicitamente; nunca ambiente, relógio ou rede. |
-| E2 | O mínimo no compilador, o resto em Modal, sem delimitadores novos (`⟪ ⟫`, `< >`). Primeira primitiva: **`type.each(T, F: ...)`**, um tipo com os campos de T, cada um transformado pela regra escrita como literal (`type.each(Ponto, F: [1024]F)`): todo nome continua escrito à mão. Segunda: um tipo com nomes vindos de dados (`.json` embutido), cada nome com a sua origem. Sem `?F` para opcionais: um opcional é um resultado de dois lados, como `u64, error` já é. A segunda primitiva chama-se **`type.make`**: `Config := type.make(embed("config.json"))`. *Em aberto: `embed` em std (ver abaixo).* |
+| E1 | O comptime lê arquivos do projeto declarados explicitamente (no `build.modal`); nunca ambiente nem relógio. Rede: não por enquanto, fica no roadmap. |
+| E2 | O mínimo no compilador, o resto em Modal, sem delimitadores novos (`⟪ ⟫`, `< >`). Primeira primitiva: **`type.each(T, F: ...)`**, um tipo com os campos de T, cada um transformado pela regra escrita como literal (`type.each(Ponto, F: [1024]F)`): todo nome continua escrito à mão. Segunda: um tipo com nomes vindos de dados (`.json` embutido), cada nome com a sua origem. Sem `?F` para opcionais: um opcional é um resultado de dois lados, como `u64, error` já é. A segunda primitiva chama-se **`type.make`**: `Config := type.make(embed("config.json"))`. |
 | E3 | O comptime é determinístico: mesmas entradas, mesmo resultado. |
 | E4 | Orçamento de trabalho do comptime, ajustável, com erro que aponta onde estava o trabalho. |
 | G1 | Os ramos compartilham só leitura; depois, escrita em partes provadamente separadas; nunca trava implícita. |
@@ -141,6 +141,10 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | G7 | Sintaxe: **o garfo em struct**, `bytes.{ crc: crc32, linhas: contar_linhas }` (o tipo pode vir escrito: `bytes.resumo{ ... }`). Cada campo é um estágio: um nome sozinho é uma função que recebe o valor, e uma expressão é calculada. `nome:` dentro de `.{ }` é sempre campo, nunca braço. Sem palavra-chave `par`. |
 
 **Uniões gerais** (aprovadas; logo depois de C). O resultado de dois lados que já existe (`parse(s): u64, error`, consumido com `.(u64: ..., error: ...)`) passa a aceitar tipos quaisquer: `A, B`, e mais de dois. O opcional é `F, nil`, sem operador novo (`achar(3).(u64: usar, nil: 0)`), e `field(v, i)` percorre os lados. Hoje o parser recusa tudo que não seja `T, error`.
+
+**Arquivos: duas coisas diferentes, as duas em std** (aprovado). A **leitura de arquivo** (`io.read`) é I/O em tempo de execução, escrita em Modal sobre as chamadas de sistema. O **`embed`** roda na compilação: os bytes do arquivo viram uma constante do programa, como já acontece com uma string que o compilador calcula. No compilador fica só o porteiro da VM de compilação, ao lado do diário de saída (`ct_out`): ele aceita só arquivos declarados no `build.modal`, anota cada um como entrada da avaliação (para o cache) e recusa ambiente e relógio. Pré-requisito em comum com G5: código Modal pedir operações ao sistema (abrir, ler, fechar); hoje só existe `std.sys.put`.
+
+**Roadmap, sem data:** rede na std (em tempo de execução) e, se fizer sentido, na compilação, com as mesmas regras do porteiro.
 
 **`build.modal`** (C2). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
 
