@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 95815b1, Linux x86_64, backends: gcc, clang, elf.
+Execução: b432cad, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -30,6 +30,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`reentry`](#reentry) | §5.10 | confirmada | Reentrar no mesmo produtor preserva a captura de cada ativação: outer 97 → inner 105 → outer 98 → inner 105. |
 | [`method-receiver`](#method-receiver) | §5.11 (consolidação) | confirmada | Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia uma cópia, as escritas se perdiam e um método grande demais para inline terminava em segfault. |
 | [`native-sizes`](#native-sizes) | §5.7 | confirmada | Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três executáveis concordam; só `loops` diverge da fixture. |
+| [`effect-card`](#effect-card) | §2.1, §6 (etapa C) | confirmada | Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM observam está na ficha. |
 
 <a id="stages"></a>
 
@@ -128,10 +129,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 4.6x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 4.1x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.2x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -226,13 +227,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-1jb31nff/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-m40i0n9d/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.933 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
+| fase link, 4.081 arquivos | — | 10.170 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 3.0x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -284,11 +285,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.304 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.470 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 2.6x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.365 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.7x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.527 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.9x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -316,7 +317,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 36.2x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 71.6x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -335,14 +336,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 1.868 ms | info |
+| check frio | — | 2.138 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.207 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 9.0x | ok |
-| light editado: o cache volta a acertar | >= 5x | 77.8x | ok |
+| check depois de editar light | — | 0.134 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 16.0x | ok |
+| light editado: o cache volta a acertar | >= 5x | 85.5x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 9.2x | ok |
-| y editado: o cache volta a acertar | >= 5x | 74.7x | ok |
+| y editado: check frio/depois da edição | >= 5x | 15.5x | ok |
+| y editado: o cache volta a acertar | >= 5x | 85.5x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -356,9 +357,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.144 ms | info |
-| check quente, 4401 arquivos | — | 0.695 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.8x | ok |
+| check quente, 1101 arquivos | — | 0.145 ms | info |
+| check quente, 4401 arquivos | — | 0.709 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.9x | ok |
 
 <a id="par-serial"></a>
 
@@ -482,3 +483,90 @@ Reproduzir: `make study P=native-sizes`
 | matching, bytes C (gcc -O2, depende da toolchain) | — | 20416 | info |
 | matching, executáveis concordam | sim | sim | ok |
 | matching, saída igual à fixture | sim | sim | ok |
+
+<a id="effect-card"></a>
+
+## `effect-card` (§2.1, §6 (etapa C)): confirmada
+
+Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM observam está na ficha.
+
+Reproduzir: `make study P=effect-card`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| none: ficha de f | none | none | ok |
+| none: ficha de main | none | none | ok |
+| none: gcc imprime / para | - / não | - / não | ok |
+| none: gcc mostra | — | — | ok |
+| none: clang imprime / para | - / não | - / não | ok |
+| none: clang mostra | — | — | ok |
+| none: elf imprime / para | - / não | - / não | ok |
+| none: elf mostra | — | — | ok |
+| none: elf stencils imprime / para | - / não | - / não | ok |
+| none: elf stencils mostra | — | — | ok |
+| prints: ficha de f | prints | prints | ok |
+| prints: ficha de main | prints | prints | ok |
+| prints: gcc imprime / para | f 1 / não | f 1 / não | ok |
+| prints: gcc mostra | f 1 | f 1 | ok |
+| prints: clang imprime / para | f 1 / não | f 1 / não | ok |
+| prints: clang mostra | f 1 | f 1 | ok |
+| prints: elf imprime / para | f 1 / não | f 1 / não | ok |
+| prints: elf mostra | f 1 | f 1 | ok |
+| prints: elf stencils imprime / para | f 1 / não | f 1 / não | ok |
+| prints: elf stencils mostra | f 1 | f 1 | ok |
+| stops: ficha de f | stops | stops | ok |
+| stops: ficha de main | stops | stops | ok |
+| stops: gcc imprime / para | - / sim | - / sim | ok |
+| stops: gcc mostra | — | — | ok |
+| stops: clang imprime / para | - / sim | - / sim | ok |
+| stops: clang mostra | — | — | ok |
+| stops: elf imprime / para | - / sim | - / sim | ok |
+| stops: elf mostra | — | — | ok |
+| stops: elf stencils imprime / para | - / sim | - / sim | ok |
+| stops: elf stencils mostra | — | — | ok |
+| error: ficha de f | error | error | ok |
+| error: ficha de main | prints | prints | ok |
+| error: gcc imprime / para | 1 / não | 1 / não | ok |
+| error: gcc mostra | 1 | 1 | ok |
+| error: clang imprime / para | 1 / não | 1 / não | ok |
+| error: clang mostra | 1 | 1 | ok |
+| error: elf imprime / para | 1 / não | 1 / não | ok |
+| error: elf mostra | 1 | 1 | ok |
+| error: elf stencils imprime / para | 1 / não | 1 / não | ok |
+| error: elf stencils mostra | 1 | 1 | ok |
+| global: ficha de f | global | global | ok |
+| global: ficha de main | prints, global | prints, global | ok |
+| global: gcc imprime / para | 2 / não | 2 / não | ok |
+| global: gcc mostra | 2 | 2 | ok |
+| global: clang imprime / para | 2 / não | 2 / não | ok |
+| global: clang mostra | 2 | 2 | ok |
+| global: elf imprime / para | 2 / não | 2 / não | ok |
+| global: elf mostra | 2 | 2 | ok |
+| global: elf stencils imprime / para | 2 / não | 2 / não | ok |
+| global: elf stencils mostra | 2 | 2 | ok |
+| allocates: ficha de f | allocates | allocates | ok |
+| allocates: ficha de main | prints, allocates | prints, allocates | ok |
+| allocates: gcc imprime / para | 16 / não | 16 / não | ok |
+| allocates: gcc mostra | 16 | 16 | ok |
+| allocates: clang imprime / para | 16 / não | 16 / não | ok |
+| allocates: clang mostra | 16 | 16 | ok |
+| allocates: elf imprime / para | 16 / não | 16 / não | ok |
+| allocates: elf mostra | 16 | 16 | ok |
+| allocates: elf stencils imprime / para | 16 / não | 16 / não | ok |
+| allocates: elf stencils mostra | 16 | 16 | ok |
+| prints: VM, o build mostra | f 7 | f 7 | ok |
+| prints: VM, ficha de f | prints | prints | ok |
+| stops: VM, o build mostra | fails | fails | ok |
+| none: VM, o build mostra | — | — | ok |
+| none: VM, ficha de f | none | none | ok |
+| especialização com loud | prints | prints | ok |
+| especialização com quiet | none | none | ok |
+| panic por braço: ficha de main | stops | prints, stops | ok |
+| panic por braço: gcc para, e a ficha diz | stops | prints, stops | ok |
+| panic por braço: clang para, e a ficha diz | stops | prints, stops | ok |
+| panic por braço: elf para, e a ficha diz | stops | prints, stops | ok |
+| panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
+| panic por cláusula: ficha de main | stops | prints, stops | ok |
+| device: ficha de send | device | device | ok |
+| execuções de examples/run comparadas | >= 100 | 232.0 | ok |
+| execuções em que main faz algo fora da ficha | — | — | ok |

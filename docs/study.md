@@ -57,6 +57,7 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 | `unit-ceiling` | §3.3 | 70.000 imports (C e ELF), 70.000 pastas (um domínio cada) e uma cadeia de 20.000 imports rodam; `link` com 4.081 arquivos ≤ 6× o de 1.021. Antes: 1.024 arquivos, 256 pastas, 11×; depois, 16.384 arquivos. |
 | `generic-arity` | §3.4 | 8, 9, 26 e 100 tipos formais com outros tantos valores, 12 funções e 12 comprimentos, e um literal de 20 parâmetros sem tipo rodam em todos os backends. Antes: `unknown type 'I'` no nono, e depois um limite de 8. |
 | `vm-descriptors` | §4.2 | 255, 256 e 3.000 structs consultadas em comptime dão `4 4`. Antes, a 256ª falhava. |
+| `effect-card` | §2.1, §6 C | Cada função e cada especialização tem uma ficha (`effects: prints, device, global, error, stops, allocates` ou `none`) calculada sempre. Uma função por efeito, nos três caminhos: o que C, ELF e VM observam é o que a ficha diz. `apply` com `loud` imprime e com `quiet` não. Uma panic que chega por um braço ou pela cláusula seguinte aparece em `main`. Em todas as execuções de `examples/run`, o que `main` faz está na ficha. |
 | `vm-retry-output` | §4.2 | `evaluation` sai uma vez nas profundidades 254, 255, 999 e 1000 (esta com erro). Antes, duas vezes a partir de 255. |
 | `par-serial` | §1.6 | A referência serial imprime `3 9 11 3` nos três caminhos. |
 | `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching`: 826/962, 1.510/2.110, 3.270/6.070 e 5.114/8.202 bytes; os executáveis concordam; só `loops` diverge da fixture. |
@@ -91,12 +92,15 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | B | As chaves de cache saem de uma passada só (antes: um XOR mantido durante o carregamento). As entradas do cache são achadas por índice. | `cache-warm-linear` | `99d1348`, `68c39b8`, `95815b1` |
 | B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `64af449`, `a080ed9` |
 | B | A chave de cache de um arquivo é uma árvore de Merkle sobre o que ele importa e o `mod.modal` do domínio, com um ciclo como um nó só. Editar um arquivo não invalida quem não depende dele. | `cache-unrelated-edit`, `cache-stale-comptime` | `95815b1` |
+| C | Ficha de efeitos por função e por especialização (C1, C4), coletada com ou sem `--sig` e impressa por ele. As chamadas são uma tabela só de arestas com flags, fechada uma vez por componentes fortemente conexos (Tarjan iterativo), no lugar dos dois pontos fixos (kinds e conjuntos de erros). | `effect-card` | `b432cad` |
 | D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `8d2773e` |
 
-**Correções encontradas durante a implementação.** Três defeitos apareceram fora da lista do estudo:
+**Correções encontradas durante a implementação.** Cinco defeitos apareceram fora da lista do estudo:
 
 - **Método em struct global ou aninhada no nativo** (`8ec22b1`, `b97b0c4`, `6ad9035`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas.
 - **Ponteiros nulos com tamanho zero** (`68c39b8`, `441a0b7`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
+- **Panics que não subiam** (`d097b39`). O conjunto de erros só seguia chamadas diretas. Uma cláusula cujo padrão não casa passa à seguinte sem aresta, então `within` e `main` diziam não poder parar enquanto `primitives.modal` para em `check`. Uma função nomeada num braço (`.(u64: half)`) e uma chamada ligada também deixavam as panics para trás.
+- **`--sig` quadrático e sem memória** (`b432cad`). A testemunha de cada motivo reservava vetores do tamanho do grafo na arena por função, e a linha era contada desde o início do arquivo. Uma cadeia de 20.000 funções que imprimem esgotava 1 GB; agora leva 56 ms. No `big` do bench, de 996 para 148 ms.
 - **Build em glibc** (`2556f11`, `962680c`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
 
 **Os limites que restavam foram removidos** (`6ad9035`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`). O alias de receptor global no nativo, os tetos de representação e a chave de cache conservadora não existem mais. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica é escolha de desenho, não teto:
@@ -109,7 +113,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 
 | Etapa | O que já existe | Primeiro passo verificável |
 |---|---|---|
-| C. Contratos comuns | `--sig` registra efeitos por função (`run time (prints, …)`), e `--audit` registra dependências e paradas. | Um resumo de efeitos único, calculado uma vez e lido por `--sig`, `--audit`, VM e nativo. A prova compara, para cada função de `examples/run`, o resumo com o comportamento observado nos três caminhos. |
+| C. Contratos comuns | **Feito o primeiro passo** (`effect-card`): a ficha única, calculada sempre e uma vez, lida por `--sig`; observada em C, ELF e VM. | Os limites por domínio no `build.modal` (C2), que quebram só quem declarou um (C3), e `--audit` mostrando o efeito novo de uma dependência. Depois, VM e nativo consultando a ficha em vez de decidir por opcode. |
 | E. Metaprogramação | Reflexão por `typeof(T).at(i)` na VM, com descritores agora sem limite. | Manifesto das entradas que uma avaliação de comptime leu (arquivos, descritores, configuração do domínio) e chave de cache derivada dele. A prova edita uma entrada não lida e mostra que o resultado é reaproveitado. |
 | F. Escala de produção | Cache por arquivo, com chave de Merkle sobre as dependências; índices que crescem com o build em unidades, pastas, manifestos e entradas; até 1.048.576 arquivos. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
 | G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
@@ -339,7 +343,7 @@ Meça separadamente **custo de compilar**, **custo de agendar** e **resultado do
 
 ### 2.1 Um resumo de função precisa responder a perguntas diferentes
 
-Hoje os bits de `FnFacts` referem-se a saída, dispositivo e global mutável para a classificação em `--sig`. `note_effect` e `note_call` só coletam esses fatos com `cx.kinds` ativo. Erros inferidos e rollback têm estruturas próprias. A VM toma decisões operacionais próprias quando encontra um opcode. Se novos resumos influenciarem a aceitação do programa ou otimizações, sua disponibilidade precisa ser a mesma com e sem `--sig`. Coleta de testemunhas e formatação de diagnósticos podem continuar sob demanda. A distinção também explica por que uma avaliação obrigatória pode imprimir no build e folding especulativo precisa preservar a saída do programa no runtime. [Efeitos e arestas locais][fx] · [VM e política de saída][vm-write]
+Antes da etapa C, os bits de `FnFacts` referiam-se a saída, dispositivo e global mutável para a classificação em `--sig`, e `note_effect` e `note_call` só coletavam esses fatos com `cx.kinds` ativo; erros inferidos e rollback tinham estruturas próprias. Desde `b432cad`, a ficha (`sema_effects`) junta os seis efeitos de C1, é coletada para todo corpo checado e tem um fecho só, por componentes fortemente conexos ([prova `effect-card`](study-proofs.md#effect-card)). A VM toma decisões operacionais próprias quando encontra um opcode. Se novos resumos influenciarem a aceitação do programa ou otimizações, sua disponibilidade precisa ser a mesma com e sem `--sig`. Coleta de testemunhas e formatação de diagnósticos podem continuar sob demanda. A distinção também explica por que uma avaliação obrigatória pode imprimir no build e folding especulativo precisa preservar a saída do programa no runtime. [Efeitos e arestas locais][fx] · [VM e política de saída][vm-write]
 
 | Dimensão explícita | Exemplo | Uso |
 |---|---|---|
@@ -1235,7 +1239,7 @@ O padrão que os ensaios sugerem para o Modal é medir cada fronteira usando a m
 | F. Escala de produção | Cache por produto, artefatos relocáveis, seletor de um alvo e paralelismo medido. | Builds grandes e edições locais mantêm custo auditável sem perder paridade de comportamento? |
 | G. Paralelismo do programa | Grupo binário de leitura, referência serial, executor hospedado e evidência de sobreposição real. Expandir para fatias exclusivas depois de verificar a separação. | O contrato resiste a alias, contexto implícito, erro duplo e grupo aninhado com um trabalhador? |
 
-Estado: A, B e D estão implementadas no branch `study/proofs`, cada uma com prova; C, E, F e G têm o primeiro passo verificável descrito em [Implementação](#implementação).
+Estado: A, B e D estão implementadas no branch `study/proofs`, cada uma com prova. De C, o primeiro passo está feito (a ficha de efeitos, prova `effect-card`). E, F e G têm o primeiro passo verificável descrito em [Implementação](#implementação).
 
 O caso transversal mais produtivo é **um codec binário sobre buffer fornecido pelo chamador**. Em desktop, uma entrada em memória testa sucesso, falha e replay. Em firmware, a aplicação fornece capacidades de plataforma. A mesma API usa `.(...)`, pode consultar metadados gerados, retorna erro ou valor, conserva a procedência do buffer e exige pouca alocação. As propriedades testáveis passam pelo frontend, análise, interpretação MIR e emissão nativa. Esse caso dá ao projeto uma linha de base antes de generalizar handlers, functors, macros de gramática e paralelismo.
 
