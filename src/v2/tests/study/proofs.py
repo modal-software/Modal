@@ -1362,8 +1362,9 @@ def _(c):
        "valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como "
        "escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e "
        "dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e "
-       "stencils); `nome:` dentro do garfo é campo. Um garfo sem o tipo e um garfo sobre algo que "
-       "não é um nome são erros.")
+       "stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é "
+       "esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são "
+       "erros.")
 def _(c):
     c.outputs("fork16.modal = par16.modal", "3 9 11 3", fixed("fork16.modal"), stencils=True)
     src = write("fork/main.modal",
@@ -1377,6 +1378,13 @@ def _(c):
                 "    s := text.summary{ size, lines, twice: size(text) * 2 }\n"
                 "    print(s.size, s.lines, s.twice)\n    return 0\n}\n")
     c.outputs("nome sozinho, nome: e expressão", "14 3 28", src, stencils=True)
+    src = write("fork_method/main.modal",
+                "print := import(\"std\").io.print\n"
+                "point: struct { u8 x, u8 y }\npair: struct { u8 a, u8 b }\n"
+                "u8 lx(self: point): self.x\nu8 twice(p: point): p.y * 2\n"
+                "main(): u8 {\n    v := point{ x: 3, y: 4 }\n"
+                "    r := v.pair{ a: lx, b: twice }\n    print(r.a, r.b)\n    return 0\n}\n")
+    c.outputs("um nome que é método do valor (`lx(self: point)`)", "3 8", src, stencils=True)
     def refused(name, line, expected):
         bad = write("fork_" + name + "/main.modal",
                     "summary: struct { u64 size }\nu64 size(text: []u8): text.len\n"

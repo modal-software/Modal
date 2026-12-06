@@ -7351,6 +7351,37 @@ static SymId field_named(SymId s, const Token *name)
     return 0;
 }
 
+// A branch of a fork that is a name alone (parse_fork made `crc: crc32(bytes)` of it): when the
+// name is no free function but a method of the value's struct (`grow(self: buffer)`), the
+// branch is that method on the value, `bytes.grow()`. (A call written in the braces stays as it
+// is: its argument is after the struct's name; the one parse_fork gave is the value, before it.)
+static void fork_method(Check *c, NodeId value, uint32_t lit_tok)
+{
+    Unit *u = c->u;
+    const AstNode *call = NODE(u, value);
+    NodeId fn = call->a, recv = call->b;
+    if (call->kind != AST_CALL || !recv || NODE(u, fn)->kind != AST_IDENT || NODE(u, recv)->kind != AST_IDENT ||
+        NODE(u, recv)->tok >= lit_tok)
+    {
+        return;
+    }
+    SymId sym;
+    TypeId type;
+    if (find_name(c, TOK(u, NODE(u, fn)->tok), &sym, &type) != NAME_MISSING)
+    {
+        return;
+    }
+    const Local *l = local_named(c, recv);
+    SymId st = l ? struct_of(l->type) : 0;
+    SymId m = st ? scope_find_token(struct_scope(st), TOK(u, NODE(u, fn)->tok)) : 0;
+    if (m && SYM(m)->kind == SYM_METHOD)
+    {
+        NODE(u, fn)->kind = AST_SELECTOR; // `grow(bytes)` becomes `bytes.grow()`
+        NODE(u, fn)->a = recv;
+        NODE(u, value)->b = 0;
+    }
+}
+
 // `point{ x, y: e }`. Every field is given (no field starts at a value nobody wrote), each once.
 // It is built where point's fields are seen: in its methods, or anywhere when its face shows
 // every field.
@@ -7384,6 +7415,10 @@ static TypeId check_struct_lit(Check *c, NodeId id)
         const AstNode *fn = NODE(u, f);
         const Token *fname = TOK(u, fn->tok);
         SymId field = field_named(s, fname);
+        if (fork)
+        {
+            fork_method(c, fn->a, n->tok);
+        }
         c->pw_fork += fork; // a branch: it only reads what it shares
         TypeId vt = check_expr(c, fn->a);
         c->pw_fork -= fork;
