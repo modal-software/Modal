@@ -5583,6 +5583,44 @@ static SymId struct_of(TypeId t)
     return (k == T_STRUCT || k == T_TYPE) ? type_ref(t) : 0;
 }
 
+// `xs.(each(f))`: a stage that is a call, its function no free one but an array's method, is that
+// method on the stage's value, `each(xs, f)` (study, I1; R19 did it for a name alone). The parser
+// made `xs.(g())` a match of one `_` arm that runs g after xs; this one becomes the call.
+static int stage_method(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (n->aux || !n->a || NEXT(u, n->a) || !n->b || NEXT(u, n->b))
+    {
+        return 0;
+    }
+    const AstNode *arm = NODE(u, n->b);
+    NodeId call = arm->b;
+    if (NODE(u, arm->a)->kind != AST_PATTERN || NODE(u, arm->a)->aux != PAT_ANY || NODE(u, call)->kind != AST_CALL ||
+        NODE(u, NODE(u, call)->a)->kind != AST_IDENT || NODE(u, call)->tok != n->tok)
+    {
+        return 0;
+    }
+    const Token *name = TOK(u, NODE(u, NODE(u, call)->a)->tok);
+    SymId sym;
+    TypeId type;
+    if (find_name(c, name, &sym, &type) != NAME_MISSING || !std_array_function(name))
+    {
+        return 0;
+    }
+    NodeId value = n->a;
+    if (!array_receiver(check_expr(c, value)))
+    {
+        return 0;
+    }
+    receiver_first(c, call, value);
+    AstNode *g = NODE(u, id); // the call itself, in the match's place (a `.(nil: ...)` after it sees a call)
+    uint8_t last = g->flags & AST_F_LAST;
+    *g = *NODE(u, call);
+    g->flags = (uint8_t)((g->flags & ~AST_F_LAST) | last);
+    return 1;
+}
+
 static TypeId check_call(Check *c, NodeId id)
 {
     Unit *u = c->u;
@@ -5600,6 +5638,16 @@ static TypeId check_call(Check *c, NodeId id)
         const Token *t = TOK(u, cn->tok);
         NameKind kind = find_name(c, t, &sym, &type);
 
+        if (kind == NAME_MISSING && args && NODE(u, args)->tok < cn->tok) // `xs.(sum)`: the stage's value first
+        {
+            SymId fn = std_array_function(t);
+            if (fn && array_receiver(check_expr(c, args)))
+            {
+                u->refs[callee] = fn; // an array's method, as in `xs.sum()` (study, I1)
+                set_type(c, callee, type_make(T_FUNC, fn));
+                return call_function(c, id, cn->tok, fn);
+            }
+        }
         if (kind == NAME_MISSING)
         {
             report_missing(c, cn->tok, 1);
@@ -7101,6 +7149,12 @@ static int call_with(Check *c, NodeId call, int (*is)(SymId))
     {
         sym = module_binding_function(sym);
     }
+    NodeId first = NODE(c->u, call)->b;
+    if (k == NAME_MISSING && first && NODE(c->u, first)->tok < cn->tok) // `xs.(find(f))`: stage_method's
+    {
+        k = NAME_SYMBOL;
+        sym = std_array_function(TOK(c->u, cn->tok));
+    }
     for (SymId f = (k == NAME_SYMBOL || k == NAME_MEMBER) ? sym : 0; f; f = SYM(f)->next_overload)
     {
         if (SYM(f)->kind == SYM_METHOD && is(f))
@@ -8323,6 +8377,15 @@ static TypeId check_expr(Check *c, NodeId id)
         type = check_struct_lit(c, id, want);
         break;
     case AST_MATCH:
+        if (stage_method(c, id))
+        {
+            type = check_expr(c, id);
+            break;
+        }
+        if (n->a && NODE(u, n->a)->kind == AST_MATCH)
+        {
+            stage_method(c, n->a); // `xs.(find(f)).(nil: 0)`: the value is a call, seen as one
+        }
         type = (n->aux & MATCH_STAGE) && n->a && !NEXT(u, n->a) && NODE(u, n->a)->kind == AST_CALL &&
                        call_fails(c, n->a)
                    ? check_error_match(c, id)

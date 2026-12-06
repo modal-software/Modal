@@ -366,6 +366,10 @@ at compile time, so what the program does at run time is known before it runs:
   - `xs.walk((i, x): n)`: a cursor for steps that vary (a token, a record). The step says how many
     elements to move on from i; 0 stops, and so does the end, so every turn moves on or ends.
   - A literal's body may be a block, `(i, x): { ... }`, when it gives nothing.
+  - As a stage (§14): `xs.(each(f))` is `xs.each(f)`, the stage's value first, when no free
+    function has the name; so a chain reads `xs.(map(twice)).(fold(u64(0), add))` and
+    `xs.(find(f)).(nil: 0)`.
+- **`for` (study, I1):** the guide's §6 has it: `for x: xs`, `for i, x: xs`, `for i: lo..hi`.
 - **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
   out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`
   (or `r := ...` of one), an array parameter, or a call with an array result; a call of the
