@@ -1127,14 +1127,18 @@ def _(c):
         f.write(heavy)
     with open(os.path.join(a, "main.modal"), "w") as f:
         f.write('l := import("./lib")\nmain(): u8 { return u8(l.f1(1)) }\n')
-    st, _, cold = check_ms(a, {}, ["main.modal"])
-    st, _, warm = check_ms(a, {}, ["main.modal"])
-    c.at_least("no lugar: frio/quente", 5, cold / max(warm, 0.001))
+    def skipped(cwd):
+        """(status, 'N of M') from --stats: deterministic, unlike a time ratio."""
+        st, log = sh([BIN, "--cache", "--stats", "main.modal"], cwd=cwd)
+        m = re.search(r"^cache: (\d+) of (\d+) files skipped", log, re.M)
+        return st, "%s of %s" % (m.group(1), m.group(2)) if m else "(no cache line)"
+    skipped(a)
+    c.eq("no lugar, quente: arquivos pulados", "2 of 2", skipped(a)[1])
     b = os.path.join(base, "elsewhere", "b")
     shutil.copytree(a, b)
-    st, _, moved = check_ms(b, {}, ["main.modal"])
+    st, moved = skipped(b)
     c.eq("copiado: status", 0, st)
-    c.at_least("copiado com o cache: frio/primeira execução", 5, cold / max(moved, 0.001))
+    c.eq("copiado com o cache: arquivos pulados", "2 of 2", moved)
     cache = os.path.join(b, ".modal-cache")
     mine = [n for n in os.listdir(cache) if n.endswith(".cache")]
     for k in range(6): # 60 MB of other programs' caches, older than this one

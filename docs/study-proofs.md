@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: eee465c, Linux x86_64, backends: gcc, clang, elf.
+Execução: 90516b3, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -34,6 +34,9 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`effect-limit`](#effect-limit) | §2.1, §6 (etapa C: C2, C3) | confirmada | Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio (`build.domain("net").allow("prints")`). Uma chamada de fora do domínio a uma função cuja ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário. |
 | [`build-settings`](#build-settings) | §6 (etapa C: C2) | confirmada | As configurações do build (orçamentos, pilha, saída, mapa de memória, orçamentos de comptime) saem do mod.modal para o build.modal, como valores calculados em Modal. O mod.modal que traz uma delas é recusado com a indicação de onde ela vai. |
 | [`optional-result`](#optional-result) | §6 (uniões gerais: U1) | confirmada | Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF (registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação. |
+| [`cache-body-product`](#cache-body-product) | §3.3, §6 (etapa F: F1) | confirmada | O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo. |
+| [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
+| [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 
 <a id="stages"></a>
 
@@ -135,7 +138,7 @@ Reproduzir: `make study P=arms-quadratic`
 | fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 3.3x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.1x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -230,13 +233,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-58pcvzdx/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-wpq4xy6i/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 10.676 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 3.9x | ok |
+| fase link, 4.081 arquivos | — | 10.465 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.4x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -288,11 +291,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.359 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 5.0x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.497 ms | info |
+| fase check, mesmo comprimento, 4096 structs | — | 0.336 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.2x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.499 ms | info |
 | fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -320,7 +323,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 60.3x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 24.0x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -339,14 +342,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 1.926 ms | info |
+| check frio | — | 2.387 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.137 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.1x | ok |
-| light editado: o cache volta a acertar | >= 5x | 77.0x | ok |
+| check depois de editar light | — | 0.166 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.4x | ok |
+| light editado: o cache volta a acertar | >= 5x | 40.5x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 13.4x | ok |
-| y editado: o cache volta a acertar | >= 5x | 74.1x | ok |
+| y editado: check frio/depois da edição | >= 5x | 14.0x | ok |
+| y editado: o cache volta a acertar | >= 5x | 40.5x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -360,9 +363,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.172 ms | info |
-| check quente, 4401 arquivos | — | 0.735 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.3x | ok |
+| check quente, 1101 arquivos | — | 0.224 ms | info |
+| check quente, 4401 arquivos | — | 1.162 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.2x | ok |
 
 <a id="par-serial"></a>
 
@@ -635,3 +638,60 @@ Reproduzir: `make study P=optional-result`
 | nil-sem-estagio | 'find' gives a value or nil, and nothing here takes its nil | main.modal:8:10: 'find' gives a value or nil, and nothing here takes its nil: take it where it is called, `find(...).(nil: ...)`, or return it from a function that says `, nil` too | ok |
 | braco-de-erro | 'find' gives a value or nil, never an error | main.modal:8:19: 'find' gives a value or nil, never an error: its other side is `nil:` | ok |
 | fronteira | 'find' gives a value or nil, not an error | main.modal:8:8: 'find' gives a value or nil, not an error: `, e` would be nothing to take. Take its nil where it is called, `find(...).(nil: ...)` | ok |
+
+<a id="cache-body-product"></a>
+
+## `cache-body-product` (§3.3, §6 (etapa F: F1)): confirmada
+
+O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo.
+
+Reproduzir: `make study P=cache-body-product`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: status | 0 | 0 | ok |
+| quente, sem edição: check frio/quente | >= 5x | 41.5x | ok |
+| corpo que main não alcança editado: status | 0 | 0 | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 11.4x | ok |
+| corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
+| used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
+| de volta: status | 0 | 0 | ok |
+| corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
+
+<a id="cache-relocate-size"></a>
+
+## `cache-relocate-size` (§6 (etapa F: F3, F4)): confirmada
+
+O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache.
+
+Reproduzir: `make study P=cache-relocate-size`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| no lugar, quente: arquivos pulados | 2 of 2 | 2 of 2 | ok |
+| copiado: status | 0 | 0 | ok |
+| copiado com o cache: arquivos pulados | 2 of 2 | 2 of 2 | ok |
+| tamanho da pasta depois de salvar (MB) | <= 50 | 40.1 | ok |
+| o arquivo do programa fica | True | True | ok |
+| os mais antigos saem primeiro | True | True | ok |
+
+<a id="cache-measure"></a>
+
+## `cache-measure` (§6 (etapa F: F5)): confirmada
+
+Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam.
+
+Reproduzir: `make study P=cache-measure`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| programas medidos (checam e dizem o que o cache pulou) | 62 | 62 | ok |
+| programas que carregam a std | — | 22 | info |
+| frio: check somado | — | 7.7 ms | info |
+| quente: programas checados de novo | 0 | 0 | ok |
+| quente: check somado | — | 0.7 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 22 (check 2.0 ms) | info |
+| corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 22 de 22 (check 3.2 ms) | info |
+| declaração nova na std: todos os que a carregam checam de novo | 22 | 22 | ok |
