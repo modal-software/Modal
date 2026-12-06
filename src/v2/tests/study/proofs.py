@@ -1453,6 +1453,25 @@ def _(c):
     c.eq("--cache, main.modal editado: o mesmo erro", cold, compiles(src, "--cache"))
 
 
+@proof("cache-late-errors", "§2.1, §6 (etapa F: F1)",
+       "Um erro que o checker só acha depois de checar todos os corpos (um `if e` que não toma "
+       "todo o conjunto de erros da chamada, um garfo cujo ramo escreve) aparece também na "
+       "segunda execução com `--cache`. Antes, o arquivo era guardado como limpo antes desse "
+       "erro, e a execução quente dizia `ok`.")
+def _(c):
+    src = write("late/main.modal",
+                "bad_input: error\ntoo_big: error\n"
+                "parse([]u8 s): u64, error {\n    if s {\n        \"\": return bad_input\n"
+                "        \"big\": return too_big\n        _: return 1\n    }\n}\n"
+                "gaps([]u8 s): []u8 {\n    a, e := parse(s)\n    w := if e {\n        nil: \"ok\"\n"
+                "        bad_input: \"bad\"\n    }\n    return w\n}\n"
+                "main(): u8 {\n    return 0\n}\n")
+    expected = (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`")
+    c.eq("sem cache", expected, compiles(src))
+    c.eq("--cache, fria", expected, compiles(src, "--cache"))
+    c.eq("--cache, quente", expected, compiles(src, "--cache"))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
