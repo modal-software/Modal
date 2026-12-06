@@ -355,7 +355,7 @@ typedef struct
     uint32_t frames_cap;
     char trap_text[400];
     int trap_len;
-    char why[200];    // the reason it stopped
+    char why[512];    // the reason it stopped
     struct
     {
         const uint8_t *at;
@@ -387,7 +387,7 @@ static int stop(Vm *vm, SymId fn, const char *what)
 // Modal call (comptime_depth deep), so its frame must stay small.
 static __attribute__((noinline, format(printf, 3, 4))) int stopf(Vm *vm, SymId fn, const char *fmt, ...)
 {
-    char what[240];
+    char what[480];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
@@ -596,6 +596,55 @@ static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
     return 1;
 }
 
+// A budget ran out: where the work was, the function running and the calls under way to it,
+// innermost first, a run of calls of one function told once with its count (study E4).
+static __attribute__((noinline)) int stop_budget(Vm *vm, SymId sym, uint32_t depth, int steps)
+{
+    char where[400];
+    size_t n = 0;
+    int len;
+    const char *name = symbol_name(sym, &len);
+    n += (size_t)snprintf(where + n, sizeof(where) - n, ": it was in '%.*s'", len, name);
+    NameId last = cx.sym_names[sym]; // (a function's clauses are symbols of one name)
+    for (uint32_t d = depth; d > 0 && n < sizeof(where) - 80;)
+    {
+        SymId caller = vm->frames[d - 1].sym;
+        uint32_t times = 0;
+        while (d > 0 && vm->frames[d - 1].sym && cx.sym_names[vm->frames[d - 1].sym] == cx.sym_names[caller])
+        {
+            times++;
+            d--;
+        }
+        if (!times) // the evaluation itself, below every call
+        {
+            d--;
+            continue;
+        }
+        name = symbol_name(caller, &len);
+        if (cx.sym_names[caller] == last)
+        {
+            n += (size_t)snprintf(where + n, sizeof(where) - n, ", which called itself %u time%s in a row", times,
+                                  times == 1 ? "" : "s");
+        }
+        else
+        {
+            n += (size_t)snprintf(where + n, sizeof(where) - n, ", called by '%.*s'", len, name);
+            if (times > 1)
+            {
+                n += (size_t)snprintf(where + n, sizeof(where) - n, " (itself %u times in a row)", times - 1);
+            }
+        }
+        last = cx.sym_names[caller];
+    }
+    if (!steps)
+    {
+        return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (build.modal) allows%s", vm->max_depth,
+                     where);
+    }
+    return stopf(vm, 0, "takes more steps than comptime_steps = %llu (build.modal) allows%s",
+                 (unsigned long long)vm->max_steps, where);
+}
+
 static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
 {
     uint32_t depth = 0;
@@ -614,8 +663,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         const MirInst *in = &f->code[k];
         if (++vm->steps > vm->max_steps)
         {
-            return stopf(vm, 0, "takes more steps than comptime_steps = %llu (build.modal) allows",
-                         (unsigned long long)vm->max_steps);
+            return stop_budget(vm, sym, depth, 1);
         }
         uint64_t r;
         switch (in->op)
@@ -733,7 +781,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             }
             if (depth + 1 > vm->max_depth)
             {
-                return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (build.modal) allows", vm->max_depth);
+                return stop_budget(vm, sym, depth, 0);
             }
             size_t callee_fp = fp + f->frame_size;
             if (callee_fp + g->uses + 1 > vm->cap)

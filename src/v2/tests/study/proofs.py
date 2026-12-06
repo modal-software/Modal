@@ -1278,6 +1278,28 @@ def _(c):
     c.has("--cache, x tirado de point", "'names' has no member 'x'", first_error(log))
 
 
+@proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",
+       "Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), "
+       "o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a "
+       "mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o "
+       "erro só apontava a ligação de módulo.")
+def _(c):
+    prog = ("u64 spin(u64 0, u64 acc): acc\n"
+            "u64 spin(u64 n, u64 acc): 1 + spin(n - 1, acc + n)\n"
+            "u64 outer(u64 n): spin(n, 0) + 1\n"
+            "big := outer(5000)\nmain(): u8 { return u8(big) }\n")
+    for name, setting, expected in (
+            ("passos", "comptime_steps := 1000\n",
+             "takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', "
+             "which called itself 124 times in a row, called by 'outer'"),
+            ("profundidade", "comptime_depth := 50\n",
+             "calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', "
+             "which called itself 48 times in a row, called by 'outer'")):
+        src = write("budget_" + name + "/main.modal", prog)
+        write("budget_" + name + "/build.modal", setting)
+        c.has(name, expected, compiles(src)[1])
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

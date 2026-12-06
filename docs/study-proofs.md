@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 370fac6 (compiler modified), Linux x86_64, backends: gcc, clang, elf.
+Execução: d71ea15 (compiler modified), Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -38,6 +38,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
+| [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
 
 <a id="stages"></a>
 
@@ -136,10 +137,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.8x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 4.1x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -234,13 +235,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-0hi3u6bc/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-hau0uopd/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 10.068 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.4x | ok |
+| fase link, 4.081 arquivos | — | 10.707 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.1x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -280,7 +281,7 @@ Reproduzir: `make study P=vm-retry-output`
 | profundidade 999: linhas `evaluation` no build | 1 | 1 | ok |
 | profundidade 999: valor no programa | 999 | 999 | ok |
 | profundidade 1000 (acima de comptime_depth): linhas `evaluation` | 1 | 1 | ok |
-| profundidade 1000: erro | calls nest deeper than comptime_depth | 'value' cannot be computed by the compiler: calls nest deeper than comptime_depth = 1000 (build.modal) allows | ok |
+| profundidade 1000: erro | calls nest deeper than comptime_depth | 'value' cannot be computed by the compiler: calls nest deeper than comptime_depth = 1000 (build.modal) allows: it was in 'deep', which called itself 999 times in a row | ok |
 
 <a id="interner-lengths"></a>
 
@@ -292,11 +293,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.367 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 5.2x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.499 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.313 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.522 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.7x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -324,7 +325,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 33.5x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 40.5x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -343,14 +344,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.377 ms | info |
+| check frio | — | 2.493 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.161 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.8x | ok |
-| light editado: o cache volta a acertar | >= 5x | 40.3x | ok |
+| check depois de editar light | — | 0.178 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.0x | ok |
+| light editado: o cache volta a acertar | >= 5x | 41.5x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 13.4x | ok |
-| y editado: o cache volta a acertar | >= 5x | 40.3x | ok |
+| y editado: check frio/depois da edição | >= 5x | 11.4x | ok |
+| y editado: o cache volta a acertar | >= 5x | 42.3x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -364,9 +365,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.214 ms | info |
-| check quente, 4401 arquivos | — | 1.148 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
+| check quente, 1101 arquivos | — | 0.211 ms | info |
+| check quente, 4401 arquivos | — | 1.156 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.5x | ok |
 
 <a id="par-serial"></a>
 
@@ -613,7 +614,7 @@ Reproduzir: `make study P=build-settings`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| comptime_depth calculado no build.modal | calls nest deeper than comptime_depth = 5 (build.modal) allows | main.modal:3:1: 'x' cannot be computed by the compiler: calls nest deeper than comptime_depth = 5 (build.modal) allows | ok |
+| comptime_depth calculado no build.modal | calls nest deeper than comptime_depth = 5 (build.modal) allows | main.modal:3:1: 'x' cannot be computed by the compiler: calls nest deeper than comptime_depth = 5 (build.modal) allows: it was in 'down', which called itself 4 times in a row | ok |
 | sem build.modal, o padrão, gcc | — | — | ok |
 | sem build.modal, o padrão, clang | — | — | ok |
 | sem build.modal, o padrão, elf | — | — | ok |
@@ -651,9 +652,9 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 33.4x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 41.1x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.1x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 11.9x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
@@ -692,9 +693,9 @@ Reproduzir: `make study P=cache-measure`
 | frio: check somado | — | 7.7 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
 | quente: check somado | — | 0.7 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.0 ms) | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.1 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.5 ms) | info |
+| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.4 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
 
 <a id="type-each"></a>
@@ -717,3 +718,16 @@ Reproduzir: `make study P=type-each`
 | num-corpo | type.each makes a struct while compiling: bind it at module level | main.modal:4:15: type.each makes a struct while compiling: bind it at module level, `grid := type.each(point, F: [1024]F)`, and use `grid` as a type | ok |
 | --cache, quente: status | 0 | 0 | ok |
 | --cache, x tirado de point | 'names' has no member 'x' | 'names' has no member 'x' | ok |
+
+<a id="comptime-budget-where"></a>
+
+## `comptime-budget-where` (§4.2, §6 (etapa E: E4)): confirmada
+
+Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo.
+
+Reproduzir: `make study P=comptime-budget-where`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| passos | takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | ok |
+| profundidade | calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | ok |
