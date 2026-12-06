@@ -818,8 +818,14 @@ int mir_clause_merge(const MirFunc *g, MirFunc *out)
     if (nstrings)
     {
         strings = (MirString *)region_push(REGION_MIR, nstrings * sizeof(MirString));
-        memcpy(strings, f->strings, f->nstrings * sizeof(MirString));
-        memcpy(strings + f->nstrings, g->strings, g->nstrings * sizeof(MirString));
+        if (f->nstrings) // (a function with none has no array: memcpy is not given NULL)
+        {
+            memcpy(strings, f->strings, f->nstrings * sizeof(MirString));
+        }
+        if (g->nstrings)
+        {
+            memcpy(strings + f->nstrings, g->strings, g->nstrings * sizeof(MirString));
+        }
     }
     *out = *f;
     out->code = code;

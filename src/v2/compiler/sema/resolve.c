@@ -891,7 +891,10 @@ static void clause_group(Unit *u, const ClauseKey *group, uint32_t n)
         }
         i = j;
     }
-    qsort(chain_pairs, pairs_n, sizeof(ClausePair), pair_order);
+    if (pairs_n) // (none: no array, and qsort is not given NULL)
+    {
+        qsort(chain_pairs, pairs_n, sizeof(ClausePair), pair_order);
+    }
     for (size_t i = 0; i < pairs_n; i++)
     {
         int line, col;

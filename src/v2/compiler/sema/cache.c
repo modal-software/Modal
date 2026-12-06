@@ -21,7 +21,7 @@
 #include <unistd.h>
 
 #define CACHE_MAGIC 0x32454843444f4dull // "MODCHE2": keys cover the other files whole
-#define CACHE_MAX 4096
+#define CACHE_MAX MAX_UNITS // an entry per file a build loads
 
 typedef struct
 {
@@ -32,6 +32,11 @@ typedef struct
 
 static CacheEntry entries[CACHE_MAX];
 static size_t nentries;
+// The entries by path hash: open addressing, 1 + an index in entries (0: empty), at most half
+// full. A search per file walked them all: a warm build of U files did U² compares (study §3.3).
+#define ENTRY_INDEX (2 * CACHE_MAX)
+static uint16_t entry_index[ENTRY_INDEX];
+static size_t indexed; // entries[0 .. indexed) are in it; find_entry adds the rest (cache_record)
 static int changed;
 static char cache_path[PATH_MAX];
 
@@ -112,6 +117,8 @@ void cache_open(const char *entry)
     snprintf(cache_path, sizeof(cache_path), "%s/%016llx.cache", dir,
              (unsigned long long)hash_bytes(name, strlen(name), 4));
 
+    nentries = indexed = 0;
+    memset(entry_index, 0, sizeof(entry_index));
     int fd = open(cache_path, O_RDONLY);
     if (fd < 0)
     {
@@ -128,11 +135,21 @@ void cache_open(const char *entry)
 
 static CacheEntry *find_entry(uint64_t path)
 {
-    for (size_t i = 0; i < nentries; i++)
+    for (; indexed < nentries; indexed++)
     {
-        if (entries[i].path == path)
+        uint32_t h = (uint32_t)(entries[indexed].path * 0x9E3779B97F4A7C15ull >> 40) & (ENTRY_INDEX - 1);
+        while (entry_index[h])
         {
-            return &entries[i];
+            h = (h + 1) & (ENTRY_INDEX - 1);
+        }
+        entry_index[h] = (uint16_t)(indexed + 1);
+    }
+    uint32_t h = (uint32_t)(path * 0x9E3779B97F4A7C15ull >> 40) & (ENTRY_INDEX - 1);
+    for (; entry_index[h]; h = (h + 1) & (ENTRY_INDEX - 1))
+    {
+        if (entries[entry_index[h] - 1].path == path)
+        {
+            return &entries[entry_index[h] - 1];
         }
     }
     return NULL;

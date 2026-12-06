@@ -502,11 +502,12 @@ def imports_dir(n, tag):
 
 @proof("cache-warm-linear", "§2.1, §6 (etapa B)",
        "No build quente, a fase `check` cresce linearmente com o número de arquivos: a chave de "
-       "cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam. "
-       "Antes, cada chave percorria todos os outros arquivos, e 1.023 imports gastavam ~25 ms de "
-       "`check` com tudo em cache.")
+       "cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam, "
+       "e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros "
+       "arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms "
+       "de `check` com tudo em cache.")
 def _(c):
-    small, big = 255, 1020
+    small, big = 1100, 4400
     warm = {}
     for n in (small, big):
         d = imports_dir(n, "warm")
@@ -515,7 +516,7 @@ def _(c):
         check_ms(d, env, ["main.modal"])
         warm[n] = min(check_ms(d, env, ["main.modal"])[2] for _ in range(5))
         c.info("check quente, %d arquivos" % (n + 1), "%.3f ms" % warm[n])
-    c.at_most("check quente, %d/%d arquivos" % (big, small), 8, warm[big] / max(warm[small], 0.001))
+    c.at_most("check quente, %d/%d arquivos" % (big, small), 6, warm[big] / max(warm[small], 0.001))
 
 
 @proof("par-serial", "§1.6",

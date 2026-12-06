@@ -76,7 +76,7 @@ backends: modal
 # The compiler with AddressSanitizer and UndefinedBehaviorSanitizer, as ./modal-asan. Run the
 # suite with it: BIN=./modal-asan make test (and the fuzzer the same way).
 asan: $(SRCS) $(HDRS) $(NATIVE)/stencils_arm64.h $(NATIVE)/stencils_x86_64.h
-	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src $(SRCS) -o ./modal-asan
+	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src -D_GNU_SOURCE $(SRCS) -o ./modal-asan
 
 test_parser3: src/v2/tests/ll1_parsing_3.c
 	$(CC) -Wall -Wextra -O2 -std=c17 -pthread src/v2/tests/ll1_parsing_3.c -o src/v2/tests/test_parser3
