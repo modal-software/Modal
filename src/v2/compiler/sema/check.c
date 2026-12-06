@@ -257,6 +257,7 @@ typedef struct
     uint8_t frame;   // holds a reference into this function's frame (`a: *T = &T{ ... }`)
     NodeId call;     // `a := f(x)` called later as `a()`: the call, its arguments bound (0: none)
     SymId err_of;    // `n, e := f()`: e is f's error (its arms are checked against f's set)
+    uint32_t key;    // study G1: what it may reach (pw_roots), 0 outside a body
 } Local;
 
 typedef struct
@@ -294,6 +295,11 @@ typedef struct
     NodeId guard;          // and that call, a boundary: its panics come back to it
     LocalSlot *lmap;       // past LOCALS_BY_WALK locals: name -> latest local (see local_find)
     uint32_t lmap_cap, lmap_used;
+    // study G1, what a body writes through its parameters: the keys of self, of the module's
+    // variables and of a place reached some other way, and the parameters a local bound some
+    // other way may reach (all of them)
+    uint32_t pw_self, pw_global, pw_any, pw_all;
+    int pw_fork; // checking a branch of a fork: its calls are held to reading what they share
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -462,6 +468,199 @@ static void note_edge(Check *c, SymId to, uint8_t flags)
     ef_edges[ef_nedges++] = (ErrEdge){c->fn, to, flags};
     ef_changes++;
 }
+
+// ---- what a function writes through its parameters (study G1) ---------------------------------
+//
+// The branches of a fork share what they are given: a branch reads it, never writes it. A
+// function writes through a parameter when its body assigns to memory the caller sees through
+// it: a field of `self` (given by reference), or an element or a field behind a pointer reached
+// from it (`p[0] = v` with p: *[4]u8, `p.x = v` with p: *point). A parameter given by value
+// (`p: point`, `b: [4]u8`) is the function's own copy: assigning to it writes nothing of the
+// caller's. The module's variables are one more such parameter, given to every function.
+//
+// Each local has a key, and a key reaches the parameters its values reach: a local bound to an
+// expression reaches what every name in it reaches, whatever the order of the statements (`r =
+// p` after `r[0] = 1` counts), and a local bound some other way (an arm's value) reaches them
+// all. At the end of a body its keys are closed, and its facts become the
+// function's: the parameters it writes itself, and the calls that give a parameter on (written
+// when the callee writes the one it is given as). sema_forks_finish closes them over the calls.
+#define PW_GLOBAL (1u << 30) // the module's variables
+#define PW_SELF (1u << 31)
+static uint32_t pw_bit(int i) // parameter i (`self` apart): the 30th and those after share one
+{
+    return 1u << (i < 29 ? i : 29);
+}
+
+typedef struct
+{
+    uint32_t dst, src; // dst reaches what src reaches
+} PwAlias;
+typedef struct
+{
+    uint32_t key, unit, at; // what key reaches is given to callee as its parameter `param`
+    SymId callee;
+    uint32_t param;
+} PwPass;
+typedef struct
+{
+    uint32_t key, unit, at; // a write through key
+} PwWrite;
+// The facts of the bodies being checked, each body's on top of those of the body around it.
+static uint32_t *pw_roots; // per key: the parameters it reaches (key 0: none)
+static size_t pw_nkeys = 1, pw_roots_cap;
+static PwAlias *pw_alias;
+static size_t pw_nalias, pw_alias_cap;
+static PwPass *pw_pass;
+static size_t pw_npass, pw_pass_cap;
+static PwWrite *pw_write;
+static size_t pw_nwrite, pw_write_cap;
+static int pw_depth; // the bodies being checked: facts are noted only inside one
+
+// A function's facts, kept to the end.
+typedef struct
+{
+    SymId fn;
+    uint32_t bits, unit, at; // it writes through bits itself, first at
+} PwOwn;
+typedef struct
+{
+    SymId from, to;
+    uint32_t bits, param, unit, at; // from gives what bits reach to `to` as `param`
+} PwEdge;
+typedef struct
+{
+    Unit *u;
+    Token at, arg; // a copy: the body's tokens are gone by the end
+    SymId callee;
+    uint32_t param; // 0: the call itself (what the callee does to the module, a device)
+} PwFork;
+static PwOwn *pw_own;
+static size_t pw_nown, pw_own_cap;
+static PwEdge *pw_edges;
+static size_t pw_nedges, pw_edges_cap;
+static PwFork *pw_forks;
+static size_t pw_nforks, pw_forks_cap;
+
+static int pw_carries(TypeId t);
+// The same, at once for the numbers, bools and []u8 (most values): those cannot.
+static inline int pw_may_carry(TypeId t)
+{
+    return (t >= T__PRIM_COUNT || t == T_NONE || t == T_EXTERN || t == T_MODULE) && pw_carries(t);
+}
+
+static uint32_t pw_key(uint32_t roots)
+{
+    if (!pw_depth)
+    {
+        return 0;
+    }
+    pw_roots = (uint32_t *)grow(pw_roots, &pw_roots_cap, pw_nkeys + 1, sizeof(uint32_t));
+    pw_roots[pw_nkeys] = roots;
+    return (uint32_t)pw_nkeys++;
+}
+
+static void pw_add_alias(uint32_t dst, uint32_t src)
+{
+    if (dst && src && dst != src)
+    {
+        pw_alias = (PwAlias *)grow(pw_alias, &pw_alias_cap, pw_nalias + 1, sizeof(PwAlias));
+        pw_alias[pw_nalias++] = (PwAlias){dst, src};
+    }
+}
+
+typedef struct
+{
+    uint32_t mark[4]; // where its facts start
+    uint32_t self, global, any, all;
+    int fork;
+} PwBody;
+
+// A function's body starts. Its keys of self, of the module's variables and of a place reached
+// some other way are made when first needed (most bodies need none); a local bound some other way
+// reaches every parameter (~0: the bits of parameters it does not have are never asked about).
+static void pw_body_begin(Check *c, PwBody *b)
+{
+    *b = (PwBody){{(uint32_t)pw_nkeys, (uint32_t)pw_nalias, (uint32_t)pw_npass, (uint32_t)pw_nwrite},
+                  c->pw_self, c->pw_global, c->pw_any, c->pw_all, c->pw_fork};
+    pw_depth++;
+    c->pw_all = ~0u;
+    c->pw_self = c->pw_global = c->pw_any = 0;
+    c->pw_fork = 0;
+}
+
+static uint32_t pw_self_key(Check *c)
+{
+    return c->pw_self ? c->pw_self : (c->pw_self = pw_key(PW_SELF));
+}
+static uint32_t pw_global_key(Check *c)
+{
+    return c->pw_global ? c->pw_global : (c->pw_global = pw_key(PW_GLOBAL));
+}
+static uint32_t pw_any_key(Check *c)
+{
+    return c->pw_any ? c->pw_any : (c->pw_any = pw_key(~0u));
+}
+
+// It ends: its keys are closed, and its facts are fn's.
+static void pw_body_end(Check *c, const PwBody *b, SymId fn)
+{
+    // Keys are made in the order of the text, and a value mostly names what was bound before
+    // it: one pass in order closes them, and a second finds nothing new (an assignment to a
+    // local declared earlier can take one more).
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        for (size_t k = b->mark[1]; k < pw_nalias; k++)
+        {
+            uint32_t r = pw_roots[pw_alias[k].dst] | pw_roots[pw_alias[k].src];
+            if (r != pw_roots[pw_alias[k].dst])
+            {
+                pw_roots[pw_alias[k].dst] = r;
+                changed = 1;
+            }
+        }
+    }
+    uint32_t own = 0;
+    for (size_t k = b->mark[3]; fn && k < pw_nwrite; k++)
+    {
+        uint32_t r = pw_roots[pw_write[k].key] & ~own;
+        if (r)
+        {
+            pw_own = (PwOwn *)grow(pw_own, &pw_own_cap, pw_nown + 1, sizeof(PwOwn));
+            pw_own[pw_nown++] = (PwOwn){fn, r, pw_write[k].unit, pw_write[k].at};
+            own |= r;
+        }
+    }
+    for (size_t k = b->mark[2]; fn && k < pw_npass; k++)
+    {
+        const PwPass *pp = &pw_pass[k];
+        uint32_t r = pw_roots[pp->key];
+        int seen = 0; // the same parameters given to the same callee's same parameter: once (as
+                      // the last few edges show it)
+        for (size_t e = pw_nedges; e-- > 0 && e + 32 > pw_nedges && pw_edges[e].from == fn && !seen;)
+        {
+            seen = pw_edges[e].to == pp->callee && pw_edges[e].param == pp->param && pw_edges[e].bits == r;
+        }
+        if (r && !seen)
+        {
+            pw_edges = (PwEdge *)grow(pw_edges, &pw_edges_cap, pw_nedges + 1, sizeof(PwEdge));
+            pw_edges[pw_nedges++] = (PwEdge){fn, pp->callee, r, pp->param, pp->unit, pp->at};
+        }
+    }
+    pw_nkeys = b->mark[0];
+    pw_nalias = b->mark[1];
+    pw_npass = b->mark[2];
+    pw_nwrite = b->mark[3];
+    pw_depth--;
+    c->pw_self = b->self;
+    c->pw_global = b->global;
+    c->pw_any = b->any;
+    c->pw_all = b->all;
+    c->pw_fork = b->fork;
+}
+
+static void pw_call(Check *c, NodeId call, SymId fn);
+static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call);
 
 // Closes val over the calls whose flags meet mask: each function gets the OR of its own value and
 // of the values of every function it reaches through them. The functions of one strongly
@@ -2265,7 +2464,8 @@ static void push_local(Check *c, uint32_t tok, TypeId type, int mut)
         c->locals = grown;
         c->locals_cap *= 2;
     }
-    c->locals[c->nlocals++] = (Local){tok, type, name, (uint8_t)mut, 0, 0, 0, 0, 0, 0, 0, 0};
+    c->locals[c->nlocals++] = (Local){tok, type, name, (uint8_t)mut, 0, 0, 0, 0, 0, 0, 0, 0,
+                                      pw_may_carry(type) ? pw_key(c->pw_all) : 0};
     if (c->lmap)
     {
         *local_entry(c, name, 1) = (uint32_t)c->nlocals;
@@ -4836,6 +5036,7 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
     }
     check_args(c, args, fn);
     c->u->refs[id] = fn;
+    pw_call(c, id, fn);
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
@@ -5290,6 +5491,268 @@ static Local *local_named(Check *c, NodeId id)
     }
     int at = local_find(c, token_name(TOK(c->u, n->tok)));
     return at >= 0 ? &c->locals[at] : NULL;
+}
+
+// ---- study G1: the names an expression reaches, a write, a call --------------------------------
+
+static int pw_global_var(const Unit *u, NodeId id) // a name of a module variable (or a device)
+{
+    SymId s = u->refs[id];
+    return s && (SYM(s)->kind == SYM_FIELD || SYM(s)->kind == SYM_CONST) && !SYM(s)->owner &&
+           (SYM(s)->flags & SYM_F_MUT);
+}
+
+// Can a value of type t lead to memory of the caller's? A number, a bool or a []u8 cannot (a []u8
+// is read only): giving one, or binding one, notes nothing.
+static int pw_carries(TypeId t)
+{
+    switch (type_kind(t))
+    {
+    case T_ARRAY:
+    case T_SLICE:
+        return pw_carries(type_ref(t));
+    case T_PTR:
+    case T_STRUCT: // (a field may be a pointer)
+    case T_FUNC:
+    case T_NONE:
+    case T_EXTERN:
+    case T_MODULE:
+    case T_TYPE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+typedef struct
+{
+    uint32_t keys[16];
+    int n, any; // any: it names a local, self or a module variable
+} PwNames;
+
+static void pw_names_add(Check *c, PwNames *out, uint32_t key)
+{
+    out->any = 1;
+    for (int i = 0; i < out->n; i++)
+    {
+        if (out->keys[i] == key)
+        {
+            return;
+        }
+    }
+    if (key && out->n < 16)
+    {
+        out->keys[out->n++] = key;
+    }
+    else if (key)
+    {
+        out->keys[15] = pw_any_key(c); // more names than kept: what any of them may reach
+    }
+}
+
+// The locals, self and module variables named anywhere in id (a function literal's body too: it
+// may give back what it captured).
+static void pw_names(Check *c, NodeId id, PwNames *out)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_IDENT)
+    {
+        if (is_self_node(u, id) && c->has_self)
+        {
+            pw_names_add(c, out, c->owner ? pw_self_key(c) : pw_global_key(c)); // a module's self: its variables
+            return;
+        }
+        Local *l = local_named(c, id);
+        if (l)
+        {
+            pw_names_add(c, out, l->key);
+        }
+        else if (pw_global_var(u, id))
+        {
+            pw_names_add(c, out, pw_global_key(c));
+        }
+        return;
+    }
+    uint8_t mask = ast_child_mask[n->kind];
+    if (n->kind == AST_SIG && (n->flags & AST_F_LAZY))
+    {
+        mask &= (uint8_t)~2u; // `b` is a token index while the body is unparsed
+    }
+    NodeId a = n->a, b = n->b;
+    for (NodeId k = (mask & 1) ? a : 0; k; k = NEXT(u, k))
+    {
+        pw_names(c, k, out);
+    }
+    for (NodeId k = (mask & 2) ? b : 0; k; k = NEXT(u, k))
+    {
+        pw_names(c, k, out);
+    }
+}
+
+// `x := v`, `T x = v`: the local bound at tok reaches what v names, and nothing else.
+static void pw_bind(Check *c, uint32_t tok, NodeId value)
+{
+    for (int i = c->nlocals - 1; pw_depth && i >= 0 && i >= c->nlocals - 2; i--)
+    {
+        if (c->locals[i].tok != tok || !c->locals[i].key)
+        {
+            continue;
+        }
+        uint32_t key = c->locals[i].key;
+        pw_roots[key] = 0;
+        PwNames names = {{0}, 0, 0};
+        if (value && pw_carries(c->locals[i].type))
+        {
+            pw_names(c, value, &names);
+        }
+        for (int k = 0; k < names.n; k++)
+        {
+            pw_add_alias(key, names.keys[k]);
+        }
+        return;
+    }
+}
+
+// `target = value`: a write through what target's root reaches when the path to the place goes
+// through a pointer or self, or when the root is a module variable; otherwise the root (a local
+// of its own) reaches what value names.
+static void pw_assign(Check *c, NodeId target, NodeId value, uint32_t tok)
+{
+    Unit *u = c->u;
+    int through = 0;
+    uint32_t key = 0;
+    for (NodeId t = target;;)
+    {
+        const AstNode *n = NODE(u, t);
+        if (n->kind == AST_INDEX || n->kind == AST_SELECTOR)
+        {
+            through |= type_kind(u->types[n->a]) == T_PTR;
+            t = n->a;
+            continue;
+        }
+        if (n->kind == AST_IDENT && is_self_node(u, t) && c->has_self)
+        {
+            key = c->owner ? pw_self_key(c) : pw_global_key(c);
+            through |= t != target; // a field of self: the caller's
+        }
+        else if (n->kind == AST_IDENT && local_named(c, t))
+        {
+            const Local *l = local_named(c, t);
+            key = through || pw_carries(l->type) ? l->key : 0; // a number of its own: nothing to note
+        }
+        else if (n->kind == AST_IDENT && pw_global_var(u, t))
+        {
+            key = pw_global_key(c);
+            through = 1; // a module variable is everyone's
+        }
+        else if (n->kind != AST_IDENT)
+        {
+            key = pw_any_key(c); // a place reached some other way (`f().x = v`)
+            through = 1;
+        }
+        break;
+    }
+    if (through && c->pw_fork)
+    {
+        diag_at(u, tok, "error",
+                "a branch of a fork writes here, to memory it may share with the other branches: "
+                "the branches only read what they share; write after the fork");
+    }
+    if (!pw_depth || !key)
+    {
+        return;
+    }
+    if (through)
+    {
+        pw_write = (PwWrite *)grow(pw_write, &pw_write_cap, pw_nwrite + 1, sizeof(PwWrite));
+        pw_write[pw_nwrite++] = (PwWrite){key, u->id, (uint32_t)(TSTART(TOK(u, tok)) - u->src)};
+        return;
+    }
+    PwNames names = {{0}, 0, 0};
+    pw_names(c, value, &names);
+    for (int k = 0; k < names.n; k++)
+    {
+        pw_add_alias(key, names.keys[k]);
+    }
+}
+
+// The token a call is shown at: its function's name (`escreve` in `u.escreve(q)`), not its '('.
+static uint32_t pw_call_tok(const Unit *u, NodeId call)
+{
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    return cn->kind == AST_IDENT || cn->kind == AST_SELECTOR ? cn->tok : NODE(u, call)->tok;
+}
+
+// What expr names is given to fn as its parameter `param`, at call.
+static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call)
+{
+    Unit *u = c->u;
+    if ((!pw_depth && !c->pw_fork) || (param != PW_SELF && !pw_may_carry(u->types[expr])))
+    {
+        return; // (a number given leads nowhere)
+    }
+    PwNames names = {{0}, 0, 0};
+    pw_names(c, expr, &names);
+    uint32_t at = (uint32_t)(TSTART(TOK(u, pw_call_tok(u, call))) - u->src);
+    for (int k = 0; pw_depth && k < names.n; k++)
+    {
+        pw_pass = (PwPass *)grow(pw_pass, &pw_pass_cap, pw_npass + 1, sizeof(PwPass));
+        pw_pass[pw_npass++] = (PwPass){names.keys[k], u->id, at, fn, param};
+    }
+    if (c->pw_fork && names.any)
+    {
+        pw_forks = (PwFork *)grow(pw_forks, &pw_forks_cap, pw_nforks + 1, sizeof(PwFork));
+        pw_forks[pw_nforks++] = (PwFork){u, *TOK(u, pw_call_tok(u, call)), *TOK(u, NODE(u, expr)->tok), fn, param};
+    }
+}
+
+static int fn_has_self(SymId fn)
+{
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    if (!SYM(fn)->decl)
+    {
+        return 0;
+    }
+    NodeId params = callable_node(home, SYM(fn)->decl)->a;
+    return params &&
+           is_self_token(TSTART(TOK(home, NODE(home, params)->tok)), (int)TOK(home, NODE(home, params)->tok)->len);
+}
+
+// A call to fn: its receiver and each argument are given as its parameters; in a branch of a
+// fork, the call itself is held to what it does to the module (sema_forks_finish).
+static void pw_call(Check *c, NodeId call, SymId fn)
+{
+    Unit *u = c->u;
+    if (!fn || SYM(fn)->kind != SYM_METHOD || (!pw_depth && !c->pw_fork))
+    {
+        return;
+    }
+    if (c->pw_fork)
+    {
+        pw_forks = (PwFork *)grow(pw_forks, &pw_forks_cap, pw_nforks + 1, sizeof(PwFork));
+        uint32_t at = pw_call_tok(u, call);
+        pw_forks[pw_nforks++] = (PwFork){u, *TOK(u, at), *TOK(u, at), fn, 0};
+    }
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    if ((cn->kind == AST_SELECTOR || c->has_self) && fn_has_self(fn))
+    {
+        if (cn->kind == AST_SELECTOR && struct_of(u->types[cn->a]))
+        {
+            pw_pass_expr(c, cn->a, fn, PW_SELF, call); // `v.grow(4)`
+        }
+        else if (c->has_self && c->owner && pw_depth)
+        {
+            pw_pass = (PwPass *)grow(pw_pass, &pw_pass_cap, pw_npass + 1, sizeof(PwPass));
+            pw_pass[pw_npass++] = (PwPass){pw_self_key(c), u->id, (uint32_t)(TSTART(TOK(u, pw_call_tok(u, call))) - u->src),
+                                           fn, PW_SELF}; // a bare member name: self's
+        }
+    }
+    int j = 0;
+    for (NodeId a = NODE(u, call)->b; a; a = NEXT(u, a), j++)
+    {
+        pw_pass_expr(c, a, fn, pw_bit(j), call);
+    }
 }
 
 // A reference into this function's frame: 1 for `&T{ ... }` (a literal given storage here),
@@ -6129,6 +6592,7 @@ static TypeId check_error_match(Check *c, NodeId id)
                         "takes one parameter of that type", type_str(vt, x, sizeof(x)));
             }
             note_call(c, f);
+            pw_pass_expr(c, subject, f, pw_bit(0), r); // given the call's value
             t = fn_ret_type(u, f);
         }
         if (is_statement(u, r) || t == T_VOID)
@@ -6738,6 +7202,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->owner = owner;
     c->has_self = (flags & AST_F_SELF) ? 1 : (kind == AST_FN_LIT && saved_self);
     c->in_callable = 1;
+    PwBody pw_body; // a literal's facts are its function's: it may run where that one is called
+    if (kind != AST_FN_LIT)
+    {
+        pw_body_begin(c, &pw_body);
+    }
     c->ret = resolve_type(u, ret_node, owner, 1);
     int saved_fails = c->fails, saved_gives_nil = c->gives_nil;
     {
@@ -6747,6 +7216,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     }
     c->block_base = c->nlocals;
 
+    int param_at = 0; // its place among the parameters, `self` apart
     for (NodeId p = params; p; p = NEXT(u, p))
     {
         const Token *name = TOK(u, NODE(u, p)->tok);
@@ -6754,12 +7224,18 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         {
             uint64_t value;
             sema_pattern(u, p, owner, &value, 1); // a pattern binds no name: only its fit is checked
+            param_at++;
             continue;
         }
         if (!is_self_token(TSTART(name), (int)name->len))
         {
             push_local(c, NODE(u, p)->tok, param_type(u, p, owner, 1),
                        (NODE(u, p)->flags & AST_F_MUT) != 0);
+            if (kind != AST_FN_LIT && c->locals[c->nlocals - 1].key)
+            {
+                pw_roots[c->locals[c->nlocals - 1].key] = pw_bit(param_at); // (a literal's: what any may reach)
+            }
+            param_at++;
             c->locals[c->nlocals - 1].param = 1;
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
@@ -6799,6 +7275,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         }
     }
 
+    if (kind != AST_FN_LIT)
+    {
+        pw_body_end(c, &pw_body, sym);
+    }
     c->literal = saved_literal;
     if (pushed_lit)
     {
@@ -6898,12 +7378,15 @@ static TypeId check_struct_lit(Check *c, NodeId id)
         return T_NONE;
     }
     const Unit *home = &cx.units[SYM(s)->unit];
+    int fork = n->aux == 1; // `bytes.summary{ crc: crc32 }` (parse_fork)
     for (NodeId f = n->a; f; f = NEXT(u, f))
     {
         const AstNode *fn = NODE(u, f);
         const Token *fname = TOK(u, fn->tok);
         SymId field = field_named(s, fname);
+        c->pw_fork += fork; // a branch: it only reads what it shares
         TypeId vt = check_expr(c, fn->a);
+        c->pw_fork -= fork;
         if (!field)
         {
             diag_at(u, fn->tok, "error", "'%.*s' has no field '%.*s'", tname->len, TSTART(tname), fname->len,
@@ -7189,6 +7672,7 @@ static TypeId check_expr(Check *c, NodeId id)
     {
         TypeId target = check_expr(c, n->a);
         TypeId value = check_expr(c, n->b);
+        pw_assign(c, n->a, n->b, n->tok);
         const AstNode *t = NODE(u, n->a);
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
 
@@ -7364,6 +7848,7 @@ static TypeId check_expr(Check *c, NodeId id)
             }
             push_local(c, n->tok, type == T_VOID ? T_NONE : type, 0);
             c->locals[c->nlocals - 1].bound = 1;
+            pw_bind(c, n->tok, n->a);
             push_local(c, n->b, T_ERROR, 0);
             c->locals[c->nlocals - 1].bound = 1;
             c->locals[c->nlocals - 1].err_of = NODE(u, n->a)->kind == AST_CALL ? callee : 0;
@@ -7422,6 +7907,7 @@ static TypeId check_expr(Check *c, NodeId id)
         }
         check_bounds(c, n->a, type); // `x := 3000000000` does not fit the int it becomes
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
+        pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0);
         c->locals[c->nlocals - 1].call = bound_call;
@@ -7462,6 +7948,7 @@ static TypeId check_expr(Check *c, NodeId id)
             }
         }
         push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
+        pw_bind(c, n->tok, n->b);
         // an *any made here (`a: *any = &p`) is a pair in this frame, as a literal's reference is
         int made_any = n->b && sema_is_any_ref(declared) && !sema_is_any_ref(u->types[n->b]);
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0 || made_any);
@@ -8860,6 +9347,277 @@ int sema_effect_reason(SymId fn, int fx, char *buf, size_t size)
     return snprintf(buf, size, "%s, through '%.*s', %s:%d", what, len, name, base ? base + 1 : u->path, line);
 }
 
+// ---- study G1: the branches of a fork only read what they share -------------------------------
+
+static uint32_t *pw_cl; // per function: the parameters it writes through, itself or by its calls
+static size_t pw_cl_cap;
+
+static int pw_seen(SymId fn)
+{
+    return fn < ef_cap && (ef_flags[fn] & EF_SEEN);
+}
+
+// The facts closed over the calls: a function writes what it gives a callee that writes it, and
+// the module's variables when anything it calls writes them.
+static void pw_close(const uint8_t *unknown, size_t nunknown)
+{
+    size_t n = cx.syms.size + 1;
+    pw_cl = (uint32_t *)grow(pw_cl, &pw_cl_cap, n, sizeof(uint32_t));
+    memset(pw_cl, 0, n * sizeof(uint32_t));
+    for (size_t k = 0; k < pw_nown; k++)
+    {
+        pw_cl[pw_own[k].fn] |= pw_own[k].bits;
+    }
+    for (size_t f = 0; unknown && f < n && f < nunknown; f++)
+    {
+        pw_cl[f] |= unknown[f] ? ~0u : 0; // not checked: it may write anything it is given
+    }
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        for (size_t e = 0; e < pw_nedges; e++)
+        {
+            const PwEdge *pe = &pw_edges[e];
+            if ((pw_cl[pe->to] & pe->param) && (pw_cl[pe->from] | pe->bits) != pw_cl[pe->from])
+            {
+                pw_cl[pe->from] |= pe->bits;
+                changed = 1;
+            }
+        }
+        for (size_t e = 0; e < ef_nedges; e++)
+        {
+            const ErrEdge *ee = &ef_edges[e];
+            if ((ee->flags & EE_CALLS) && (pw_cl[ee->to] & PW_GLOBAL) && !(pw_cl[ee->from] & PW_GLOBAL))
+            {
+                pw_cl[ee->from] |= PW_GLOBAL;
+                changed = 1;
+            }
+        }
+    }
+}
+
+// The functions the forks call, and those they call in turn, that no check saw (a file the cache
+// skipped): checked now, quietly, for their facts. Those that cannot be are unknown[f].
+static uint8_t *pw_check_reached(size_t *nunknown)
+{
+    uint8_t *unknown = NULL;
+    *nunknown = 0;
+    for (int round = 0; round < 64; round++)
+    {
+        size_t n = cx.syms.size + 1; // (checking a body can make symbols: a specialization)
+        uint8_t *reach = (uint8_t *)calloc(n, 1);
+        unknown = (uint8_t *)realloc(unknown, n);
+        if (!reach || !unknown)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        memset(unknown + *nunknown, 0, n - *nunknown);
+        *nunknown = n;
+        for (size_t k = 0; k < pw_nforks; k++)
+        {
+            reach[pw_forks[k].callee] = 1;
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (size_t e = 0; e < pw_nedges; e++)
+            {
+                if (reach[pw_edges[e].from] && !reach[pw_edges[e].to])
+                {
+                    reach[pw_edges[e].to] = changed = 1;
+                }
+            }
+            for (size_t e = 0; e < ef_nedges; e++)
+            {
+                if ((ef_edges[e].flags & EE_CALLS) && reach[ef_edges[e].from] && !reach[ef_edges[e].to])
+                {
+                    reach[ef_edges[e].to] = changed = 1;
+                }
+            }
+        }
+        int checked = 0;
+        for (SymId f = 1; f < n; f++)
+        {
+            if (!reach[f] || pw_seen(f) || SYM(f)->kind != SYM_METHOD || unknown[f])
+            {
+                continue;
+            }
+            if (SYM(f)->decl && !sema_is_generic(f) && sema_lower_for_comptime(f) && pw_seen(f))
+            {
+                checked++;
+            }
+            else
+            {
+                unknown[f] = 1;
+            }
+        }
+        free(reach);
+        if (!checked)
+        {
+            break;
+        }
+    }
+    return unknown;
+}
+
+static const char *pw_param_name(SymId fn, uint32_t bit, int *len)
+{
+    if (bit == PW_SELF)
+    {
+        *len = 4;
+        return "self";
+    }
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    int i = 0;
+    for (NodeId p = fn_params(home, fn); p; p = NEXT(home, p), i++)
+    {
+        if (pw_bit(i) == bit)
+        {
+            const Token *t = TOK(home, NODE(home, p)->tok);
+            *len = (int)t->len;
+            return TSTART(t);
+        }
+    }
+    *len = 1;
+    return "?";
+}
+
+// Where fn writes through `bit`: its own write, or one of a function it gives it to ("through
+// 'g'"). A walk over (function, parameter): only an error needs it.
+static void pw_source(SymId fn, uint32_t bit, char *buf, size_t size)
+{
+    enum { MAX_STATES = 256 };
+    SymId fns[MAX_STATES], first[MAX_STATES];
+    uint32_t bits[MAX_STATES];
+    int n = 0;
+    fns[n] = fn, bits[n] = bit, first[n++] = 0;
+    for (int at = 0; at < n; at++)
+    {
+        for (size_t k = 0; k < pw_nown; k++)
+        {
+            if (pw_own[k].fn == fns[at] && (pw_own[k].bits & bits[at]))
+            {
+                const Unit *u = &cx.units[pw_own[k].unit];
+                const char *base = strrchr(u->path, '/');
+                int len;
+                const char *name = first[at] ? symbol_name(first[at], &len) : "";
+                if (first[at])
+                {
+                    snprintf(buf, size, "through '%.*s', %s:%d", len, name, base ? base + 1 : u->path,
+                             line_of(u, pw_own[k].at));
+                }
+                else
+                {
+                    snprintf(buf, size, "%s:%d", base ? base + 1 : u->path, line_of(u, pw_own[k].at));
+                }
+                return;
+            }
+        }
+        for (size_t e = 0; e < pw_nedges + ef_nedges && n < MAX_STATES; e++)
+        {
+            SymId from = e < pw_nedges ? pw_edges[e].from : ef_edges[e - pw_nedges].from;
+            SymId to = e < pw_nedges ? pw_edges[e].to : ef_edges[e - pw_nedges].to;
+            uint32_t param = e < pw_nedges ? pw_edges[e].param : PW_GLOBAL;
+            int gives = e < pw_nedges ? (pw_edges[e].bits & bits[at]) != 0
+                                      : bits[at] == PW_GLOBAL && (ef_edges[e - pw_nedges].flags & EE_CALLS);
+            if (from != fns[at] || !gives || !(pw_cl[to] & param))
+            {
+                continue;
+            }
+            int was = 0;
+            for (int k = 0; k < n && !was; k++)
+            {
+                was = fns[k] == to && bits[k] == param;
+            }
+            if (!was)
+            {
+                fns[n] = to, bits[n] = param, first[n++] = first[at] ? first[at] : to;
+            }
+        }
+    }
+    snprintf(buf, size, "it was not checked here");
+}
+
+static int pw_fork_order(const void *a, const void *b)
+{
+    const PwFork *x = (const PwFork *)a, *y = (const PwFork *)b;
+    if (x->u != y->u)
+    {
+        return x->u->id < y->u->id ? -1 : 1;
+    }
+    if (x->at.off != y->at.off)
+    {
+        return x->at.off < y->at.off ? -1 : 1;
+    }
+    if (x->param != y->param)
+    {
+        return x->param < y->param ? -1 : 1;
+    }
+    return (x->callee > y->callee) - (x->callee < y->callee);
+}
+
+// Once every body is checked: no branch of a fork writes what the branches share (study G1). A
+// branch is given the fork's value, and the module's variables are everyone's; a device register
+// is touched in an order, so a branch touches none.
+void sema_forks_finish(void)
+{
+    if (!pw_nforks)
+    {
+        return;
+    }
+    size_t nunknown;
+    uint8_t *unknown = pw_check_reached(&nunknown);
+    effects_close();
+    pw_close(unknown, nunknown);
+    qsort(pw_forks, pw_nforks, sizeof(PwFork), pw_fork_order);
+    for (size_t k = 0; k < pw_nforks; k++)
+    {
+        const PwFork *f = &pw_forks[k];
+        if (k && pw_fork_order(f, &pw_forks[k - 1]) == 0)
+        {
+            continue; // a body checked twice (for the compiler too): its fork once
+        }
+        if (f->callee < nunknown && unknown[f->callee] && cx.units[SYM(f->callee)->unit].errors)
+        {
+            continue; // its body did not check: that is reported already
+        }
+        int len;
+        const char *name = symbol_name(f->callee, &len);
+        char where[300];
+        if (f->param && (pw_cl[f->callee] & f->param))
+        {
+            int pl;
+            const char *param = pw_param_name(f->callee, f->param, &pl);
+            pw_source(f->callee, f->param, where, sizeof(where));
+            diag_tok(f->u, &f->at, "error",
+                     "the branches of a fork only read what they share, and '%.*s' writes through '%.*s' "
+                     "(its parameter '%.*s', %s): give this branch a copy of its own, or write after the fork",
+                     len, name, (int)f->arg.len, TSTART(&f->arg), pl, param, where);
+        }
+        else if (!f->param && (pw_cl[f->callee] & PW_GLOBAL))
+        {
+            pw_source(f->callee, PW_GLOBAL, where, sizeof(where));
+            diag_tok(f->u, &f->at, "error",
+                     "the branches of a fork only read what they share, and '%.*s' writes a module variable "
+                     "(%s): write it after the fork",
+                     len, name, where);
+        }
+        else if (!f->param && f->callee < cl_n && (cl_fx[f->callee] & FX_DEVICE))
+        {
+            sema_effect_reason(f->callee, EFFECT_DEVICE, where, sizeof(where));
+            const char *said = "a device register, "; // (what the reason starts with)
+            const char *place = strncmp(where, said, strlen(said)) == 0 ? where + strlen(said) : where;
+            diag_tok(f->u, &f->at, "error",
+                     "a device register is touched in an order, and '%.*s' touches one in a branch of a fork "
+                     "(%s): touch it before or after the fork",
+                     len, name, place);
+        }
+    }
+    free(unknown);
+    pw_nforks = 0;
+}
+
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",
 // "compile time  (declared in mod.modal)", or "" when its body was not checked here.
 const char *sema_fn_kind(SymId fn, char *buf, size_t size)
@@ -9001,6 +9759,7 @@ static void check_tables_reset(void)
     error_syms_known = error_ids_stable = 0;
     err_matches = NULL; // (in the arena)
     nerr_matches = err_matches_cap = 0;
+    pw_nown = pw_nedges = pw_nforks = 0;
     ntaken = nknown = 0;
     ncaptures = 0;
     ngeneric_names = 0;

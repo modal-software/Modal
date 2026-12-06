@@ -2472,7 +2472,15 @@ void modules_link(void)
     }
     cache_note_begin(NULL);
     sema_errors_finish(); // the errors each function can give are known now
+    sema_forks_finish();  // what each function writes through its parameters too
     build_limits();       // and every function's card: the build's limits are held to them
+    for (uint32_t i = 0; i < cx.nunits; i++)
+    {
+        if (cx.units[i].errors)
+        {
+            cache_forget(&cx.units[i]); // an error found at the end: shown again next time
+        }
+    }
 }
 
 // ---- what the program can reach, from its text (development.md §9.4.2) ------------------------

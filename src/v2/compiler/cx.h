@@ -403,6 +403,7 @@ void cache_note_begin(Unit *u);      // what checking sees from now on is u's do
 SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
+void cache_forget(const Unit *u);   // u had errors after its record: it is checked again next time
 // Does u's text say `import` more times than its declarations import (one in a body, or in a
 // block comment)? Its bodies may then depend on files its declarations do not name.
 int module_body_imports(const Unit *u);
@@ -629,6 +630,7 @@ int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n,
 int sema_error_name(uint64_t id, char *buf, size_t cap); // `bad_input`, `panic.division`
 const uint64_t *sema_errors(uint32_t *count); // every error the program can name (print(e)); no cap
 void sema_errors_finish(void); // every body is checked: `if e` on a call's error against its set
+void sema_forks_finish(void);  // and no branch of a fork writes what the branches share (study G1)
 // A function literal's captures (context.md §60): locals of the function around it that it reads,
 // passed by every call after its declared arguments.
 typedef struct

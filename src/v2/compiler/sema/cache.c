@@ -807,6 +807,21 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
     changed = 1;
 }
 
+// A file recorded as clean whose errors came at the end (a fork, an `if e` checked once every body
+// was): its entry can never match, so it is checked, and its errors shown, again.
+void cache_forget(const Unit *u)
+{
+    if (!cx.cache)
+    {
+        return;
+    }
+    CacheEntry *e = find_entry(path_hash(u));
+    if (e && e->fresh)
+    {
+        e->h.key = 0; // (no key is 0: unit_key gives 0 for a file never looked up)
+    }
+}
+
 // ---- the save: each recorded file's calls and reach --------------------------------------------
 
 static int note_cmp(const void *a, const void *b)

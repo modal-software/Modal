@@ -1386,6 +1386,65 @@ def _(c):
     refused("sem-nome", "s := \"ab\".summary{ size }", "a fork starts from a name")
 
 
+@proof("fork-reads", "§1.6, §6 (etapa G: G1)",
+       "Os ramos de um garfo só leem o que compartilham. O checker anota, para cada função, os "
+       "parâmetros pelos quais ela escreve memória de quem a chamou (um campo de `self`, um "
+       "elemento ou campo atrás de um ponteiro), também pelas funções que ela chama e pelos "
+       "locais que apontam para o mesmo lugar, e as variáveis de módulo que ela escreve. Um ramo "
+       "que escreve no valor do garfo, ou numa variável de módulo, é erro, com o lugar da escrita. "
+       "Ler (o ponteiro, uma variável de módulo) e escrever na própria cópia (um parâmetro por "
+       "valor) continuam valendo. Com `--cache`, o erro aparece igual nas execuções quentes: o "
+       "corpo de um arquivo que o cache pulou é checado quando um ramo o alcança.")
+def _(c):
+    util = ("u8 escreve(p: *[4]u8) {\n    p[0] = 9\n    return p[1]\n}\n"
+            "u8 ajuda(p: *[4]u8, u8 k) {\n    p[k] = 5\n    return 0\n}\n"
+            "u8 cadeia(p: *[4]u8) {\n    q := p\n    return ajuda(q, 1)\n}\n"
+            "u8 le(p: *[4]u8): p[0]\n")
+    def project(name, line):
+        write("forkr_" + name + "/util.modal", util)
+        return write("forkr_" + name + "/main.modal",
+                     "print := import(\"std\").io.print\nu := import(\"./util\")\n"
+                     "par: struct { u8 a, u8 b }\n"
+                     "ponto: struct { u8 x, u8 y }\n"
+                     "u8 setx(self: ponto) {\n    self.x = 9\n    return self.y\n}\n"
+                     "u8 lex(self: ponto): self.x\n"
+                     "u8 copia(p: ponto) {\n    p.x = 7\n    return p.x\n}\n"
+                     "u8 total\n"
+                     "u8 conta(u8 x) {\n    total = total + x\n    return total\n}\n"
+                     "u8 soma(u8 x): x + total\n"
+                     "main(): u8 {\n    [4]u8 bytes\n    bytes[0] = 1\n    q := &bytes\n"
+                     "    u8 k = 2\n    v := ponto{ x: 1, y: 2 }\n"
+                     "    " + line + "\n    print(r.a, r.b, bytes[0], v.x)\n    return 0\n}\n")
+    def refused(name, line, expected):
+        st, err = compiles(project(name, line))
+        c.eq(name, (1, expected), (st, err))
+    def message(at, what):
+        return "main.modal:%s: the branches of a fork only read what they share, and %s" % (at, what)
+    refused("ponteiro", "r := q.par{ a: u.escreve(q), b: u.le(q) }",
+            message("26:22", "'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this "
+                    "branch a copy of its own, or write after the fork"))
+    refused("cadeia", "r := q.par{ a: u.le(q), b: u.cadeia(q) }",
+            message("26:34", "'cadeia' writes through 'q' (its parameter 'p', through 'ajuda', "
+                    "util.modal:6): give this branch a copy of its own, or write after the fork"))
+    refused("self", "r := v.par{ a: v.setx(), b: v.lex() }",
+            message("26:22", "'setx' writes through 'v' (its parameter 'self', main.modal:6): give this "
+                    "branch a copy of its own, or write after the fork"))
+    refused("modulo", "r := k.par{ a: conta(k), b: soma(k) }",
+            message("26:20", "'conta' writes a module variable (main.modal:16): write it after the fork"))
+    ok = project("leitura", "r := q.par{ a: u.le(q), b: copia(v) }")
+    c.outputs("ramos que leem, e um que escreve na própria cópia", "1 7 1 1", ok, stencils=True)
+    # --cache: the same error warm, and with main.modal edited (util.modal skipped, its bodies
+    # checked when a branch reaches them)
+    src = project("cache", "r := q.par{ a: u.escreve(q), b: u.le(q) }")
+    cold = compiles(src, "--cache")
+    c.eq("--cache, quente", cold, compiles(src, "--cache"))
+    with open(src, "a") as f:
+        f.write("-- edited\n")
+    st, log = sh([BIN, "--cache", "--stats", "main.modal"], cwd=os.path.dirname(src))
+    c.has("--cache, main.modal editado: util.modal pulado", "cache: 1 of 2 files skipped", log)
+    c.eq("--cache, main.modal editado: o mesmo erro", cold, compiles(src, "--cache"))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
