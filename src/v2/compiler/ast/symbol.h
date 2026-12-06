@@ -43,9 +43,10 @@ enum
 typedef struct Symbol
 {
     uint32_t tok; // name token, in the owning unit's stream
-    uint8_t kind;
-    uint8_t flags;
-    uint16_t unit;
+    // kind (a SymKind), flags (SYM_F_*) and unit (its file's id, below MAX_UNITS) in one word
+    uint32_t kind : 4;
+    uint32_t flags : 8;
+    uint32_t unit : 20;
     SymId owner; // enclosing struct, 0 = the module itself
     NodeId decl; // declaring node, in the owning unit
     union
@@ -57,6 +58,7 @@ typedef struct Symbol
 } Symbol;
 
 _Static_assert(sizeof(Symbol) == 24, "Symbol must stay 24 bytes");
+_Static_assert(SYM_IMPORT < 16, "a SymKind fits Symbol.kind");
 
 typedef struct
 {

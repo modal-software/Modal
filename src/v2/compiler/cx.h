@@ -70,10 +70,12 @@ typedef struct
     size_t used;
 } ArenaMark;
 
-// About 200 bytes each in cx, pages touched only as files load (a unit's id is a uint16_t). Found
-// by path, inode and domain through indexes, so a build's work grows with its files, not their
-// square (study §3.3: the limit was 1024, and lookups walked every loaded file).
-#define MAX_UNITS 16384
+// A build's files: their table is reserved once (address space, MAP_NORESERVE) and its pages are
+// touched only as files load, so the ceiling costs nothing until it is used. A unit's id is 20 bits
+// in a Symbol (it stays 24 bytes), 32 elsewhere. Found by path, inode and domain through indexes
+// that grow with the build, so its work grows with its files, not their square (study §3.3: the
+// limit was 1024 files, then 16,384 with 16-bit ids).
+#define MAX_UNITS (1u << 20)
 #define MAX_REPORTED 20 // errors printed in full; the rest are only counted
 #define MAX_DOMAINS MAX_UNITS // one per folder: at most one per file
 
@@ -95,8 +97,8 @@ struct Unit
     TypeId *types;   // per node: the type of each expression, filled by the checker
     SymId *refs;     // per node: the declaration a name or invocation resolved to
     size_t side_cap; // entries allocated in types and refs
-    uint16_t id;
-    uint16_t domain;
+    uint32_t id;
+    uint32_t domain;
     size_t max_body;     // bytes of the largest deferred body: a bound on its tokens and nodes
     uint32_t nimports;   // import(...) expressions in this file
     uint32_t module_imports; // of them, those outside bodies (counted before any body is parsed)
@@ -156,9 +158,9 @@ typedef struct
 typedef struct
 {
     Region regions[REGION__COUNT];
-    uint16_t nunits;
-    uint16_t linked;                  // units whose imports and manifest have been processed
-    uint16_t ndomains;
+    uint32_t nunits;
+    uint32_t linked;                  // units whose imports and manifest have been processed
+    uint32_t ndomains;
     SymVec syms;    // slot 0 is reserved as "no symbol"
     TypeVec types;  // the type table (see sema/types.h)
     Scope **scopes; // scope table: a 24-byte Symbol refers to its member scope by index
@@ -190,13 +192,13 @@ typedef struct
     int warnings;
     const MachineTarget *target; // see target_get()
     uint8_t target_given;        // --target named it
-    // The large arrays last: the fields above stay within a load's immediate offset of &cx (on
-    // arm64, 1024 units of ~200 bytes in front of them cost an extra instruction per access).
-    Unit units[MAX_UNITS];
-    const char *domains[MAX_DOMAINS];      // canonical folder paths
-    const char *domain_names[MAX_DOMAINS]; // their last component, computed once
-    uint8_t domain_manifest[MAX_DOMAINS];  // 0: not looked for yet, 1: looked for (loaded or none)
-    uint16_t manifest_unit[MAX_DOMAINS];   // 1 + the index of the domain's loaded mod.modal; 0: none
+    // The tables of files and domains, MAX_UNITS and MAX_DOMAINS entries each, in space reserved
+    // by context_init and kept by context_reset (which empties what a compilation used).
+    Unit *units;
+    const char **domains;      // canonical folder paths
+    const char **domain_names; // their last component, computed once
+    uint8_t *domain_manifest;  // 0: not looked for yet, 1: looked for (loaded or none)
+    uint32_t *manifest_unit;   // 1 + the index of the domain's loaded mod.modal; 0: none
 } context;
 
 extern context cx;
@@ -230,6 +232,8 @@ void arena_drop(void);
 // A fresh context for another compilation in the same process: every region is emptied but
 // keeps its address space and pages.
 void context_reset(void);
+// Reserves the tables of files and domains: once, before the first compilation.
+void context_init(void);
 
 static inline int arena_mark_equal(ArenaMark a, ArenaMark b)
 {
@@ -366,11 +370,11 @@ void contract_print(void); // derived public signatures of every loaded domain
 SymId module_member(Unit *u, NodeId base, uint32_t name_tok); // `base.name` through imports
 SymId module_binding_function(SymId binding); // the function `f := import(x).f` names, or 0
 SymId module_binding_target(SymId binding);   // what `x := import(y).x` names, or 0
-const char *domain_name(uint16_t domain);
+const char *domain_name(uint32_t domain);
 
 // What a mod.modal says for a domain; `fallback` when it does not say.
-int domain_config_bool(uint16_t domain, const char *key, int fallback);
-uint64_t domain_config_int(uint16_t domain, const char *key, uint64_t fallback);
+int domain_config_bool(uint32_t domain, const char *key, int fallback);
+uint64_t domain_config_int(uint32_t domain, const char *key, uint64_t fallback);
 // Could a wildcard import of this file (`import(x).*`) supply `name`?
 int module_wildcard_provides(Unit *u, const char *name, size_t len);
 SymId module_domain_function(const Unit *u, const Token *name); // declared in the domain's mod.modal
@@ -520,7 +524,7 @@ void comptime_capture(Unit *u, SymId fn); // check.c hands it the function it ju
 // A function's kind (docs/comptime.md §2): "both", "run time  (why, where)", "compile time  (...)",
 // or "" when its body was not checked. Written into buf when it says why.
 const char *sema_fn_kind(SymId fn, char *buf, size_t size);
-void audit_use(SymId member, uint16_t domain); // --audit: `domain` uses `member` (another domain's)
+void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
 // The place a guard names (`path:line:col`, or a call as written): with trap_codes, "trap N" goes
 // in the program instead and the text in the map. Writes what the program carries into out.

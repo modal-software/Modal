@@ -18,7 +18,7 @@
 typedef struct
 {
     SymId member;
-    uint16_t domain; // the domain that uses it
+    uint32_t domain; // the domain that uses it
 } Use;
 
 typedef struct
@@ -64,7 +64,7 @@ static struct
         (arr)[(n)++] = (value);                                                                    \
     } while (0)
 
-void audit_use(SymId member, uint16_t domain)
+void audit_use(SymId member, uint32_t domain)
 {
     if (!cx.audit)
     {
@@ -258,7 +258,7 @@ static int is_std(const Unit *u)
 static int by_domain_then_member(const void *a, const void *b)
 {
     const Use *x = a, *y = b;
-    uint16_t dx = cx.units[SYM(x->member)->unit].domain, dy = cx.units[SYM(y->member)->unit].domain;
+    uint32_t dx = cx.units[SYM(x->member)->unit].domain, dy = cx.units[SYM(y->member)->unit].domain;
     if (x->domain != y->domain)
     {
         return x->domain < y->domain ? -1 : 1;
@@ -285,7 +285,7 @@ void audit_print(void)
     for (size_t i = 0; i < A.nuses; i++)
     {
         const Use *x = &A.uses[i];
-        uint16_t to = cx.units[SYM(x->member)->unit].domain;
+        uint32_t to = cx.units[SYM(x->member)->unit].domain;
         if (i && x->member == A.uses[i - 1].member && x->domain == A.uses[i - 1].domain)
         {
             continue;

@@ -374,6 +374,7 @@ int main(int argc, char **argv)
     static char diag_buffer[1 << 16];
     setvbuf(stderr, diag_buffer, _IOFBF, sizeof(diag_buffer));
 
+    context_init();
     symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0); // slot 0 = "no symbol"
     types_init();
 
@@ -509,7 +510,7 @@ int main(int argc, char **argv)
     }
     fflush(stderr); // the reports come before any listing or summary on stdout
 
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         Unit *u = &cx.units[i];
         if (show_ast)
@@ -538,7 +539,7 @@ int main(int argc, char **argv)
     if (show_stats)
     {
         size_t source = 0, tokens = 0, nodes = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
             tokens += cx.units[i].tokens.size;
@@ -635,7 +636,7 @@ int main(int argc, char **argv)
                                                         "link", "check", "emit"};
         uint64_t total = 0;
         size_t source = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
         }

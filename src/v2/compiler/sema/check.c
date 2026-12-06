@@ -740,7 +740,7 @@ typedef struct
     uint8_t checked; // its body was checked (a cached file's was not)
     uint8_t state;   // closure: 0 not done, 1 in progress, 2 done
     uint8_t kind;    // closure: its effects and those of what it calls
-    uint16_t unit;   // its file
+    uint32_t unit;   // its file
     uint32_t at[3];  // where its first effect of each kind is: a byte offset in its source, since
                      // a deferred body's tokens are gone once it is checked
 } FnFacts;
@@ -966,7 +966,7 @@ SymId sema_std_type(void)
 {
     // Looked up once per set of loaded files: it can only appear when a file of std loads.
     static SymId found;
-    static uint16_t looked_at_units = 0xffff;
+    static uint32_t looked_at_units = UINT32_MAX;
     static size_t looked_at_syms;
     if (found && found < cx.syms.size)
     {
@@ -3417,7 +3417,7 @@ static int type_params(SymId fn, Bound *b)
 // compiling from them. Found once per set of loaded files.
 static SymId *generic_names;
 static uint32_t ngeneric_names, cgeneric_names;
-static uint16_t generic_names_units = 0xffff;
+static uint32_t generic_names_units = UINT32_MAX;
 // Their names as a set (1 + an index in generic_names), so a body's text is read once: a memmem
 // per generic per body was O(bodies x generics x body); 400 generics made 20,000 bodies 4x slower.
 #define GENERIC_NAMES_BY_TEXT 16 // up to this many, each is searched for in the text

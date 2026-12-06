@@ -53,38 +53,88 @@ static const char *base_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
-const char *domain_name(uint16_t domain)
+const char *domain_name(uint32_t domain)
 {
     return cx.domain_names[domain];
 }
 
-// The folders by path: open addressing, 1 + a domain (0: empty), at most half full. An entry past
-// cx.ndomains is one of the last compilation's (--repeat) and is passed over, then emptied.
-static uint16_t domain_by_path[2 * MAX_DOMAINS];
-
-static uint16_t domain_intern(const char *dir, size_t len)
+// An index of 1 + a position (0: empty), open addressing, a power of two at least twice its
+// entries: grown with them, so a build pays for the files it has, not for the ceiling.
+typedef struct
 {
-    if (cx.ndomains == 0)
+    uint32_t *slot;
+    uint32_t cap; // 0 or a power of two
+} PosIndex;
+
+// Room for `entries` (emptied when `fresh`): grown, and every entry put back by `rehash`.
+static int pos_index_room(PosIndex *x, uint32_t entries, int fresh)
+{
+    if (fresh && x->cap)
     {
-        memset(domain_by_path, 0, sizeof(domain_by_path));
+        memset(x->slot, 0, (size_t)x->cap * sizeof(uint32_t));
     }
-    uint32_t mask = 2 * MAX_DOMAINS - 1, h = (uint32_t)hash_bytes(dir, len, 9) & mask;
-    for (; domain_by_path[h]; h = (h + 1) & mask)
+    if (2 * (size_t)entries < x->cap)
     {
-        uint16_t i = (uint16_t)(domain_by_path[h] - 1);
-        if (i < cx.ndomains && strlen(cx.domains[i]) == len && memcmp(cx.domains[i], dir, len) == 0)
+        return 0;
+    }
+    uint32_t cap = x->cap ? x->cap : 1024;
+    while (cap <= 2 * (size_t)entries)
+    {
+        cap *= 2;
+    }
+    free(x->slot);
+    x->slot = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!x->slot)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    x->cap = cap;
+    return 1; // emptied: the caller puts its entries back
+}
+
+static void pos_index_put(PosIndex *x, uint32_t h, uint32_t pos)
+{
+    for (h &= x->cap - 1; x->slot[h]; h = (h + 1) & (x->cap - 1))
+    {
+    }
+    x->slot[h] = pos + 1;
+}
+
+// The folders by path, 1 + a domain.
+static PosIndex domain_by_path;
+
+static uint32_t domain_slot(const char *dir, size_t len)
+{
+    return (uint32_t)hash_bytes(dir, len, 9);
+}
+
+static uint32_t domain_intern(const char *dir, size_t len)
+{
+    if (pos_index_room(&domain_by_path, cx.ndomains + 1, cx.ndomains == 0))
+    {
+        for (uint32_t i = 0; i < cx.ndomains; i++)
+        {
+            pos_index_put(&domain_by_path, domain_slot(cx.domains[i], strlen(cx.domains[i])), i);
+        }
+    }
+    uint32_t mask = domain_by_path.cap - 1, h = domain_slot(dir, len) & mask;
+    for (; domain_by_path.slot[h]; h = (h + 1) & mask)
+    {
+        uint32_t i = domain_by_path.slot[h] - 1;
+        if (strlen(cx.domains[i]) == len && memcmp(cx.domains[i], dir, len) == 0)
         {
             return i;
         }
     }
     if (cx.ndomains == MAX_DOMAINS)
     {
-        fprintf(stderr, "fatal: too many domains (limit is %d)\n", MAX_DOMAINS);
+        fprintf(stderr, "fatal: too many domains (limit is %u)\n", MAX_DOMAINS);
         exit(2);
     }
     cx.domains[cx.ndomains] = arena_strndup(dir, len);
     cx.domain_names[cx.ndomains] = base_name(cx.domains[cx.ndomains]);
-    domain_by_path[h] = (uint16_t)(cx.ndomains + 1);
+    domain_by_path.slot[h] = cx.ndomains + 1;
     return cx.ndomains++;
 }
 
@@ -204,31 +254,30 @@ static const char *read_source(const char *path, size_t *len, uint64_t *dev, uin
 static Unit *unit_from_source(const char *path, const char *canon, size_t canon_len, const char *src,
                               size_t len, uint64_t dev, uint64_t ino);
 
-// The loaded units by canonical path and by inode: open addressing, 1 + an index in cx.units (0:
-// empty), at most half full. Emptied when a compilation loads its first unit; until then (--repeat)
-// an entry past cx.nunits is a unit of the last compilation, and is passed over.
-#define UNIT_INDEX (2 * MAX_UNITS)
-static uint16_t unit_by_path[UNIT_INDEX], unit_by_inode[UNIT_INDEX];
+// The loaded units by canonical path and by inode: 1 + an index in cx.units. Emptied when a
+// compilation loads its first unit, grown with the units.
+static PosIndex unit_by_path, unit_by_inode;
 
 static uint32_t path_slot(const char *canon, size_t len)
 {
-    return (uint32_t)hash_bytes(canon, len, 7) & (UNIT_INDEX - 1);
+    return (uint32_t)hash_bytes(canon, len, 7);
 }
 
 static uint32_t inode_slot(uint64_t dev, uint64_t ino)
 {
     uint64_t k[2] = {dev, ino};
-    return (uint32_t)hash_bytes(k, sizeof(k), 8) & (UNIT_INDEX - 1);
+    return (uint32_t)hash_bytes(k, sizeof(k), 8);
 }
 
 static Unit *unit_by_canon(const char *canon, size_t len)
 {
-    for (uint32_t h = path_slot(canon, len); unit_by_path[h]; h = (h + 1) & (UNIT_INDEX - 1))
+    uint32_t mask = unit_by_path.cap - 1;
+    for (uint32_t h = path_slot(canon, len) & mask; unit_by_path.cap && unit_by_path.slot[h]; h = (h + 1) & mask)
     {
-        Unit *u = &cx.units[unit_by_path[h] - 1];
-        if (unit_by_path[h] - 1 < cx.nunits && strcmp(u->canon, canon) == 0)
+        uint32_t i = unit_by_path.slot[h] - 1;
+        if (i < cx.nunits && strcmp(cx.units[i].canon, canon) == 0)
         {
-            return u;
+            return &cx.units[i];
         }
     }
     return NULL;
@@ -236,12 +285,13 @@ static Unit *unit_by_canon(const char *canon, size_t len)
 
 static Unit *unit_by_file(uint64_t dev, uint64_t ino)
 {
-    for (uint32_t h = inode_slot(dev, ino); unit_by_inode[h]; h = (h + 1) & (UNIT_INDEX - 1))
+    uint32_t mask = unit_by_inode.cap - 1;
+    for (uint32_t h = inode_slot(dev, ino) & mask; unit_by_inode.cap && unit_by_inode.slot[h]; h = (h + 1) & mask)
     {
-        Unit *u = &cx.units[unit_by_inode[h] - 1];
-        if (unit_by_inode[h] - 1 < cx.nunits && u->dev == dev && u->ino == ino)
+        uint32_t i = unit_by_inode.slot[h] - 1;
+        if (i < cx.nunits && cx.units[i].dev == dev && cx.units[i].ino == ino)
         {
-            return u;
+            return &cx.units[i];
         }
     }
     return NULL;
@@ -249,25 +299,27 @@ static Unit *unit_by_file(uint64_t dev, uint64_t ino)
 
 static void unit_index_add(const Unit *u)
 {
-    if (u->id == 0)
+    // (u is in cx.units already: a grown index takes it back with the others)
+    int fresh = u->id == 0;
+    if (pos_index_room(&unit_by_path, u->id + 1, fresh) | pos_index_room(&unit_by_inode, u->id + 1, fresh))
     {
-        memset(unit_by_path, 0, sizeof(unit_by_path));
-        memset(unit_by_inode, 0, sizeof(unit_by_inode));
-    }
-    uint32_t h = path_slot(u->canon, strlen(u->canon));
-    while (unit_by_path[h])
-    {
-        h = (h + 1) & (UNIT_INDEX - 1);
-    }
-    unit_by_path[h] = (uint16_t)(u->id + 1);
-    if (u->dev || u->ino) // (a unit made from text has no file)
-    {
-        h = inode_slot(u->dev, u->ino);
-        while (unit_by_inode[h])
+        memset(unit_by_path.slot, 0, (size_t)unit_by_path.cap * sizeof(uint32_t));
+        memset(unit_by_inode.slot, 0, (size_t)unit_by_inode.cap * sizeof(uint32_t));
+        for (uint32_t i = 0; i <= u->id; i++)
         {
-            h = (h + 1) & (UNIT_INDEX - 1);
+            const Unit *v = &cx.units[i];
+            pos_index_put(&unit_by_path, path_slot(v->canon, strlen(v->canon)), i);
+            if (v->dev || v->ino) // (a unit made from text has no file)
+            {
+                pos_index_put(&unit_by_inode, inode_slot(v->dev, v->ino), i);
+            }
         }
-        unit_by_inode[h] = (uint16_t)(u->id + 1);
+        return;
+    }
+    pos_index_put(&unit_by_path, path_slot(u->canon, strlen(u->canon)), u->id);
+    if (u->dev || u->ino)
+    {
+        pos_index_put(&unit_by_inode, inode_slot(u->dev, u->ino), u->id);
     }
 }
 
@@ -311,7 +363,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
 {
     if (cx.nunits == MAX_UNITS)
     {
-        fprintf(stderr, "fatal: too many source files (limit is %d)\n", MAX_UNITS);
+        fprintf(stderr, "fatal: too many source files (limit is %u)\n", MAX_UNITS);
         exit(2);
     }
 
@@ -326,7 +378,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     u->is_manifest = strcmp(base, "mod.modal") == 0;
     if (u->is_manifest && !cx.manifest_unit[u->domain]) // (one per folder: paths and inodes dedupe)
     {
-        cx.manifest_unit[u->domain] = (uint16_t)(u->id + 1);
+        cx.manifest_unit[u->domain] = u->id + 1;
     }
 
     if (u->is_manifest)
@@ -703,7 +755,7 @@ static Target chain_eval(Unit *u, NodeId chain, ChainMode mode, int depth)
 
     if (base->kind == AST_IMPORT)
     {
-        uint16_t target = base->aux;
+        uint32_t target = base->a; // (an import's target: 1 + a unit, set by the linker)
         if (!target || cx.units[target - 1].broken)
         {
             return (Target){0}; // external module, or one that did not compile
@@ -840,7 +892,7 @@ static uint32_t discover_imports(Unit *u, NodeId from, NodeId to)
         if (NODE(u, id)->kind == AST_IMPORT)
         {
             Unit *target = compiler_namespace(u, id) ? NULL : import_target(u, id);
-            NODE(u, id)->aux = target ? (uint16_t)(target->id + 1) : 0;
+            NODE(u, id)->a = target ? target->id + 1 : 0;
             found++;
         }
     }
@@ -938,7 +990,7 @@ static void read_manifest(Unit *m)
             continue;
         }
         NodeId chain = decl_chain(m, d);
-        uint16_t target = chain ? NODE(m, ast_import_root(m, chain))->aux : 0;
+        uint32_t target = chain ? NODE(m, ast_import_root(m, chain))->a : 0;
         if (target && cx.units[target - 1].domain == m->domain)
         {
             cx.units[target - 1].bound = 1;
@@ -947,14 +999,14 @@ static void read_manifest(Unit *m)
 }
 
 // The domain's mod.modal, when it is loaded and clean.
-static const Unit *domain_manifest_unit(uint16_t domain)
+static const Unit *domain_manifest_unit(uint32_t domain)
 {
-    uint16_t at = cx.manifest_unit[domain];
+    uint32_t at = cx.manifest_unit[domain];
     const Unit *m = at ? &cx.units[at - 1] : NULL;
     return m && !m->broken ? m : NULL;
 }
 
-int domain_config_bool(uint16_t domain, const char *key, int fallback)
+int domain_config_bool(uint32_t domain, const char *key, int fallback)
 {
     size_t klen = strlen(key);
     const Unit *m = domain_manifest_unit(domain);
@@ -973,7 +1025,7 @@ int domain_config_bool(uint16_t domain, const char *key, int fallback)
     return fallback;
 }
 
-uint64_t domain_config_int(uint16_t domain, const char *key, uint64_t fallback)
+uint64_t domain_config_int(uint32_t domain, const char *key, uint64_t fallback)
 {
     size_t klen = strlen(key);
     const Unit *m = domain_manifest_unit(domain);
@@ -1056,7 +1108,7 @@ void contract_print(void)
 {
     char sig[256];
 
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         Unit *m = &cx.units[i];
         if (!m->is_manifest)
@@ -1080,7 +1132,7 @@ void contract_print(void)
             }
         }
 
-        for (uint16_t j = 0; j < cx.nunits; j++)
+        for (uint32_t j = 0; j < cx.nunits; j++)
         {
             Unit *u = &cx.units[j];
             if (u->domain != m->domain || u->is_manifest)
@@ -1126,7 +1178,7 @@ void contract_print(void)
 
     // Files no contract covers (no mod.modal binds them, as an entry file): their functions and
     // kinds, which is what a reader of this file can rely on.
-    for (uint16_t j = 0; j < cx.nunits; j++)
+    for (uint32_t j = 0; j < cx.nunits; j++)
     {
         Unit *u = &cx.units[j];
         if (u->is_manifest || u->bound)
@@ -1316,7 +1368,7 @@ void module_body_nodes(Unit *u, NodeId from)
         if (kind == AST_IMPORT)
         {
             Unit *target = compiler_namespace(u, id) ? NULL : import_target(u, id);
-            NODE(u, id)->aux = target ? (uint16_t)(target->id + 1) : 0;
+            NODE(u, id)->a = target ? target->id + 1 : 0;
             found++;
         }
         paths |= kind == AST_IMPORT || kind == AST_VAL_DECL || is_chain_segment(kind);
@@ -1334,28 +1386,47 @@ void module_body_nodes(Unit *u, NodeId from)
 
 // Files in checking order: the ones a file imports before it (a depth-first walk over the imports
 // of its declarations; a cycle keeps the order files were loaded in).
-static void unit_order(uint16_t i, uint16_t n, uint8_t *state, uint16_t *order, uint16_t *norder)
+// Iterative (a chain of imports as long as the build has files is no recursion): `stack` holds
+// the units being walked, `at` the declaration each is at; both have room for n.
+static NodeId first_decl(uint32_t i)
 {
-    if (state[i])
+    const Unit *u = &cx.units[i];
+    return !u->broken && u->root ? NODE(u, u->root)->a : 0;
+}
+
+static void unit_order(uint32_t root, uint32_t n, uint8_t *state, uint32_t *order, uint32_t *norder,
+                       uint32_t *stack, NodeId *at)
+{
+    if (state[root])
     {
         return;
     }
-    state[i] = 1;
-    const Unit *u = &cx.units[i];
-    if (!u->broken && u->root)
+    state[root] = 1;
+    uint32_t sp = 0;
+    stack[sp] = root;
+    at[sp++] = first_decl(root);
+    while (sp)
     {
-        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        uint32_t i = stack[sp - 1];
+        NodeId d = at[sp - 1];
+        if (!d)
         {
-            const AstNode *dn = NODE(u, d);
-            NodeId imp = dn->kind == AST_DEFINE ? ast_import_root(u, dn->a) : 0;
-            uint16_t to = imp && NODE(u, imp)->aux ? (uint16_t)(NODE(u, imp)->aux - 1) : (uint16_t)0xffff;
-            if (to < n && to != i)
-            {
-                unit_order(to, n, state, order, norder);
-            }
+            order[(*norder)++] = i;
+            sp--;
+            continue;
+        }
+        const Unit *u = &cx.units[i];
+        at[sp - 1] = NEXT(u, d);
+        const AstNode *dn = NODE(u, d);
+        NodeId imp = dn->kind == AST_DEFINE ? ast_import_root(u, dn->a) : 0;
+        uint32_t to = imp && NODE(u, imp)->a ? NODE(u, imp)->a - 1 : UINT32_MAX;
+        if (to < n && to != i && !state[to])
+        {
+            state[to] = 1;
+            stack[sp] = to;
+            at[sp++] = first_decl(to);
         }
     }
-    order[(*norder)++] = i;
 }
 
 void modules_link(void)
@@ -1368,13 +1439,15 @@ void modules_link(void)
     // start, then the bodies: a file a file imports before it, so a function of another file is
     // checked (what it can raise is known, it is lowered: inlined if small) before its callers
     // (context.md §63). Files a body brings in while checked go after, as they come.
-    uint16_t first = cx.nunits;
+    uint32_t first = cx.nunits;
     uint8_t *skip = (uint8_t *)calloc(first + 1, 1);
-    uint16_t *order = (uint16_t *)malloc((first + 1) * sizeof(uint16_t));
+    uint32_t *order = (uint32_t *)malloc((first + 1) * sizeof(uint32_t));
+    uint32_t *walk = (uint32_t *)malloc((first + 1) * sizeof(uint32_t)); // unit_order's stack
+    NodeId *walk_at = (NodeId *)malloc((first + 1) * sizeof(NodeId));
     uint8_t *state = (uint8_t *)calloc(first + 1, 1);
     uint32_t *decl_names = (uint32_t *)calloc(first + 1, sizeof(uint32_t)); // what its declarations
     uint32_t *decl_calls = (uint32_t *)calloc(first + 1, sizeof(uint32_t)); // resolved (the cache's count)
-    for (uint16_t i = 0; i < first; i++)
+    for (uint32_t i = 0; i < first; i++)
     {
         Unit *u = &cx.units[i];
         if (u->broken)
@@ -1408,14 +1481,16 @@ void modules_link(void)
         }
         codegen_begin(entry);
     }
-    uint16_t norder = 0;
-    for (uint16_t i = 0; i < first; i++)
+    uint32_t norder = 0;
+    for (uint32_t i = 0; i < first; i++)
     {
-        unit_order(i, first, state, order, &norder);
+        unit_order(i, first, state, order, &norder, walk, walk_at);
     }
-    for (uint16_t k = 0; k < norder; k++)
+    free(walk);
+    free(walk_at);
+    for (uint32_t k = 0; k < norder; k++)
     {
-        uint16_t i = order[k];
+        uint32_t i = order[k];
         if (skip[i])
         {
             continue;
@@ -1424,7 +1499,7 @@ void modules_link(void)
         uint64_t t = clock_ns();
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint16_t units = cx.nunits;
+        uint32_t units = cx.nunits;
         sema_check_bodies(u);
         if (!u->errors && cx.nunits == units) // clean, and no body brought in another file
         {
@@ -1438,7 +1513,7 @@ void modules_link(void)
     free(state);
     free(decl_names);
     free(decl_calls);
-    for (uint16_t i = first; i < cx.nunits; i++) // brought in by a body: in turn
+    for (uint32_t i = first; i < cx.nunits; i++) // brought in by a body: in turn
     {
         Unit *u = &cx.units[i];
         if (u->broken)
@@ -1456,7 +1531,7 @@ void modules_link(void)
         }
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint16_t units = cx.nunits;
+        uint32_t units = cx.nunits;
         sema_check(u);
         if (!u->errors && cx.nunits == units)
         {
@@ -1484,7 +1559,7 @@ void modules_link(void)
 static uint8_t *reach;      // per symbol: 1 reached (0 past reach_n: not known, so reached)
 static uint8_t *reach_whole; // per unit: every function of it is generated
 static size_t reach_n;      // symbols when it was found
-static uint16_t reach_units; // units when it was found: a later unit turns it off
+static uint32_t reach_units; // units when it was found: a later unit turns it off
 static int reach_state;     // 0 not found yet, 1 found, 2 off (everything is generated)
 
 typedef struct
@@ -1522,7 +1597,7 @@ static uint32_t decl_index(const DeclRanges *r, uint32_t off)
 
 // A unit's declarations and their first tokens (the module-level ones, in order: a body being
 // checked appends its own after them, so they stop where an offset goes back).
-static void decl_ranges(DeclRanges *r, uint16_t i)
+static void decl_ranges(DeclRanges *r, uint32_t i)
 {
     Unit *u = &cx.units[i];
     uint32_t count = 0;
@@ -1621,7 +1696,7 @@ static void reach_compute(void)
     {
         return; // no entry to start from (or bodies parsed with their file): everything
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         if (!cx.units[i].src || cx.units[i].broken)
         {
@@ -1714,7 +1789,7 @@ static void reach_compute(void)
 #define WHOLE(ui)                                                                                      \
     do                                                                                                 \
     {                                                                                                  \
-        uint16_t w_ = (ui);                                                                            \
+        uint32_t w_ = (ui);                                                                            \
         if (w_ < cx.nunits && !reach_whole[w_])                                                        \
         {                                                                                              \
             reach_whole[w_] = 1;                                                                       \
@@ -1839,7 +1914,7 @@ static void reach_compute(void)
 #undef WHOLE
 #undef REACH_NAME
 #undef REACH
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         free(ranges[i].start);
         free(ranges[i].tok);

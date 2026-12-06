@@ -21,7 +21,6 @@
 #include <unistd.h>
 
 #define CACHE_MAGIC 0x32454843444f4dull // "MODCHE2": keys cover the other files whole
-#define CACHE_MAX MAX_UNITS // an entry per file a build loads
 
 typedef struct
 {
@@ -30,15 +29,18 @@ typedef struct
     uint32_t names, calls; // what checking it added to the counters of the ok line
 } CacheEntry;
 
-static CacheEntry entries[CACHE_MAX];
-static size_t nentries;
-// The entries by path hash: open addressing, 1 + an index in entries (0: empty), at most half
-// full. A search per file walked them all: a warm build of U files did U² compares (study §3.3).
-#define ENTRY_INDEX (2 * CACHE_MAX)
-static uint16_t entry_index[ENTRY_INDEX];
+// An entry per file a build loads, as many as it has (grown).
+static CacheEntry *entries;
+static size_t nentries, entries_cap;
+// The entries by path hash: open addressing, 1 + an index in entries (0: empty), a power of two at
+// least twice their count. A search per file walked them all: a warm build of U files did U²
+// compares (study §3.3).
+static uint32_t *entry_index;
+static size_t entry_index_cap;
 static size_t indexed; // entries[0 .. indexed) are in it; find_entry adds the rest (cache_record)
 static int changed;
 static char cache_path[PATH_MAX];
+static void entries_room(size_t n);
 
 // 8 bytes at a time with multiply-mix steps; enough for detecting changes (not cryptographic).
 uint64_t hash_bytes(const void *data, size_t len, uint64_t seed)
@@ -83,7 +85,7 @@ static uint64_t path_hash(const Unit *u)
 // terms is kept as files load, and a key takes its own term back out instead of walking all the
 // others (U files made a warm build walk U² of them; study §6, B).
 static uint64_t all_terms;
-static uint16_t all_terms_n;
+static uint32_t all_terms_n;
 
 static uint64_t unit_term(const Unit *v)
 {
@@ -118,34 +120,82 @@ void cache_open(const char *entry)
              (unsigned long long)hash_bytes(name, strlen(name), 4));
 
     nentries = indexed = 0;
-    memset(entry_index, 0, sizeof(entry_index));
+    if (entry_index)
+    {
+        memset(entry_index, 0, entry_index_cap * sizeof(uint32_t));
+    }
     int fd = open(cache_path, O_RDONLY);
     if (fd < 0)
     {
         return;
     }
     uint64_t magic = 0;
-    if (read(fd, &magic, 8) == 8 && magic == CACHE_MAGIC)
+    struct stat st;
+    if (fstat(fd, &st) == 0 && st.st_size > 8 && read(fd, &magic, 8) == 8 && magic == CACHE_MAGIC)
     {
-        ssize_t got = read(fd, entries, sizeof(entries));
+        size_t n = (size_t)(st.st_size - 8) / sizeof(CacheEntry);
+        entries_room(n);
+        ssize_t got = read(fd, entries, n * sizeof(CacheEntry));
         nentries = got > 0 ? (size_t)got / sizeof(CacheEntry) : 0;
     }
     close(fd);
 }
 
+static void entries_room(size_t n)
+{
+    if (n <= entries_cap)
+    {
+        return;
+    }
+    size_t cap = entries_cap ? entries_cap : 256;
+    while (cap < n)
+    {
+        cap *= 2;
+    }
+    entries = (CacheEntry *)realloc(entries, cap * sizeof(CacheEntry));
+    if (!entries)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    entries_cap = cap;
+}
+
+static uint32_t entry_slot(uint64_t path)
+{
+    return (uint32_t)(path * 0x9E3779B97F4A7C15ull >> 32) & (uint32_t)(entry_index_cap - 1);
+}
+
 static CacheEntry *find_entry(uint64_t path)
 {
+    if (2 * nentries >= entry_index_cap) // grown: every entry indexed again
+    {
+        size_t cap = entry_index_cap ? entry_index_cap : 1024;
+        while (2 * nentries >= cap)
+        {
+            cap *= 2;
+        }
+        free(entry_index);
+        entry_index = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        if (!entry_index)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        entry_index_cap = cap;
+        indexed = 0;
+    }
     for (; indexed < nentries; indexed++)
     {
-        uint32_t h = (uint32_t)(entries[indexed].path * 0x9E3779B97F4A7C15ull >> 40) & (ENTRY_INDEX - 1);
+        uint32_t h = entry_slot(entries[indexed].path);
         while (entry_index[h])
         {
-            h = (h + 1) & (ENTRY_INDEX - 1);
+            h = (h + 1) & (uint32_t)(entry_index_cap - 1);
         }
-        entry_index[h] = (uint16_t)(indexed + 1);
+        entry_index[h] = (uint32_t)(indexed + 1);
     }
-    uint32_t h = (uint32_t)(path * 0x9E3779B97F4A7C15ull >> 40) & (ENTRY_INDEX - 1);
-    for (; entry_index[h]; h = (h + 1) & (ENTRY_INDEX - 1))
+    uint32_t h = entry_slot(path);
+    for (; entry_index[h]; h = (h + 1) & (uint32_t)(entry_index_cap - 1))
     {
         if (entries[entry_index[h] - 1].path == path)
         {
@@ -184,10 +234,7 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
     CacheEntry *e = find_entry(path);
     if (!e)
     {
-        if (nentries == CACHE_MAX)
-        {
-            return;
-        }
+        entries_room(nentries + 1);
         e = &entries[nentries++];
     }
     *e = (CacheEntry){path, unit_key(u), names, calls};

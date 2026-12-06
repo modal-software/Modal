@@ -298,9 +298,9 @@ static int print_visit(Unit *u, NodeId id, uint32_t depth, void *ctx)
         break;
     case AST_IMPORT:
         printf(" %.*s", t->len, TSTART(t));
-        if (n->aux)
+        if (n->a)
         {
-            printf("  -> %s", cx.units[n->aux - 1].path);
+            printf("  -> %s", cx.units[n->a - 1].path);
         }
         break;
     case AST_STRUCT_DECL:

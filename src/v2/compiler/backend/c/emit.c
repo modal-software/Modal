@@ -3767,7 +3767,7 @@ static void backend_c_begin(const BackendJob *job)
     // Other files (std, imported modules) give their functions to the program: each is emitted
     // in its own file's context, named m_u<file>_... Their types and module-level values are
     // the next step, and are reported where they are declared.
-    for (uint16_t i = 1; i < cx.nunits; i++)
+    for (uint32_t i = 1; i < cx.nunits; i++)
     {
         Unit *m = &cx.units[i];
         if (m->is_manifest || m->broken || m->provided) // (target's values are compile time only)

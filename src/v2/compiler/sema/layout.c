@@ -331,14 +331,14 @@ static void gather_facts(void)
         return;
     }
     F.done = 1;
-    for (uint16_t d = 0; d < cx.ndomains; d++)
+    for (uint32_t d = 0; d < cx.ndomains; d++)
     {
         if (domain_config_bool(d, "implicit_self", 0))
         {
             F.off = 1; // a bare name may be a field: the tokens cannot tell
         }
     }
-    for (uint16_t i = 0; i < cx.nunits && !F.off; i++)
+    for (uint32_t i = 0; i < cx.nunits && !F.off; i++)
     {
         Unit *u = &cx.units[i];
         if (u->broken || u->provided || !u->src)

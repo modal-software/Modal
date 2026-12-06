@@ -397,20 +397,40 @@ def import_tree(n, tag, folders=False):
     return main
 
 
+def import_chain(n):
+    """An entry importing c0, which imports c1, ... c(n-1): one chain as long as the build."""
+    d = os.path.join(WORK, "chain%d" % n)
+    os.makedirs(d, exist_ok=True)
+    for i in range(n):
+        nxt = 'n := import("./c%d")\n' % (i + 1) if i + 1 < n else ""
+        with open(os.path.join(d, "c%d.modal" % i), "w") as f:
+            f.write(nxt + "u64 f(u64 x) { return x + %d + 1 }\n" % i)
+    main = os.path.join(d, "main.modal")
+    with open(main, "w") as f:
+        f.write('print := import("std").io.print\nc := import("./c0")\n'
+                "main(): u8 {\n    print(c.f(1))\n    return 0\n}\n")
+    return main
+
+
 @proof("unit-ceiling", "§3.3",
-       "O build carrega até 16.384 arquivos, e uma pasta por arquivo (um domínio cada). Arquivos, "
-       "inodes, domínios e manifestos são achados por índice, e a fase `link` cresce linearmente. "
-       "Antes, o teto era 1.024 arquivos e 256 pastas, e cada busca percorria todas as unidades: "
-       "4× mais arquivos custavam 11× em `link`.")
+       "O build carrega quantos arquivos tiver, até 1.048.576 (ids de 20 bits num `Symbol` de 24 "
+       "bytes): 70.000 imports, 70.000 pastas e uma cadeia de 20.000 imports compilam e rodam. A "
+       "tabela de arquivos é espaço reservado, tocado só à medida que eles carregam, e os índices "
+       "de arquivos, inodes, domínios e do cache crescem com o build. A fase `link` cresce "
+       "linearmente. Antes, o teto era 1.024 arquivos e 256 pastas, com buscas que percorriam todas "
+       "as unidades (4× mais arquivos custavam 11× em `link`); depois, 16.384, com ids de 16 bits.")
 def _(c):
-    st, log = sh([BIN, "--run", import_tree(2000, "folders", folders=True)])
-    c.eq("2.000 pastas (um domínio cada), C", "2000 3", flat(log))
+    main = import_tree(70000, "imports")
+    st, log = sh([BIN, main])
+    c.eq("70.000 imports: status", 0, st)
+    c.has("70.000 imports: arquivos", "70001 files", log)
+    c.eq("70.000 imports, C", "70000 3", flat(sh([BIN, "--run", main])[1]))
     if ELF:
-        c.eq("2.000 pastas, elf", "2000 3", flat(run_elf(os.path.join(WORK, "folders2000", "main.modal"))))
-    for n, want in ((16383, (0, "16384 files")), (16384, (2, "too many source files (limit is 16384)"))):
-        st, log = sh([BIN, import_tree(n, "imports")])
-        c.eq("%d imports: status" % n, want[0], st)
-        c.has("%d imports: mensagem" % n, want[1], log)
+        c.eq("70.000 imports, elf", "70000 3", flat(run_elf(main)))
+    st, log = sh([BIN, "--run", import_tree(70000, "folders", folders=True)])
+    c.eq("70.000 pastas (um domínio cada), C", "70000 3", flat(log))
+    st, log = sh([BIN, "--run", import_chain(20000)])
+    c.eq("uma cadeia de 20.000 imports, C", "2", flat(log))
     small, big = (best_phase(import_tree(n, "imports"), "link", 5) for n in (1020, 4080))
     c.info("fase link, 4.081 arquivos", "%.3f ms" % big)
     c.at_most("fase link, 4.080/1.020 imports", 6, big / small)
