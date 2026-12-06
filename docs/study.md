@@ -25,6 +25,7 @@
 - [Auditoria aprofundada das 20 linguagens](#auditoria-aprofundada-das-20-linguagens)
 - [Perfis aprofundados por referência](#perfis-aprofundados-por-referência)
 - [Provas executáveis](#provas-executáveis)
+- [Implementação](#implementação)
 
 ## Decisões que orientam o estudo
 
@@ -43,32 +44,73 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 |---|---|---|
 | `stages` | §1.1 | `left().(f)` alimenta `f`; `left().(f(2))` descarta o 3; o `_` de um braço aberto pertence ao sujeito original. |
 | `arms` | §1.2 | Grupo, cadeia, braço como instrução e como expressão, `x.(x + 2)` = 5 e `x.(-2)` = −2 nos três caminhos. |
-| `proposals-rejected` | §1.2, §1.6 | `.(+ 2)`, `else:` e `.(par campo: f)` são rejeitados, com a mensagem de cada um. |
-| `eval-order` | §1.3 | `right left 5` com GCC contra `left right 5` com Clang e ELF; `92` contra `12` com escrita no campo. |
-| `arms-count` | §1.4 | 255 e 258 braços: diagnóstico; 256 e 512: `60 57`; 257 e 513: `10 57`. |
-| `arms-quadratic` | §1.4 | Ao quadruplicar os braços, a fase `parse` cresce ≥ 8× na cadeia (16× medido) e ≤ 8× na lista (4× medido); o pico de nós, ≥ 6× contra ≤ 5×. |
-| `cache-kinds` | §2.1 | Execução fria de `--cache --sig` mostra `run time (prints, main.modal:2)`; as quentes, nada. |
-| `cache-stale-comptime` | §2.1 | Depois de editar o corpo da dependência, o cache quente aceita uma divisão por zero que o build sem cache rejeita. |
+| `proposals` | §1.2, §1.6 | `.(+ 2)` e `else:` implementados nos três caminhos: `ler()` roda uma vez, `x.(-2)` continua −2, um braço depois de `else:` aponta a linha dele. `.(par campo: f)` continua rejeitado. |
+| `eval-order` | §1.3 | Receptor e argumentos da esquerda para a direita em GCC, Clang e ELF: `left right 5`, e `12` com escrita no campo. Antes: `right left 5` e `92` com GCC. |
+| `arms-count` | §1.4 | Um estágio de expressão depois de 2, 255, 256, 257, 258, 512 ou 513 braços é diagnosticado. Antes, a contagem em 8 bits fazia 256 e 512 consumirem o match inteiro. |
+| `arms-quadratic` | §1.4 | Ao quadruplicar os braços, cadeia e lista crescem ≤ 8× na fase `parse` e ≤ 5× no pico de nós. Antes, a cadeia crescia 16×. |
+| `cache-kinds` | §2.1 | `--cache --sig` mostra `run time (prints, main.modal:2)` também nas execuções quentes. |
+| `cache-stale-comptime` | §2.1 | Editar só o corpo da dependência invalida o cache, e o build quente encontra a divisão por zero; sem edição, o cache acerta (check ≥ 10× mais rápido). |
+| `cache-warm-linear` | §2.1, §6 B | `check` quente com 4.401 arquivos ≤ 6× o de 1.101 (antes: 15,8× entre 256 e 1.021). |
 | `callback-producer` | §2.4 | `visitar` imprime 4, 9 e devolve 2. |
-| `captures` | §2.5 | 2, 63 e 64 capturas rodam; com 65 e 66 o Modal emite C que falha em `v_v64` e o nativo recusa a closure. |
-| `unit-ceiling` | §3.3 | 1.023 imports passam; 1.024 saem com status 2 e `too many source files (limit is 1024)`. |
-| `generic-arity` | §3.4 | 8 tipos formais rodam; 9 dão `unknown type 'I'`; 12 dão `I` a `L`. |
-| `vm-descriptors` | §4.2 | 255 structs consultadas em comptime passam; a 256ª falha. |
-| `vm-retry-output` | §4.2 | Profundidade 254: uma linha `evaluation` no build; 255 e 999: duas. |
+| `captures` | §2.5 | 2 a 200 capturas rodam nos três caminhos, e um callback com 70 também; com 300, o C roda e o nativo diz `a call that passes more than 256 values`. Antes, 65 capturas geravam C inválido. |
+| `unit-ceiling` | §3.3 | 16.383 imports passam e 16.384 saem com status 2; 2.000 pastas (um domínio cada) rodam; `link` com 4.081 arquivos ≤ 6× o de 1.021. Antes: 1.024 arquivos, 256 pastas, 11×. |
+| `generic-arity` | §3.4 | 8 tipos formais rodam; o nono é diagnosticado no próprio parâmetro, com o limite. Antes: `unknown type 'I'` onde o tipo era usado. |
+| `vm-descriptors` | §4.2 | 255, 256 e 3.000 structs consultadas em comptime dão `4 4`. Antes, a 256ª falhava. |
+| `vm-retry-output` | §4.2 | `evaluation` sai uma vez nas profundidades 254, 255, 999 e 1000 (esta com erro). Antes, duas vezes a partir de 255. |
 | `par-serial` | §1.6 | A referência serial imprime `3 9 11 3` nos três caminhos. |
 | `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching`: 826/962, 1.510/2.110, 3.270/6.070 e 5.114/8.202 bytes; os executáveis concordam; só `loops` diverge da fixture. |
 | `junction` | §5.9 | `choose` dá `9 4` em quatro caminhos, com ELF de 974 e 1.270 bytes; com efeito por braço, `9 1` e `4 11`. |
 | `reentry` | §5.10 | `outer 97 → inner 105 → outer 98 → inner 105` em GCC, Clang, ELF e stencils; o ELF arm64 é gerado. |
-| `interner-lengths` | Apêndice | Ao quadruplicar as structs, a fase `check` cresce ≥ 8× com comprimentos distintos e ≤ 8× com o mesmo comprimento. |
+| `method-receiver` | §5.11 | Um método altera a struct global ou o campo de uma local que o chama, inlinado ou não (`17 17 7 1 7 237`). Um método que usa a mesma global pelo nome é recusado no nativo; o C dá 111. |
+| `interner-lengths` | Apêndice | Ao quadruplicar as structs, a fase `check` cresce ≤ 8× com comprimentos distintos e fica ≤ 3× do caso com o mesmo comprimento. Antes, crescia 16×. |
 
-**O que a consolidação acrescentou.** Rodar as provas em vez de descrever as sondagens deu quatro fatos novos:
+**O que a consolidação acrescentou.** Rodar as provas em vez de descrever as sondagens deu quatro fatos novos, todos já corrigidos (ver [Implementação](#implementação)):
 
 - **O ciclo de 256 braços foi observado.** Com 512 braços, o estágio seguinte volta a consumir o match inteiro (`60 57`); com 513, volta a continuar só o último braço (`10 57`). A correção de `count & 0xff` precisa cobrir também esses dois casos.
 - **A fronteira do retry da VM é a profundidade 255.** Com a pilha inicial da VM, `deep(254)` imprime `evaluation` uma vez durante o build e `deep(255)` imprime duas. O build continua aceito, e o programa imprime o valor correto. A duplicação é só da saída de comptime.
 - **A regressão de cache tem agora uma reprodução mínima.** `main.modal` contém `u64 v = d.k(0)`, e `dep.modal` passa de `10 / (a + 1)` para `10 / a`. Depois da edição, `--cache` responde com status 0, e o build sem cache dá `'v' cannot be computed by the compiler: 'k' divides by zero`. A causa está em `unit_key`. A chave de uma unidade combina o hash do próprio fonte com o `decl_hash` das demais. Mudar só o corpo de `k` preserva a chave de `main.modal`, e a avaliação de `v`, que pertence à checagem de `main.modal`, é pulada. [Chave da unidade](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/sema/cache.c#L90-L104)
 - **O pico absoluto de nós depende do programa.** A tabela de §1.4 registra cerca de 184.094 KB para 4.096 braços em cadeia. O programa da prova, com `print(g(3))`, mede 143.132 KB, e o pico cresce em degraus, porque a região dobra. Por isso a prova compara a razão de crescimento, não o valor absoluto.
 
-**Condições de reprodução.** As provas exigem `gcc` e `clang` no `PATH`. As partes de ELF rodam em Linux x86-64; em outro host, essas verificações aparecem como não executadas. No Linux com glibc, `make` só compila com `-D_GNU_SOURCE` e com `<stdlib.h>` em `resolve.c`; ambos foram corrigidos nesta branch. O `make` também pode regenerar `stencils_*.h` com o clang local quando `src/v2/tools/stencilgen` é mais novo que os headers. Os tamanhos com stencils de §5.7 e §5.9 valem para os headers versionados: se `git status` mostrar esses headers modificados, restaure-os antes de medir. As afirmações sobre projetos externos (Koru, Par, QBE, LLVM, Go, LuaJIT, Forge, Bend, Elixir) dependem dessas toolchains e continuam como relato das sondagens.
+**Condições de reprodução.** As provas exigem `gcc` e `clang` no `PATH`. As partes de ELF rodam em Linux x86-64; em outro host, essas verificações aparecem como não executadas. No Linux com glibc, `make` e `make asan` só compilam com `-D_GNU_SOURCE` e com `<stdlib.h>` em `resolve.c`; ambos foram corrigidos nesta branch. O `make` também pode regenerar `stencils_*.h` com o clang local quando `src/v2/tools/stencilgen` é mais novo que os headers. Os tamanhos com stencils de §5.7 e §5.9 valem para os headers versionados: se `git status` mostrar esses headers modificados, restaure-os antes de medir. As afirmações sobre projetos externos (Koru, Par, QBE, LLVM, Go, LuaJIT, Forge, Bend, Elixir) dependem dessas toolchains e continuam como relato das sondagens.
+
+## Implementação
+
+As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) foram implementadas no branch `study/proofs`. Cada correção transformou a prova do defeito numa prova do comportamento corrigido, que falha com o compilador anterior. Depois de cada commit, `make test` manteve as 38 falhas da linha de base, e `make fuzz` (C, ELF com registradores e ELF com stencils) não mostrou divergência. Com `make asan`, a suíte, as provas e o fuzzer rodam sem relatório de AddressSanitizer ou UBSan, exceto vazamentos.
+
+| Etapa | O que mudou | Prova | Commit |
+|---|---|---|---|
+| A | A contagem de braços de uma cadeia satura em vez de dar a volta em 256, e os braços são dispostos uma vez. | `arms-count`, `arms-quadratic` | `773606e` |
+| A | O C avalia receptor e argumentos da esquerda para a direita quando mais de um valor pode chamar algo; `musttail` continua valendo. | `eval-order` | `28d9410` |
+| A | Todos os backends leem a lista inteira de capturas; acima de 256 valores, o nativo diz o limite. | `captures` | `1aeda25` |
+| A | O nono parâmetro conhecido em compilação é diagnosticado no lugar, com o limite. | `generic-arity` | `ef5cc1a` |
+| A | A tabela de descritores da VM cresce, com índice por `TypeId`. | `vm-descriptors` | `5ea0ea3` |
+| A | A saída de comptime vai para um diário por tentativa; só a última é publicada. | `vm-retry-output` | `6fa4c29` |
+| A | A chave de cache cobre os outros arquivos inteiros; `--sig` e `--audit` checam todos os corpos. | `cache-stale-comptime`, `cache-kinds` | `e7d8759` |
+| B | O interner mistura `len` no hash. | `interner-lengths` | `b124000` |
+| B | A chave de cache tira o próprio termo de um XOR mantido durante o carregamento. As entradas do cache são achadas por índice. | `cache-warm-linear` | `958bd72`, `284dabd` |
+| B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice. Teto: 16.384 arquivos, uma pasta cada. | `unit-ceiling` | `bf80c71` |
+| D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `491c633` |
+
+**Correções encontradas durante a implementação.** Três defeitos apareceram fora da lista do estudo:
+
+- **Método em struct global ou aninhada no nativo** (`a5327a5`, `956c6e3`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora a cópia é carregada depois dos argumentos e guardada de volta depois da chamada. Um método grande demais para inline terminava em segfault, porque o otimizador calculava o endereço do bloco direto na janela da chamada; agora cada cópia toma o endereço de novo.
+- **Ponteiros nulos com tamanho zero** (`284dabd`, `712ec0a`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
+- **Build em glibc** (`7944bad`, `5c39f03`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
+
+**O que continua limitado, de propósito.**
+
+- **Alias de receptor global no nativo.** Uma global de struct não tem endereço no MIR: seus campos são slots globais. A cópia preserva as escritas do próprio método, mas um método que também usa a mesma global pelo nome, direto ou pelo que chama, perderia uma escrita. Depois de emitir todas as funções, o nativo procura esse caso no grafo de chamadas e recusa o programa. O C passa um ponteiro real e dá o resultado esperado (`111`). Dar endereço a globais de struct, com o layout real, elimina a recusa.
+- **Tetos de representação.** O ID de unidade é `uint16_t` (16.384 arquivos), um especializado guarda 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`) e uma chamada nativa passa até 256 valores. Os três tetos são agora diagnosticados no ponto em que são atingidos.
+- **A chave de cache é conservadora.** Qualquer edição em outro arquivo invalida o cache de todos. Invalidar só quem consultou o produto alterado é a etapa F.
+
+**Roteiro das etapas C, E, F e G.** São desenho de longo prazo: cada uma fixa um contrato que os três caminhos (C, VM e nativo) precisam respeitar, e o primeiro passo de cada uma é uma prova que ainda não pode passar.
+
+| Etapa | O que já existe | Primeiro passo verificável |
+|---|---|---|
+| C. Contratos comuns | `--sig` registra efeitos por função (`run time (prints, …)`), `--audit` registra dependências e paradas, e a checagem de receptor deste branch já monta um grafo de chamadas sobre o MIR emitido. | Um resumo de efeitos único, calculado uma vez e lido por `--sig`, `--audit`, VM e nativo. A prova compara, para cada função de `examples/run`, o resumo com o comportamento observado nos três caminhos. |
+| E. Metaprogramação | Reflexão por `typeof(T).at(i)` na VM, com descritores agora sem limite. | Manifesto das entradas que uma avaliação de comptime leu (arquivos, descritores, configuração do domínio) e chave de cache derivada dele. A prova edita uma entrada não lida e mostra que o resultado é reaproveitado. |
+| F. Escala de produção | Cache por arquivo com chave conservadora; índices lineares em unidades, pastas, manifestos e entradas. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
+| G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
@@ -127,7 +169,7 @@ x.(2: u8(10)).(_: u8(20)).(inc)
 
 **Chamadas com argumentos.** A aplicação unária existente, `valor.(normalizar)`, é um bom ponto de partida para APIs de std. Para mais argumentos, `decode(bytes, perfil)` já expressa a chamada. Uma experiência independente seria `bytes.(decode, perfil)`, com receptor sempre no primeiro parâmetro explícito. Vale testar se a vírgula comunica argumento ou alternativa antes de adotar essa forma. Em `x.(f(y))`, a branch já avalia a entrada e depois chama `f(y)`. Inferir injeção pela aridade tornaria a leitura dependente das sobrecargas. Além disso, `u64(40).(p.limit)` já pode produzir o valor de um campo, e `_` pode ser uma variável dentro de uma chamada. As melhorias da soma e dos braços independem dessa decisão sobre chamadas. [Resolução atual do estágio][pipe]
 
-**Critérios de aceitação.** Verifiquei os exemplos agrupado e encadeado em ELF x86-64 e no C gerado com GCC e Clang. Os três preservaram a saída dos braços para `2` e `3`, o silêncio do braço único como instrução para `3` e os resultados **7 e 3** de `x.(2: 7)` como expressão. Para entrada assinada `3`, `x.(x + 2)` deu **5** e `x.(-2)` deu **−2**. A branch rejeitou a soma abreviada e `else:`. O teste do protótipo deve incluir uma cabeça e um operando que registrem quando rodam, uma alternativa com efeito que deve ficar silenciosa e um grupo seguido de continuação. No teste de leitura, mostre o trecho sem comentários e peça à pessoa que antecipe a saída para duas entradas e indique qual valor chega ao estágio seguinte. · [Prova `arms`](study-proofs.md#arms) · [Prova `proposals-rejected`](study-proofs.md#proposals-rejected)
+**Critérios de aceitação.** Verifiquei os exemplos agrupado e encadeado em ELF x86-64 e no C gerado com GCC e Clang. Os três preservaram a saída dos braços para `2` e `3`, o silêncio do braço único como instrução para `3` e os resultados **7 e 3** de `x.(2: 7)` como expressão. Para entrada assinada `3`, `x.(x + 2)` deu **5** e `x.(-2)` deu **−2**. A branch rejeitou a soma abreviada e `else:`. O teste do protótipo deve incluir uma cabeça e um operando que registrem quando rodam, uma alternativa com efeito que deve ficar silenciosa e um grupo seguido de continuação. No teste de leitura, mostre o trecho sem comentários e peça à pessoa que antecipe a saída para duas entradas e indique qual valor chega ao estágio seguinte. · [Prova `arms`](study-proofs.md#arms) · [Prova `proposals`](study-proofs.md#proposals)
 
 **Implementação.** Preserve a AST compacta. Em vez de reconstruir o match a cada sufixo, acumule descritores temporários com IDs de origem e classe de estágio. Para cada braço guarde o índice de resultado; para o trecho atualmente aberto basta o estado `nenhum`, `um` ou `vários`. Marque o fim de um grupo quando fechar parênteses ou mudar de construção. Materialize a lista contígua uma vez. Uma pilha de builders com marcas delimitadas por parse de expressão permite recuo em caso de erro. Use IDs e offsets através de operações que podem movimentar uma região C. Adicione nós de superfície persistentes apenas se formatter, diagnósticos ou macros precisarem conservar a construção depois. [Parser Pratt e `led_stage`][pipe] · [`NodeList`, staging e `list_finish`][nodelist]
 
@@ -244,7 +286,7 @@ A especificação desse segundo recurso precisa definir capacidade da fila, orde
 
 #### Evidência atual e critérios para aceitar a proposta
 
-Fiz uma sondagem serial na revisão indicada no início do documento. Um array com primeiro byte 3 e último 9 alimentou duas funções unárias, e seus retornos foram guardados numa struct comum. Depois criei `a := &bytes` e `b := &bytes` e escrevi 7 e 11 no mesmo elemento em sequência. Uma função do usuário chamada `par` foi aplicada por `u8(2).(par)`. O ELF nativo, o C com GCC e o C com Clang produziram **`3 9 11 3`**. Substituir a construção da struct pela grafia proposta gerou erro de parsing. A experiência confirma três fatos concretos para o desenho: a struct serve como referência serial, dois nomes podem alcançar a mesma célula e reservar `par` globalmente quebraria código válido. A execução paralela e o seu desempenho ainda dependem de um protótipo. · [Prova `par-serial`](study-proofs.md#par-serial) · [Prova `proposals-rejected`](study-proofs.md#proposals-rejected)
+Fiz uma sondagem serial na revisão indicada no início do documento. Um array com primeiro byte 3 e último 9 alimentou duas funções unárias, e seus retornos foram guardados numa struct comum. Depois criei `a := &bytes` e `b := &bytes` e escrevi 7 e 11 no mesmo elemento em sequência. Uma função do usuário chamada `par` foi aplicada por `u8(2).(par)`. O ELF nativo, o C com GCC e o C com Clang produziram **`3 9 11 3`**. Substituir a construção da struct pela grafia proposta gerou erro de parsing. A experiência confirma três fatos concretos para o desenho: a struct serve como referência serial, dois nomes podem alcançar a mesma célula e reservar `par` globalmente quebraria código válido. A execução paralela e o seu desempenho ainda dependem de um protótipo. · [Prova `par-serial`](study-proofs.md#par-serial) · [Prova `proposals`](study-proofs.md#proposals)
 
 | Ensaio a acrescentar | Critério de aceitação |
 |---|---|
@@ -1156,6 +1198,8 @@ O padrão que os ensaios sugerem para o Modal é medir cada fronteira usando a m
 | E. Metaprogramação controlada | Esquema binário tipado, reflexão lógica e física, manifesto de entradas observadas, origem das funções geradas. | O gerador permanece determinístico, depurável e compatível com cache? |
 | F. Escala de produção | Cache por produto, artefatos relocáveis, seletor de um alvo e paralelismo medido. | Builds grandes e edições locais mantêm custo auditável sem perder paridade de comportamento? |
 | G. Paralelismo do programa | Grupo binário de leitura, referência serial, executor hospedado e evidência de sobreposição real. Expandir para fatias exclusivas depois de verificar a separação. | O contrato resiste a alias, contexto implícito, erro duplo e grupo aninhado com um trabalhador? |
+
+Estado: A, B e D estão implementadas no branch `study/proofs`, cada uma com prova; C, E, F e G têm o primeiro passo verificável descrito em [Implementação](#implementação).
 
 O caso transversal mais produtivo é **um codec binário sobre buffer fornecido pelo chamador**. Em desktop, uma entrada em memória testa sucesso, falha e replay. Em firmware, a aplicação fornece capacidades de plataforma. A mesma API usa `.(...)`, pode consultar metadados gerados, retorna erro ou valor, conserva a procedência do buffer e exige pouca alocação. As propriedades testáveis passam pelo frontend, análise, interpretação MIR e emissão nativa. Esse caso dá ao projeto uma linha de base antes de generalizar handlers, functors, macros de gramática e paralelismo.
 
