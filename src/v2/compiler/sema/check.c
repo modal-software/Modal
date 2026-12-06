@@ -3289,7 +3289,7 @@ static int type_params(SymId fn, int *index, NameId *names)
     NodeId decl = SYM(fn)->decl;
     NodeId ret = fn_ret_node(u, NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl);
     int k = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         const AstNode *pt = NODE(u, p)->a ? NODE(u, NODE(u, p)->a) : NULL;
         if (!pt || pt->kind != AST_TYPE_NAME || pt->aux || TOK(u, pt->tok)->len != 4 ||
@@ -3302,6 +3302,21 @@ static int type_params(SymId fn, int *index, NameId *names)
         for (NodeId q = fn_params(u, fn); q && !used; q = NEXT(u, q))
         {
             used = q != p && NODE(u, q)->a && type_names(u, NODE(u, q)->a, name);
+        }
+        if (used && k == SPEC_MAX_BOUND)
+        {
+            // A specialization keeps its bindings in arrays of SPEC_MAX_BOUND: say so here, at the
+            // parameter, not later as an unknown type where it is used (study §3.4).
+            if (!(SYM(fn)->flags & SYM_F_LIMIT))
+            {
+                SYM(fn)->flags |= SYM_F_LIMIT;
+                const Token *t = TOK(u, NODE(u, p)->tok);
+                diag_at(u, NODE(u, p)->tok, "error",
+                        "'%.*s' is one type parameter too many: a function takes at most %d "
+                        "parameters known while compiling",
+                        t->len, TSTART(t), SPEC_MAX_BOUND);
+            }
+            continue;
         }
         if (used)
         {

@@ -305,16 +305,17 @@ def generic_program(n):
 
 
 @proof("generic-arity", "§3.4",
-       "Uma especialização guarda até 8 parâmetros (`SPEC_MAX_BOUND`): o nono tipo formal sai "
-       "como `unknown type`, embora declarado.")
+       "Uma especialização guarda até 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`). O "
+       "nono é diagnosticado no próprio parâmetro, com o limite. Antes, o erro aparecia depois, como "
+       "`unknown type 'I'` onde o tipo era usado, embora declarado.")
 def _(c):
     src = write("generic8.modal", generic_program(8))
     for b, out in backends(src).items():
         c.eq("8 tipos formais, " + b, "1", flat(out))
-    for n, names in ((9, "I"), (12, "IJKL")):
+    for n in (9, 12):
         st, log = sh([BIN, write("generic%d.modal" % n, generic_program(n))])
-        got = "".join(re.findall(r"unknown type '(\w)'", log))
-        c.eq("%d tipos formais: tipos desconhecidos" % n, names, got)
+        c.has("%d tipos formais: primeiro erro" % n,
+              "'I' is one type parameter too many: a function takes at most 8", first_error(log))
 
 
 @proof("unit-ceiling", "§3.3",
