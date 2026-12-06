@@ -2414,6 +2414,11 @@ static void emit_regs(const MirFunc *f)
                 emit(ST_guarded_call, H(f->frame_size), in->var, 0, (SymId)in->imm, 0);
                 break;
             }
+            if (in->sub == MIR_CALL_SYS) // a system call: its values in the window, as a call's
+            {
+                emit(ST_sys, H(f->frame_size), 0, 0, 0, 0);
+                break;
+            }
             regs_call(f, (SymId)in->imm);
             break;
         case MIR_RET:
@@ -2645,6 +2650,11 @@ static void emit_stencils(const MirFunc *f)
                     emit(ST_copy, j, f->frame_size + j, 0, 0, 0);
                 }
                 emit(ST_tail, 0, 0, 0, (SymId)in->imm, 0);
+                break;
+            }
+            if (in->sub == MIR_CALL_SYS)
+            {
+                emit(ST_sys, f->frame_size, 0, 0, 0, 0);
                 break;
             }
             emit(in->sub == MIR_CALL_GUARD ? ST_guarded_call : ST_call, f->frame_size,

@@ -3105,6 +3105,50 @@ static NodeId arena_argument(NodeId call);
 static void copy_fields(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, SymId st);
 static uint32_t struct_slots(SymId s);
 
+// `call(n, a, ...)` (std.sys.call): every value is computed first (one may call something, which
+// reuses the window), then the number and six arguments go to the window's slots 0 to 6 (0 for
+// one not given), and the system's result comes back in slot 0. A number is widened to 64 bits
+// by its sign, a reference is its address, a []u8 is the address of its bytes (after its length).
+static MirSlot lower_sys_call(NodeId id)
+{
+    Unit *u = L.u;
+    if (!sema_capturing() && target_get()->os != TOS_LINUX) // (the compiler itself makes none)
+    {
+        unsupported(NODE(u, NODE(u, id)->a)->tok, "a system call on a target that is not Linux");
+    }
+    MirSlot vals[7];
+    int n = 0;
+    for (NodeId a = NODE(u, id)->b; a && n < 7; a = NEXT(u, a))
+    {
+        TypeId t = u->types[a];
+        if (t == T_STR)
+        {
+            MirSlot sp = lower_expr(a);
+            vals[n] = temp();
+            bini(MB_ADD, MV_U64, vals[n], sp, 8);
+        }
+        else if (type_is_int(t))
+        {
+            vals[n] = lower_as(a, t == T_INT_LIT || is_signed(int_variant(t)) ? T_I64 : T_U64);
+        }
+        else
+        {
+            vals[n] = lower_expr(a); // a reference, a bool
+        }
+        n++;
+    }
+    for (int j = 0; j < 7; j++)
+    {
+        into(j < n ? vals[j] : emit_const(0), SLOT_WIN | (MirSlot)j);
+    }
+    MirInst *call = inst(MIR_CALL);
+    call->sub = MIR_CALL_SYS;
+    call->imm = 0;
+    MirSlot r = temp();
+    into(SLOT_WIN | 0, r);
+    return r;
+}
+
 static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, MirSlot *args, const uint32_t *argk,
                            const uint32_t *argw, int nargs)
 {
@@ -3556,6 +3600,10 @@ static MirSlot lower_call(NodeId id)
     if (callee->kind == AST_IDENT && sema_is_std_print(u, u->refs[n->a]))
     {
         return lower_output(n->b, 1, put);
+    }
+    if (callee->kind == AST_IDENT && sema_std_member(u, u->refs[n->a]) == STD_SYS_CALL)
+    {
+        return lower_sys_call(id);
     }
     if (callee->kind == AST_IDENT && sema_std_member(u, u->refs[n->a]) == STD_SYS_PUT)
     {
@@ -6279,6 +6327,11 @@ void mir_print(const MirFunc *f, FILE *out)
             break;
         case MIR_CALL:
         {
+            if (in->sub == MIR_CALL_SYS)
+            {
+                fprintf(out, "    syscall\n");
+                break;
+            }
             int l;
             const char *callee = symbol_name((SymId)in->imm, &l);
             if (in->sub == MIR_CALL_TAIL)

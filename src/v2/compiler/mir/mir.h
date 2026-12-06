@@ -83,6 +83,9 @@ typedef enum
 // them) holds the panic's number. var & 1: the callee says `, error` (else the error slot is 0
 // when it returns). MIR_TRAP's imm is its panic's number.
 #define MIR_CALL_GUARD 2
+// MIR_CALL sub MIR_CALL_SYS: a system call (std.sys.call; imm is 0, no function). Its number and
+// six arguments are the window's slots 0 to 6, and its result comes back in slot 0, as a call's.
+#define MIR_CALL_SYS 3
 #define MIR_IS_TAIL(in) ((in)->op == MIR_CALL && (in)->sub == MIR_CALL_TAIL)
 #define MIR_ENDS(in) ((in)->op == MIR_RET || ((in)->op == MIR_TRAP && (in)->sub != MIR_TRAP_PART) || MIR_IS_TAIL(in))
 // Has a label as a target (imm); and does the code after it not follow from it?

@@ -445,6 +445,7 @@ typedef enum
     STD_NONE,
     STD_PRINT,
     STD_SYS_PUT, // one byte to the system output
+    STD_SYS_CALL, // a system call: its number and up to six arguments, its result (Linux)
 } StdMember;
 int sema_std_member(const Unit *u, SymId binding);
 // The language's primitives (docs/std.md §2): predeclared names, never keywords. The checker marks
@@ -554,6 +555,7 @@ enum
     EFFECT_ALLOCATES = 8, // it takes the `arena` context
     EFFECT_ERROR = 16,    // an error can come back from it
     EFFECT_STOPS = 32,    // a panic can end the program from it (division, index, assert, ...)
+    EFFECT_SYSTEM = 64,   // a system call (std.sys.call): anything the system does
 };
 int sema_effects(SymId fn);
 // Why fn has effect fx (one EFFECT_ bit): "prints, util.modal:8", "..., through 'log', ...".

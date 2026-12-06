@@ -7,7 +7,7 @@
 --
 -- A limit says which effects the functions of a domain may have, seen from outside it: a call
 -- into the domain whose function does more is an error, at the limit. The effects are those of a
--- function's card, as `--sig` writes them: prints, device, global, error, stops, allocates.
+-- function's card, as `--sig` writes them: prints, device, global, error, stops, allocates, system.
 limit: struct {
     []u8 domain,
     bool prints,
@@ -16,12 +16,13 @@ limit: struct {
     bool fails,     -- the card's `error`
     bool stops,
     bool allocates,
+    bool system,    -- a system call (std.sys.call)
 }
 
 -- The limit of the domain of that folder (its name, as the contract writes it): nothing allowed.
 domain(name: []u8): limit {
     return limit{ domain: name, prints: false, device: false, global: false, fails: false,
-                  stops: false, allocates: false }
+                  stops: false, allocates: false, system: false }
 }
 
 -- The same limit, with this effect allowed too.
@@ -33,7 +34,8 @@ allow(self: limit, effect: []u8, site: site): limit {
         "error": self.fails = true
         "stops": self.stops = true
         "allocates": self.allocates = true
-        _: trap(site, ": '", effect, "' is not an effect (prints, device, global, error, stops, allocates)\n")
+        "system": self.system = true
+        _: trap(site, ": '", effect, "' is not an effect (prints, device, global, error, stops, allocates, system)\n")
     }
     return self
 }

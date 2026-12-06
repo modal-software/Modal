@@ -758,6 +758,10 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             break;
         case MIR_CALL:
         {
+            if (in->sub == MIR_CALL_SYS)
+            {
+                return stop(vm, sym, "makes a system call (std.sys.call), which the compiler does not make");
+            }
             SymId callee = (SymId)in->imm;
             const CtFunc *g = function(callee);
             if (g->state != 1)

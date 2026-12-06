@@ -330,7 +330,8 @@ enum
     FX_DEVICE = EFFECT_DEVICE,   // a register: a field placed with `@`, or a device
     FX_MUTABLE = EFFECT_GLOBAL,  // a mutable module-level variable, read or written
     FX_ALLOC = EFFECT_ALLOCATES, // the `arena` context
-    FX_KIND = FX_OUTPUT | FX_DEVICE | FX_MUTABLE,
+    FX_SYSTEM = EFFECT_SYSTEM,   // a system call (std.sys.call)
+    FX_KIND = FX_OUTPUT | FX_DEVICE | FX_MUTABLE | FX_SYSTEM,
 };
 // Kept small (3 bytes a symbol, 12 a call, 16 a returned error) and outside the arena, which
 // a big program fills with its bodies: malloc'd tables, grown in place.
@@ -2747,6 +2748,7 @@ int sema_std_member(const Unit *u, SymId s)
 {
     return is_std_path(u, s, "print", "io")       ? STD_PRINT
            : is_std_path(u, s, "put", "sys")      ? STD_SYS_PUT
+           : is_std_path(u, s, "call", "sys")     ? STD_SYS_CALL
                                                   : STD_NONE;
 }
 
@@ -3370,6 +3372,51 @@ static void check_sys_put(Check *c, NodeId id, uint32_t at)
 }
 
 static int same_group(SymId a, SymId b);
+static void pw_sys_args(Check *c, NodeId args, uint32_t at);
+
+// `call := import("std").sys.call`, `call(n, a, ...)`: Linux's system call n with up to six
+// arguments, each a number, a reference (`&buf`: its address) or a []u8 (the address of its
+// bytes). Its value is what the system gives back, an i64: a negative one is -errno. It is the
+// system's door, unchecked (the system reads and writes at the addresses it is given): std
+// wraps it in functions that are checked.
+static void check_sys_call(Check *c, NodeId id, uint32_t at)
+{
+    Unit *u = c->u;
+    note_effect(c, FX_SYSTEM, at);
+    NodeId args = NODE(u, id)->b;
+    // (with no --target, the C backend builds for this machine: its own compiler says)
+    if (target_get()->os == TOS_NONE || (cx.target_given && target_get()->os != TOS_LINUX))
+    {
+        diag_at(u, at, "error", "std.sys.call makes a Linux system call, and the target is %s: %s",
+                target_get()->name,
+                target_get()->os == TOS_NONE ? "bare metal has no system" : "macOS keeps its system-call numbers private");
+    }
+    int n = 0;
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        n++;
+    }
+    if (n < 1 || n > 7)
+    {
+        diag_at(u, at, "error", "std.sys.call takes the call's number and up to six arguments: call(n, a, b, ...)");
+        check_args(c, args, 0);
+        return;
+    }
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        TypeId t = check_expr(c, a);
+        TypeKind k = type_kind(t);
+        if (a == args ? !type_is_int(t) : !(type_is_int(t) || k == T_PTR || t == T_STR || t == T_BOOL))
+        {
+            char buf[64];
+            diag_at(u, NODE(u, a)->tok, "error",
+                    a == args ? "a system call's number is an integer, not %s"
+                              : "a system call takes numbers, references (`&buf`) and []u8, not %s",
+                    type_str(t, buf, sizeof(buf)));
+        }
+    }
+    pw_sys_args(c, args, at);
+}
 
 // Do two definitions of the set take this many arguments, of other types? Then the argument
 // types choose (docs/std.md §7): the first definition, in the order written, that every argument
@@ -5263,6 +5310,11 @@ static TypeId check_call(Check *c, NodeId id)
             check_sys_put(c, id, cn->tok);
             return T_VOID;
         }
+        if (member == STD_SYS_CALL)
+        {
+            check_sys_call(c, id, cn->tok);
+            return T_I64;
+        }
         if (kind == NAME_BUILTIN || member == STD_PRINT) // write(...) and std's print
         {
             route_output(c, id, cn->tok);
@@ -5705,6 +5757,34 @@ static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId
     {
         pw_forks = (PwFork *)grow(pw_forks, &pw_forks_cap, pw_nforks + 1, sizeof(PwFork));
         pw_forks[pw_nforks++] = (PwFork){u, *TOK(u, pw_call_tok(u, call)), *TOK(u, NODE(u, expr)->tok), fn, param};
+    }
+}
+
+// A system call's arguments: the system may write at every address it is given, so a reference
+// passed is a write through what it points to (G1), and a branch of a fork makes none (the
+// system's calls happen in an order, as a device register's touches do).
+static void pw_sys_args(Check *c, NodeId args, uint32_t at)
+{
+    Unit *u = c->u;
+    if (c->pw_fork)
+    {
+        diag_at(u, at, "error",
+                "a system call is made in an order, and this one is in a branch of a fork: make it before or "
+                "after the fork");
+    }
+    for (NodeId a = args; a && pw_depth; a = NEXT(u, a))
+    {
+        if (type_kind(u->types[a]) != T_PTR)
+        {
+            continue;
+        }
+        PwNames names = {{0}, 0, 0};
+        pw_names(c, a, &names);
+        for (int k = 0; k < names.n; k++)
+        {
+            pw_write = (PwWrite *)grow(pw_write, &pw_write_cap, pw_nwrite + 1, sizeof(PwWrite));
+            pw_write[pw_nwrite++] = (PwWrite){names.keys[k], u->id, (uint32_t)(TSTART(TOK(u, at)) - u->src)};
+        }
     }
 }
 
@@ -9422,6 +9502,7 @@ int sema_effect_reason(SymId fn, int fx, char *buf, size_t size)
                        : fx == EFFECT_GLOBAL   ? "a mutable module variable"
                        : fx == EFFECT_ERROR    ? "an error can come back"
                        : fx == EFFECT_STOPS    ? "a panic can stop the program"
+                       : fx == EFFECT_SYSTEM   ? "a system call"
                                                : "takes the arena";
     const Unit *u = &cx.units[w ? w->unit : SYM(at)->unit];
     uint32_t off = 0;
@@ -9710,6 +9791,16 @@ void sema_forks_finish(void)
                      "(%s): touch it before or after the fork",
                      len, name, place);
         }
+        else if (!f->param && f->callee < cl_n && (cl_fx[f->callee] & FX_SYSTEM))
+        {
+            sema_effect_reason(f->callee, EFFECT_SYSTEM, where, sizeof(where));
+            const char *said = "a system call, "; // (what the reason starts with)
+            const char *place = strncmp(where, said, strlen(said)) == 0 ? where + strlen(said) : where;
+            diag_tok(f->u, &f->at, "error",
+                     "a system call is made in an order, and '%.*s' makes one in a branch of a fork (%s): make "
+                     "it before or after the fork",
+                     len, name, place);
+        }
     }
     free(unknown);
     pw_nforks = 0;
@@ -9738,8 +9829,8 @@ const char *sema_fn_kind(SymId fn, char *buf, size_t size)
     {
         return "both";
     }
-    // The reason given: output first, then a device, then a variable.
-    int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : FX_MUTABLE;
+    // The reason given: output first, then a device, then a system call, then a variable.
+    int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : k & FX_SYSTEM ? FX_SYSTEM : FX_MUTABLE;
     char why[300];
     sema_effect_reason(fn, fx, why, sizeof(why));
     snprintf(buf, size, "run time  (%s)", why);

@@ -989,7 +989,7 @@ def _(c):
          "'main' (main.modal), has it (a panic can stop the program, wire.modal:6)", compiles(src)[1])
     # What build.modal says wrong, the compiler says where.
     src = limit_project("lim_typo", LIMIT_WIRE, "net := build.domain(\"net\").allow(\"print\")\n")
-    c.has("um efeito que não existe", "'print' is not an effect (prints, device, global, error, stops, allocates)",
+    c.has("um efeito que não existe", "'print' is not an effect (prints, device, global, error, stops, allocates, system)",
           compiles(src)[1])
     src = limit_project("lim_domain", LIMIT_WIRE, "net := build.domain(\"nett\").allow(\"prints\")\n")
     c.eq("um domínio que não está no build", (1, "build.modal:2:1: no domain named 'nett' is part of this build: "
@@ -1330,6 +1330,63 @@ def _(c):
     bad = write("arrfield_imutavel/main.modal",
                 "grid: struct { x: [4]u8 }\nmain(): u8 {\n    grid g\n    g.x[1] = 3\n    return 0\n}\n")
     c.has("campo imutável", "'x' is immutable (declared `x: T`)", compiles(bad)[1])
+
+
+@proof("sys-call", "§2.1, §6 (etapa G: G5, o pré-requisito)",
+       "Código Modal faz uma chamada de sistema do Linux: `call := import(\"std\").sys.call`, "
+       "`call(n, a, ...)` com até seis argumentos (números, referências, `[]u8`) e um i64 de volta "
+       "(negativo: -errno). `write`, `getpid`, um `close` que falha, um `pipe` que o sistema escreve "
+       "por `&fds` e um `read` para `&buf` dão a mesma saída em GCC, Clang, ELF e stencils, sem a "
+       "biblioteca C; o que o programa imprimiu antes sai antes. A ficha diz `system`; um limite de "
+       "domínio sem `allow(\"system\")` a recusa. Não roda em compilação, nem num ramo de garfo, "
+       "nem num alvo que não é Linux.")
+def _(c):
+    head = "print := import(\"std\").io.print\ncall := import(\"std\").sys.call\n"
+    src = write("syscall/main.modal", head +
+                "i64 say(text: []u8) { return call(1, 1, text, text.len) }\n"
+                "main(): u8 {\n    print(\"first\")\n    n := say(\"hi\\n\")\n    pid := call(39)\n"
+                "    bad := call(3, 999)\n    [2]i32 fds\n    made := call(22, &fds)\n"
+                "    sent := call(1, fds[1], \"abc\", 3)\n    [8]u8 buf\n    got := call(0, fds[0], &buf, 8)\n"
+                "    print(n, pid > 0, bad, made, sent, got, buf[0], buf[2], buf[3])\n    return 0\n}\n")
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        c.skip("a mesma saída nos backends", "needs Linux x86-64 (the numbers are x86-64's)")
+    else:
+        c.outputs("write, getpid, close que falha, pipe, read", "first hi 3 true -9 0 3 3 97 99 0", src, stencils=True)
+    st, log = sh([BIN, "--sig", "main.modal"], cwd=os.path.dirname(src))
+    card = [l.strip() for l in log.splitlines() if l.strip().startswith("effects:")]
+    c.eq("a ficha de say e de main", ["effects: system", "effects: prints, system"], card[:2])
+    def refused(name, text, expected, *flags):
+        bad = write("syscall_" + name + "/main.modal", head + text)
+        c.has(name, expected, compiles(bad, *flags)[1])
+    body = "main(): u8 {\n    return u8(call(39) > 0)\n}\n"
+    refused("macos", body, "std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its "
+            "system-call numbers private", "--target", "x86_64-macos")
+    refused("bare", body, "the target is x86_64-none: bare metal has no system", "--target", "x86_64-none")
+    refused("comptime", "i64 pid() { return call(39) }\nk := pid()\nmain(): u8 { return u8(k) }\n",
+            "'k' cannot be computed by the compiler: 'pid' makes a system call (std.sys.call), which the compiler "
+            "does not make")
+    pair = "pair: struct { i64 a, u64 b }\nu64 size(t: []u8) { return t.len }\n"
+    refused("garfo", pair + "main(): u8 {\n    t := \"abc\"\n    p := t.pair{ a: call(39), b: size }\n"
+            "    return u8(p.b)\n}\n",
+            "a system call is made in an order, and this one is in a branch of a fork: make it before or after the fork")
+    refused("garfo-funcao", pair + "i64 pid_of(t: []u8) { return call(39) }\n"
+            "main(): u8 {\n    t := \"abc\"\n    p := t.pair{ a: pid_of, b: size }\n    return u8(p.b)\n}\n",
+            "a system call is made in an order, and 'pid_of' makes one in a branch of a fork (main.modal:5): "
+            "make it before or after the fork")
+    refused("argumento", "point: struct { u64 x }\nmain(): u8 {\n    p := point{ x: 1 }\n    call(1, p)\n    return 0\n}\n",
+            "a system call takes numbers, references (`&buf`) and []u8, not point")
+    refused("aridade", "main(): u8 {\n    call(1, 2, 3, 4, 5, 6, 7, 8)\n    return 0\n}\n",
+            "std.sys.call takes the call's number and up to six arguments")
+    # the effect is limited as the others are: a domain whose function makes one, called from outside
+    wire = "call := import(\"std\").sys.call\ni64 pid() { return call(39) }\n"
+    def project(name, allow):
+        write(name + "/io/mod.modal", "version := \"0.1.0\"\n")
+        write(name + "/io/pid.modal", wire)
+        write(name + "/build.modal", "build := import(\"std\").build\nio := build.domain(\"io\")" + allow + "\n")
+        return write(name + "/main.modal", "p := import(\"./io/pid\")\nmain(): u8 { return u8(p.pid() > 0) }\n")
+    c.eq("limite sem system", "build.modal:2:1: the limit of 'io' does not allow system: 'pid', called by 'main' "
+         "(main.modal), has it (a system call, pid.modal:2)", compiles(project("syscall_limit", ""))[1])
+    c.eq("limite com system", (0, "ok"), compiles(project("syscall_allow", ".allow(\"system\")")))
 
 
 @proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",

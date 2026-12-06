@@ -1381,6 +1381,33 @@ static void emit_call(Emit *e, NodeId id)
         PUT(e, ")");
         return;
     }
+    if (callee->kind == AST_IDENT && sema_std_member(u, u->refs[n->a]) == STD_SYS_CALL)
+    {
+        // `call(n, a, ...)`: each value into a word of its own, left to right (C's arguments have
+        // no order), then the output so far, then the call (m_sys, in the prelude). A []u8 gives
+        // the address of its bytes.
+        char tmp[48];
+        int j = 0;
+        PUT(e, "({ ");
+        for (NodeId a = n->b; a && j < 7; a = NEXT(u, a), j++)
+        {
+            TypeId t = u->types[a];
+            snprintf(tmp, sizeof(tmp), "uint64_t m_sys%u_%d = ", (unsigned)id, j);
+            put(e, tmp);
+            int sig = t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64 || t == T_INT || t == T_INT_LIT;
+            put(e, t == T_STR || type_kind(t) == T_PTR ? "(uint64_t)(uintptr_t)(" : sig ? "(uint64_t)(int64_t)(" : "(uint64_t)(");
+            emit_expr(e, a);
+            put(e, t == T_STR ? ").ptr; " : "); ");
+        }
+        PUT(e, "if (mrt_len) mrt_flush(); m_sys("); // (the output so far first: the program's order)
+        for (int k = 0; k < 7; k++)
+        {
+            snprintf(tmp, sizeof(tmp), k < j ? "%sm_sys%u_%d" : "%s0", k ? ", " : "", (unsigned)id, k);
+            put(e, tmp);
+        }
+        PUT(e, "); })");
+        return;
+    }
     if (!fn)
     {
         unsupported(e, callee->tok, "calling something that is not a Modal function");
@@ -3719,6 +3746,27 @@ static const char *const prelude =
     "} m_str;\n"
     "\n"
     "#define M_STR(s) ((m_str){(const uint8_t *)(s), sizeof(s) - 1})\n"
+    // std.sys.call: a Linux system call, made here (no C library function is called for it).
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "static inline int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)\n"
+    "{\n"
+    "    register uint64_t r10 __asm__(\"r10\") = d, r8 __asm__(\"r8\") = e, r9 __asm__(\"r9\") = f;\n"
+    "    uint64_t r;\n"
+    "    __asm__ volatile(\"syscall\" : \"=a\"(r) : \"a\"(n), \"D\"(a), \"S\"(b), \"d\"(c), \"r\"(r10), \"r\"(r8), \"r\"(r9)\n"
+    "                     : \"rcx\", \"r11\", \"memory\");\n"
+    "    return (int64_t)r;\n"
+    "}\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "static inline int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)\n"
+    "{\n"
+    "    register uint64_t x8 __asm__(\"x8\") = n, x0 __asm__(\"x0\") = a, x1 __asm__(\"x1\") = b, x2 __asm__(\"x2\") = c;\n"
+    "    register uint64_t x3 __asm__(\"x3\") = d, x4 __asm__(\"x4\") = e, x5 __asm__(\"x5\") = f;\n"
+    "    __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x5) : \"memory\");\n"
+    "    return (int64_t)x0;\n"
+    "}\n"
+    "#else\n"
+    "#define m_sys(...) m_sys_is_a_linux_system_call_and_this_is_not_linux\n"
+    "#endif\n"
     // A tail call (`return f(...)` of the same prototype): Modal's loops are recursion.
     "#if defined(__has_attribute)\n"
     "#if __has_attribute(musttail)\n"

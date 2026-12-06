@@ -166,7 +166,7 @@ void audit_function(const MirFunc *f)
     for (size_t i = 0; i < f->n; i++)
     {
         const MirInst *in = &f->code[i];
-        if (in->op == MIR_CALL)
+        if (in->op == MIR_CALL && in->sub != MIR_CALL_SYS)
         {
             SymId to = (SymId)in->imm;
             audit_call(f->sym, to);
@@ -306,9 +306,9 @@ void audit_print(void)
     // A limit in build.modal refuses more; without one, this is where a new effect shows.
     printf("effects each domain brings in (its functions called from outside it; build.modal can limit them)\n");
     {
-        static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates"};
+        static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
         static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
-                                   EFFECT_ALLOCATES};
+                                   EFFECT_ALLOCATES, EFFECT_SYSTEM};
         size_t listed = 0;
         for (uint32_t d = 0; d < cx.ndomains; d++)
         {
@@ -330,7 +330,7 @@ void audit_print(void)
             }
             printf("  %s:", domain_name(d));
             const char *sep = " ";
-            for (int k = 0; k < 6; k++)
+            for (int k = 0; k < 7; k++)
             {
                 if (fx & bits[k])
                 {
@@ -351,7 +351,7 @@ void audit_print(void)
             }
             printf("  (limit:");
             sep = " ";
-            for (int k = 0; k < 6; k++)
+            for (int k = 0; k < 7; k++)
             {
                 if (limit & bits[k])
                 {

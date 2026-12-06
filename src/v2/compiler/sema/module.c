@@ -1115,9 +1115,9 @@ static void sig_line(const char *indent, const char *sig, const char *kind)
 // The effect card under a function's line: `effects: prints, error`, or `effects: none`.
 static void effects_line(const char *indent, SymId fn)
 {
-    static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates"};
+    static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
     static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
-                               EFFECT_ALLOCATES};
+                               EFFECT_ALLOCATES, EFFECT_SYSTEM};
     int fx = sema_effects(fn);
     if (fx < 0)
     {
@@ -1125,7 +1125,7 @@ static void effects_line(const char *indent, SymId fn)
     }
     printf("%seffects:", indent);
     const char *sep = " ";
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 7; i++)
     {
         if (fx & bits[i])
         {
@@ -2208,10 +2208,10 @@ static void build_limits(void)
         return;
     }
     Unit *b = &cx.units[build_at - 1];
-    static const char *const fields[] = {"prints", "device", "global", "fails", "stops", "allocates"};
+    static const char *const fields[] = {"prints", "device", "global", "fails", "stops", "allocates", "system"};
     static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
-                               EFFECT_ALLOCATES};
-    static const char *const card[] = {"prints", "device", "global", "error", "stops", "allocates"};
+                               EFFECT_ALLOCATES, EFFECT_SYSTEM};
+    static const char *const card[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
     for (SymId id = 1; id < cx.syms.size; id++)
     {
         const Symbol *s = SYM(id);
@@ -2253,7 +2253,7 @@ static void build_limits(void)
                 dlen = agg->len[off / 8];
                 continue;
             }
-            for (int k = 0; k < 6; k++)
+            for (int k = 0; k < 7; k++)
             {
                 if ((size_t)fl == strlen(fields[k]) && memcmp(fname, fields[k], (size_t)fl) == 0 &&
                     ((agg->slots[off / 8] >> (8 * (off % 8))) & 0xff))
@@ -2315,7 +2315,7 @@ static void build_limits(void)
             {
                 continue; // (the first few say enough)
             }
-            for (int k = 0; k < 6; k++)
+            for (int k = 0; k < 7; k++)
             {
                 if (!(beyond & bits[k]))
                 {
