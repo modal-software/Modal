@@ -751,8 +751,6 @@ void cache_note_unit(Unit *u)
 
 // ---- lookup and record -------------------------------------------------------------------------
 
-static int array_loaded; // (cache_lookup)
-
 int cache_lookup(Unit *u)
 {
     if (!cx.cache)
@@ -776,14 +774,21 @@ int cache_lookup(Unit *u)
     {
         const CacheReach *row = &ld_reach[e->reach_at + r];
         uint32_t w;
-        if (!unit_by_path(row->path, &w) && !array_loaded)
+        // std/array.modal and std/bytes.modal are loaded when checking meets an array's method
+        // or a []u8's stage, which a skipped file does not (study, I1): a reach into one of them
+        // loads that one here (a std file's path hash is of its path inside std: relative_hash)
+        if (!unit_by_path(row->path, &w))
         {
-            // std/array.modal and std/bytes.modal are loaded when checking meets an array's
-            // method or a []u8's stage, which a skipped file does not (study, I1): a reach into
-            // them loads them here, once
-            array_loaded = 1;
-            module_std_file("array");
-            module_std_file("bytes");
+            static const char *const on_demand[] = {"array", "bytes"};
+            for (int k = 0; k < 2; k++)
+            {
+                char rel[32];
+                int n = snprintf(rel, sizeof(rel), "/%s.modal", on_demand[k]);
+                if (row->path == hash_bytes(rel, (size_t)n, 3 ^ 0x5354))
+                {
+                    module_std_file(on_demand[k]);
+                }
+            }
         }
         if (!unit_by_path(row->path, &w) || body_hash(&cx.units[w], row->id) != row->hash)
         {
