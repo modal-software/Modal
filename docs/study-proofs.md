@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 3c9fcba (compiler modified), Linux x86_64, backends: gcc, clang, elf.
+Execução: 4092c7a, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -147,10 +147,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.2x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.5x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 2.2x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 3.9x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -245,12 +245,12 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-xd8dlcwx/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-8si0sx56/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.607 ms | info |
+| fase link, 4.081 arquivos | — | 11.760 ms | info |
 | fase link, 4.080/1.020 imports | <= 6x | 4.7x | ok |
 
 <a id="vm-descriptors"></a>
@@ -303,9 +303,9 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.365 ms | info |
+| fase check, mesmo comprimento, 4096 structs | — | 0.388 ms | info |
 | fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.536 ms | info |
+| fase check, comprimentos distintos, 4096 structs | — | 0.565 ms | info |
 | fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
 | fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
@@ -335,7 +335,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 38.2x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 51.2x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -354,14 +354,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.417 ms | info |
+| check frio | — | 6.940 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.173 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.0x | ok |
-| light editado: o cache volta a acertar | >= 5x | 39.6x | ok |
+| check depois de editar light | — | 0.196 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 35.4x | ok |
+| light editado: o cache volta a acertar | >= 5x | 103.6x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 13.6x | ok |
-| y editado: o cache volta a acertar | >= 5x | 29.1x | ok |
+| y editado: check frio/depois da edição | >= 5x | 35.8x | ok |
+| y editado: o cache volta a acertar | >= 5x | 100.6x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -375,9 +375,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.225 ms | info |
-| check quente, 4401 arquivos | — | 1.174 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.2x | ok |
+| check quente, 1101 arquivos | — | 0.341 ms | info |
+| check quente, 4401 arquivos | — | 1.618 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.7x | ok |
 
 <a id="par-serial"></a>
 
@@ -586,7 +586,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 292.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 296.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -662,14 +662,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 38.3x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 57.7x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.4x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 10.2x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.8x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -698,15 +698,15 @@ Reproduzir: `make study P=cache-measure`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| programas medidos (checam e dizem o que o cache pulou) | 74 | 74 | ok |
-| programas que carregam a std | — | 26 | info |
-| frio: check somado | — | 12.5 ms | info |
+| programas medidos (checam e dizem o que o cache pulou) | 75 | 75 | ok |
+| programas que carregam a std | — | 27 | info |
+| frio: check somado | — | 18.6 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 1.4 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 7 de 26 (check 5.3 ms) | info |
+| quente: check somado | — | 2.0 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 7 de 27 (check 7.6 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.3 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 26 de 26 (check 6.6 ms) | info |
-| declaração nova na std: todos os que a carregam checam de novo | 26 | 26 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 27 de 27 (check 10.7 ms) | info |
+| declaração nova na std: todos os que a carregam checam de novo | 27 | 27 | ok |
 
 <a id="type-each"></a>
 
