@@ -1222,9 +1222,10 @@ def _(c):
     c.eq("declaração nova na std: todos os que a carregam checam de novo", loaders, again)
 
 @proof("type-each", "§4.3, §6 (etapa E: E2)",
-       "`grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de "
+       "`type.each(point, F: regra)` no nível de módulo é uma struct com os campos de "
        "`point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra "
-       "com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, "
+       "com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado "
+       "mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, "
        "e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, "
        "Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que "
        "não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, "
