@@ -280,6 +280,8 @@ def untrap(result, binary):
     return out, status
 
 
+# Linux x86-64: the ELF backend (the native in-memory run and Mach-O are macOS only).
+LINUX = sys.platform.startswith("linux") and os.uname().machine == "x86_64"
 tested = differ = traps = 0
 for i in range(N):
     path = os.path.join(WORK, "f%d.modal" % i)
@@ -292,10 +294,18 @@ for i in range(N):
         os.remove(path)
         continue
     arm, x86 = path + ".arm", path + ".x86"
-    subprocess.run([BIN, "--backend", "native", "-o", arm, path], stdout=subprocess.DEVNULL)
-    subprocess.run([BIN, "--target", "x86_64-macos", "-o", x86, path], stdout=subprocess.DEVNULL)
-    results = [run([BIN, "--run", path]), run([BIN, "--backend", "native", "--run", path]),
-               untrap(run([arm]), arm), untrap(run([x86]), x86)]
+    if LINUX:  # no in-memory run here: the x86-64 ELF, by registers and by stencils
+        subprocess.run([BIN, "--target", "x86_64-linux", "-o", arm, path], stdout=subprocess.DEVNULL)
+        subprocess.run([BIN, "--target", "x86_64-linux", "-o", x86, path], stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, MODAL_REGS="0"))
+        results = [run([BIN, "--run", path]), untrap(run([arm]), arm), untrap(run([x86]), x86)]
+        names = ["C", "elf", "stencils"]
+    else:
+        subprocess.run([BIN, "--backend", "native", "-o", arm, path], stdout=subprocess.DEVNULL)
+        subprocess.run([BIN, "--target", "x86_64-macos", "-o", x86, path], stdout=subprocess.DEVNULL)
+        results = [run([BIN, "--run", path]), run([BIN, "--backend", "native", "--run", path]),
+                   untrap(run([arm]), arm), untrap(run([x86]), x86)]
+        names = ["C", "in memory", "exec", "x86-64"]
     tested += 1
     traps += b"division by zero" in results[0][0]
     if b"ct false" in results[0][0]:  # the compiler and the program computed different values
@@ -305,7 +315,7 @@ for i in range(N):
     elif any(r != results[0] for r in results):
         differ += 1
         print("DIFF", path)
-        for name, r in zip(["C", "in memory", "exec", "x86-64"], results):
+        for name, r in zip(names, results):
             print("  %-9s" % name, r)
     else:
         for f in (path, arm, x86, arm + ".traps", x86 + ".traps"):
