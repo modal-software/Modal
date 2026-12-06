@@ -58,6 +58,7 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 | `generic-arity` | §3.4 | 8, 9, 26 e 100 tipos formais com outros tantos valores, 12 funções e 12 comprimentos, e um literal de 20 parâmetros sem tipo rodam em todos os backends. Antes: `unknown type 'I'` no nono, e depois um limite de 8. |
 | `vm-descriptors` | §4.2 | 255, 256 e 3.000 structs consultadas em comptime dão `4 4`. Antes, a 256ª falhava. |
 | `effect-card` | §2.1, §6 C | Cada função e cada especialização tem uma ficha (`effects: prints, device, global, error, stops, allocates` ou `none`) calculada sempre. Uma função por efeito, nos três caminhos: o que C, ELF e VM observam é o que a ficha diz. `apply` com `loud` imprime e com `quiet` não. Uma panic que chega por um braço ou pela cláusula seguinte aparece em `main`. Em todas as execuções de `examples/run`, o que `main` faz está na ficha. |
+| `effect-limit` | §2.1, §6 C | Um `build.modal` com `build.domain("net").allow("prints").allow("stops")` aceita `net` e não muda o programa em nenhum backend; o C emitido não tem nada dele. Quando `net` passa a escrever uma global, o build com limite quebra no limite, com a cadeia até o efeito (também com `--cache`), e o build sem limite compila, com o `--audit` mostrando `net: prints, global, stops  (no limit)`. Um efeito com nome errado e um domínio que não está no build são erros. |
 | `vm-retry-output` | §4.2 | `evaluation` sai uma vez nas profundidades 254, 255, 999 e 1000 (esta com erro). Antes, duas vezes a partir de 255. |
 | `par-serial` | §1.6 | A referência serial imprime `3 9 11 3` nos três caminhos. |
 | `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching`: 826/962, 1.510/2.110, 3.270/6.070 e 5.114/8.202 bytes; os executáveis concordam; só `loops` diverge da fixture. |
@@ -93,6 +94,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `64af449`, `a080ed9` |
 | B | A chave de cache de um arquivo é uma árvore de Merkle sobre o que ele importa e o `mod.modal` do domínio, com um ciclo como um nó só. Editar um arquivo não invalida quem não depende dele. | `cache-unrelated-edit`, `cache-stale-comptime` | `95815b1` |
 | C | Ficha de efeitos por função e por especialização (C1, C4), coletada com ou sem `--sig` e impressa por ele. As chamadas são uma tabela só de arestas com flags, fechada uma vez por componentes fortemente conexos (Tarjan iterativo), no lugar dos dois pontos fixos (kinds e conjuntos de erros). | `effect-card` | `b432cad` |
+| C | `build.modal` em Modal, ao lado da entrada, com `std.build`: o limite de efeitos de um domínio (C2). Uma chamada de fora a uma função cuja ficha passa do limite é erro no limite; sem limite, o `--audit` lista o que cada domínio traz (C3). | `effect-limit` | `3296ae2` |
 | D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `8d2773e` |
 
 **Correções encontradas durante a implementação.** Cinco defeitos apareceram fora da lista do estudo:
@@ -113,7 +115,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 
 | Etapa | O que já existe | Primeiro passo verificável |
 |---|---|---|
-| C. Contratos comuns | **Feito o primeiro passo** (`effect-card`): a ficha única, calculada sempre e uma vez, lida por `--sig`; observada em C, ELF e VM. | Os limites por domínio no `build.modal` (C2), que quebram só quem declarou um (C3), e `--audit` mostrando o efeito novo de uma dependência. Depois, VM e nativo consultando a ficha em vez de decidir por opcode. |
+| C. Contratos comuns | **Feitos C1 a C4** (`effect-card`, `effect-limit`): a ficha única, calculada sempre e uma vez, lida por `--sig`, `--audit` e pelos limites do `build.modal`; observada em C, ELF e VM. | VM e nativo consultando a ficha em vez de decidir por opcode. As outras configurações do build (cache, executor, perfil, orçamentos, mapa de memória) passando do `mod.modal` para o `build.modal`. A ficha no cache (F), para que o cache volte a valer com um `build.modal`. |
 | E. Metaprogramação | Reflexão por `typeof(T).at(i)` na VM, com descritores agora sem limite. | Manifesto das entradas que uma avaliação de comptime leu (arquivos, descritores, configuração do domínio) e chave de cache derivada dele. A prova edita uma entrada não lida e mostra que o resultado é reaproveitado. |
 | F. Escala de produção | Cache por arquivo, com chave de Merkle sobre as dependências; índices que crescem com o build em unidades, pastas, manifestos e entradas; até 1.048.576 arquivos. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
 | G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
@@ -124,7 +126,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 |---|---|
 | **Ordem** | C → uniões gerais → F → E → G. |
 | C1 | A ficha de cada função registra: imprime, dispositivo, global mutável, devolve erro, **pode parar o programa** (panic/trap) e **aloca**. "Pode não terminar" fica de fora. |
-| C2 | O compilador infere os efeitos; um limite por domínio é declarado no **`build.modal`**, não no `mod.modal`. |
+| C2 | O compilador infere os efeitos; um limite por domínio é declarado no **`build.modal`**, não no `mod.modal`. Forma aprovada: a lista dos efeitos permitidos, `build.domain("net").allow("prints").allow("stops")`, com os nomes da ficha. Um `allow` por efeito porque o Modal não tem operador de bits, e acrescentar um seria compilador; um nome errado é um `trap` do próprio `allow`. O primeiro `build.modal` aceita só os limites; as outras configurações vêm depois. |
 | C3 | Um efeito novo numa dependência só quebra o consumidor que declarou um limite; fora isso, aparece no `--audit`. |
 | C4 | Uma ficha por especialização. |
 | F1 | Cache por produto: assinatura, valor de comptime, corpo inline. O cache fica fora do binário. |
@@ -150,7 +152,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 
 **Roadmap, sem data:** rede na std (em tempo de execução) e, se fizer sentido, na compilação, com as mesmas regras do porteiro.
 
-**`build.modal`** (C2). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
+**`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
@@ -1239,7 +1241,7 @@ O padrão que os ensaios sugerem para o Modal é medir cada fronteira usando a m
 | F. Escala de produção | Cache por produto, artefatos relocáveis, seletor de um alvo e paralelismo medido. | Builds grandes e edições locais mantêm custo auditável sem perder paridade de comportamento? |
 | G. Paralelismo do programa | Grupo binário de leitura, referência serial, executor hospedado e evidência de sobreposição real. Expandir para fatias exclusivas depois de verificar a separação. | O contrato resiste a alias, contexto implícito, erro duplo e grupo aninhado com um trabalhador? |
 
-Estado: A, B e D estão implementadas no branch `study/proofs`, cada uma com prova. De C, o primeiro passo está feito (a ficha de efeitos, prova `effect-card`). E, F e G têm o primeiro passo verificável descrito em [Implementação](#implementação).
+Estado: A, B e D estão implementadas no branch `study/proofs`, cada uma com prova. De C, estão feitos a ficha de efeitos e os limites por domínio no `build.modal` (provas `effect-card` e `effect-limit`). E, F e G têm o primeiro passo verificável descrito em [Implementação](#implementação).
 
 O caso transversal mais produtivo é **um codec binário sobre buffer fornecido pelo chamador**. Em desktop, uma entrada em memória testa sucesso, falha e replay. Em firmware, a aplicação fornece capacidades de plataforma. A mesma API usa `.(...)`, pode consultar metadados gerados, retorna erro ou valor, conserva a procedência do buffer e exige pouca alocação. As propriedades testáveis passam pelo frontend, análise, interpretação MIR e emissão nativa. Esse caso dá ao projeto uma linha de base antes de generalizar handlers, functors, macros de gramática e paralelismo.
 

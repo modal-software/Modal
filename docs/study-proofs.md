@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: b432cad, Linux x86_64, backends: gcc, clang, elf.
+Execução: 3296ae2, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -31,6 +31,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`method-receiver`](#method-receiver) | §5.11 (consolidação) | confirmada | Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia uma cópia, as escritas se perdiam e um método grande demais para inline terminava em segfault. |
 | [`native-sizes`](#native-sizes) | §5.7 | confirmada | Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três executáveis concordam; só `loops` diverge da fixture. |
 | [`effect-card`](#effect-card) | §2.1, §6 (etapa C) | confirmada | Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM observam está na ficha. |
+| [`effect-limit`](#effect-limit) | §2.1, §6 (etapa C: C2, C3) | confirmada | Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio (`build.domain("net").allow("prints")`). Uma chamada de fora do domínio a uma função cuja ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário. |
 
 <a id="stages"></a>
 
@@ -129,10 +130,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.6x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 4.1x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 4.2x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -227,13 +228,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-m40i0n9d/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-6d29ut3z/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 10.170 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 3.0x | ok |
+| fase link, 4.081 arquivos | — | 10.737 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.9x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -285,11 +286,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.365 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.527 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.9x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.343 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.5x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.530 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 5.0x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -317,7 +318,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 71.6x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 62.1x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -336,14 +337,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.138 ms | info |
+| check frio | — | 1.966 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.134 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 16.0x | ok |
-| light editado: o cache volta a acertar | >= 5x | 85.5x | ok |
+| check depois de editar light | — | 0.129 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 15.2x | ok |
+| light editado: o cache volta a acertar | >= 5x | 65.5x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 15.5x | ok |
-| y editado: o cache volta a acertar | >= 5x | 85.5x | ok |
+| y editado: check frio/depois da edição | >= 5x | 14.5x | ok |
+| y editado: o cache volta a acertar | >= 5x | 65.5x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -357,9 +358,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.145 ms | info |
-| check quente, 4401 arquivos | — | 0.709 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.9x | ok |
+| check quente, 1101 arquivos | — | 0.147 ms | info |
+| check quente, 4401 arquivos | — | 0.801 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
 
 <a id="par-serial"></a>
 
@@ -570,3 +571,28 @@ Reproduzir: `make study P=effect-card`
 | device: ficha de send | device | device | ok |
 | execuções de examples/run comparadas | >= 100 | 232.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
+
+<a id="effect-limit"></a>
+
+## `effect-limit` (§2.1, §6 (etapa C: C2, C3)): confirmada
+
+Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio (`build.domain("net").allow("prints")`). Uma chamada de fora do domínio a uma função cuja ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário.
+
+Reproduzir: `make study P=effect-limit`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| o limite cobre o que net faz | (0, 'ok') | (0, 'ok') | ok |
+| com build.modal, o programa, gcc | send 3 3 25 | send 3 3 25 | ok |
+| com build.modal, o programa, clang | send 3 3 25 | send 3 3 25 | ok |
+| com build.modal, o programa, elf | send 3 3 25 | send 3 3 25 | ok |
+| o C emitido não tem nada do build.modal | não | não | ok |
+| efeito novo na dependência: o build com limite quebra | 1 | 1 | ok |
+| o erro, no limite | build.modal:2:1: the limit of 'net' does not allow global: 'half', called by 'main' (main.modal), has it (a mutable module variable, wire.modal:9) | build.modal:2:1: the limit of 'net' does not allow global: 'half', called by 'main' (main.modal), has it (a mutable module variable, wire.modal:9) | ok |
+| com --cache, a segunda vez também | (1, "build.modal:2:1: the limit of 'net' does not allow global: 'half', called by 'main' (main.modal), has it (a mutable module variable, wire.modal:9)") | (1, "build.modal:2:1: the limit of 'net' does not allow global: 'half', called by 'main' (main.modal), has it (a mutable module variable, wire.modal:9)") | ok |
+| o mesmo efeito sem limite: nada quebra | (0, 'ok') | (0, 'ok') | ok |
+| sem limite, o --audit mostra o que net traz | net: prints, global, stops  (no limit) | net: prints, global, stops  (no limit) | ok |
+| a cadeia até o efeito | build.modal:2:1: the limit of 'net' does not allow prints: 'send', called by 'main' (main.modal), has it (prints, through 'say', log.modal:3) | build.modal:2:1: the limit of 'net' does not allow prints: 'send', called by 'main' (main.modal), has it (prints, through 'say', log.modal:3) | ok |
+| stops fora do limite | build.modal:2:1: the limit of 'net' does not allow stops: 'half', called by 'main' (main.modal), has it (a panic can stop the program, wire.modal:6) | build.modal:2:1: the limit of 'net' does not allow stops: 'half', called by 'main' (main.modal), has it (a panic can stop the program, wire.modal:6) | ok |
+| um efeito que não existe | 'print' is not an effect (prints, device, global, error, stops, allocates) | build.modal:2:1: 'net' cannot be computed by the compiler: 'allow' fails at build.modal:2:28: allow("print"): 'print' is not an effect (prints, device, global, error, stops, allocates) | ok |
+| um domínio que não está no build | (1, "build.modal:2:1: no domain named 'nett' is part of this build: the limit would hold nothing") | (1, "build.modal:2:1: no domain named 'nett' is part of this build: the limit would hold nothing") | ok |
