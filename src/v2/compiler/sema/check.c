@@ -22,24 +22,71 @@
 
 #define MAX_LOCALS 256
 
-// Functions made once per type (see specialize): the specializations and their bound names.
-#define SPEC_MAX_BOUND 8
+// Functions made once per type (see specialize): the specializations and their bound names. A
+// function takes any number of parameters known while compiling: each array has n entries (nt
+// for the types written as values), allocated for this one (study §3.4: they were 8 at most).
 typedef struct
 {
     SymId fn, of;  // the specialization and the generic function
     uint32_t n;
-    NameId names[SPEC_MAX_BOUND];
-    TypeId types[SPEC_MAX_BOUND];  // a type parameter's type (T_NONE for a value)
-    uint8_t is_value[SPEC_MAX_BOUND];
-    uint64_t values[SPEC_MAX_BOUND]; // a value parameter's value (`i` of field(v, i))
-    NodeId texpr[SPEC_MAX_BOUND];  // the signature's types written as values (`T.at(i).of`)
-    TypeId ttype[SPEC_MAX_BOUND];  // and the types they stand for, here
+    NameId *names;
+    TypeId *types;    // a type parameter's type (T_NONE for a value)
+    uint8_t *is_value;
+    uint64_t *values; // a value parameter's value (`i` of field(v, i))
+    NodeId *texpr;    // the signature's types written as values (`T.at(i).of`)
+    TypeId *ttype;    // and the types they stand for, here
     uint32_t nt;
     uint8_t generated, queued;      // checked for the backend / waiting for its turn
     uint8_t failed;                 // a type of its signature could not be computed: reported
     uint32_t index;                 // its place: SPEC_AT(index) is this one
     uint32_t depth;                 // specializations made inside one another down to this one
 } Spec;
+// 0 a type, 1 a value, 2 a function (its symbol in values); is_value NULL: all types.
+#define SPEC_IS_VALUE(sp, i) ((sp)->is_value ? (sp)->is_value[i] : 0)
+// Parameters known while compiling, as a function's signature and body give them: their place in
+// the parameter list (-1: a type variable, read from the arguments) and their names. Grown as they
+// are found.
+typedef struct
+{
+    int *index;
+    NameId *names;
+    int cap;
+} Bound;
+
+static void *grow_or_die(void *p, size_t bytes)
+{
+    p = realloc(p, bytes ? bytes : 1);
+    if (!p)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    return p;
+}
+
+static void bound_room(Bound *b, int need)
+{
+    if (need <= b->cap)
+    {
+        return;
+    }
+    int cap = b->cap ? b->cap * 2 : 16;
+    while (cap < need)
+    {
+        cap *= 2;
+    }
+    b->index = (int *)grow_or_die(b->index, (size_t)cap * sizeof(int));
+    b->names = (NameId *)grow_or_die(b->names, (size_t)cap * sizeof(NameId));
+    b->cap = cap;
+}
+
+static void bound_free(Bound *b)
+{
+    free(b->index);
+    free(b->names);
+    memset(b, 0, sizeof(*b));
+}
+
 // No limit on how many: they are kept in blocks that never move (a binding points into one while
 // a nested one is made). A chain of specializations each made inside the last deeper than
 // SPEC_DEPTH_MAX is an endless recursion on values known while compiling.
@@ -57,6 +104,31 @@ static inline Spec *SPEC_AT(uint32_t i) // a function: its argument is read once
     return &spec_blocks[i / SPEC_BLOCK][i % SPEC_BLOCK];
 }
 static uint32_t nspecs;
+
+// A specialization's bindings: one allocation for names, types, values and is_value.
+static void spec_bindings_alloc(Spec *sp, int k)
+{
+    size_t n = (size_t)(k ? k : 1);
+    char *m = (char *)grow_or_die(NULL, n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId) + 1));
+    memset(m, 0, n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId) + 1));
+    sp->values = (uint64_t *)m; // (first: the widest, aligned)
+    sp->names = (NameId *)(m + n * sizeof(uint64_t));
+    sp->types = (TypeId *)(m + n * (sizeof(uint64_t) + sizeof(NameId)));
+    sp->is_value = (uint8_t *)(m + n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId)));
+}
+
+static void spec_bindings_free(Spec *sp)
+{
+    free(sp->values);
+    free(sp->texpr);
+    free(sp->ttype);
+    sp->values = NULL;
+    sp->names = NULL;
+    sp->types = NULL;
+    sp->is_value = NULL;
+    sp->texpr = NULL;
+    sp->ttype = NULL;
+}
 
 // Indexes over specs, so no lookup walks the table (a walk per function or per call made the
 // check and the lowering O(functions x specializations)):
@@ -872,7 +944,7 @@ TypeId sema_named_type(const Unit *u, NodeId id)
     }
     for (uint32_t b = 0; binding && b < binding->n; b++)
     {
-        if (!binding->is_value[b] && binding->names[b] == token_name(TOK(u, n->tok)))
+        if (!SPEC_IS_VALUE(binding, b) && binding->names[b] == token_name(TOK(u, n->tok)))
         {
             return binding->types[b]; // T in a specialization: the type it was made for
         }
@@ -1402,7 +1474,7 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         }
         for (uint32_t i = 0; binding && i < binding->n; i++)
         {
-            if (binding->names[i] == token_name(t) && !binding->is_value[i])
+            if (binding->names[i] == token_name(t) && !SPEC_IS_VALUE(binding, i))
             {
                 return binding->types[i]; // `v: T` in a specialization: the type T was given
             }
@@ -1475,7 +1547,7 @@ uint32_t sema_spec_functions(SymId fn, SymId *out, uint32_t cap)
     uint32_t n = 0;
     for (uint32_t i = 0; sp && i < sp->n && n < cap; i++)
     {
-        if (sp->is_value[i] == 2)
+        if (SPEC_IS_VALUE(sp, i) == 2)
         {
             out[n++] = (SymId)sp->values[i];
         }
@@ -1498,7 +1570,7 @@ TypeId sema_bound_type(SymId fn, NameId name)
     const Spec *sp = fn ? spec_of(fn) : NULL;
     for (uint32_t i = 0; sp && i < sp->n; i++)
     {
-        if (!sp->is_value[i] && sp->names[i] == name)
+        if (!SPEC_IS_VALUE(sp, i) && sp->names[i] == name)
         {
             return sp->types[i];
         }
@@ -1533,7 +1605,7 @@ int sema_bound_value(const Unit *u, NodeId id, uint64_t *out)
     }
     for (uint32_t i = 0; i < binding->n; i++)
     {
-        if (binding->is_value[i] && binding->names[i] == name)
+        if (SPEC_IS_VALUE(binding, i) && binding->names[i] == name)
         {
             *out = binding->values[i];
             return 1;
@@ -1693,7 +1765,7 @@ static TypeId param_type(Unit *u, NodeId param, SymId owner, int loud)
         NameId name = length_bound_name(TOK(u, NODE(u, param)->tok));
         for (uint32_t b = 0; binding && b < binding->n; b++)
         {
-            if (binding->is_value[b] == 1 && binding->names[b] == name)
+            if (SPEC_IS_VALUE(binding, b) == 1 && binding->names[b] == name)
             {
                 TypeId elem = resolve_type(u, NODE(u, slice)->a, owner, loud);
                 if (elem == T_NONE)
@@ -1719,7 +1791,7 @@ static TypeId param_type(Unit *u, NodeId param, SymId owner, int loud)
         NameId name = token_name(TOK(u, NODE(u, param)->tok)); // the function a specialization was made for
         for (uint32_t b = 0; binding && b < binding->n; b++)
         {
-            if (binding->names[b] == name && binding->is_value[b] == 2)
+            if (binding->names[b] == name && SPEC_IS_VALUE(binding, b) == 2)
             {
                 return type_make(T_FUNC, (SymId)binding->values[b]);
             }
@@ -2229,7 +2301,7 @@ static NameKind find_name(Check *c, const Token *t, SymId *sym, TypeId *type)
     }
     for (uint32_t b = 0; binding && b < binding->n; b++)
     {
-        if (binding->is_value[b] == 1 && binding->names[b] == name)
+        if (SPEC_IS_VALUE(binding, b) == 1 && binding->names[b] == name)
         {
             *type = T_U64; // `N` of `xs: [N]T`: a number the specialization was made for
             return NAME_BUILTIN;
@@ -2503,7 +2575,7 @@ static TypeId check_type_query(Check *c, NodeId id, uint32_t at, int prim)
     TypeId t = a->kind == AST_IDENT ? prim_type(TOK(u, a->tok)) : T_NONE;
     for (uint32_t b = 0; binding && a->kind == AST_IDENT && t == T_NONE && b < binding->n; b++)
     {
-        if (!binding->is_value[b] && binding->names[b] == token_name(TOK(u, a->tok)))
+        if (!SPEC_IS_VALUE(binding, b) && binding->names[b] == token_name(TOK(u, a->tok)))
         {
             t = binding->types[b]; // `fieldsof(T)` in a specialization: the type T was given
         }
@@ -3126,7 +3198,8 @@ static int expr_names(const Unit *u, NodeId id, NameId name, int list, int depth
     return 0;
 }
 
-// The types fn's signature writes as values (AST_TYPE_EXPR nodes: of its parameters, its result).
+// The types fn's signature writes as values (AST_TYPE_EXPR nodes: of its parameters, its result),
+// cap at most; out NULL: only counted.
 static int sig_type_exprs(SymId fn, NodeId *out, int cap)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
@@ -3138,7 +3211,11 @@ static int sig_type_exprs(SymId fn, NodeId *out, int cap)
     {
         if (NODE(u, t)->kind == AST_TYPE_EXPR)
         {
-            out[k++] = t;
+            if (out)
+            {
+                out[k] = t;
+            }
+            k++;
         }
     }
     for (NodeId p = fn_params(u, fn); p && k < cap; p = NEXT(u, p))
@@ -3147,26 +3224,37 @@ static int sig_type_exprs(SymId fn, NodeId *out, int cap)
         {
             if (NODE(u, t)->kind == AST_TYPE_EXPR)
             {
-                out[k++] = t;
+                if (out)
+                {
+                    out[k] = t;
+                }
+                k++;
             }
         }
     }
     return k;
 }
 
+// Every type fn's signature writes as a value, in an array of the caller's (to free); its count.
+static int sig_type_exprs_all(SymId fn, NodeId **out)
+{
+    int n = sig_type_exprs(fn, NULL, 1 << 30);
+    *out = n ? (NodeId *)grow_or_die(NULL, (size_t)n * sizeof(NodeId)) : NULL;
+    return n ? sig_type_exprs(fn, *out, n) : 0;
+}
+
 static int sig_exprs_name(SymId fn, NameId name)
 {
-    NodeId te[SPEC_MAX_BOUND];
-    int n = sig_type_exprs(fn, te, SPEC_MAX_BOUND);
+    NodeId *te;
+    int n = sig_type_exprs_all(fn, &te);
     const Unit *u = &cx.units[SYM(fn)->unit];
-    for (int i = 0; i < n; i++)
+    int hit = 0;
+    for (int i = 0; i < n && !hit; i++)
     {
-        if (expr_names(u, NODE(u, te[i])->a, name, 0, 0))
-        {
-            return 1;
-        }
+        hit = expr_names(u, NODE(u, te[i])->a, name, 0, 0);
     }
-    return 0;
+    free(te);
+    return hit;
 }
 
 // The parameters of fn that its signature takes as types (index into its parameter list, after
@@ -3206,16 +3294,16 @@ int sema_is_type_variable(SymId s)
 }
 
 // The type variables a type node names, added to names[k..] once each; the new count.
-static int type_vars_in(const Unit *u, NodeId t, SymId owner, NameId *names, int k, int depth)
+static int type_vars_in(const Unit *u, NodeId t, SymId owner, Bound *b, int k, int depth)
 {
-    for (; t && depth < 32 && k < SPEC_MAX_BOUND; depth++)
+    for (; t && depth < 32; depth++)
     {
         const AstNode *n = NODE(u, t);
         if (n->kind == AST_TYPE_FUNC)
         {
             for (NodeId q = n->a; q; q = NEXT(u, q))
             {
-                k = type_vars_in(u, q, owner, names, k, depth + 1);
+                k = type_vars_in(u, q, owner, b, k, depth + 1);
             }
             t = n->b;
             continue;
@@ -3226,11 +3314,12 @@ static int type_vars_in(const Unit *u, NodeId t, SymId owner, NameId *names, int
             int seen = 0;
             for (int j = 0; j < k && !seen; j++)
             {
-                seen = names[j] == name;
+                seen = b->names[j] == name;
             }
             if (name && !seen && prim_type(TOK(u, n->tok)) == T_NONE && type_variable(u, name, owner))
             {
-                names[k++] = name;
+                bound_room(b, k + 1);
+                b->names[k++] = name;
             }
             return k;
         }
@@ -3277,7 +3366,7 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
     return T_NONE;
 }
 
-static int type_params(SymId fn, int *index, NameId *names)
+static int type_params(SymId fn, Bound *b)
 {
     SymId st = sema_std_type();
     if (!st || SYM(fn)->kind != SYM_METHOD || spec_of(fn))
@@ -3303,37 +3392,24 @@ static int type_params(SymId fn, int *index, NameId *names)
         {
             used = q != p && NODE(u, q)->a && type_names(u, NODE(u, q)->a, name);
         }
-        if (used && k == SPEC_MAX_BOUND)
-        {
-            // A specialization keeps its bindings in arrays of SPEC_MAX_BOUND: say so here, at the
-            // parameter, not later as an unknown type where it is used (study §3.4).
-            if (!(SYM(fn)->flags & SYM_F_LIMIT))
-            {
-                SYM(fn)->flags |= SYM_F_LIMIT;
-                const Token *t = TOK(u, NODE(u, p)->tok);
-                diag_at(u, NODE(u, p)->tok, "error",
-                        "'%.*s' is one type parameter too many: a function takes at most %d "
-                        "parameters known while compiling",
-                        t->len, TSTART(t), SPEC_MAX_BOUND);
-            }
-            continue;
-        }
         if (used)
         {
-            index[k] = i;
-            names[k++] = name;
+            bound_room(b, k + 1);
+            b->index[k] = i;
+            b->names[k++] = name;
         }
     }
     // then the type variables its parameters name: no argument of their own (index -1), read
     // from the arguments at each call
     int before = k;
-    for (NodeId p = fn_params(u, fn); p && k < SPEC_MAX_BOUND; p = NEXT(u, p))
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p))
     {
-        k = NODE(u, p)->a ? type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, names, k, 0) : k;
+        k = NODE(u, p)->a ? type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, b, k, 0) : k;
     }
+    bound_room(b, k);
     for (int j = before; j < k; j++)
     {
-        index[j] = -1;
+        b->index[j] = -1;
     }
     return k;
 }
@@ -3388,8 +3464,10 @@ static int sig_generic(SymId fn)
         {
             return 1; // `xs: [N]T`: a length given while compiling
         }
-        NameId tv[1];
-        if (pt && type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, tv, 0, 0))
+        Bound tv = {0};
+        int named = pt && type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, &tv, 0, 0);
+        bound_free(&tv);
+        if (named)
         {
             return 1; // `a: T` of std's `T: type`: a type read from the argument
         }
@@ -3517,7 +3595,7 @@ static int body_tokens(SymId fn, TokenVec *out)
     return 1;
 }
 
-static int compile_params(SymId fn, int *index, NameId *names, int *types_count);
+static int compile_params(SymId fn, const int **index, const NameId **names, int *types_count);
 
 // A function a body calls by this name (in fn's file, or through an import binding), or 0.
 static SymId called_function(const Unit *u, SymId fn, const Token *name)
@@ -3540,13 +3618,14 @@ static int passes_compile_time(const Unit *u, SymId fn, const Token *callee, con
                                const Token *close, NameId p)
 {
     SymId g = called_function(u, fn, callee);
-    int index[SPEC_MAX_BOUND], ntypes;
-    NameId names[SPEC_MAX_BOUND];
+    const int *index;
+    const NameId *names;
+    int ntypes;
     if (!g || !sema_is_generic(g))
     {
         return 0;
     }
-    int k = compile_params(g, index, names, &ntypes);
+    int k = compile_params(g, &index, &names, &ntypes);
     int arg = 0, depth = 0;
     const Token *start = args;
     for (const Token *t = args; t <= close; t++)
@@ -3586,9 +3665,10 @@ static int tree_indexes(const Unit *u, NodeId id, NameId name, int list, int dep
         if (n->kind == AST_CALL && NODE(u, n->a)->kind == AST_IDENT && tree_fn)
         {
             SymId g = called_function(u, tree_fn, TOK(u, NODE(u, n->a)->tok));
-            int index[SPEC_MAX_BOUND], ntypes;
-            NameId names[SPEC_MAX_BOUND];
-            int k = g && sema_is_generic(g) ? compile_params(g, index, names, &ntypes) : 0;
+            const int *index = NULL;
+            const NameId *names = NULL;
+            int ntypes = 0;
+            int k = g && sema_is_generic(g) ? compile_params(g, &index, &names, &ntypes) : 0;
             int arg = 0;
             for (NodeId a = n->b; a && k; a = NEXT(u, a), arg++)
             {
@@ -3615,17 +3695,16 @@ static int tree_indexes(const Unit *u, NodeId id, NameId name, int list, int dep
     return 0;
 }
 
-static int index_params(SymId fn, int *index, NameId *names, int k)
+static int index_params(SymId fn, Bound *b, int k)
 {
     TokenVec tv;
     Unit *u = &cx.units[SYM(fn)->unit];
     {
         // a number a type written as a value reads (`i` of `T.at(i).of`) is known while compiling
         int added = 0, i = 0;
-        NodeId te[SPEC_MAX_BOUND];
-        if (sig_type_exprs(fn, te, SPEC_MAX_BOUND))
+        if (sig_type_exprs(fn, NULL, 1))
         {
-            for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+            for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
             {
                 if (length_name_node(u, p))
                 {
@@ -3635,8 +3714,9 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
                 TypeId pt = NODE(u, p)->a ? resolve_type(u, NODE(u, p)->a, SYM(fn)->owner, 0) : T_NONE;
                 if (type_is_int(pt) && sig_exprs_name(fn, name))
                 {
-                    index[k + added] = i;
-                    names[k + added] = name;
+                    bound_room(b, k + added + 1);
+                    b->index[k + added] = i;
+                    b->names[k + added] = name;
                     added++;
                 }
             }
@@ -3652,7 +3732,7 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
         NodeId node = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
         NodeId body = (NODE(u, node)->flags & AST_F_LAZY) ? 0 : fn_body(u, node);
         int added = 0, i = 0;
-        for (NodeId p = fn_params(u, fn); body && p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+        for (NodeId p = fn_params(u, fn); body && p; p = NEXT(u, p), i++)
         {
             if (length_name_node(u, p))
             {
@@ -3664,15 +3744,16 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
             tree_fn = 0;
             if (hit)
             {
-                index[k + added] = i;
-                names[k + added] = name;
+                bound_room(b, k + added + 1);
+                b->index[k + added] = i;
+                b->names[k + added] = name;
                 added++;
             }
         }
         return added;
     }
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         if (length_name_node(u, p))
         {
@@ -3692,8 +3773,9 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
         }
         if (used)
         {
-            index[k + added] = i;
-            names[k + added] = name;
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = name;
             added++;
         }
     }
@@ -3711,8 +3793,8 @@ typedef struct
 {
     SymId fn;
     int k, ntypes;
-    int index[SPEC_MAX_BOUND];
-    NameId names[SPEC_MAX_BOUND];
+    int *index;     // k each, allocated for it: they never move while generics grows
+    NameId *names;
     uint32_t body_tok; // its body as written (a deferred token), 0 if it was parsed with it
 } Generic;
 static Generic *generics; // grown: past a fixed 1024 a generic was silently not remembered
@@ -3720,16 +3802,17 @@ static uint32_t ngenerics, cgenerics;
 
 // The parameters typed `function(...)` (context.md §61): known while compiling, each a function
 // given by name or as a literal; the function is made once per set of them.
-static int function_params(SymId fn, int *index, NameId *names, int k)
+static int function_params(SymId fn, Bound *b, int k)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         if (NODE(u, p)->a && NODE(u, NODE(u, p)->a)->kind == AST_TYPE_FUNC)
         {
-            index[k + added] = i;
-            names[k + added] = token_name(TOK(u, NODE(u, p)->tok));
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = token_name(TOK(u, NODE(u, p)->tok));
             added++;
         }
     }
@@ -3785,11 +3868,11 @@ static NodeId length_name_node(const Unit *u, NodeId param)
     return is_u8 ? 0 : t;
 }
 
-static int length_params(SymId fn, int *index, NameId *names, int k)
+static int length_params(SymId fn, Bound *b, int k)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         NodeId len = length_name_node(u, p);
         if (!len)
@@ -3800,12 +3883,13 @@ static int length_params(SymId fn, int *index, NameId *names, int k)
         int seen = 0;
         for (int j = 0; j < k + added && !seen; j++)
         {
-            seen = names[j] == name;
+            seen = b->names[j] == name;
         }
         if (!seen)
         {
-            index[k + added] = i;
-            names[k + added] = name;
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = name;
             added++;
         }
     }
@@ -3823,24 +3907,32 @@ static int is_length_param(SymId fn, int i, NameId name)
     return p && length_name_node(u, p) && length_bound_name(TOK(u, NODE(u, p)->tok)) == name;
 }
 
-static int compile_params(SymId fn, int *index, NameId *names, int *types_count)
+// *index and *names point at the function's own arrays (kept: they stay valid), NULL for none.
+static int compile_params(SymId fn, const int **index, const NameId **names, int *types_count)
 {
     uint32_t known = fn < spec_syms_cap ? spec_syms[fn].generic : 0; // a read: no growth
     if (known)
     {
         uint32_t g = known - 1;
-        memcpy(index, generics[g].index, sizeof(generics[g].index));
-        memcpy(names, generics[g].names, sizeof(generics[g].names));
+        *index = generics[g].index;
+        *names = generics[g].names;
         *types_count = generics[g].ntypes;
         return generics[g].k;
     }
-    int k = type_params(fn, index, names);
+    Bound b = {0};
+    int k = type_params(fn, &b);
     *types_count = k;
     if (SYM(fn)->kind == SYM_METHOD && !spec_of(fn))
     {
-        k += index_params(fn, index, names, k);
-        k += function_params(fn, index, names, k);
-        k += length_params(fn, index, names, k);
+        k += index_params(fn, &b, k);
+        k += function_params(fn, &b, k);
+        k += length_params(fn, &b, k);
+    }
+    *index = NULL;
+    *names = NULL;
+    if (!k)
+    {
+        bound_free(&b);
     }
     if (k)
     {
@@ -3852,8 +3944,10 @@ static int compile_params(SymId fn, int *index, NameId *names, int *types_count)
         generics[ngenerics].fn = fn;
         generics[ngenerics].k = k;
         generics[ngenerics].ntypes = *types_count;
-        memcpy(generics[ngenerics].index, index, sizeof(generics[ngenerics].index));
-        memcpy(generics[ngenerics].names, names, sizeof(generics[ngenerics].names));
+        generics[ngenerics].index = b.index; // (its own: compile_params made it for this one)
+        generics[ngenerics].names = b.names;
+        *index = b.index;
+        *names = b.names;
         Unit *u = &cx.units[SYM(fn)->unit];
         NodeId decl = SYM(fn)->decl;
         NodeId node = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
@@ -3908,7 +4002,7 @@ static int literal_specs_waiting(SymId fn)
         }
         for (uint32_t k = 0; k < sp->n; k++)
         {
-            SymId l = sp->is_value[k] == 2 ? (SymId)sp->values[k] : 0;
+            SymId l = SPEC_IS_VALUE(sp, k) == 2 ? (SymId)sp->values[k] : 0;
             if (l && (SYM(l)->flags & SYM_F_LITERAL) && l < lit_owner_cap && lit_owner[l] == fn)
             {
                 return 1;
@@ -3950,10 +4044,11 @@ int sema_is_generic(SymId fn)
     }
     if (!generic_cache[fn])
     {
-        int index[SPEC_MAX_BOUND], nt;
-        NameId names[SPEC_MAX_BOUND];
+        const int *index;
+        const NameId *names;
+        int nt;
         generic_cache[fn] = 1; // (while it is found: a call back to it says "not generic")
-        generic_cache[fn] = (uint8_t)(1 + (spec_of(fn) ? 0 : compile_params(fn, index, names, &nt)));
+        generic_cache[fn] = (uint8_t)(1 + (spec_of(fn) ? 0 : compile_params(fn, &index, &names, &nt) != 0));
     }
     return generic_cache[fn] > 1;
 }
@@ -4050,12 +4145,14 @@ static int known_value(const Unit *u, NodeId e, uint64_t *v)
 // names: its parameters are locals of a check of their own, and the interpreter runs each.
 static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
 {
-    NodeId te[SPEC_MAX_BOUND];
-    int n = sig_type_exprs(sp->of, te, SPEC_MAX_BOUND);
+    NodeId *te;
+    int n = sig_type_exprs_all(sp->of, &te);
     if (!n)
     {
         return;
     }
+    sp->texpr = (NodeId *)grow_or_die(NULL, (size_t)n * sizeof(NodeId));
+    sp->ttype = (TypeId *)grow_or_die(NULL, (size_t)n * sizeof(TypeId));
     Unit *u = &cx.units[SYM(sp->of)->unit];
     Check c;
     memset(&c, 0, offsetof(Check, locals));
@@ -4100,13 +4197,11 @@ static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
             t = T_NONE;
             sp->failed = 1;
         }
-        if (sp->nt < SPEC_MAX_BOUND)
-        {
-            sp->texpr[sp->nt] = te[i];
-            sp->ttype[sp->nt++] = t;
-        }
+        sp->texpr[sp->nt] = te[i];
+        sp->ttype[sp->nt++] = t;
     }
     binding = old;
+    free(te);
 }
 
 // A call of a function made once per type: the specialization for the types its arguments
@@ -4126,10 +4221,11 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
     }
     const AstNode *ft = NODE(home, NODE(home, p)->a);
     Spec tmp;
-    memset(&tmp, 0, sizeof(tmp)); // the type parameters as this call binds them
+    memset(&tmp, 0, sizeof(tmp)); // the type parameters as this call binds them (its arrays)
     tmp.n = (uint32_t)ntypes;
-    memcpy(tmp.names, names, (size_t)ntypes * sizeof(NameId));
-    memcpy(tmp.types, types, (size_t)ntypes * sizeof(TypeId));
+    tmp.names = (NameId *)names;
+    tmp.types = types;
+    tmp.is_value = NULL; // all types: no values
     const Spec *old = binding;
     binding = &tmp;
     TypeId want[16];
@@ -4150,24 +4246,26 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
         NodeId wt = ft->a;
         for (NodeId q = an->a; q && wt; q = NEXT(u, q), wt = NEXT(home, wt), i++)
         {
-            NameId tv[SPEC_MAX_BOUND];
-            int ntv = (!NODE(u, q)->a && i < nwant && want[i] == T_NONE) ? type_vars_in(home, wt, SYM(fn)->owner, tv, 0, 0) : 0;
+            Bound tv = {0};
+            int ntv = (!NODE(u, q)->a && i < nwant && want[i] == T_NONE) ? type_vars_in(home, wt, SYM(fn)->owner, &tv, 0, 0) : 0;
             for (int v = 0; v < ntv; v++)
             {
                 for (int j = 0; j < ntypes; j++)
                 {
-                    if (names[j] == tv[v] && types[j] == T_NONE)
+                    if (names[j] == tv.names[v] && types[j] == T_NONE)
                     {
-                        const Name *nm = name_at(tv[v]);
+                        const Name *nm = name_at(tv.names[v]);
                         const Token *qt = TOK(u, NODE(u, q)->tok);
                         diag_at(u, NODE(u, q)->tok, "error",
                                 "'%.*s': no argument gives %.*s, which '%.*s' takes (an untyped number takes "
                                 "the type the others give): say it, `u64(0)`",
                                 len, name, (int)nm->len, nm->start, qt->len, TSTART(qt));
+                        bound_free(&tv);
                         return 0;
                     }
                 }
             }
+            bound_free(&tv);
         }
         i = 0;
         for (NodeId q = an->a; q; q = NEXT(u, q), i++)
@@ -4245,14 +4343,29 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
     return given;
 }
 
+static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, const int *index,
+                              const NameId *names, int ntypes, int k, TypeId *types, uint64_t *values);
+
+// Any number of parameters known while compiling: the arguments' types and values are found in
+// arrays of their count, which the specialization made for them copies.
 static SymId specialize(Check *c, SymId fn, NodeId args, uint32_t at)
 {
-    int index[SPEC_MAX_BOUND], ntypes;
-    NameId names[SPEC_MAX_BOUND];
-    int k = compile_params(fn, index, names, &ntypes);
-    TypeId types[SPEC_MAX_BOUND];
-    uint64_t values[SPEC_MAX_BOUND];
-    memset(values, 0, sizeof(values));
+    const int *index;
+    const NameId *names;
+    int ntypes;
+    int k = compile_params(fn, &index, &names, &ntypes);
+    TypeId *types = (TypeId *)grow_or_die(NULL, (size_t)(k ? k : 1) * sizeof(TypeId));
+    uint64_t *values = (uint64_t *)grow_or_die(NULL, (size_t)(k ? k : 1) * sizeof(uint64_t));
+    memset(values, 0, (size_t)(k ? k : 1) * sizeof(uint64_t));
+    SymId made = specialize_bound(c, fn, args, at, index, names, ntypes, k, types, values);
+    free(types);
+    free(values);
+    return made;
+}
+
+static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, const int *index,
+                              const NameId *names, int ntypes, int k, TypeId *types, uint64_t *values)
+{
     for (int j = ntypes; j < k; j++) // a field number: a value known while compiling
     {
         NodeId a = args;
@@ -4429,6 +4542,7 @@ static SymId specialize(Check *c, SymId fn, NodeId args, uint32_t at)
         sp->depth = depth;
         sp->of = fn;
         sp->n = (uint32_t)k;
+        spec_bindings_alloc(sp, k);
         memcpy(sp->names, names, (size_t)k * sizeof(NameId));
         memcpy(sp->types, types, (size_t)k * sizeof(TypeId));
         memcpy(sp->values, values, (size_t)k * sizeof(uint64_t));
@@ -5536,7 +5650,7 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
             NameId name = token_name(TOK(u, NODE(u, params[k])->tok));
             for (uint32_t b = 0; binding && b < binding->n; b++)
             {
-                if (binding->is_value[b] && binding->names[b] == name)
+                if (SPEC_IS_VALUE(binding, b) && binding->names[b] == name)
                 {
                     known[k] = binding->values[b];
                     is_known[k] = 1;
@@ -8487,7 +8601,16 @@ size_t sema_fn_text(Unit *u, SymId fn, char *buf, size_t cap)
 
 static void check_tables_reset(void)
 {
-    nspecs = 0; // (the blocks stay allocated)
+    for (uint32_t i = 0; i < nspecs; i++) // the blocks stay allocated; their bindings go
+    {
+        spec_bindings_free(SPEC_AT(i));
+    }
+    nspecs = 0;
+    for (uint32_t g = 0; g < ngenerics; g++)
+    {
+        free(generics[g].index);
+        free(generics[g].names);
+    }
     ngenerics = 0;
     if (spec_syms)
     {

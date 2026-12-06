@@ -38,7 +38,6 @@ enum
     SYM_F_LOOPS = 1u << 4,    // a function that calls itself (any clause of it): a loop, or a recursion
     SYM_F_SPEC = 1u << 5,     // a specialization (check.c's specs): spec_of reads its table only then
     SYM_F_REGISTERS = 1u << 6, // a struct with a field placed at an offset (`u32 dr @ 0x00`): a register block
-    SYM_F_LIMIT = 1u << 7,     // a generic past SPEC_MAX_BOUND parameters known while compiling: said once
 };
 
 typedef struct Symbol

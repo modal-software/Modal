@@ -302,27 +302,43 @@ def _(c):
 
 
 def generic_program(n):
-    t = string.ascii_uppercase[:n]
+    """A function made once per type with n type parameters and n values: the last plus the first."""
+    t = ["T%d" % i for i in range(n)]
     params = ", ".join("%s: type" % x for x in t) + ", " + ", ".join(
-        "%s: %s" % (x.lower(), x) for x in t)
+        "v%d: %s" % (i, x) for i, x in enumerate(t))
     args = ", ".join("u64" for _ in t) + ", " + ", ".join("u64(%d)" % (i + 1) for i in range(n))
     return ('print := import("std").io.print\ntype := import("std").type\n\n'
-            "A first(%s): a\n\nmain(): u8 {\n    print(first(%s))\n    return 0\n}\n"
-            % (params, args))
+            "T0 ends(%s): v0 + v%d\n\nmain(): u8 {\n    print(ends(%s))\n    return 0\n}\n"
+            % (params, n - 1, args))
+
+
+def function_program(n):
+    """n parameters typed `function(...)` and n lengths `[]u64`: each kind known while compiling."""
+    ps = ", ".join("f%d: function(u64): u64" % i for i in range(n))
+    body = " + ".join("f%d(%d)" % (i, i) for i in range(n))
+    ls = ", ".join("a%d: []u64" % i for i in range(n))
+    lb = " + ".join("a%d.len" % i for i in range(n))
+    return ('print := import("std").io.print\n\n'
+            "u64 apply(%s) { return %s }\nu64 lens(%s) { return %s }\n\n"
+            "main(): u8 {\n    [1]u64 xs0\n    [2]u64 xs1\n    [3]u64 xs2\n"
+            "    print(apply(%s), lens(%s))\n    return 0\n}\n"
+            % (ps, body, ls, lb, ", ".join("x: x * %d" % (i + 1) for i in range(n)),
+               ", ".join("xs%d" % (i % 3) for i in range(n))))
 
 
 @proof("generic-arity", "§3.4",
-       "Uma especialização guarda até 8 parâmetros conhecidos em compilação (`SPEC_MAX_BOUND`). O "
-       "nono é diagnosticado no próprio parâmetro, com o limite. Antes, o erro aparecia depois, como "
-       "`unknown type 'I'` onde o tipo era usado, embora declarado.")
+       "Uma função toma quantos parâmetros conhecidos em compilação precisar: tipos, valores, "
+       "funções e comprimentos. A especialização guarda as ligações em vetores do seu tamanho. "
+       "Antes, `SPEC_MAX_BOUND` as limitava a 8: o nono era recusado ou virava `unknown type`.")
 def _(c):
-    src = write("generic8.modal", generic_program(8))
-    for b, out in backends(src).items():
-        c.eq("8 tipos formais, " + b, "1", flat(out))
-    for n in (9, 12):
-        st, log = sh([BIN, write("generic%d.modal" % n, generic_program(n))])
-        c.has("%d tipos formais: primeiro erro" % n,
-              "'I' is one type parameter too many: a function takes at most 8", first_error(log))
+    for n in (8, 9, 26, 100):
+        src = write("generic%d.modal" % n, generic_program(n))
+        for b, out in backends(src, stencils=n == 100).items():
+            c.eq("%d tipos formais e %d valores, %s" % (n, n, b), str(n + 1), flat(out))
+    src = write("functions12.modal", function_program(12))
+    want = "%d %d" % (sum(i * (i + 1) for i in range(12)), sum(i % 3 + 1 for i in range(12)))
+    for b, out in backends(src, stencils=True).items():
+        c.eq("12 funções e 12 comprimentos, " + b, want, flat(out))
 
 
 def import_tree(n, tag, folders=False):
