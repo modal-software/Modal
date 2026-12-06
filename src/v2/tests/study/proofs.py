@@ -367,16 +367,21 @@ def retry_program(depth):
 
 
 @proof("vm-retry-output", "§4.2",
-       "Quando a pilha da VM cresce, `evaluate_value` repete a avaliação e a saída da tentativa "
-       "anterior já foi publicada: `evaluation` sai duas vezes a partir da profundidade 255.")
+       "Quando a pilha da VM cresce, `evaluate_value` repete a avaliação, e a saída da tentativa "
+       "abandonada é descartada: `evaluation` sai uma vez em qualquer profundidade, inclusive "
+       "quando a tentativa final termina em erro. Antes da correção, a saída da tentativa anterior "
+       "já tinha sido publicada, e a linha saía duas vezes a partir da profundidade 255.")
 def _(c):
-    for depth, lines in ((254, 1), (255, 2), (999, 2)):
+    for depth in (254, 255, 999):
         src = write("retry%d.modal" % depth, retry_program(depth))
         exe, log = build_elf(src) if ELF else (None, sh([BIN, src])[1])
-        c.eq("profundidade %d: linhas `evaluation` no build" % depth, lines,
-             log.count("evaluation"))
+        c.eq("profundidade %d: linhas `evaluation` no build" % depth, 1, log.count("evaluation"))
         if exe:
             c.eq("profundidade %d: valor no programa" % depth, str(depth), flat(sh([exe])[1]))
+    st, log = sh([BIN, write("retry1000.modal", retry_program(1000))])
+    c.eq("profundidade 1000 (acima de comptime_depth): linhas `evaluation`", 1,
+         log.count("evaluation"))
+    c.has("profundidade 1000: erro", "calls nest deeper than comptime_depth", first_error(log))
 
 
 def types_program(n, distinct):

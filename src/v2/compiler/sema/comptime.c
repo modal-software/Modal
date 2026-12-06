@@ -520,6 +520,40 @@ struct CtFrame
     uint8_t guard; // the call is a boundary (MIR_CALL_GUARD): its var, + 1 (0: an ordinary call)
 };
 
+// What an evaluation prints is kept in a journal until its attempt is the last one: when the
+// value stack must grow, evaluate_value runs the expression again from the start, and the text
+// the abandoned attempt wrote is dropped, not printed twice (study §4.2). The outermost
+// evaluation publishes the journal when it ends, with its value or with its error.
+static char *ct_journal;
+static size_t ct_journal_len, ct_journal_cap;
+static int ct_journal_depth; // evaluations under way (one may start while another runs)
+
+static void ct_out(const void *bytes, size_t n)
+{
+    if (!ct_journal_depth)
+    {
+        fwrite(bytes, 1, n, stdout);
+        return;
+    }
+    if (ct_journal_len + n > ct_journal_cap)
+    {
+        size_t cap = ct_journal_cap ? ct_journal_cap : 256;
+        while (cap < ct_journal_len + n)
+        {
+            cap *= 2;
+        }
+        ct_journal = (char *)realloc(ct_journal, cap);
+        if (!ct_journal)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        ct_journal_cap = cap;
+    }
+    memcpy(ct_journal + ct_journal_len, bytes, n);
+    ct_journal_len += n;
+}
+
 // One write of the program, made by the compiler (its stdout), in the program's format: the same
 // text the program would print. Returns 0 for a string it does not hold.
 static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
@@ -534,14 +568,14 @@ static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
         {
             if ((uint64_t)(uintptr_t)vm->blocks[b].at == v)
             {
-                fwrite(vm->blocks[b].at + 8, 1, vm->blocks[b].n, stdout);
+                ct_out(vm->blocks[b].at + 8, vm->blocks[b].n);
                 return 1;
             }
         }
         return 0;
     }
     case MW_BOOL:
-        fputs(v ? "true" : "false", stdout);
+        ct_out(v ? "true" : "false", v ? 4 : 5);
         return 1;
     case MW_UINT:
         n = snprintf(num, sizeof(num), "%llu", (unsigned long long)v);
@@ -550,12 +584,15 @@ static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
         n = snprintf(num, sizeof(num), "%lld", (long long)v);
         break;
     case MW_BYTE:
-        fputc((int)(uint8_t)v, stdout);
+    {
+        uint8_t byte = (uint8_t)v;
+        ct_out(&byte, 1);
         return 1;
+    }
     default:
         return 0;
     }
-    fwrite(num, 1, (size_t)n, stdout);
+    ct_out(num, (size_t)n);
     return 1;
 }
 
@@ -925,7 +962,13 @@ static int evaluate(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, const ch
 {
     int outer = evaluating;
     evaluating = 1;
+    ct_journal_depth++;
     int ok = evaluate_value(vm, u, expr, type, s, why);
+    if (--ct_journal_depth == 0) // the outermost: what its last attempt printed is published
+    {
+        fwrite(ct_journal, 1, ct_journal_len, stdout);
+        ct_journal_len = 0;
+    }
     evaluating = outer;
     return ok;
 }
@@ -946,8 +989,10 @@ static int evaluate_value(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, co
     CtFunc top;
     memset(&top, 0, sizeof(top));
     keep(&top, &f);
+    size_t mark = ct_journal_len; // where this evaluation's text starts in the journal
     for (;;)
     {
+        ct_journal_len = mark; // an attempt again from the start: the last one's text is dropped
         vm_ready(vm, u);
         if (top.uses + 1 <= vm->cap)
         {
