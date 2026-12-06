@@ -603,6 +603,43 @@ static NodeId led_stage(Parser *p, NodeId left)
 }
 
 // left.name   and, on an import chain only:   left.*   left.(a, b as c)
+// `bytes.summary{ crc: crc32, lines: count_lines }`: the fork in a struct (study G7). Each member
+// is a stage of the value on the left: a name alone is a function given the value
+// (`crc: crc32` is `crc: crc32(bytes)`, `crc32` alone is `crc32: crc32(bytes)`), any other
+// expression is computed as written. The result is the struct summary, its members computed in
+// the order written (the serial reference: a parallel executor may only change the time, G6).
+// First step: the value is a name, so the stages read it and nothing else computes it.
+static NodeId parse_fork(Parser *p, NodeId left, const Token *type)
+{
+    Unit *u = p->unit;
+    if (NODE(u, left)->kind != AST_IDENT)
+    {
+        parser_error_at(p, type, "a fork starts from a name: bind the value first, `b := ...` then "
+                                 "`b.summary{ crc: crc32 }`");
+        return 0;
+    }
+    parser_advance(p); // the struct's name: parse_struct_literal is at its '{'
+    NodeId lit = parse_struct_literal(p, type);
+    if (!lit)
+    {
+        return 0;
+    }
+    for (NodeId init = NODE(u, lit)->a; init; init = NEXT(u, init))
+    {
+        NodeId value = NODE(u, init)->a;
+        if (NODE(u, value)->kind != AST_IDENT)
+        {
+            continue;
+        }
+        NodeList args = list_begin();
+        node_list_push(u, &args, node_new(u, AST_IDENT, NODE(u, left)->tok, 0, 0));
+        NodeId head = list_finish(u, &args);
+        NODE(u, init)->a = node_new(u, AST_CALL, NODE(u, value)->tok, value, head);
+    }
+    NODE(u, lit)->aux = 1; // a fork (the checker's words for it)
+    return lit;
+}
+
 static NodeId led_dot(Parser *p, NodeId left)
 {
     Unit *u = p->unit;
@@ -616,10 +653,21 @@ static NodeId led_dot(Parser *p, NodeId left)
         return 0;
     }
 
+    if (t->kind == TOK_IDENTIFIER && t[1].kind == TOK_LBRACE && !t[1].nl && !p->no_literal &&
+        t->off + t->len == t[1].off)
+    {
+        return parse_fork(p, left, t);
+    }
     if (t->kind == TOK_IDENTIFIER)
     {
         parser_advance(p);
         return node_new(u, AST_SELECTOR, tok_idx(p, t), left, 0);
+    }
+    if (t->kind == TOK_LBRACE && !ast_import_root(u, left))
+    {
+        parser_error_at(p, t, "write the struct the fork makes: `bytes.summary{ crc: crc32 }` (a fork "
+                              "without its type is not supported yet)");
+        return 0;
     }
 
     if (t->kind == TOK_LPAREN && !ast_import_root(u, left))

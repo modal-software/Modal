@@ -1356,6 +1356,35 @@ def _(c):
     c.eq("build.modal editado: nada pulado", 0, k4)
 
 
+@proof("fork-struct", "§1.6, §6 (etapa G: G7, G4, G6)",
+       "O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do "
+       "valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como "
+       "escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e "
+       "dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e "
+       "stencils); `nome:` dentro do garfo é campo. Um garfo sem o tipo e um garfo sobre algo que "
+       "não é um nome são erros.")
+def _(c):
+    c.outputs("fork16.modal = par16.modal", "3 9 11 3", fixed("fork16.modal"), stencils=True)
+    src = write("fork/main.modal",
+                "print := import(\"std\").io.print\n"
+                "summary: struct { u64 size, u64 lines, u64 twice }\n"
+                "u64 size(text: []u8): text.len\n"
+                "u64 lines_from(text: []u8, u64 i, u64 n) {\n    if i == text.len {\n"
+                "        true: return n\n        false: return lines_from(text, i + 1, n + u64(text[i] == 10))\n    }\n}\n"
+                "u64 lines(text: []u8): lines_from(text, 0, 0)\n"
+                "main(): u8 {\n    text := \"one\\ntwo\\nthree\\n\"\n"
+                "    s := text.summary{ size, lines, twice: size(text) * 2 }\n"
+                "    print(s.size, s.lines, s.twice)\n    return 0\n}\n")
+    c.outputs("nome sozinho, nome: e expressão", "14 3 28", src, stencils=True)
+    def refused(name, line, expected):
+        bad = write("fork_" + name + "/main.modal",
+                    "summary: struct { u64 size }\nu64 size(text: []u8): text.len\n"
+                    "main(): u8 {\n    " + line + "\n    return 0\n}\n")
+        c.has(name, expected, compiles(bad)[1])
+    refused("sem-tipo", "t := \"ab\"\n    s := t.{ size }", "write the struct the fork makes")
+    refused("sem-nome", "s := \"ab\".summary{ size }", "a fork starts from a name")
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
