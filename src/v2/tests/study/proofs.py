@@ -215,20 +215,19 @@ def arms_program(n):
 
 
 @proof("arms-count", "§1.4",
-       "`led_stage` guarda a contagem de braços em 8 bits: com 256 braços o estágio seguinte "
-       "consome o match inteiro, com 257 continua só o último braço, e o ciclo se repete a cada 256.")
+       "Um estágio depois de um grupo de vários braços é recusado para qualquer número de braços. "
+       "Antes da correção, a contagem ficava em 8 bits: com 256 braços o estágio consumia o match "
+       "inteiro e com 257 continuava só o último, a cada 256.")
 def _(c):
     several = "this stage would continue several arms"
-    want = {2: several, 255: several, 256: "60 57", 257: "10 57", 258: several,
-            512: "60 57", 513: "10 57"}
-    for n, expected in want.items():
-        src = write("arms%d.modal" % n, arms_program(n))
-        if expected == several:
-            st, log = sh([BIN, src])
-            c.has("%d braços" % n, several, first_error(log))
-            continue
-        for b, out in backends(src).items():
-            c.eq("%d braços, %s" % (n, b), expected, flat(out))
+    for n in (2, 255, 256, 257, 258, 512, 513):
+        st, log = sh([BIN, write("arms%d.modal" % n, arms_program(n))])
+        c.has("%d braços" % n, several, first_error(log))
+    # control: 299 arms, then `_` alone in its own stage: the next stage continues that one arm
+    src = write("arms300one.modal", arms_program(300).replace(", _: u64(7)).(f)",
+                                                              ").(_: u64(7)).(f)"))
+    for b, out in backends(src).items():
+        c.eq("299 braços e depois `_` sozinho, " + b, "10 57", flat(out))
 
 
 def chain_program(n, mode):
@@ -241,25 +240,25 @@ def chain_program(n, mode):
 
 
 @proof("arms-quadratic", "§1.4",
-       "Um estágio por braço copia a lista anterior a cada estágio: o trabalho do parser cresce "
-       "com N², enquanto uma lista só cresce com N.")
+       "Uma cadeia de N estágios de um braço custa o mesmo que uma lista de N braços: os braços de "
+       "todos os estágios são juntados e dispostos uma vez. Antes da correção, cada estágio copiava "
+       "a lista anterior e o parser crescia com N².")
 def _(c):
     small, big = 1024, 4096
     for mode in ("list", "chain"):
+        name = "lista" if mode == "list" else "cadeia"
         a = write("%s%d.modal" % (mode, small), chain_program(small, mode))
         b = write("%s%d.modal" % (mode, big), chain_program(big, mode))
         nodes = peak_kb(b, "nodes") / peak_kb(a, "nodes")
         parse = best_phase(b, "parse", 4) / best_phase(a, "parse", 4)
-        name = "lista" if mode == "list" else "cadeia"
         c.info("pico de nós, %s, %d braços" % (name, big), "%.0f KB" % peak_kb(b, "nodes"))
-        # The node region grows by doubling, so its peak moves in steps: about 4x for a linear
-        # parse, about 9x here for the chain. The parse time shows the 16x of N² directly.
-        if mode == "list":
-            c.at_most("pico de nós, lista, %d/%d" % (big, small), 5, nodes)
-            c.at_most("fase parse, lista, %d/%d" % (big, small), 8, parse)
-        else:
-            c.at_least("pico de nós, cadeia, %d/%d" % (big, small), 6, nodes)
-            c.at_least("fase parse, cadeia, %d/%d" % (big, small), 8, parse)
+        # linear: 4x the input, about 4x the work (N² would be 16x)
+        c.at_most("pico de nós, %s, %d/%d" % (name, big, small), 5, nodes)
+        c.at_most("fase parse, %s, %d/%d" % (name, big, small), 8, parse)
+    for mode in ("list", "chain"):
+        src = write("%s300.modal" % mode, chain_program(300, mode))
+        for b, out in backends(src).items():
+            c.eq("300 braços, %s, %s" % ("lista" if mode == "list" else "cadeia", b), "3", flat(out))
 
 
 def captures_program(n):

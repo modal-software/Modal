@@ -7,6 +7,8 @@
 //
 // so a chain of operators costs one loop iteration each instead of one call per grammar level.
 #include "v2/compiler/syntax/parser/parser.h"
+#include <stdio.h>
+#include <stdlib.h>
 
 typedef enum
 {
@@ -429,65 +431,133 @@ static NodeId stage_continue(Parser *p, NodeId value, NodeId e)
 // of a chain is an arm of one match, so `n.(0..10: a).(_: b)` is `if n { 0..10: a, _: b }`, and a
 // stage is partial (what no arm takes goes on). A stage without a pattern continues the arm opened
 // last, or, before any arm, the value itself.
+//
+// The stages that follow in the same chain are parsed here too, and the arms of all its pattern
+// stages are gathered as ids and laid out once, when the chain ends. Merging stage by stage copied
+// every earlier arm at each stage: N one-arm stages copied N²/2 nodes (study §1.4).
+typedef struct
+{
+    NodeId *at;
+    uint32_t n, cap;
+} ArmIds;
+
+static void arm_ids_add(Unit *u, ArmIds *v, NodeId list)
+{
+    for (NodeId a = list; a; a = NEXT(u, a))
+    {
+        if (v->n == v->cap)
+        {
+            v->cap = v->cap ? v->cap * 2 : 16;
+            v->at = (NodeId *)realloc(v->at, v->cap * sizeof(NodeId));
+            if (!v->at)
+            {
+                fprintf(stderr, "fatal: out of memory\n");
+                exit(2);
+            }
+        }
+        v->at[v->n++] = a;
+    }
+}
+
+// The chain's match gets its arms: laid out again only when they came from several stages.
+static void stage_close(Unit *u, NodeId match, ArmIds *arms, int lists, int open)
+{
+    if (lists > 1)
+    {
+        NodeList all = list_begin();
+        for (uint32_t i = 0; i < arms->n; i++)
+        {
+            node_list_push(u, &all, arms->at[i]);
+        }
+        NODE(u, match)->b = list_finish(u, &all);
+    }
+    NODE(u, match)->aux = (uint16_t)((NODE(u, match)->aux & 0xff) | MATCH_OPEN_AUX(open));
+    arms->n = 0;
+}
+
 static NodeId led_stage(Parser *p, NodeId left)
 {
     Unit *u = p->unit;
-    const Token *open = p->current;
-    parser_advance(p); // '('
-    p->paren_depth++;
-    if (arm_at(p->current))
+    ArmIds arms = {0};
+    NodeId match = 0; // the chain's match, once a pattern stage made it
+    int lists = 0;    // how many arm lists it has gathered
+    int open = 0;     // how many arms the last pattern stage opened
+    if (NODE(u, left)->kind == AST_MATCH && (NODE(u, left)->aux & MATCH_STAGE)) // more arms of it
     {
-        int count = 0;
-        NodeId arms = parse_stage_arms(p, &count);
-        p->paren_depth--;
-        if (!arms || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage's arms"))
+        match = left;
+        arm_ids_add(u, &arms, NODE(u, left)->b);
+        lists = 1;
+        open = MATCH_OPEN(NODE(u, left)->aux);
+    }
+    for (;;)
+    {
+        const Token *open_tok = p->current;
+        parser_advance(p); // '('
+        p->paren_depth++;
+        if (arm_at(p->current))
         {
-            return 0;
-        }
-        AstNode *m = NODE(u, left);
-        if (m->kind == AST_MATCH && (m->aux & MATCH_STAGE)) // the chain's head again: more arms of it
-        {
-            NodeId old = m->b;
-            NodeList all = list_begin();
-            for (NodeId a = old; a; a = NEXT(u, a))
+            int count = 0;
+            NodeId list = parse_stage_arms(p, &count);
+            p->paren_depth--;
+            if (!list || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage's arms"))
             {
-                node_list_push(u, &all, a);
+                free(arms.at);
+                return 0;
             }
-            for (NodeId a = arms; a; a = NEXT(u, a))
+            if (!match)
             {
-                node_list_push(u, &all, a);
+                match = node_new(u, AST_MATCH, tok_idx(p, open_tok), left, list);
+                NODE(u, match)->aux = (uint16_t)(MATCH_STAGE | MATCH_PARTIAL);
             }
-            NODE(u, left)->b = list_finish(u, &all);
-            NODE(u, left)->aux = (uint16_t)((NODE(u, left)->aux & 0xff) | ((count & 0xff) << 8));
-            return left;
+            arm_ids_add(u, &arms, list);
+            lists++;
+            open = count;
         }
-        NodeId match = node_new(u, AST_MATCH, tok_idx(p, open), left, arms);
-        NODE(u, match)->aux = (uint16_t)(MATCH_STAGE | MATCH_PARTIAL | ((count & 0xff) << 8));
-        return match;
-    }
-    NodeId e = parse_precedence(p, PREC_NONE);
-    p->paren_depth--;
-    if (!e || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage"))
-    {
-        return 0;
-    }
-    AstNode *m = NODE(u, left);
-    if (m->kind == AST_MATCH && (m->aux & MATCH_STAGE) && MATCH_OPEN(m->aux))
-    {
-        if (MATCH_OPEN(m->aux) != 1)
+        else
         {
-            parser_error_at(p, open, "this stage would continue several arms: put it inside the arm it is for");
-            return 0;
+            NodeId e = parse_precedence(p, PREC_NONE);
+            p->paren_depth--;
+            if (!e || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage"))
+            {
+                free(arms.at);
+                return 0;
+            }
+            if (match && open)
+            {
+                if (open != 1)
+                {
+                    parser_error_at(p, open_tok, "this stage would continue several arms: put it inside the arm it is for");
+                    free(arms.at);
+                    return 0;
+                }
+                NodeId last = arms.at[arms.n - 1];
+                NODE(u, last)->b = stage_continue(p, NODE(u, last)->b, e);
+            }
+            else
+            {
+                if (match) // a match no arm is open in: the stage takes its value
+                {
+                    stage_close(u, match, &arms, lists, open);
+                    left = match;
+                    match = 0;
+                    lists = 0;
+                }
+                left = stage_continue(p, left, e);
+            }
         }
-        NodeId last = m->b;
-        while (NEXT(u, last))
+        if (p->current->kind != TOK_DOT || p->current[1].kind != TOK_LPAREN)
         {
-            last = NEXT(u, last);
+            break;
         }
-        NODE(u, last)->b = stage_continue(p, NODE(u, last)->b, e);
-        return left;
+        parser_advance(p); // '.': the chain's next stage
     }
-    return stage_continue(p, left, e);
+    if (match)
+    {
+        stage_close(u, match, &arms, lists, open);
+        left = match;
+    }
+    free(arms.at);
+    return left;
 }
 
 // left.name   and, on an import chain only:   left.*   left.(a, b as c)

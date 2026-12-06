@@ -611,7 +611,11 @@ enum
     PANIC_STACK = 7,
     ERROR_FIRST = 16,
 };
+// How many arms the last pattern stage of a pipe opened, in aux's high byte: 0, 1, or 2 for
+// several. Only these three states decide what the next stage continues, so the count saturates
+// (a raw count kept in 8 bits read 256 arms as none and 257 as one).
 #define MATCH_OPEN(aux) (((aux) >> 8) & 0xff)
+#define MATCH_OPEN_AUX(count) ((uint16_t)(((count) > 1 ? 2 : (count)) << 8))
 // A string literal's bytes, escapes decoded; returns the length (at most cap are written).
 size_t sema_pattern_text(const Unit *u, uint32_t tok, uint8_t *out, size_t cap);
 SymId sema_next_clause(Unit *u, SymId fn); // tried when fn's patterns do not match; 0: none
