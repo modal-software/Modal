@@ -86,7 +86,9 @@ main(): u8 {
 
 - **Types:** `u8 u16 u32 u64 i8 i16 i32 i64`, `int` (32-bit signed), `bool`, `[]u8` (strings),
   `*T`, and struct names. There is **no implicit widening**: a `u8` is not a `u16`. A literal
-  takes the type it meets and must fit it.
+  takes the type it meets and must fit it. Comparisons are the exception: two integers of any
+  widths and signs compare by value, exactly (`i32 -1 < u32 0` is true; `xs.len` is a u64 and
+  compares with a u32 index), and so does a name pattern (`if i { xs.len: ... }`).
 - **Arithmetic:** `+ - *` wrap in their type, by design. `/` traps on zero
   (`docs/guards.md`). `== != < <= > >=` compare (ordering is for numbers only), `and or !`
   combine bools.

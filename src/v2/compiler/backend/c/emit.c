@@ -1250,6 +1250,67 @@ static int c_may_call(const Unit *u, NodeId id)
     }
 }
 
+static int c_signed(TypeId t)
+{
+    return t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64 || t == T_INT;
+}
+
+// Two integers of different types compared by value (study, «Iteração»): both in 64 bits, signed
+// unless both are unsigned; a u64 against a signed value tests the sign first, since no C type
+// holds both (each side computed once, in order).
+static void emit_mixed_compare(Emit *e, NodeId id)
+{
+    Unit *u = e->u;
+    const AstNode *n = NODE(u, id);
+    const Token *t = TOK(u, n->tok);
+    TypeId ta = u->types[n->a], tb = u->types[n->b];
+    int sa = c_signed(ta), sb = c_signed(tb);
+    if (sa == sb || (sa ? tb : ta) != T_U64)
+    {
+        const char *ct = !sa && !sb ? "(uint64_t)(" : "(int64_t)(";
+        PUT(e, "(");
+        put(e, ct);
+        emit_expr(e, n->a);
+        PUT(e, ") ");
+        put_n(e, TSTART(t), t->len);
+        put_c(e, ' ');
+        put(e, ct);
+        emit_expr(e, n->b);
+        PUT(e, "))");
+        return;
+    }
+    // A negative signed side is below every u64: what the operator says of it.
+    int lt = t->kind == TOK_LT || t->kind == TOK_LE, gt = t->kind == TOK_GT || t->kind == TOK_GE;
+    int ne = t->kind == TOK_NEQ;
+    int when_negative = ne || (sa ? lt : gt);
+    char names[64];
+    snprintf(names, sizeof(names), "m_l%u", (unsigned)id);
+    PUT(e, "({ int64_t ");
+    put(e, names);
+    PUT(e, "_a = (int64_t)(");
+    emit_expr(e, n->a);
+    PUT(e, "); uint64_t ");
+    put(e, names);
+    PUT(e, "_b = (uint64_t)(");
+    emit_expr(e, n->b);
+    PUT(e, "); ");
+    if (!sa) // the signed side is the right one: it was read as a uint64_t
+    {
+        PUT(e, "(int64_t)");
+    }
+    put(e, names);
+    put(e, sa ? "_a" : "_b");
+    PUT(e, " < 0 ? ");
+    put(e, when_negative ? "1" : "0");
+    PUT(e, " : (uint64_t)");
+    put(e, names);
+    PUT(e, "_a ");
+    put_n(e, TSTART(t), t->len);
+    PUT(e, " ");
+    put(e, names);
+    PUT(e, "_b; })");
+}
+
 static void emit_call(Emit *e, NodeId id)
 {
     Unit *u = e->u;
@@ -1645,6 +1706,60 @@ static void out_subject(Emit *e, Subject s)
     }
 }
 
+static int c_signed(TypeId t);
+
+// `subject == name`, a value known when the program runs. An integer of another type compares by
+// value (study, «Iteração»): in 64 bits; a u64 against a signed value tests the sign first.
+static void emit_name_equal(Emit *e, Subject s, TypeId st, NodeId name)
+{
+    TypeId nt = e->u->types[name];
+    if (nt == st || st < T_U8 || st > T_INT || nt < T_U8 || nt > T_INT)
+    {
+        out_subject(e, s);
+        PUT(e, " == (");
+        emit_as(e, name, st);
+        PUT(e, ")");
+        return;
+    }
+    int ss = c_signed(st), sn = c_signed(nt);
+    if (ss == sn || (ss ? nt : st) != T_U64)
+    {
+        const char *ct = !ss && !sn ? "(uint64_t)(" : "(int64_t)(";
+        PUT(e, "(");
+        put(e, ct);
+        out_subject(e, s);
+        PUT(e, ") == ");
+        put(e, ct);
+        emit_expr(e, name);
+        PUT(e, "))");
+        return;
+    }
+    if (ss) // the subject is signed (read twice: it is a name)
+    {
+        PUT(e, "(");
+        out_subject(e, s);
+        PUT(e, " >= 0 && (uint64_t)(");
+        out_subject(e, s);
+        PUT(e, ") == (uint64_t)(");
+        emit_expr(e, name);
+        PUT(e, "))");
+        return;
+    }
+    char v[40];
+    snprintf(v, sizeof(v), "m_n%u", (unsigned)name);
+    PUT(e, "({ int64_t ");
+    put(e, v);
+    PUT(e, " = (int64_t)(");
+    emit_expr(e, name);
+    PUT(e, "); ");
+    put(e, v);
+    PUT(e, " >= 0 && (uint64_t)");
+    put(e, v);
+    PUT(e, " == (uint64_t)(");
+    out_subject(e, s);
+    PUT(e, "); })");
+}
+
 // `subject` is a value the pattern takes, as a C condition. A string: its length, then each
 // byte (no libc: no memcmp). A value: ==. A range: both ends, in the subject's own C type.
 static void emit_pattern_cond(Emit *e, const Pattern *pat, TypeId type, Subject s)
@@ -1828,10 +1943,7 @@ static void emit_error_match(Emit *e, NodeId id)
             else if (cls == EARM_VALUE && (name = sema_arm_name(u, a->a, vt)))
             {
                 PUT(e, " && ");
-                put(e, sv);
-                PUT(e, " == (");
-                emit_as(e, name, vt);
-                PUT(e, ")");
+                emit_name_equal(e, (Subject){0, 0, sv}, vt, name);
             }
         }
         PUT(e, ") { ");
@@ -2015,10 +2127,7 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             else if ((name = sema_arm_name(u, pat, types[k]))) // a value known when the program runs
             {
                 put(e, tests ? " && " : flat ? open_flat : "if (");
-                out_subject(e, subj[k]);
-                PUT(e, " == (");
-                emit_as(e, name, types[k]);
-                PUT(e, ")");
+                emit_name_equal(e, subj[k], types[k], name);
                 tests++;
             }
             else if ((name = sema_arm_cond(u, pat))) // a condition: the arm when it is true
@@ -2481,6 +2590,14 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, " (uint64_t)(");
             emit_expr(e, n->b);
             PUT(e, ")))");
+            break;
+        }
+        TypeId ta = u->types[n->a], tb = u->types[n->b];
+        int cmp = t->kind == TOK_CMP || t->kind == TOK_NEQ || t->kind == TOK_LT || t->kind == TOK_GT ||
+                  t->kind == TOK_LE || t->kind == TOK_GE;
+        if (cmp && ta != tb && ta >= T_U8 && ta <= T_INT && tb >= T_U8 && tb <= T_INT)
+        {
+            emit_mixed_compare(e, id);
             break;
         }
         if (t->kind == TOK_SLASH && type >= T_U8 && type <= T_INT)

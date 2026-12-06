@@ -1444,7 +1444,28 @@ typedef struct
     int index;  // in binops, -1: not an operator we lower
     int var;    // the variant the operation is done in
     int result; // the variant the result is converted to after a division, -1: none
+    int mixed;  // a comparison of a u64 with a signed value: the sign is tested first
 } BinPlan;
+
+// Two integers of different types compared by value (study, «Iteração»): a slot holds its value
+// extended to 64 bits, so both compare in 64 bits, signed unless both are unsigned. -1 when they
+// are not two sized integers of different variants. *mixed: a u64 and a signed value, which no
+// variant holds both of (the caller tests the sign first).
+static int exact_compare_variant(TypeId a, TypeId b, int *mixed)
+{
+    *mixed = 0;
+    int va = a == T_INT_LIT ? -1 : int_variant(a), vb = b == T_INT_LIT ? -1 : int_variant(b);
+    if (va < 0 || vb < 0 || va == vb || a == T_BOOL || b == T_BOOL)
+    {
+        return -1;
+    }
+    if (is_signed(va) == is_signed(vb))
+    {
+        return is_signed(va) ? MV_I64 : MV_U64;
+    }
+    *mixed = (is_signed(va) ? vb : va) == MV_U64;
+    return *mixed ? MV_U64 : MV_I64;
+}
 
 static BinPlan plan_binop(NodeId id)
 {
@@ -1473,6 +1494,14 @@ static BinPlan plan_binop(NodeId id)
     else
     {
         p.var = common_variant(operand_variant(n->a), operand_variant(n->b));
+    }
+    if (binops[p.index].compare)
+    {
+        int exact = exact_compare_variant(u->types[n->a], u->types[n->b], &p.mixed);
+        if (exact >= 0)
+        {
+            p.var = exact;
+        }
     }
     int want = int_variant(type);
     if (!binops[p.index].arith && !binops[p.index].compare && want >= 0 && want != p.var &&
@@ -1647,7 +1676,7 @@ static int const_value(NodeId id, uint64_t *out)
     {
         uint64_t a, b;
         BinPlan p = plan_binop(id);
-        if (p.index < 0 || p.var < 0 || !const_value(n->a, &a) || !const_value(n->b, &b) ||
+        if (p.index < 0 || p.var < 0 || p.mixed || !const_value(n->a, &a) || !const_value(n->b, &b) ||
             !compute(binops[p.index].op, p.var, a, b, out))
         {
             return 0;
@@ -3811,6 +3840,31 @@ static MirSlot lower_binop(NodeId id)
     uint8_t op = binops[p.index].op;
     NodeId left = n->a, right = n->b;
     uint64_t k;
+    if (p.mixed) // a u64 and a signed value: a negative one is below every u64
+    {
+        int signed_left = is_signed(int_variant(ta));
+        MirSlot a = lower_expr(left), b = lower_expr(right);
+        int lt = op == MB_LT || op == MB_LE, gt = op == MB_GT || op == MB_GE;
+        uint64_t when_negative = op == MB_NE || (signed_left ? lt : gt);
+        MirSlot neg = temp(), d = temp();
+        bini(MB_LT, MV_I64, neg, signed_left ? a : b, 0);
+        uint32_t compare = new_label(), end = new_label();
+        MirInst *j = inst(MIR_JZ);
+        j->a = neg;
+        j->imm = compare;
+        into(emit_const(when_negative), d);
+        inst(MIR_JUMP)->imm = end;
+        place_label(compare);
+        MirInst *c = inst(MIR_BIN);
+        c->sub = op;
+        c->var = MV_U64;
+        c->a = a;
+        c->b = b;
+        c->d = temp();
+        into(c->d, d);
+        place_label(end);
+        return d;
+    }
     // A constant on the left of a commutative or mirrored operator goes to the right.
     if (const_value(left, &k) && !const_value(right, &k) && op != MB_SUB && op != MB_DIV)
     {
@@ -5454,11 +5508,35 @@ static void pattern_test(const Pattern *pat, TypeId t, MirSlot slot, uint32_t mi
 static void miss_unless_equal(MirSlot slot, NodeId value, TypeId t, uint32_t miss)
 {
     MirSlot top = L.top;
-    MirSlot v = lower_as(value, t);
+    int mixed;
+    int exact = exact_compare_variant(t, L.u->types[value], &mixed); // another width: by value
+    if (mixed) // a u64 and a signed value: a negative one is never equal
+    {
+        MirSlot v = lower_expr(value);
+        int value_signed = is_signed(int_variant(L.u->types[value]));
+        MirSlot neg = temp();
+        bini(MB_LT, MV_I64, neg, value_signed ? v : slot, 0);
+        MirInst *jn = inst(MIR_JNZ);
+        jn->a = neg;
+        jn->imm = miss;
+        MirSlot r = temp();
+        MirInst *i = inst(MIR_BIN);
+        i->sub = MB_NE;
+        i->var = MV_U64;
+        i->d = r;
+        i->a = slot;
+        i->b = v;
+        MirInst *j = inst(MIR_JNZ);
+        j->a = r;
+        j->imm = miss;
+        L.top = top;
+        return;
+    }
+    MirSlot v = exact >= 0 ? lower_expr(value) : lower_as(value, t);
     MirSlot r = temp();
     MirInst *i = inst(MIR_BIN);
     i->sub = MB_NE;
-    i->var = (uint8_t)int_variant(t);
+    i->var = (uint8_t)(exact >= 0 ? exact : int_variant(t));
     i->d = r;
     i->a = slot;
     i->b = v;

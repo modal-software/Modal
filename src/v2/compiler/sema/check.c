@@ -5502,9 +5502,12 @@ static TypeId check_binary(Check *c, const AstNode *n)
 
     // `<` `>` `<=` `>=` order numbers; bools, strings and structs have no order.
     int order = op == TOK_LT || op == TOK_GT || op == TOK_LE || op == TOK_GE;
+    // Two integers of any widths and signs compare by their values, exactly (study, «Iteração»):
+    // `i32 -1 < u32 0` is true. Arithmetic and assignment stay explicit.
+    int ints = type_is_int(l) && type_is_int(r);
     int ok = logic     ? (l == T_BOOL && r == T_BOOL)
-             : order   ? (type_is_int(l) && type_is_int(r) && (fits(l, r) || fits(r, l)))
-             : compare ? (fits(l, r) || fits(r, l))
+             : order   ? ints
+             : compare ? (ints || fits(l, r) || fits(r, l))
                        : (type_is_int(l) && type_is_int(r) && fits(l, r));
     if (!ok)
     {
@@ -6470,7 +6473,7 @@ static int name_pattern(Check *c, const AstNode *pn, TypeId type, NameId subject
         diag_at(u, pn->tok, "error", "a name as a pattern on a []u8 is not supported yet: write the string");
         return 0;
     }
-    if (!fits(nt, type))
+    if (!fits(nt, type) && !(type_is_int(nt) && type_is_int(type))) // integers compare by value
     {
         diag_at(u, pn->tok, "error", "the pattern '%.*s' is %s, but the value matched is %s", t->len, TSTART(t),
                 type_str(nt, x, sizeof(x)), type_str(type, y, sizeof(y)));
@@ -6481,10 +6484,22 @@ static int name_pattern(Check *c, const AstNode *pn, TypeId type, NameId subject
     {
         return 0;
     }
-    if (nt == T_INT_LIT && type_is_int(type)) // an unsized constant: its value must fit
+    if (nt != type && type_is_int(nt) && type_is_int(type)) // a constant of another width: its value must fit
     {
-        int negative;
-        sema_unsized_value(u, pn->a, &v, &negative);
+        int negative = 0;
+        if (nt == T_INT_LIT)
+        {
+            sema_unsized_value(u, pn->a, &v, &negative);
+        }
+        else
+        {
+            unsigned bits = nt == T_I8 ? 8 : nt == T_I16 ? 16 : nt == T_I32 || nt == T_INT ? 32 : 64;
+            if (signed_type(nt) && bits < 64 && (v >> (bits - 1) & 1))
+            {
+                v |= ~0ull << bits; // sign-extended, as the slot holds it
+            }
+            negative = signed_type(nt) && (int64_t)v < 0;
+        }
         Exact val = negative ? (Exact)(int64_t)v : (Exact)v;
         int ok = val >= cover_min(type) && val <= cover_max(type);
         if (!ok)

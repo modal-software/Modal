@@ -223,6 +223,17 @@ Aprovadas em 2026-12-06.
 
 **`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, `stack`, `output_buffer`, os orçamentos `max_code`, `max_ram`, `comptime_steps` e `comptime_depth`, o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`) e, quando existirem, o tamanho do cache (hoje fixo, R8) e o executor (G5). O `mod.modal` fica com o que é do domínio: os arquivos que formam a sua face, `implicit_self`, `nil_return`, `profile` (C2) e `version`. Um `mod.modal` que define uma configuração do build é erro, com a indicação do `build.modal` (`config_keys` em `module.c`).
 
+**Iteração e ergonomia** (aprovado em 2026-12-06, a partir de `examples/run/euler.modal`). O índice como parâmetro de uma recursão expõe o estado do loop na interface da função, e um chamador pode passar um valor errado sem erro de tipo: não é o caminho para loops com controle de índice.
+
+| # | Decisão |
+|---|---|
+| I1 | Três formas de iterar, todas suportadas: **`for`** (exceção à regra «sem loop statement», por ser a convenção de todas as linguagens), **métodos do tipo array** (`each`, `map`, `fold`, `find`, `walk`, escritos em Modal na std) e **expressões** (os estágios `.( )`). |
+| I2 | Dois inteiros de quaisquer larguras e sinais **comparam-se**; aritmética e atribuição continuam explícitas. |
+| I3 | O resultado array de uma função não precisa do tamanho escrito: **`[.]T`** (o dono prefere `.` a `..`), o tamanho do array que o corpo devolve. |
+| I4 | A leitura de arquivo vai para **`std.io.file`**: `io` reúne a entrada e a saída, e `file` não se confunde com a entrada do terminal. |
+| I5 | `u32 den, i` declara os dois mutáveis, como `den, i: u32` declara os dois imutáveis. |
+| I6 | Um parâmetro pode ter **valor padrão** (`u64 i = 4`). |
+
 **Roadmap, sem data:** rede na std (em tempo de execução) e, se fizer sentido, na compilação, com as mesmas regras do porteiro.
 
 ### Decisões de Claude à espera de revisão
@@ -258,6 +269,7 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R25 | G5 | O alvo é conferido na checagem quando é bare metal ou quando `--target` dá um que não é Linux. Sem `--target`, o alvo padrão (macOS, mesmo num host Linux) só é recusado pelo backend nativo; o C compila para o host, e o seu `m_sys` não compila fora do Linux. | `9062ec1` |
 | R26 | Arquivos | A leitura é `std.file.read`, não `io.read`: `std.io` continua o namespace do compilador para `print`, e `examples/john.modal` lê `file` e `print` como membros de `io` dados pelo compilador. Levar `print` para a std é outro passo (std.md §4). | `d9f6525` |
 | R27 | Arquivos | `read(path, buf: *[]B): u64, error` lê do início quanto couber em `buf` e dá quantos bytes. Os erros são `missing` (ENOENT, ENOTDIR), `denied` (EACCES, EPERM), `too_long` (um caminho de 4.096 bytes ou mais, ou ENAMETOOLONG) e `failed` (qualquer outra recusa, como a de uma pasta). O caminho é relativo à pasta de onde o programa roda. Um buffer de elementos que não têm 1 byte dá `panic.assert` ao rodar. | `d9f6525` |
+| R28 | I2 | A comparação é exata: os dois lados em 64 bits, com sinal a menos que os dois sejam sem sinal; um `u64` contra um valor com sinal testa o sinal primeiro (um negativo fica abaixo de todo `u64`), cada lado calculado uma vez, na ordem. Vale para `== != < <= > >=` e para um padrão por nome (`if i { xs.len: ... }`). Um literal fora da faixa do outro lado continua erro (`300 > x` com `x` u8), por ser quase sempre engano. | — |
 
 ### À espera do dono: U2
 
