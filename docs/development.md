@@ -66,7 +66,7 @@ bent in passing.
 | check | `sema/check.c` | names, calls and types in bodies; function kinds; std members (to shrink, §2) |
 | compile time | `sema/comptime.c` | the MIR interpreter, module-level values and statements, the optimizer's call folds |
 | layout | `sema/layout.c` | targets, C layout, field offsets |
-| cache | `sema/cache.c` | `--cache`: unchanged files are not checked again |
+| cache | `sema/cache.c` | `--cache`: a file is not checked again while its text, the declarations it imports and the bodies it reaches by calls are unchanged |
 | lower | `mir/lower.c`, `mir/mir.h` | checked tree → MIR, one function at a time, inlining of small bodies |
 | optimise | `mir/opt.c` | fold (with calls run by the compiler), output merging, dead stores, scalar fields, DCE |
 | native | `backend/native/emit.c`, `regalloc.c`, `stencils.c` (→ generated `stencils_*.h`), `macho.c`, `elf.c`, `run.c` | copy-and-patch machine code, registers, executables written directly, `--run` in memory |

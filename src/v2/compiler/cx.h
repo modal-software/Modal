@@ -387,6 +387,9 @@ uint64_t hash_bytes(const void *data, size_t len, uint64_t seed);
 void cache_unit_loaded(Unit *u);   // after declarations: computes the unit's hashes
 void cache_open(const char *entry); // reads the cache of this program, if any
 int cache_lookup(Unit *u);          // 1: unchanged and checked clean before; counters replayed
+void cache_note_body(Unit *u, NodeId body, SymId fn); // fn's body was checked: the functions it names
+void cache_note_unit(Unit *u);       // u was checked (clean or not): what its declarations name
+SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
 // Does u's text say `import` more times than its declarations import (one in a body, or in a

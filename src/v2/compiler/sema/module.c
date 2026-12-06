@@ -1861,6 +1861,7 @@ void modules_link(void)
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
         uint32_t units = cx.nunits;
         sema_check_bodies(u);
+        cache_note_unit(u); // what its declarations name, for the reach of the files that depend on it
         if (!u->errors && cx.nunits == units) // clean, and no body brought in another file
         {
             cache_record(u, cx.names_resolved - names + decl_names[i], cx.calls_resolved - calls + decl_calls[i]);
@@ -1893,6 +1894,7 @@ void modules_link(void)
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
         uint32_t units = cx.nunits;
         sema_check(u);
+        cache_note_unit(u);
         if (!u->errors && cx.nunits == units)
         {
             cache_record(u, cx.names_resolved - names, cx.calls_resolved - calls);

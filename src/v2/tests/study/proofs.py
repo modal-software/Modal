@@ -1063,6 +1063,54 @@ def _(c):
     refused("fronteira", "a, e := find(1)", "'find' gives a value or nil, not an error")
 
 
+
+@proof("cache-body-product", "§3.3, §6 (etapa F: F1)",
+       "O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a "
+       "entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus "
+       "corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança "
+       "deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um "
+       "valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência "
+       "checava o cliente de novo.")
+def _(c):
+    d = os.path.join(WORK, "cache-body")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    heavy = "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x }\n" % (i, i) for i in range(3000))
+    util = {"helper": "u64 helper(u64 x) { return x * 2 }\n",
+            "used": "u64 used(u64 x) { return helper(x) + 1 }\n",
+            "other": "u64 other(u64 x) { return x + 7 }\n",
+            "calc": "u64 calc() { return 5 }\n",
+            "k": "k := calc()\n"}
+    def write_util(**edits):
+        parts = dict(util, **edits)
+        with open(os.path.join(d, "util.modal"), "w") as f:
+            f.write("".join(parts[k] for k in ("helper", "used", "other", "calc", "k")))
+    write_util()
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write('t := import("./util")\nv := t.used(1)\nw := t.k\n' + heavy +
+                "main(): u8 { return u8(v + w) }\n")
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    st, _, cold = check_ms(d, env, ["main.modal"])
+    c.eq("frio: status", 0, st)
+    st, _, warm = check_ms(d, env, ["main.modal"])
+    c.at_least("quente, sem edição: check frio/quente", 5, cold / max(warm, 0.001))
+    write_util(other="u64 other(u64 x) { return x + 8 }\n")
+    st, _, after = check_ms(d, env, ["main.modal"])
+    c.eq("corpo que main não alcança editado: status", 0, st)
+    c.at_least("corpo que main não alcança editado: main fica em cache (frio/depois)", 5, cold / max(after, 0.001))
+    write_util(helper="u64 helper(u64 x) { return 10 / (x - 1) }\n")
+    st, log, _ = check_ms(d, env, ["main.modal"])
+    c.eq("corpo alcançado por outra função (used -> helper) editado: status", 1, st)
+    c.has("used -> helper: o erro aparece", "divides by zero", first_error(log))
+    write_util()
+    st, _, _ = check_ms(d, env, ["main.modal"])
+    c.eq("de volta: status", 0, st)
+    write_util(calc="u64 calc() { return 6 }\n")
+    st, log, after = check_ms(d, env, ["main.modal"])
+    c.eq("corpo alcançado por um valor de módulo (k := calc()) editado: status", 0, st)
+    c.at_most("k := calc(): main é checado de novo (frio/depois)", 3, cold / max(after, 0.001))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

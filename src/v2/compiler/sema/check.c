@@ -1629,6 +1629,15 @@ static const AstNode *callable_node(const Unit *u, NodeId decl)
 // to it, a specialization, a symbol of its own with T bound. No marker says so: the use does.
 // The generic function itself is never checked or generated, only its specializations.
 
+static const Spec *spec_of(SymId fn);
+
+// The function a specialization was made of (itself for any other): what has a body in the text.
+SymId sema_fn_origin(SymId fn)
+{
+    const Spec *sp = spec_of(fn);
+    return sp ? sp->of : fn;
+}
+
 static const Spec *spec_of(SymId fn)
 {
     // most symbols are not one: a program with none reads one global, and one with some reads the
@@ -6796,6 +6805,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // a specialization made for a literal of this body (`apply(u64, 5, x: x * limit)`) is
         // checked now, while the literal's nodes are here: once the body is released they are gone
         sema_drain_specs();
+    }
+    if (cx.cache && sym && kind != AST_FN_LIT && body)
+    {
+        cache_note_body(u, body, sema_fn_origin(sym)); // the functions this body names (cache.c)
     }
     if (flags & AST_F_LAZY)
     {
