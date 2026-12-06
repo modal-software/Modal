@@ -390,20 +390,22 @@ def types_program(n, distinct):
 
 
 @proof("interner-lengths", "Apêndice: trabalho superlinear",
-       "`type_slot` não mistura `len` no hash: arrays do mesmo elemento com comprimentos "
-       "distintos caem no mesmo bucket e a checagem cresce com N².")
+       "O hash do interner mistura `(kind, ref, len)`, os mesmos campos que a igualdade compara: "
+       "arrays do mesmo elemento com comprimentos distintos se espalham pela tabela, e a checagem "
+       "cresce com N. Antes da correção, `type_slot` ignorava `len`, todos caíam no mesmo bucket e "
+       "a checagem crescia com N².")
 def _(c):
     small, big = 1024, 4096
+    at_big = {}
     for distinct, name in ((False, "mesmo comprimento"), (True, "comprimentos distintos")):
         a = write("types%s%d.modal" % (distinct, small), types_program(small, distinct))
         b = write("types%s%d.modal" % (distinct, big), types_program(big, distinct))
         tb = best_phase(b, "check", 7)
-        ratio = tb / best_phase(a, "check", 7)
+        at_big[distinct] = tb
         c.info("fase check, %s, %d structs" % (name, big), "%.3f ms" % tb)
-        if distinct:
-            c.at_least("fase check, %s, %d/%d" % (name, big, small), 8, ratio)
-        else:
-            c.at_most("fase check, %s, %d/%d" % (name, big, small), 8, ratio)
+        c.at_most("fase check, %s, %d/%d" % (name, big, small), 8, tb / best_phase(a, "check", 7))
+    c.at_most("fase check com %d structs, distintos/mesmo comprimento" % big, 3,
+              at_big[True] / at_big[False])
 
 
 @proof("cache-kinds", "§2.1",
