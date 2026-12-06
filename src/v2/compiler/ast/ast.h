@@ -63,6 +63,12 @@ typedef enum
     // subject, whose values there exclude 0 (no divisor guard).
     AST_TYPE_EXPR,   // first token  expression   a type written as a value known while compiling
     AST_TYPE_FUNC,   // 'function'   param types  result type (0: none)   `function(T): T` (context.md §61)
+    // `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1). aux: how many names,
+    // the tokens after `for` (the first, and the one two after it). The head is an AST_ARM: a = what
+    // is walked (a range is an AST_BIN_OP whose token is `..`), b = `x := xs[i]`, which the checker
+    // makes for a collection (its index: the name written, else the `for` token's, which no
+    // program can write).
+    AST_FOR,         // 'for'        head         body
     AST__COUNT,
 } AstNodeKind;
 

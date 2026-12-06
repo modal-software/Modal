@@ -12,6 +12,7 @@ static const Keyword keywords[] = {
     {"as", 2, TOK_AS},
     {"if", 2, TOK_IF},
     {"or", 2, TOK_OR},
+    {"for", 3, TOK_FOR},
     {"fun", 3, TOK_FUNCTION},
     {"use", 3, TOK_USE},
     {"asm", 3, TOK_ASM},

@@ -1857,7 +1857,8 @@ static void emit_tail(Emit *e, NodeId call);
 static int c_statement(const Unit *u, NodeId r)
 {
     int k = NODE(u, r)->kind;
-    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF;
+    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF ||
+           k == AST_FOR;
 }
 
 static void emit_match(Emit *e, NodeId id)
@@ -3014,6 +3015,96 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
 
     switch (n->kind)
     {
+    case AST_FOR: // (study, I1; sema's check_for says what it means)
+    {
+        const AstNode *h = NODE(u, n->a);
+        const AstNode *w = NODE(u, h->a);
+        TypeId t = u->types[n->a];
+        char hi[32], lo[32];
+        snprintf(hi, sizeof(hi), "m_hi%u", (unsigned)id);
+        snprintf(lo, sizeof(lo), "m_lo%u", (unsigned)id);
+        uint32_t index_tok = !h->b || n->aux == 2 ? n->tok + 1 : n->tok; // `for`: a name no program writes
+        out_indent(e);
+        PUT(e, "{\n");
+        e->indent++;
+        out_indent(e);
+        if (!h->b) // lo..hi, both included: out after hi, before the index could wrap
+        {
+            out_type(e, t, n->tok);
+            put(e, " ");
+            put(e, lo);
+            PUT(e, " = ");
+            emit_as(e, w->a, t);
+            PUT(e, ", ");
+            put(e, hi);
+            PUT(e, " = ");
+            emit_as(e, w->b, t);
+            PUT(e, ";\n");
+            out_indent(e);
+            PUT(e, "if (");
+            put(e, lo);
+            PUT(e, " <= ");
+            put(e, hi);
+            PUT(e, ") for (");
+            out_type(e, t, n->tok);
+            PUT(e, " v_");
+            out_tok(e, index_tok);
+            PUT(e, " = ");
+            put(e, lo);
+            PUT(e, ";; v_");
+            out_tok(e, index_tok);
+            PUT(e, "++) {\n");
+            e->indent++;
+            emit_stmt(e, n->b, ret);
+            out_indent(e);
+            PUT(e, "if (v_");
+            out_tok(e, index_tok);
+            PUT(e, " == ");
+            put(e, hi);
+            PUT(e, ") break;\n");
+        }
+        else
+        {
+            TypeId at = u->types[h->a];
+            at = type_kind(at) == T_PTR ? type_ref(at) : at;
+            PUT(e, "uint64_t ");
+            put(e, hi);
+            PUT(e, " = ");
+            if (at == T_STR)
+            {
+                PUT(e, "(");
+                emit_expr(e, h->a);
+                PUT(e, ").len");
+            }
+            else
+            {
+                char k[32];
+                snprintf(k, sizeof(k), "%lluull", (unsigned long long)type_len(at));
+                put(e, k);
+            }
+            PUT(e, ";\n");
+            out_indent(e);
+            PUT(e, "for (uint64_t v_");
+            out_tok(e, index_tok);
+            PUT(e, " = 0; v_");
+            out_tok(e, index_tok);
+            PUT(e, " < ");
+            put(e, hi);
+            PUT(e, "; v_");
+            out_tok(e, index_tok);
+            PUT(e, "++) {\n");
+            e->indent++;
+            emit_stmt(e, h->b, ret); // `x := xs[i]`
+            emit_stmt(e, n->b, ret);
+        }
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+        return;
+    }
     case AST_BLOCK:
         out_indent(e);
         PUT(e, "{\n");

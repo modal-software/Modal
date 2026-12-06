@@ -5060,6 +5060,101 @@ static void lower_return(NodeId value)
     inst(MIR_RET);
 }
 
+// `for` (study, I1; the checker's check_for says what it means). The index is a slot of its own
+// that the loop moves on; a range ends at hi before it would move past it (so 0..255 of a u8
+// ends), a collection when the index reaches the length. `x := xs[i]` is the checker's binding.
+static void lower_for(NodeId id)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, id);
+    const AstNode *h = NODE(u, n->a);
+    const AstNode *w = NODE(u, h->a);
+    uint32_t top = L.top;
+    int locals = L.nlocals;
+    TypeId t = u->types[n->a];
+    int var = int_variant(t);
+    uint32_t loop = new_label(), end = new_label();
+    MirSlot i = temp(), last = temp();
+    int range = !h->b;
+    if (range)
+    {
+        into(lower_as(w->a, t), i);
+        into(lower_as(w->b, t), last);
+    }
+    else
+    {
+        TypeId at = u->types[h->a];
+        at = type_kind(at) == T_PTR ? type_ref(at) : at;
+        into(emit_const(0), i);
+        if (at == T_STR)
+        {
+            MirSlot s = lower_expr(h->a);
+            MirInst *ld = inst(MIR_LOAD);
+            ld->var = MV_U64;
+            ld->d = last;
+            ld->a = s;
+            ld->imm = 0;
+        }
+        else
+        {
+            into(emit_const(type_len(at)), last);
+        }
+    }
+    L.top = top + 2;
+    MirSlot skip = temp(); // nothing to walk: lo > hi, or a length of 0
+    MirInst *c = inst(MIR_BIN);
+    c->sub = range ? MB_GT : MB_GE;
+    c->var = (uint8_t)(range ? var : MV_U64);
+    c->d = skip;
+    c->a = i;
+    c->b = last;
+    MirInst *j = inst(MIR_JNZ);
+    j->a = skip;
+    j->imm = end;
+    L.top = top + 2;
+    place_label(loop);
+    push_local(token_name(TOK(u, range || n->aux == 2 ? n->tok + 1 : n->tok)), i);
+    if (!range)
+    {
+        lower_stmt(h->b); // `x := xs[i]`
+    }
+    lower_stmt(n->b);
+    L.nlocals = locals + 1;
+    L.top = top + 2;
+    if (range) // the last value done: out, before i + 1 could wrap
+    {
+        MirSlot done = temp();
+        MirInst *e = inst(MIR_BIN);
+        e->sub = MB_EQ;
+        e->var = (uint8_t)var;
+        e->d = done;
+        e->a = i;
+        e->b = last;
+        MirInst *out = inst(MIR_JNZ);
+        out->a = done;
+        out->imm = end;
+        bini(MB_ADD, var, i, i, 1);
+        inst(MIR_JUMP)->imm = loop;
+    }
+    else
+    {
+        bini(MB_ADD, MV_U64, i, i, 1);
+        MirSlot more = temp();
+        MirInst *e = inst(MIR_BIN);
+        e->sub = MB_LT;
+        e->var = MV_U64;
+        e->d = more;
+        e->a = i;
+        e->b = last;
+        MirInst *back = inst(MIR_JNZ);
+        back->a = more;
+        back->imm = loop;
+    }
+    place_label(end);
+    L.nlocals = locals;
+    L.top = top;
+}
+
 static void lower_stmt(NodeId id)
 {
     Unit *u = L.u;
@@ -5068,6 +5163,9 @@ static void lower_stmt(NodeId id)
 
     switch (n->kind)
     {
+    case AST_FOR:
+        lower_for(id);
+        return;
     case AST_BLOCK:
     {
         int locals = L.nlocals;
@@ -5983,7 +6081,7 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
         NodeId res = a->b;
         int kind = NODE(u, res)->kind;
         int statement = kind == AST_BLOCK || kind == AST_RETURN || kind == AST_ASSIGN || kind == AST_FIELD_DECL ||
-                        kind == AST_IF;
+                        kind == AST_IF || kind == AST_FOR;
         if (!m->a || returned) // on the parameters, or `return if ...`: the result is the return
         {
             if (!statement && L.ret != T_VOID)

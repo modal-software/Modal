@@ -19,6 +19,60 @@ static NodeId stage_statement(Parser *p, NodeId e)
     return e;
 }
 
+// `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1): see AST_FOR.
+static NodeId parse_for(Parser *p)
+{
+    Unit *u = p->unit;
+    const Token *t = p->current;
+    parser_advance(p);
+    int names = 1;
+    if (!parser_consume(p, TOK_IDENTIFIER, "expected a name after 'for': `for x: xs { ... }`"))
+    {
+        return 0;
+    }
+    if (parser_match(p, TOK_COMMA))
+    {
+        if (!parser_consume(p, TOK_IDENTIFIER, "expected the value's name after the index's: `for i, x: xs { ... }`"))
+        {
+            return 0;
+        }
+        names = 2;
+    }
+    if (!parser_consume(p, TOK_COLON, "expected ':' after the name: `for x: xs { ... }`, `for i: 0..9 { ... }`"))
+    {
+        return 0;
+    }
+    int saved_lit = p->no_literal;
+    p->no_literal = 1; // `xs {`: the body, not a struct literal
+    NodeId what = parse_expression(p);
+    if (what && p->current->kind == TOK_DOTDOT)
+    {
+        const Token *dots = p->current;
+        parser_advance(p);
+        NodeId hi = parse_expression(p);
+        what = hi ? node_new(u, AST_BIN_OP, tok_idx(p, dots), what, hi) : 0;
+    }
+    p->no_literal = saved_lit;
+    if (!what)
+    {
+        return 0;
+    }
+    if (p->current->kind != TOK_LBRACE)
+    {
+        parser_error_at(p, p->current, "expected '{' to start the loop's body");
+        return 0;
+    }
+    NodeId body = parse_block(p);
+    if (!body)
+    {
+        return 0;
+    }
+    NodeId head = node_new(u, AST_ARM, tok_idx(p, t), what, 0);
+    NodeId loop = node_new(u, AST_FOR, tok_idx(p, t), head, body);
+    NODE(u, loop)->aux = (uint16_t)names;
+    return loop;
+}
+
 NodeId parse_statement(Parser *p)
 {
     const Token *t = p->current;
@@ -44,6 +98,8 @@ NodeId parse_statement(Parser *p)
         return parse_block(p);
     case TOK_IF:
         return parse_if(p, 0);
+    case TOK_FOR:
+        return parse_for(p);
     case TOK_ELSE:
         parser_error_at(p, t, "'else' without an 'if' before it");
         return 0;

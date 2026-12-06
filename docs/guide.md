@@ -233,9 +233,12 @@ r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 
 ## 6. Known gaps (what to expect)
 
 - **Control flow:** pattern clauses, arms (`if value { ... }`, a body of arms), `if` / `else`,
-  recursion and `and`/`or`. No loop statement: a tail call is the loop. A match works at module level
+  `for`, recursion and `and`/`or`. `for x: xs { }`, `for i, x: xs { }` (an array, a `[]T` or a
+  `[]u8`, read by name) and `for i: lo..hi { }` (both ends included, as in an arm; nothing when
+  lo > hi). The index is the loop's own; the body writes the locals around it. No `break` yet:
+  a search is `xs.find(...)`, a cursor `xs.walk(...)` (std.md §9). A match works at module level
   too (`family: []u8 = if target.arch { "arm64": "arm", _: "other" }`: the compiler picks).
-  A loop is a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
+  A recursion is a loop too: a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
   sum(n - 1, acc + n)`): that call is a jump, so it runs in constant stack on every backend, and
   in registers on native. A call that is not the last act (`n + sum(n - 1)`) takes a frame per turn.
 - **Arrays:** fixed width `[N]T` only (std.md §9). **No** slice operations, casts, floats, `%`, bitwise operators or shifts, if we want support array we wan to have 

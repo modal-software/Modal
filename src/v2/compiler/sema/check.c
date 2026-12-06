@@ -254,7 +254,7 @@ typedef struct
     uint8_t mut;     // can be assigned to: type-first parameters and locals (`T x`)
     uint8_t context; // a context parameter (`arena: arena`)
     uint8_t param;   // a parameter, not a local declared in the body
-    uint8_t bound;   // bound with `name := value`: immutable, like everywhere else
+    uint8_t bound;   // bound with `name := value`: immutable, like everywhere else (2: a `for`'s name)
     uint8_t nonzero; // inside an arm whose values exclude 0: as a divisor it needs no guard
     uint64_t below;  // inside an arm whose values are 0 .. below - 1 (0: not known): an index in range
     uint8_t frame;   // holds a reference into this function's frame (`a: *T = &T{ ... }`)
@@ -5840,6 +5840,113 @@ static TypeId check_call(Check *c, NodeId id)
 
 // ---- expressions and statements --------------------------------------------------------------
 
+// `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1). A range takes lo, lo + 1,
+// ... hi, both ends included as in an arm (`0..9`), and nothing when lo > hi; its name has the
+// ends' type (two literals: u64, or i64 when one is negative). A collection is an array, a
+// `[]T` or a []u8, read by name (it is read again each turn): its index runs from 0 to its
+// length, and `x := xs[i]` binds each element. The index is the name written, or one no program
+// can write; either way no caller passes it, and an array's index needs no bounds check.
+static TypeId check_for(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    NodeId head = NODE(u, id)->a;
+    NodeId what = NODE(u, head)->a;
+    int names = NODE(u, id)->aux;
+    uint32_t for_tok = NODE(u, id)->tok, first = for_tok + 1, second = for_tok + 3;
+    const AstNode *w = NODE(u, what);
+    int range = w->kind == AST_BIN_OP && TOK(u, w->tok)->kind == TOK_DOTDOT;
+    int saved_count = c->nlocals, saved_base = c->block_base;
+    c->block_base = c->nlocals;
+    if (range)
+    {
+        TypeId lo = check_expr(c, w->a), hi = check_expr(c, w->b), t = T_NONE;
+        char a[64], b[64];
+        Exact k;
+        if (names == 2)
+        {
+            diag_at(u, second, "error", "a range gives one name, its value: `for i: 0..9 { ... }`");
+        }
+        if (lo == T_NONE || hi == T_NONE)
+        {
+            t = T_NONE;
+        }
+        else if (!type_is_int(lo) || !type_is_int(hi))
+        {
+            diag_at(u, w->tok, "error", "a range's ends are integers, not %s and %s", type_str(lo, a, sizeof(a)),
+                    type_str(hi, b, sizeof(b)));
+        }
+        else if (lo == T_INT_LIT && hi == T_INT_LIT)
+        {
+            t = (exact_value(u, w->a, &k) && k < 0) || (exact_value(u, w->b, &k) && k < 0) ? T_I64 : T_U64;
+        }
+        else if (lo == T_INT_LIT || hi == T_INT_LIT)
+        {
+            t = lo == T_INT_LIT ? hi : lo;
+            check_bounds(c, lo == T_INT_LIT ? w->a : w->b, t);
+        }
+        else if (fits(lo, hi) || ((lo == T_INT || lo == T_I32) && (hi == T_INT || hi == T_I32)))
+        {
+            t = lo;
+        }
+        else
+        {
+            diag_at(u, w->tok, "error", "a range's ends have one type, not %s and %s: convert one (`u64(x)`)",
+                    type_str(lo, a, sizeof(a)), type_str(hi, b, sizeof(b)));
+        }
+        set_type(c, what, t);
+        set_type(c, head, t);
+        push_local(c, first, t == T_NONE ? T_U64 : t, 0);
+    }
+    else
+    {
+        TypeId xt = check_expr(c, what);
+        TypeId at = type_kind(xt) == T_PTR ? type_ref(xt) : xt;
+        TypeId elem = at == T_STR                                                  ? T_U8
+                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE ? type_ref(at)
+                                                                             : T_NONE;
+        if (xt != T_NONE && xt != T_EXTERN && elem == T_NONE)
+        {
+            char got[64];
+            diag_at(u, w->tok, "error", "for walks an array, a []u8 or a range (`lo..hi`), not %s",
+                    type_str(xt, got, sizeof(got)));
+        }
+        else if (elem != T_NONE && w->kind != AST_IDENT && w->kind != AST_SELECTOR)
+        {
+            diag_at(u, w->tok, "error", "for reads what it walks by name, each turn: bind it first "
+                                        "(`xs := f()`, then `for x: xs { ... }`)");
+            elem = T_NONE;
+        }
+        set_type(c, head, T_U64);
+        uint32_t index_tok = names == 2 ? first : for_tok;
+        push_local(c, index_tok, T_U64, 0);
+        if (type_kind(at) == T_ARRAY)
+        {
+            c->locals[c->nlocals - 1].below = type_len(at); // xs[i]: in range
+        }
+        if (elem != T_NONE)
+        {
+            if (!NODE(u, head)->b) // `x := xs[i]`, made once (a body checked again keeps it)
+            {
+                NodeId ix = node_append(u, (AstNode){.kind = AST_IDENT, .tok = index_tok, .flags = AST_F_LAST});
+                node_append(u, (AstNode){.kind = AST_INDEX, .tok = for_tok, .a = what, .b = ix, .flags = AST_F_LAST});
+                node_append(u, (AstNode){.kind = AST_DEFINE, .tok = names == 2 ? second : first, .a = ix + 1,
+                                         .flags = AST_F_LAST});
+                side_tables(u, ix);
+                NODE(u, head)->b = ix + 2;
+            }
+            check_expr(c, NODE(u, head)->b);
+        }
+    }
+    for (int k = saved_count; k < c->nlocals; k++)
+    {
+        c->locals[k].bound = 2; // the loop's names: the loop moves them on
+    }
+    check_expr(c, NODE(u, id)->b);
+    c->nlocals = saved_count;
+    c->block_base = saved_base;
+    return T_VOID;
+}
+
 static TypeId check_binary(Check *c, const AstNode *n)
 {
     TypeId l = check_expr(c, n->a);
@@ -6732,7 +6839,8 @@ static int match_subjects(Check *c, NodeId id, TypeId *types, NodeId *params, in
 static int is_statement(const Unit *u, NodeId result)
 {
     int k = NODE(u, result)->kind;
-    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF;
+    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF ||
+           k == AST_FOR;
 }
 
 // Does code `id` assign to the local `name` (`name = ...` anywhere in it)? Then an arm's range
@@ -6746,6 +6854,8 @@ static int assigns_to(const Unit *u, NodeId id, NameId name)
     const AstNode *n = NODE(u, id);
     switch (n->kind)
     {
+    case AST_FOR:
+        return assigns_to(u, n->b, name);
     case AST_ASSIGN:
         if (NODE(u, n->a)->kind == AST_IDENT && token_name(TOK(u, NODE(u, n->a)->tok)) == name)
         {
@@ -8218,6 +8328,9 @@ static TypeId check_expr(Check *c, NodeId id)
                    ? check_error_match(c, id)
                    : check_match(c, id);
         break;
+    case AST_FOR:
+        type = check_for(c, id);
+        break;
     case AST_IF: // if cond then [else other]: a statement
     {
         TypeId cond = check_expr(c, n->a);
@@ -8416,6 +8529,14 @@ static TypeId check_expr(Check *c, NodeId id)
             diag_at(u, n->tok, "error",
                     "'%.*s' is a context parameter: it cannot be reassigned. To use another one "
                     "from here on, declare `%.*s := ...` in a block, or pass it to the call",
+                    name->len, TSTART(name), name->len, TSTART(name));
+        }
+        else if (local && local->bound == 2)
+        {
+            const Token *name = TOK(u, t->tok);
+            diag_at(u, n->tok, "error",
+                    "'%.*s' is a for's name: the loop gives it each value. To change a value, keep it in "
+                    "a local of your own (`T y = %.*s`)",
                     name->len, TSTART(name), name->len, TSTART(name));
         }
         else if (local && local->bound)
