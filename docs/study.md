@@ -114,6 +114,34 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | F. Escala de produção | Cache por arquivo, com chave de Merkle sobre as dependências; índices que crescem com o build em unidades, pastas, manifestos e entradas; até 1.048.576 arquivos. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
 | G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
 
+**Decisões do dono para C, E, F e G** (2026-12-06). Cada linha foi aprovada; o que está marcado *em aberto* ainda não.
+
+| # | Decisão |
+|---|---|
+| **Ordem** | C → F → E → G. |
+| C1 | A ficha de cada função registra: imprime, dispositivo, global mutável, devolve erro, **pode parar o programa** (panic/trap) e **aloca**. "Pode não terminar" fica de fora. |
+| C2 | O compilador infere os efeitos; um limite por domínio é declarado no **`build.modal`**, não no `mod.modal`. |
+| C3 | Um efeito novo numa dependência só quebra o consumidor que declarou um limite; fora isso, aparece no `--audit`. |
+| C4 | Uma ficha por especialização. |
+| F1 | Cache por produto: assinatura, valor de comptime, corpo inline. O cache fica fora do binário. |
+| F2 | O cache guarda também o código de máquina por função, por alvo. |
+| F3 | Cache local, com formato versionado e sem caminhos absolutos. |
+| F4 | Tamanho máximo, padrão **50 MB**; quando enche, sai o usado há mais tempo. |
+| F5 | O projeto de medição é montado a partir de `examples/` e da std. |
+| E1 | O comptime lê arquivos do projeto declarados explicitamente; nunca ambiente, relógio ou rede. |
+| E2 | Primeiro, gerar declarações a partir de dados. Depois, uma forma legível de modelo, sem delimitadores novos (`⟪ ⟫`, `< >`): o mínimo no compilador, o resto em Modal. *Em aberto: a primitiva.* |
+| E3 | O comptime é determinístico: mesmas entradas, mesmo resultado. |
+| E4 | Orçamento de trabalho do comptime, ajustável, com erro que aponta onde estava o trabalho. |
+| G1 | Os ramos compartilham só leitura; depois, escrita em partes provadamente separadas; nunca trava implícita. |
+| G2 | Com dois erros, vale o do ramo que vem primeiro no código. |
+| G3 | Um ramo que falha não cancela o outro; o resultado do outro é descartado. |
+| G4 | Cada ramo guarda a própria saída; ela sai na ordem do código, na junção. |
+| G5 | O executor embutido é de **green threads**, com troca de tarefa só em pontos definidos (junção, espera de I/O), e 1 trabalhador. Uma biblioteca da std faz a ponte com as threads do sistema (pthread, Darwin, Windows) e dá um trabalhador por núcleo. No Linux, sem libc: `clone` e `futex` diretos. O alvo Windows entra no plano. Pré-requisito: código Modal chamar funções do sistema. |
+| G6 | O garfo nunca muda o resultado, só o tempo. Em bare metal, roda como green threads num núcleo. |
+| G7 | Sintaxe: **o garfo em struct**, `bytes.{ crc: crc32, linhas: contar_linhas }` (o tipo pode vir escrito: `bytes.resumo{ ... }`). Cada campo é um estágio: um nome sozinho é uma função que recebe o valor, e uma expressão é calculada. `nome:` dentro de `.{ }` é sempre campo, nunca braço. Sem palavra-chave `par`. |
+
+**`build.modal`** (C2). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
+
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
 ### 1.1 O que a branch faz
