@@ -1103,6 +1103,30 @@ static void sig_line(const char *indent, const char *sig, const char *kind)
     putchar('\n');
 }
 
+// The effect card under a function's line: `effects: prints, error`, or `effects: none`.
+static void effects_line(const char *indent, SymId fn)
+{
+    static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates"};
+    static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                               EFFECT_ALLOCATES};
+    int fx = sema_effects(fn);
+    if (fx < 0)
+    {
+        return;
+    }
+    printf("%seffects:", indent);
+    const char *sep = " ";
+    for (int i = 0; i < 6; i++)
+    {
+        if (fx & bits[i])
+        {
+            printf("%s%s", sep, names[i]);
+            sep = ", ";
+        }
+    }
+    puts(fx ? "" : " none");
+}
+
 // The derived contract: what other domains can rely on. Nobody writes this by hand.
 void contract_print(void)
 {
@@ -1170,6 +1194,10 @@ void contract_print(void)
                     char why[160];
                     sig_line(s->owner ? "    " : "  ", ast.sig_str(u, s->decl, sig, sizeof(sig)),
                              s->kind == SYM_METHOD ? sema_fn_kind(id, why, sizeof(why)) : "");
+                    if (s->kind == SYM_METHOD)
+                    {
+                        effects_line(s->owner ? "        " : "      ", id);
+                    }
                 }
             }
         }
@@ -1216,6 +1244,7 @@ void contract_print(void)
                 ast.sig_str(u, s->decl, sig, sizeof(sig));
             }
             sig_line("  ", sig, sema_fn_kind(id, why, sizeof(why)));
+            effects_line(sema_spec_index(id) ? "        " : "      ", id);
             {
                 uint8_t panics;
                 const uint64_t *ids;

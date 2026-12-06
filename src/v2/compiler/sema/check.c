@@ -300,20 +300,31 @@ typedef struct
     Local first_locals[MAX_LOCALS];
 } Check;
 
-// ---- error sets (guards.md §5, step 6) ----------------------------------------------------------
+// ---- effects and error sets (guards.md §5, step 6; study C1) ------------------------------------
 //
-// Noted while a body is checked: the panics it can raise (a guard the checker cannot prove away),
-// the errors it returns, and its calls (whether their errors and their panics go up from it).
-// The sets are the closure over the calls, computed when asked: `--sig` prints them, an `if e`
-// on a call's error is checked against them at the end, and a boundary whose call can raise
-// nothing is no boundary.
+// Noted while a body is checked, for every body (--sig or not): what it does that a caller can
+// see (prints, a device, a mutable module variable, the arena), the panics it can raise (a guard
+// the checker cannot prove away), the errors it returns, and its calls (whether their errors and
+// their panics go up from it). The closure over the calls is computed once per set of facts
+// (effects_close): `--sig` prints it as the function's kind and effect card, an `if e` on a
+// call's error is checked against it at the end, and a boundary whose call can raise nothing is
+// no boundary.
 enum
 {
     EE_ERRORS = 1, // the callee's errors go up from the caller
     EE_PANICS = 2, // its panics go up too (the call is not a boundary)
     EE_CALLS = 4,  // a call (every one: what the callee uses, it uses)
 };
-// Kept small (2 bytes a symbol, 12 a call, 16 a returned error) and outside the arena, which
+// What makes a function "run time" (sema_fn_kind), and the arena: its own effects.
+enum
+{
+    FX_OUTPUT = EFFECT_PRINTS,   // print, write, std.sys.put, an `out`
+    FX_DEVICE = EFFECT_DEVICE,   // a register: a field placed with `@`, or a device
+    FX_MUTABLE = EFFECT_GLOBAL,  // a mutable module-level variable, read or written
+    FX_ALLOC = EFFECT_ALLOCATES, // the `arena` context
+    FX_KIND = FX_OUTPUT | FX_DEVICE | FX_MUTABLE,
+};
+// Kept small (3 bytes a symbol, 12 a call, 16 a returned error) and outside the arena, which
 // a big program fills with its bodies: malloc'd tables, grown in place.
 enum
 {
@@ -331,15 +342,33 @@ typedef struct
     SymId fn;
     uint64_t id;
 } ErrId;
-static uint8_t *ef_panics, *ef_flags; // own: per symbol
+static uint8_t *ef_panics, *ef_flags, *ef_fx; // own: per symbol
 static size_t ef_cap;
 static ErrEdge *ef_edges;
 static size_t ef_nedges, ef_edges_cap;
 static ErrId *ef_ids;
 static size_t ef_nids, ef_ids_cap;
-// the closure, recomputed when facts were added since the last one
-static uint8_t *cl_panics, *cl_flags; // EF_ANY, and 4: whole (every function it reaches is checked)
-static size_t cl_edges = (size_t)-1, cl_ids = (size_t)-1, cl_seen;
+// Where a function's first effect of each kind is (for --sig's reason): a byte offset in its
+// source, since a deferred body's tokens are gone once it is checked. One entry per function and
+// kind it has itself, so the table grows with the effects, not with the symbols.
+typedef struct
+{
+    SymId fn;
+    uint32_t unit, at;
+    uint8_t fx;
+} FxWhere;
+static FxWhere *fx_where;
+static size_t fx_nwhere, fx_where_cap, fx_sorted;
+static size_t ef_changes; // facts noted so far: the closure is computed again when it moved
+// The closure. cl_fx: its effects and those of everything it reaches; cl_panics: the panics that
+// come up to it; cl_flags: EF_ANY, and 4: whole (every function it reaches is checked).
+static uint8_t *cl_panics, *cl_flags, *cl_fx;
+static size_t cl_changes = (size_t)-1, cl_n; // cl_n: the functions it covers
+// The calls as lists, cl_to[cl_adj[f] .. cl_adj[f + 1]) with their flags in cl_fl, and each
+// function's own errors as ef_ids[cl_ids[f] .. cl_ids[f + 1]) (both sorted by caller).
+static uint32_t *cl_adj, *cl_ids;
+static SymId *cl_to;
+static uint8_t *cl_fl;
 static size_t ef_seen_count;
 
 static void *grow(void *p, size_t *cap, size_t need, size_t size)
@@ -373,8 +402,11 @@ static void ef_fit(SymId fn)
     ef_panics = (uint8_t *)grow(ef_panics, &cap, (size_t)fn + 1, 1);
     size_t cap2 = old;
     ef_flags = (uint8_t *)grow(ef_flags, &cap2, (size_t)fn + 1, 1);
+    size_t cap3 = old;
+    ef_fx = (uint8_t *)grow(ef_fx, &cap3, (size_t)fn + 1, 1);
     memset(ef_panics + old, 0, cap - old);
     memset(ef_flags + old, 0, cap - old);
+    memset(ef_fx + old, 0, cap - old);
     ef_cap = cap;
 }
 
@@ -385,6 +417,7 @@ static void note_seen(SymId fn)
     {
         ef_flags[fn] |= EF_SEEN;
         ef_seen_count++;
+        ef_changes++;
     }
 }
 
@@ -394,6 +427,7 @@ static void note_panic(Check *c, int kind)
     {
         ef_fit(c->fn);
         ef_panics[c->fn] |= (uint8_t)(1u << (kind - 1));
+        ef_changes++;
     }
 }
 
@@ -403,6 +437,7 @@ static void note_any(Check *c)
     {
         ef_fit(c->fn);
         ef_flags[c->fn] |= EF_ANY;
+        ef_changes++;
     }
 }
 
@@ -412,6 +447,7 @@ static void note_error_id(Check *c, uint64_t id)
     {
         ef_ids = (ErrId *)grow(ef_ids, &ef_ids_cap, ef_nids + 1, sizeof(ErrId));
         ef_ids[ef_nids++] = (ErrId){c->fn, id};
+        ef_changes++;
     }
 }
 
@@ -423,62 +459,187 @@ static void note_edge(Check *c, SymId to, uint8_t flags)
     }
     ef_edges = (ErrEdge *)grow(ef_edges, &ef_edges_cap, ef_nedges + 1, sizeof(ErrEdge));
     ef_edges[ef_nedges++] = (ErrEdge){c->fn, to, flags};
+    ef_changes++;
 }
 
-// The panics, the unknown errors and wholeness over the calls: a fixed point.
-static void errors_close(void)
+// Closes val over the calls whose flags meet mask: each function gets the OR of its own value and
+// of the values of every function it reaches through them. The functions of one strongly
+// connected component (a recursion) reach each other, so they share one value; components are
+// done callees first (iterative Tarjan), and each call is looked at once.
+static void close_over(uint8_t mask, uint8_t *val, size_t n)
 {
-    if (cl_edges == ef_nedges && cl_ids == ef_nids && cl_seen == ef_seen_count)
+    static uint32_t *idx, *low, *stack, *frame_v, *frame_e;
+    static uint8_t *on;
+    static size_t cap;
+    if (n > cap)
+    {
+        size_t c1 = cap, c2 = cap, c3 = cap, c4 = cap, c5 = cap, c6 = cap;
+        idx = (uint32_t *)grow(idx, &c1, n, sizeof(uint32_t));
+        low = (uint32_t *)grow(low, &c2, n, sizeof(uint32_t));
+        stack = (uint32_t *)grow(stack, &c3, n, sizeof(uint32_t));
+        frame_v = (uint32_t *)grow(frame_v, &c4, n, sizeof(uint32_t));
+        frame_e = (uint32_t *)grow(frame_e, &c5, n, sizeof(uint32_t));
+        on = (uint8_t *)grow(on, &c6, n, 1);
+        cap = c1;
+    }
+    memset(idx, 0, n * sizeof(uint32_t));
+    memset(on, 0, n);
+    uint32_t counter = 0, nstack = 0, nframes = 0;
+    for (size_t r = 1; r < n; r++)
+    {
+        if (idx[r] || cl_adj[r] == cl_adj[r + 1])
+        {
+            continue; // done, or it calls nothing: its own value is its closure
+        }
+        idx[r] = low[r] = ++counter;
+        stack[nstack++] = (uint32_t)r;
+        on[r] = 1;
+        frame_v[nframes] = (uint32_t)r;
+        frame_e[nframes++] = cl_adj[r];
+        while (nframes)
+        {
+            uint32_t v = frame_v[nframes - 1];
+            uint32_t e = frame_e[nframes - 1];
+            if (e < cl_adj[v + 1])
+            {
+                frame_e[nframes - 1]++;
+                SymId w = cl_to[e];
+                if (!(cl_fl[e] & mask) || w >= n)
+                {
+                    continue;
+                }
+                if (!idx[w])
+                {
+                    idx[w] = low[w] = ++counter;
+                    stack[nstack++] = w;
+                    on[w] = 1;
+                    frame_v[nframes] = w;
+                    frame_e[nframes++] = cl_adj[w];
+                }
+                else if (on[w])
+                {
+                    low[v] = idx[w] < low[v] ? idx[w] : low[v];
+                }
+                else
+                {
+                    val[v] |= val[w]; // a component already done
+                }
+                continue;
+            }
+            nframes--;
+            if (low[v] == idx[v]) // v roots a component: its members share one value
+            {
+                uint8_t all = 0;
+                for (uint32_t k = nstack; k-- > 0;)
+                {
+                    all |= val[stack[k]];
+                    if (stack[k] == v)
+                    {
+                        break;
+                    }
+                }
+                uint32_t m;
+                do
+                {
+                    m = stack[--nstack];
+                    val[m] = all;
+                    on[m] = 0;
+                } while (m != v);
+            }
+            if (nframes)
+            {
+                uint32_t p = frame_v[nframes - 1];
+                if (on[v])
+                {
+                    low[p] = low[v] < low[p] ? low[v] : low[p]; // the same component as p
+                }
+                else
+                {
+                    val[p] |= val[v];
+                }
+            }
+        }
+    }
+}
+
+// The calls as lists by caller (a counting sort), each function's own errors likewise, and the
+// closure of every fact over them: what each function does, the panics and unknown errors that
+// come up to it, and whether every function it reaches was checked. Linear in functions and
+// calls; done again only when facts were noted since.
+static void effects_close(void)
+{
+    if (cl_changes == ef_changes)
     {
         return; // nothing new since
     }
     ef_fit((SymId)(cx.syms.size ? cx.syms.size - 1 : 0));
-    static size_t cl_cap;
-    size_t c1 = cl_cap, c2 = cl_cap;
-    cl_panics = (uint8_t *)grow(cl_panics, &c1, ef_cap, 1);
-    cl_flags = (uint8_t *)grow(cl_flags, &c2, ef_cap, 1);
+    size_t n = ef_cap;
+    static size_t cl_cap, adj_cap, to_cap, fl_cap, ids_cap;
+    size_t c1 = cl_cap, c2 = cl_cap, c3 = cl_cap;
+    cl_panics = (uint8_t *)grow(cl_panics, &c1, n, 1);
+    cl_flags = (uint8_t *)grow(cl_flags, &c2, n, 1);
+    cl_fx = (uint8_t *)grow(cl_fx, &c3, n, 1);
     cl_cap = c1;
-    for (size_t f = 0; f < ef_cap; f++)
+    size_t i1 = ids_cap;
+    cl_adj = (uint32_t *)grow(cl_adj, &adj_cap, n + 1, sizeof(uint32_t));
+    cl_ids = (uint32_t *)grow(cl_ids, &i1, n + 1, sizeof(uint32_t));
+    ids_cap = i1;
+    cl_to = (SymId *)grow(cl_to, &to_cap, ef_nedges + 1, sizeof(SymId));
+    cl_fl = (uint8_t *)grow(cl_fl, &fl_cap, ef_nedges + 1, 1);
+    memset(cl_adj, 0, (n + 1) * sizeof(uint32_t));
+    memset(cl_ids, 0, (n + 1) * sizeof(uint32_t));
+    for (size_t e = 0; e < ef_nedges; e++)
+    {
+        cl_adj[ef_edges[e].from + 1]++;
+    }
+    for (size_t k = 0; k < ef_nids; k++)
+    {
+        cl_ids[ef_ids[k].fn + 1]++;
+    }
+    for (size_t f = 0; f < n; f++) // each list's start
+    {
+        cl_adj[f + 1] += cl_adj[f];
+        cl_ids[f + 1] += cl_ids[f];
+    }
+    for (size_t e = 0; e < ef_nedges; e++) // in order: each list keeps the order of its calls
+    {
+        uint32_t at = cl_adj[ef_edges[e].from]++;
+        cl_to[at] = ef_edges[e].to;
+        cl_fl[at] = ef_edges[e].flags;
+    }
+    if (ef_nids)
+    {
+        static ErrId *sorted; // the ids, stably, in the order of their functions
+        static size_t sorted_cap;
+        sorted = (ErrId *)grow(sorted, &sorted_cap, ef_nids + 1, sizeof(ErrId));
+        for (size_t k = 0; k < ef_nids; k++)
+        {
+            sorted[cl_ids[ef_ids[k].fn]++] = ef_ids[k];
+        }
+        memcpy(ef_ids, sorted, ef_nids * sizeof(ErrId));
+    }
+    for (size_t f = n; f > 0; f--) // each start moved on to its end: back by one
+    {
+        cl_adj[f] = cl_adj[f - 1];
+        cl_ids[f] = cl_ids[f - 1];
+    }
+    cl_adj[0] = cl_ids[0] = 0;
+    cl_n = n;
+    for (size_t f = 0; f < n; f++)
     {
         cl_panics[f] = ef_panics[f];
-        cl_flags[f] = (uint8_t)((ef_flags[f] & (EF_ANY | EF_GLOBALS)) | (ef_flags[f] & EF_SEEN ? 4 : 0));
+        cl_fx[f] = (uint8_t)(ef_fx[f] | (ef_flags[f] & EF_SEEN ? 0 : 0x80)); // 0x80: not whole
+        cl_flags[f] = (uint8_t)(ef_flags[f] & EF_ANY);
     }
-    for (int changed = 1; changed;)
+    close_over(EE_CALLS | EE_ERRORS | EE_PANICS, cl_fx, n);
+    close_over(EE_PANICS, cl_panics, n);
+    close_over(EE_ERRORS, cl_flags, n);
+    for (size_t f = 0; f < n; f++)
     {
-        changed = 0;
-        for (size_t e = 0; e < ef_nedges; e++)
-        {
-            SymId x = ef_edges[e].from, y = ef_edges[e].to;
-            uint8_t fl = ef_edges[e].flags;
-            if (y >= ef_cap)
-            {
-                continue;
-            }
-            if ((cl_flags[x] & 4) && !(cl_flags[y] & 4))
-            {
-                cl_flags[x] &= (uint8_t)~4;
-                changed = 1;
-            }
-            if ((fl & EE_PANICS) && (cl_panics[y] & ~cl_panics[x]))
-            {
-                cl_panics[x] |= cl_panics[y];
-                changed = 1;
-            }
-            if ((fl & EE_ERRORS) && (cl_flags[y] & EF_ANY) && !(cl_flags[x] & EF_ANY))
-            {
-                cl_flags[x] |= EF_ANY;
-                changed = 1;
-            }
-            if ((fl & EE_CALLS) && (cl_flags[y] & EF_GLOBALS) && !(cl_flags[x] & EF_GLOBALS))
-            {
-                cl_flags[x] |= EF_GLOBALS;
-                changed = 1;
-            }
-        }
+        cl_flags[f] |= (uint8_t)((cl_fx[f] & 0x80 ? 0 : 4) | (cl_fx[f] & FX_MUTABLE ? EF_GLOBALS : 0));
+        cl_fx[f] &= 0x7f;
     }
-    cl_edges = ef_nedges;
-    cl_ids = ef_nids;
-    cl_seen = ef_seen_count;
+    cl_changes = ef_changes;
 }
 
 // The errors fn returns, its own and those its error edges bring up (a walk over them: they are
@@ -492,12 +653,12 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
     while (ns)
     {
         SymId f = stack[--ns];
-        for (size_t i = 0; i < ef_nids; i++)
+        if (f >= cl_n)
         {
-            if (ef_ids[i].fn != f)
-            {
-                continue;
-            }
+            continue;
+        }
+        for (uint32_t i = cl_ids[f]; i < cl_ids[f + 1]; i++)
+        {
             int have = 0;
             for (uint32_t k = 0; k < n && !have; k++)
             {
@@ -508,21 +669,21 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
                 out[n++] = ef_ids[i].id;
             }
         }
-        for (size_t e = 0; e < ef_nedges; e++)
+        for (uint32_t e = cl_adj[f]; e < cl_adj[f + 1]; e++)
         {
-            if (ef_edges[e].from != f || !(ef_edges[e].flags & EE_ERRORS))
+            if (!(cl_fl[e] & EE_ERRORS))
             {
                 continue;
             }
             int was = 0;
             for (uint32_t k = 0; k < nseen && !was; k++)
             {
-                was = seen[k] == ef_edges[e].to;
+                was = seen[k] == cl_to[e];
             }
             if (!was && nseen < 256 && ns < 256)
             {
-                seen[nseen++] = ef_edges[e].to;
-                stack[ns++] = ef_edges[e].to;
+                seen[nseen++] = cl_to[e];
+                stack[ns++] = cl_to[e];
             }
         }
     }
@@ -532,7 +693,7 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
 // Does fn, or a function it calls, use a mutable module variable? (1 also when not known.)
 static int uses_globals(SymId fn)
 {
-    errors_close();
+    effects_close();
     return !fn || fn >= ef_cap || !(cl_flags[fn] & 4) || (cl_flags[fn] & EF_GLOBALS);
 }
 
@@ -543,7 +704,7 @@ int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n,
     *ids = buf;
     *n = 0;
     *any = 0;
-    errors_close();
+    effects_close();
     if (!fn || fn >= ef_cap || !(ef_flags[fn] & EF_SEEN))
     {
         return 0;
@@ -653,7 +814,7 @@ static uint32_t nerr_matches, err_matches_cap;
 
 void sema_errors_finish(void)
 {
-    errors_close();
+    effects_close();
     for (uint32_t m = 0; m < nerr_matches; m++)
     {
         ErrMatch *em = &err_matches[m];
@@ -722,41 +883,10 @@ void sema_errors_finish(void)
 
 // ---- function kinds (docs/comptime.md §2, step 0) --------------------------------------------
 //
-// What a body does that only the running program can do, noted while it is checked, and the
-// functions it calls. A function's kind is then decided over the call graph (sema_fn_kind):
-// "compile time" when it is declared in mod.modal, "run time" when it or a function it calls
-// prints, touches a device register or reads or writes a mutable module variable, "both"
-// otherwise. Pure analysis: nothing generated depends on it yet.
-enum
-{
-    FX_OUTPUT = 1,  // print, write, std.sys.put, an `out`
-    FX_DEVICE = 2,  // a register: a field placed with `@`, or a device
-    FX_MUTABLE = 4, // a mutable module-level variable, read or written
-};
-
-typedef struct
-{
-    uint8_t fx;      // its own effects
-    uint8_t checked; // its body was checked (a cached file's was not)
-    uint8_t state;   // closure: 0 not done, 1 in progress, 2 done
-    uint8_t kind;    // closure: its effects and those of what it calls
-    uint32_t unit;   // its file
-    uint32_t at[3];  // where its first effect of each kind is: a byte offset in its source, since
-                     // a deferred body's tokens are gone once it is checked
-} FnFacts;
-
-static FnFacts *fn_facts;
-static size_t fn_facts_cap;
+// A function's kind is decided over the call graph (sema_fn_kind): "compile time" when it is
+// declared in mod.modal, "run time" when it or a function it calls prints, touches a device
+// register or reads or writes a mutable module variable, "both" otherwise.
 static int capture_mir; // check_callable hands the function to comptime_capture, not the backend
-static struct
-{
-    SymId from, to;
-} *fn_edges;
-static size_t fn_nedges, fn_edges_cap;
-
-static uint32_t *fn_adj;   // the callees of each function: fn_adj_to[fn_adj[f] .. fn_adj[f + 1])
-static SymId *fn_adj_to;
-static size_t fn_adj_edges = SIZE_MAX; // the edges it was built from (rebuilt when more came)
 
 static void check_tables_reset(void);
 
@@ -766,67 +896,30 @@ static void check_tables_reset(void);
 void sema_kinds_reset(void)
 {
     check_tables_reset();
-    fn_adj = NULL;
-    fn_adj_to = NULL;
-    fn_adj_edges = SIZE_MAX;
-    fn_facts = NULL;
-    fn_facts_cap = 0;
-    fn_edges = NULL;
-    fn_nedges = fn_edges_cap = 0;
-}
-
-static FnFacts *facts_of(SymId fn)
-{
-    if (fn >= fn_facts_cap)
-    {
-        size_t cap = cx.syms.cap > fn + 1 ? cx.syms.cap : fn + 1;
-        FnFacts *grown = (FnFacts *)arena_alloc(cap * sizeof(FnFacts));
-        memset(grown, 0, cap * sizeof(FnFacts));
-        if (fn_facts_cap)
-        {
-            memcpy(grown, fn_facts, fn_facts_cap * sizeof(FnFacts));
-        }
-        fn_facts = grown;
-        fn_facts_cap = cap;
-    }
-    return &fn_facts[fn];
 }
 
 static void note_effect(Check *c, int fx, uint32_t tok)
 {
-    if (!c->fn || !cx.kinds)
+    if (!c->fn)
     {
         return;
     }
-    FnFacts *f = facts_of(c->fn);
-    int bit = fx == FX_OUTPUT ? 0 : fx == FX_DEVICE ? 1 : 2;
-    if (!(f->fx & fx))
+    ef_fit(c->fn);
+    if (!(ef_fx[c->fn] & fx))
     {
-        f->unit = c->u->id;
-        f->at[bit] = (uint32_t)(TSTART(TOK(c->u, tok)) - c->u->src);
+        fx_where = (FxWhere *)grow(fx_where, &fx_where_cap, fx_nwhere + 1, sizeof(FxWhere));
+        fx_where[fx_nwhere++] = (FxWhere){c->fn, c->u->id, (uint32_t)(TSTART(TOK(c->u, tok)) - c->u->src),
+                                          (uint8_t)fx};
+        ef_fx[c->fn] |= (uint8_t)fx;
+        ef_changes++;
     }
-    f->fx |= (uint8_t)fx;
 }
 
+// A call whose errors are not the caller's (a function named in an arm, a bound call): what the
+// callee does and its panics are.
 static void note_call(Check *c, SymId callee)
 {
-    if (!c->fn || !callee || !cx.kinds)
-    {
-        return;
-    }
-    if (fn_nedges == fn_edges_cap)
-    {
-        size_t cap = fn_edges_cap ? fn_edges_cap * 2 : 256;
-        void *grown = arena_alloc(cap * sizeof(*fn_edges));
-        if (fn_nedges)
-        {
-            memcpy(grown, fn_edges, fn_nedges * sizeof(*fn_edges));
-        }
-        fn_edges = grown;
-        fn_edges_cap = cap;
-    }
-    fn_edges[fn_nedges].from = c->fn;
-    fn_edges[fn_nedges++].to = callee;
+    note_edge(c, callee, EE_CALLS | EE_PANICS);
 }
 
 // A name that is a module-level field: a device, or a mutable variable, is an effect.
@@ -849,6 +942,7 @@ static void note_global(Check *c, SymId sym, uint32_t tok)
         {
             ef_fit(c->fn);
             ef_flags[c->fn] |= EF_GLOBALS;
+            ef_changes++;
         }
     }
 }
@@ -1928,7 +2022,7 @@ static void arena_decision(Check *c, NodeId define, NodeId call, SymId callee, T
     }
     if (!why && uses_globals(callee))
     {
-        errors_close();
+        effects_close();
         why = callee < ef_cap && (cl_flags[callee] & 4)
                   ? "it, or a function it calls, uses a mutable module variable, which could keep what it allocates"
                   : "what it does is not known here yet";
@@ -4689,7 +4783,6 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
     }
     check_args(c, args, fn);
     c->u->refs[id] = fn;
-    note_call(c, fn);
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
@@ -4862,7 +4955,6 @@ static TypeId check_call(Check *c, NodeId id)
             u->refs[id] = fn;
             NODE(u, id)->aux = PRIM_BOUND;
             note_call(c, fn);
-            note_edge(c, fn, EE_CALLS | EE_PANICS); // what it raises comes up
             return fn_ret_type(u, fn);
         }
         else if (kind == NAME_LOCAL && type_kind(type) == T_FUNC)
@@ -5894,7 +5986,6 @@ static TypeId check_error_match(Check *c, NodeId id)
                         "takes one parameter of that type", type_str(vt, x, sizeof(x)));
             }
             note_call(c, f);
-            note_edge(c, f, EE_CALLS | EE_PANICS); // a function named in an arm: what it raises comes up
             t = fn_ret_type(u, f);
         }
         if (is_statement(u, r) || t == T_VOID)
@@ -6372,6 +6463,22 @@ static int always_returns(const Unit *u, NodeId block)
     return 0;
 }
 
+// The `arena` context's type (a struct named arena, or a reference to one).
+static int is_arena(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    int len;
+    const char *name = symbol_name(type_ref(t), &len);
+    return len == 5 && memcmp(name, "arena", 5) == 0;
+}
+
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 {
     Unit *u = c->u;
@@ -6457,20 +6564,12 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     if (sym)
     {
         note_seen(sym); // its body: what it can raise is noted as it is checked
-        if (SYM(sym)->kind == SYM_METHOD)
-        {
-            // A pattern that does not match goes on to the next clause: what it raises and lets
-            // fail, the call does.
-            note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
-        }
     }
-    if (sym && cx.kinds)
+    if (sym && SYM(sym)->kind == SYM_METHOD)
     {
-        facts_of(sym)->checked = 1;
-        if (SYM(sym)->kind == SYM_METHOD)
-        {
-            note_call(c, sema_next_clause(u, sym)); // a pattern that does not match goes on to the next
-        }
+        // A pattern that does not match goes on to the next clause: what it does, raises and lets
+        // fail, the call does.
+        note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
     }
     c->literal = kind == AST_FN_LIT ? sym : 0;
     c->fn_base = c->nlocals;
@@ -6514,6 +6613,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
                 c->locals[c->nlocals - 1].context = 1;
+                if (is_arena(c->locals[c->nlocals - 1].type))
+                {
+                    note_effect(c, FX_ALLOC, NODE(u, p)->tok); // it can allocate
+                }
             }
         }
     }
@@ -8421,82 +8524,76 @@ int sema_lower_for_comptime(SymId fn)
     return cx.quiet_errors == errors;
 }
 
-// ---- function kinds: over the call graph ------------------------------------------------------
+// ---- function kinds and effect cards: over the call graph -------------------------------------
 
-static uint8_t kind_closure(SymId fn, int depth);
-
-// The call graph as lists of callees (counting sort by caller), once per set of edges; the
-// kinds are computed again from it.
-static void build_adjacency(void)
+static int fx_where_order(const void *a, const void *b)
 {
-    if (fn_adj_edges == fn_nedges)
-    {
-        return;
-    }
-    facts_of((SymId)(cx.syms.size ? cx.syms.size - 1 : 0)); // the table covers every symbol
-    size_t n = fn_facts_cap;
-    fn_adj = (uint32_t *)arena_alloc((n + 1) * sizeof(uint32_t));
-    fn_adj_to = (SymId *)arena_alloc((fn_nedges + 1) * sizeof(SymId));
-    memset(fn_adj, 0, (n + 1) * sizeof(uint32_t));
-    for (size_t e = 0; e < fn_nedges; e++)
-    {
-        fn_adj[fn_edges[e].from + 1]++;
-    }
-    for (size_t i = 0; i < n; i++)
-    {
-        fn_adj[i + 1] += fn_adj[i];
-    }
-    uint32_t *fill = (uint32_t *)arena_alloc((n + 1) * sizeof(uint32_t));
-    memcpy(fill, fn_adj, (n + 1) * sizeof(uint32_t));
-    for (size_t e = 0; e < fn_nedges; e++)
-    {
-        fn_adj_to[fill[fn_edges[e].from]++] = fn_edges[e].to;
-    }
-    for (size_t i = 0; i < n; i++)
-    {
-        fn_facts[i].state = 0;
-    }
-    fn_adj_edges = fn_nedges;
-    // Every function's kind: exact by the walk where there is no cycle; a cycle then settles by
-    // passing kinds back along the edges until nothing changes.
-    for (size_t i = 1; i < n; i++)
-    {
-        kind_closure((SymId)i, 0);
-    }
-    for (int changed = 1, rounds = 0; changed && rounds < 10000; rounds++)
-    {
-        changed = 0;
-        for (size_t e = 0; e < fn_nedges; e++)
-        {
-            FnFacts *from = &fn_facts[fn_edges[e].from], *to = &fn_facts[fn_edges[e].to];
-            if (to->kind & ~from->kind)
-            {
-                from->kind |= to->kind;
-                changed = 1;
-            }
-        }
-    }
+    const FxWhere *x = (const FxWhere *)a, *y = (const FxWhere *)b;
+    return x->fn != y->fn ? (x->fn < y->fn ? -1 : 1) : (x->fx > y->fx) - (x->fx < y->fx);
 }
 
-// A function's effects with those of everything it calls. In a cycle, a function sees what is
-// known of the others so far; the cycle's members are then done again from the top.
-static uint8_t kind_closure(SymId fn, int depth)
+// Where fn's own first effect fx is: sorted by function once per set of entries, then a search.
+static const FxWhere *where_of(SymId fn, int fx)
 {
-    FnFacts *f = &fn_facts[fn];
-    if (f->state == 2 || f->state == 1 || depth > 10000)
+    if (fx_sorted != fx_nwhere)
     {
-        return f->state == 2 ? f->kind : f->fx;
+        qsort(fx_where, fx_nwhere, sizeof(FxWhere), fx_where_order);
+        fx_sorted = fx_nwhere;
     }
-    f->state = 1;
-    uint8_t k = f->fx;
-    for (uint32_t e = fn_adj[fn]; e < fn_adj[fn + 1]; e++)
+    size_t lo = 0, hi = fx_nwhere;
+    while (lo < hi)
     {
-        k |= kind_closure(fn_adj_to[e], depth + 1);
+        size_t mid = (lo + hi) / 2;
+        if (fx_where[mid].fn < fn || (fx_where[mid].fn == fn && fx_where[mid].fx < fx))
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
     }
-    f = &fn_facts[fn];
-    f->kind = k;
-    f->state = 2;
-    return k;
+    return lo < fx_nwhere && fx_where[lo].fn == fn && fx_where[lo].fx == fx ? &fx_where[lo] : NULL;
+}
+
+// The line of a byte offset in u's source: where each line starts is found once per file (a
+// scan from the start for each function --sig prints was O(functions x file)).
+static int line_of(const Unit *u, uint32_t at)
+{
+    static uint32_t *starts;
+    static size_t cap, n;
+    static const char *src;
+    static size_t len;
+    if (src != u->src || len != u->len)
+    {
+        n = 0;
+        starts = (uint32_t *)grow(starts, &cap, 1, sizeof(uint32_t));
+        starts[n++] = 0;
+        for (size_t k = 0; k < u->len; k++)
+        {
+            if (u->src[k] == '\n')
+            {
+                starts = (uint32_t *)grow(starts, &cap, n + 1, sizeof(uint32_t));
+                starts[n++] = (uint32_t)(k + 1);
+            }
+        }
+        src = u->src;
+        len = u->len;
+    }
+    size_t lo = 0, hi = n; // the lines that start at or before `at`
+    while (lo < hi)
+    {
+        size_t mid = (lo + hi) / 2;
+        if (starts[mid] <= at)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    return (int)lo;
 }
 
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",
@@ -8512,47 +8609,57 @@ const char *sema_fn_kind(SymId fn, char *buf, size_t size)
     {
         return "compile time  (declared in mod.modal)";
     }
-    if (fn >= fn_facts_cap || !fn_facts[fn].checked)
+    effects_close();
+    if (fn >= cl_n || !(ef_flags[fn] & EF_SEEN))
     {
         return "";
     }
-    build_adjacency();
-    uint8_t k = kind_closure(fn, 0);
+    uint8_t k = cl_fx[fn] & FX_KIND;
     if (!k)
     {
         return "both";
     }
     // The reason given: output first, then a device, then a variable; found in the function
-    // itself, or along the chain of callees through which it has it.
+    // itself, or along the chain of callees through which it has it: the nearest function with
+    // the effect itself (breadth first over the calls), and the callee of `fn` that leads to it.
     int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : FX_MUTABLE;
-    int bit = fx == FX_OUTPUT ? 0 : fx == FX_DEVICE ? 1 : 2;
-    // The nearest function with the effect itself (breadth first over the calls), and the
-    // callee of `fn` that leads to it.
     SymId at = fn, through = 0;
-    if (!(fn_facts[fn].fx & fx))
+    if (!(ef_fx[fn] & fx))
     {
-        size_t n = fn_facts_cap;
-        SymId *queue = (SymId *)arena_alloc(n * sizeof(SymId));
-        SymId *first = (SymId *)arena_alloc(n * sizeof(SymId)); // the callee of fn it was reached by
-        uint8_t *seen = (uint8_t *)arena_alloc(n);
-        memset(seen, 0, n);
+        static SymId *queue, *first;
+        static uint32_t *stamp, gen;
+        static size_t cap;
+        if (cl_n > cap)
+        {
+            size_t c1 = cap, c2 = cap, c3 = cap;
+            queue = (SymId *)grow(queue, &c1, cl_n, sizeof(SymId));
+            first = (SymId *)grow(first, &c2, cl_n, sizeof(SymId));
+            stamp = (uint32_t *)grow(stamp, &c3, cl_n, sizeof(uint32_t));
+            memset(stamp + cap, 0, (c3 - cap) * sizeof(uint32_t));
+            cap = c1;
+        }
+        if (++gen == 0) // (a seen mark per search, without clearing the table each time)
+        {
+            memset(stamp, 0, cap * sizeof(uint32_t));
+            gen = 1;
+        }
         size_t head = 0, tail = 0;
-        seen[fn] = 1;
+        stamp[fn] = gen;
         queue[tail++] = fn;
         first[fn] = 0;
         while (head < tail && at == fn)
         {
             SymId g = queue[head++];
-            for (uint32_t e = fn_adj[g]; e < fn_adj[g + 1]; e++)
+            for (uint32_t e = cl_adj[g]; e < cl_adj[g + 1]; e++)
             {
-                SymId h = fn_adj_to[e];
-                if (seen[h])
+                SymId h = cl_to[e];
+                if (h >= cl_n || stamp[h] == gen)
                 {
                     continue;
                 }
-                seen[h] = 1;
+                stamp[h] = gen;
                 first[h] = g == fn ? h : first[g];
-                if (fn_facts[h].fx & fx)
+                if (ef_fx[h] & fx)
                 {
                     at = h;
                     through = first[h];
@@ -8562,14 +8669,10 @@ const char *sema_fn_kind(SymId fn, char *buf, size_t size)
             }
         }
     }
-    const FnFacts *f = facts_of(at);
+    const FxWhere *w = where_of(at, fx);
     const char *what = fx == FX_OUTPUT ? "prints" : fx == FX_DEVICE ? "a device register" : "a mutable module variable";
-    const Unit *u = &cx.units[f->unit];
-    int line = 1;
-    for (const char *p = u->src; p < u->src + f->at[bit] && p < u->src + u->len; p++)
-    {
-        line += *p == '\n';
-    }
+    const Unit *u = &cx.units[w ? w->unit : SYM(at)->unit];
+    int line = w ? line_of(u, w->at) : 1;
     const char *base = strrchr(u->path, '/');
     int len;
     const char *name = symbol_name(through ? through : at, &len);
@@ -8664,9 +8767,12 @@ static void check_tables_reset(void)
     {
         memset(ef_panics, 0, ef_cap);
         memset(ef_flags, 0, ef_cap);
+        memset(ef_fx, 0, ef_cap);
     }
     ef_nedges = ef_nids = 0;
     ef_seen_count = 0;
+    fx_nwhere = fx_sorted = 0;
+    ef_changes++;
     nerror_syms = 0;
     error_syms_upto = 1;
     error_syms_known = error_ids_stable = 0;
@@ -8689,4 +8795,30 @@ static void check_tables_reset(void)
     placed_body = 0;
     decl_last_first = decl_last = 0;
     layout_reset();
+}
+
+// The effect card of a function: its effects and those of everything it calls, and whether an
+// error or a panic can come back from it (what a boundary `n, e := f()` handles does not).
+int sema_effects(SymId fn)
+{
+    effects_close();
+    if (!fn || SYM(fn)->kind != SYM_METHOD || fn >= cl_n || !(ef_flags[fn] & EF_SEEN))
+    {
+        return -1;
+    }
+    int fx = cl_fx[fn] & (FX_KIND | FX_ALLOC);
+    uint8_t panics;
+    const uint64_t *ids;
+    uint32_t n;
+    int any;
+    sema_error_set(fn, &panics, &ids, &n, &any);
+    if (n || any)
+    {
+        fx |= EFFECT_ERROR;
+    }
+    if (panics)
+    {
+        fx |= EFFECT_STOPS;
+    }
+    return fx;
 }

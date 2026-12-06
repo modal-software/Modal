@@ -528,6 +528,18 @@ void comptime_capture(Unit *u, SymId fn); // check.c hands it the function it ju
 // A function's kind (docs/comptime.md §2): "both", "run time  (why, where)", "compile time  (...)",
 // or "" when its body was not checked. Written into buf when it says why.
 const char *sema_fn_kind(SymId fn, char *buf, size_t size);
+// A function's effect card (study C1): what it, or anything it calls, does that a caller can
+// see. Collected for every checked body, with or without --sig. -1: its body was not checked here.
+enum
+{
+    EFFECT_PRINTS = 1,    // print, write, std.sys.put, an `out`
+    EFFECT_DEVICE = 2,    // a device register
+    EFFECT_GLOBAL = 4,    // a mutable module-level variable, read or written
+    EFFECT_ALLOCATES = 8, // it takes the `arena` context
+    EFFECT_ERROR = 16,    // an error can come back from it
+    EFFECT_STOPS = 32,    // a panic can end the program from it (division, index, assert, ...)
+};
+int sema_effects(SymId fn);
 void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
 // The place a guard names (`path:line:col`, or a call as written): with trap_codes, "trap N" goes

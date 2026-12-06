@@ -760,6 +760,161 @@ def _(c):
              "sim" if same else "não")
 
 
+
+# The effect card (ficha) of every function, as `--sig` prints it under the function's line:
+# `effects: prints, device, global, error, stops, allocates`, or `effects: none`.
+FX_ORDER = ("prints", "device", "global", "error", "stops", "allocates")
+
+
+def effect_cards(src, extra=()):
+    """{signature as --sig writes it: set of effects} for src, and the log."""
+    st, log = sh([BIN, "--sig"] + list(extra) + [src])
+    cards, sig = {}, None
+    for line in log.splitlines():
+        m = re.match(r"^\s+effects: (.*)$", line)
+        if m and sig is not None:
+            cards[sig] = set() if m.group(1) == "none" else set(m.group(1).split(", "))
+        elif line.startswith("  ") and not line.startswith("      "):
+            sig = re.split(r"\s{2,}", line.strip())[0]
+        elif line.startswith("    ") and re.match(r"^    \S", line):
+            sig = re.split(r"\s{2,}", line.strip())[0]
+    return cards, log
+
+
+def card_of(cards, *prefixes):
+    for prefix in prefixes:
+        for sig, fx in cards.items():
+            if sig.startswith(prefix):
+                return fx
+    return None
+
+
+def show_fx(fx):
+    if fx is None:
+        return "<sem ficha>"
+    return ", ".join(e for e in FX_ORDER if e in fx) or "none"
+
+
+def observe(exe):
+    """What a run of exe shows: (prints, stops, stdout)."""
+    try:
+        p = subprocess.run([exe], cwd=WORK, timeout=60, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except subprocess.TimeoutExpired:
+        return None
+    if p.returncode < 0:
+        return None  # a signal: not a trap of the program (a device example without its board)
+    out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    return bool(out), p.returncode != 0 and bool(err), out
+
+
+def observed_paths(src):
+    """{path: (prints, stops, stdout)} on C (each cc), ELF registers and ELF stencils."""
+    seen = {}
+    c, _ = emit_c(src)
+    for cc in CCS:
+        if c:
+            exe = stem(src) + "." + cc
+            if sh([cc, "-O2", "-w", "-o", exe, c])[0] == 0:
+                seen[cc] = observe(exe)
+    if ELF:
+        for regs, name in ((True, "elf"), (False, "elf stencils")):
+            exe, _ = build_elf(src, regs)
+            if exe:
+                seen[name] = observe(exe)
+    return {k: v for k, v in seen.items() if v is not None}
+
+
+FX_FAMILY = {
+    # effect: (f, main's body, what main shows, f's card, main's card)
+    "none": ("u64 f(u64 n): n + 1\n", "    return u8(f(1)) - 2\n", "", set(), set()),
+    "prints": ("nil f(u64 n) { print(\"f\", n) }\n", "    f(1)\n    return 0\n", "f 1",
+               {"prints"}, {"prints"}),
+    "stops": ("u64 f(u64 a, u64 b): a / b\n", "    return u8(f(10, 0))\n", "", {"stops"}, {"stops"}),
+    "error": ("bad: error\nf(u64 n): u64, error {\n    if n {\n        0: return bad\n        _: return n\n    }\n}\n",
+              "    n, e := f(0)\n    print(e.(bad: 1, _: 0))\n    return 0\n", "1", {"error"}, {"prints"}),
+    "global": ("u64 hits\nu64 f() {\n    hits = hits + 1\n    return hits\n}\n",
+               "    f()\n    print(f())\n    return 0\n", "2", {"global"}, {"prints", "global"}),
+    "allocates": ("arena: struct {\n    u64 used,\n}\nstart(self: arena): self {\n    self.used = 0\n    return &self\n}\n"
+                  "grab(self: arena, n: u64): u64 {\n    at := self.used\n    self.used = self.used + n\n    return at\n}\n"
+                  "u64 f(arena: arena, u64 n): arena.grab(n)\n",
+                  "    arena := arena.start()\n    f(8)\n    f(8)\n    print(arena.used)\n    return 0\n", "16",
+                  {"allocates"}, {"prints", "allocates"}),
+}
+
+
+@proof("effect-card", "§2.1, §6 (etapa C)",
+       "Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global "
+       "mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM "
+       "observam está na ficha.")
+def _(c):
+    head = "print := import(\"std\").io.print\n"
+    for fx, (f, body, shows, f_card, main_card) in FX_FAMILY.items():
+        src = write("fx_%s.modal" % fx, head + f + "main(): u8 {\n" + body + "}\n")
+        cards, log = effect_cards(src)
+        c.eq("%s: ficha de f" % fx, show_fx(f_card), show_fx(card_of(cards, "f(", "u64 f(", "nil f(")))
+        c.eq("%s: ficha de main" % fx, show_fx(main_card), show_fx(card_of(cards, "main(")))
+        for path, (prints, stops, out) in observed_paths(src).items():
+            c.eq("%s: %s imprime / para" % (fx, path),
+                 "%s / %s" % (flat(out) if prints else "-", "sim" if "stops" in main_card else "não"),
+                 "%s / %s" % (flat(out) if prints else "-", "sim" if stops else "não"))
+            c.eq("%s: %s mostra" % (fx, path), shows, flat(out))
+    # The VM: a module-level value runs f while compiling; what it prints, the build prints, and
+    # a stop stops the build.
+    for fx, call, expect in (("prints", "v := f(7)", "f 7"), ("stops", "v := f(1, 0)", "fails"),
+                             ("none", "v := f(1)", "")):
+        f = FX_FAMILY[fx][0]
+        src = write("fx_vm_%s.modal" % fx, head + f + call + "\nmain(): u8 {\n    return 0\n}\n")
+        st, log = sh([BIN, "--sig", src])
+        cards, _ = effect_cards(src)
+        seen = "fails" if st != 0 and "cannot be computed by the compiler" in log else flat(log.split("== functions")[0])
+        c.eq("%s: VM, o build mostra" % fx, expect, seen)
+        if st == 0:
+            c.eq("%s: VM, ficha de f" % fx, show_fx(FX_FAMILY[fx][3]),
+                 show_fx(card_of(cards, "f(", "u64 f(", "nil f(")))
+    # One card per specialization (C4): the same generic with a function that prints and one that
+    # does not.
+    src = write("fx_spec.modal", head + "u64 loud(u64 n) {\n    print(\"loud\", n)\n    return n\n}\n"
+                "u64 quiet(u64 n): n + 1\napply(u64 x, f: function(u64): u64): u64 {\n    return f(x)\n}\n"
+                "main(): u8 {\n    return u8(apply(1, loud) + apply(2, quiet))\n}\n")
+    cards, log = effect_cards(src)
+    c.eq("especialização com loud", "prints", show_fx(card_of(cards, "apply(u64, function loud)")))
+    c.eq("especialização com quiet", "none", show_fx(card_of(cards, "apply(u64, function quiet)")))
+    # A panic comes up the ways a call can be made: through a function named in an arm, and
+    # through the next clause when a pattern does not match (both were missing before C1).
+    for name, f, body in (
+            ("braço", "bad: error\nu64 half(u64 n): 100 / n\ng(u64 n): u64, error {\n    if n {\n"
+                      "        9: return bad\n        _: return n\n    }\n}\n",
+             "    print(g(0).(u64: half, error: 1))\n    return 0\n"),
+            ("cláusula", "u64 f(u64 1): 1\nu64 f(u64 n): 100 / (n - 1)\n", "    print(f(1))\n    return u8(f(1))\n")):
+        src = write("fx_up_%s.modal" % ("arm" if name == "braço" else "clause"),
+                    head + f + "main(): u8 {\n" + body + "}\n")
+        cards, log = effect_cards(src)
+        c.has("panic por %s: ficha de main" % name, "stops", show_fx(card_of(cards, "main(")))
+        for path, (prints, stops, out) in observed_paths(src).items():
+            if stops:
+                c.has("panic por %s: %s para, e a ficha diz" % (name, path), "stops",
+                      show_fx(card_of(cards, "main(")))
+    # A device register (needs its board to run: only the card).
+    cards, log = effect_cards(os.path.join(ROOT, "examples", "run", "device.modal"))
+    c.eq("device: ficha de send", "device", show_fx(card_of(cards, "send(")))
+    # Every example: what C and ELF observe, main's card has.
+    checked, wrong = 0, []
+    for name in sorted(os.listdir(os.path.join(ROOT, "examples", "run"))):
+        if not name.endswith(".modal"):
+            continue
+        src = os.path.join(ROOT, "examples", "run", name)
+        cards, log = effect_cards(src)
+        card = card_of(cards, "main(")
+        if card is None:
+            continue
+        for path, (prints, stops, out) in observed_paths(src).items():
+            checked += 1
+            if (prints and "prints" not in card) or (stops and "stops" not in card):
+                wrong.append("%s (%s: %s)" % (name, path, show_fx(card)))
+    c.at_least("execuções de examples/run comparadas", 100, checked, "")
+    c.eq("execuções em que main faz algo fora da ficha", "", ", ".join(wrong))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
