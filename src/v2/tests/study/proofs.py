@@ -553,12 +553,34 @@ def _(c):
     c.eq("ELF arm64 é gerado", "sim", "sim" if exe else first_error(log))
 
 
+def big_method_program(statements):
+    body = "".join("    self.n = self.n + a * %d\n    self.n = self.n - a * %d\n" % (i, i)
+                   for i in range(1, statements))
+    return ('print := import("std").io.print\ncounter: struct {\n    u64 n,\n}\n'
+            "add(self: counter, a: u64): u64 {\n%s    self.n = self.n + a\n    return self.n\n}\n"
+            "counter c = counter{ n: 12 }\n"
+            "main(): u8 {\n    u64 r = c.add(5)\n    print(r, c.n)\n    return 0\n}\n" % body)
+
+
 @proof("method-receiver", "§5.11 (consolidação)",
        "Um método altera a struct que o chama mesmo quando ela é global ou campo de uma struct "
-       "local, e um argumento que altera a global antes da chamada é visto pelo método. Antes da "
-       "correção, o backend nativo passava ao método uma cópia, e as escritas se perdiam.")
+       "local, inlinado ou não, e um argumento que altera a global antes da chamada é visto pelo "
+       "método. No nativo o método recebe uma cópia da global, guardada de volta depois. Um método "
+       "que também usa a global pelo nome, mesmo por uma função auxiliar, perderia uma escrita, e "
+       "o nativo recusa esse programa. O C passa um ponteiro real e dá 111. Antes da correção, as "
+       "escritas se perdiam; um método grande demais para inline terminava em segfault.")
 def _(c):
     c.outputs("receiver.modal", "17 17 7 1 7 237", fixed("receiver.modal"), stencils=True)
+    c.outputs("método sem inline (80 instruções)", "17 17",
+              write("bigmethod.modal", big_method_program(40)), stencils=True)
+    src = fixed("rejected/receiver_alias.modal")
+    for cc in CCS:
+        c.eq("método que usa a global pelo nome, " + cc, "111", flat(run_c(src, cc)))
+    if ELF:
+        exe, log = build_elf(src)
+        c.has("método que usa a global pelo nome, elf",
+              "native code calls 'bump' on a copy of the module-level 'g', and 'poke' uses 'g'",
+              first_error(log))
 
 
 @proof("native-sizes", "§5.7",

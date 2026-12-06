@@ -177,6 +177,8 @@ static int global_path(NodeId id, SymId *var, uint32_t *leaf)
 // A struct of type t at address src + off, into the leaves of a global from `leaf` on.
 static void global_store_fields(uint32_t leaf, MirSlot src, uint32_t off, TypeId t);
 static void global_load_fields(uint32_t leaf, MirSlot dst, uint32_t off, TypeId t);
+static void receiver_note(uint32_t tok, SymId method, SymId var, uint32_t lo, uint32_t n);
+static MirSlot block_addr(MirSlot block, uint32_t slots);
 
 static uint32_t global_index(SymId s)
 {
@@ -3577,7 +3579,7 @@ static MirSlot lower_call(NodeId id)
     SymId gvar = 0; // a receiver that is a module-level struct: its variable, first leaf, block
     uint32_t gleaf = 0;
     TypeId gtype = T_NONE;
-    MirSlot gblock = 0, gaddr = 0;
+    MirSlot gblock = 0;
     if (SYM(fn)->owner) // a method: the receiver comes first
     {
         MirSlot r;
@@ -3599,6 +3601,7 @@ static MirSlot lower_call(NodeId id)
             }
             else if (global_path(callee->a, &gvar, &gleaf))
             {
+                inline_body = NULL; // a call, so mir_check_receivers sees what it reaches
                 // A module-level struct (or a struct in one) has no address: its fields are global
                 // slots. The method gets a block that holds them during the call (loaded after the
                 // arguments, which may change them, and stored back after it).
@@ -3611,7 +3614,6 @@ static MirSlot lower_call(NodeId id)
                 gblock = SLOT_PERM | L.perm;
                 L.perm += k;
                 r = a->d;
-                gaddr = r;
             }
             else
             {
@@ -3714,16 +3716,185 @@ static MirSlot lower_call(NodeId id)
     {
         return finish_call(id, fn, inline_body, args, argk, argw, nargs);
     }
+    // The block's address is taken again for each copy: the one passed as the receiver goes to the
+    // call's window, and the optimizer may compute it there directly (a call that is not inlined).
+    receiver_note(callee->tok, fn, gvar, global_index(gvar) + gleaf, global_leaves(gtype));
     MirInst *z = inst(MIR_ZERO);
     z->a = gblock;
     z->imm = slots_of(gtype);
-    global_load_fields(global_index(gvar) + gleaf, gaddr, 0, gtype);
+    global_load_fields(global_index(gvar) + gleaf, block_addr(gblock, slots_of(gtype)), 0, gtype);
     MirSlot result = finish_call(id, fn, inline_body, args, argk, argw, nargs);
-    global_store_fields(global_index(gvar) + gleaf, gaddr, 0, gtype);
+    global_store_fields(global_index(gvar) + gleaf, block_addr(gblock, slots_of(gtype)), 0, gtype);
     return result;
 }
 
 static void guard_divisor(MirSlot b, uint32_t tok);
+
+static MirSlot block_addr(MirSlot block, uint32_t slots)
+{
+    MirInst *a = inst(MIR_ADDR);
+    a->d = temp();
+    a->a = block;
+    a->imm = slots;
+    return a->d;
+}
+
+// ---- A method called on a module-level struct: copy in, copy out ----------------------------------
+//
+// Native code holds a module-level struct as global slots, with no address: its method gets a copy
+// of the fields, stored back after the call. That is the struct's own behaviour unless something
+// the call runs also uses the variable by name: then one of the two writes would be lost, where the
+// C backend (a real pointer) keeps both. Each such call is noted while lowering; the functions
+// emitted say which slots they use and whom they call, and mir_check_receivers reports a call
+// whose method reaches its variable's slots (study §5.11).
+typedef struct
+{
+    Unit *u;
+    uint32_t tok;
+    SymId method, var;
+    uint32_t lo, n; // the variable's slots the copy holds
+} ReceiverCall;
+
+typedef struct
+{
+    uint32_t *slots, nslots, cslots; // global slots it loads, stores or takes the address of
+    SymId *calls;
+    uint32_t ncalls, ccalls;
+    uint8_t seen;
+} FnUses;
+
+static ReceiverCall *receivers;
+static uint32_t nreceivers, creceivers;
+static FnUses *fn_uses; // by SymId
+static uint32_t fn_uses_cap;
+
+static void *grow(void *p, uint32_t *cap, uint32_t need, size_t elem)
+{
+    if (need <= *cap)
+    {
+        return p;
+    }
+    uint32_t cap2 = *cap ? *cap : 8;
+    while (cap2 < need)
+    {
+        cap2 *= 2;
+    }
+    p = realloc(p, (size_t)cap2 * elem);
+    if (!p)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    *cap = cap2;
+    return p;
+}
+
+static void receiver_note(uint32_t tok, SymId method, SymId var, uint32_t lo, uint32_t n)
+{
+    for (uint32_t i = 0; i < nreceivers; i++) // (a body lowered twice: for the compiler and the program)
+    {
+        if (receivers[i].u == L.u && receivers[i].tok == tok)
+        {
+            return;
+        }
+    }
+    receivers = grow(receivers, &creceivers, nreceivers + 1, sizeof(*receivers));
+    receivers[nreceivers++] = (ReceiverCall){L.u, tok, method, var, lo, n};
+}
+
+void mir_note_function(const MirFunc *f)
+{
+    if (!f->sym)
+    {
+        return;
+    }
+    if (f->sym >= fn_uses_cap)
+    {
+        uint32_t old = fn_uses_cap;
+        fn_uses = grow(fn_uses, &fn_uses_cap, (uint32_t)cx.syms.size + 1, sizeof(*fn_uses));
+        memset(fn_uses + old, 0, (fn_uses_cap - old) * sizeof(*fn_uses));
+    }
+    FnUses *e = &fn_uses[f->sym];
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        if (in->op == MIR_GLOAD || in->op == MIR_GSTORE || in->op == MIR_GADDR)
+        {
+            e->slots = grow(e->slots, &e->cslots, e->nslots + 1, sizeof(uint32_t));
+            e->slots[e->nslots++] = (uint32_t)in->imm;
+        }
+        else if (in->op == MIR_CALL)
+        {
+            e->calls = grow(e->calls, &e->ccalls, e->ncalls + 1, sizeof(SymId));
+            e->calls[e->ncalls++] = (SymId)in->imm;
+        }
+    }
+}
+
+// The first function `fn` reaches (itself included) that uses a slot in [lo, lo + n): 0 if none.
+static SymId reaches_slots(SymId fn, uint32_t lo, uint32_t n)
+{
+    if (fn >= fn_uses_cap || fn_uses[fn].seen)
+    {
+        return 0;
+    }
+    FnUses *e = &fn_uses[fn];
+    e->seen = 1;
+    for (uint32_t i = 0; i < e->nslots; i++)
+    {
+        if (e->slots[i] >= lo && e->slots[i] < lo + n)
+        {
+            return fn;
+        }
+    }
+    for (uint32_t i = 0; i < e->ncalls; i++)
+    {
+        SymId hit = reaches_slots(e->calls[i], lo, n);
+        if (hit)
+        {
+            return hit;
+        }
+    }
+    return 0;
+}
+
+void mir_check_receivers(void)
+{
+    for (uint32_t r = 0; r < nreceivers; r++)
+    {
+        for (uint32_t s = 0; s < fn_uses_cap; s++)
+        {
+            fn_uses[s].seen = 0;
+        }
+        const ReceiverCall *c = &receivers[r];
+        SymId hit = reaches_slots(c->method, c->lo, c->n);
+        if (hit)
+        {
+            int vlen, mlen, hlen;
+            const char *v = symbol_name(c->var, &vlen), *m = symbol_name(c->method, &mlen);
+            const char *h = symbol_name(hit, &hlen);
+            diag_at(c->u, c->tok, "error",
+                    "native code calls '%.*s' on a copy of the module-level '%.*s', and '%.*s' uses "
+                    "'%.*s' by name during the call: one of the two writes would be lost. Keep '%.*s' "
+                    "out of the method, or call it on a local and assign the local back",
+                    mlen, m, vlen, v, hlen, h, vlen, v, vlen, v);
+        }
+    }
+}
+
+static void receivers_reset(void)
+{
+    for (uint32_t s = 0; s < fn_uses_cap; s++)
+    {
+        free(fn_uses[s].slots);
+        free(fn_uses[s].calls);
+    }
+    free(fn_uses);
+    free(receivers);
+    fn_uses = NULL;
+    receivers = NULL;
+    fn_uses_cap = nreceivers = creceivers = 0;
+}
 
 static MirSlot lower_binop(NodeId id)
 {
@@ -6085,6 +6256,7 @@ uint32_t mir_param_slots(SymId fn)
 // nothing kept from the last one.
 void mir_reset(void)
 {
+    receivers_reset();
     inlinable = NULL;
     inlinable_cap = 0;
     global_of = NULL;

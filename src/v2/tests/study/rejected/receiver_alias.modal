@@ -1,0 +1,19 @@
+-- study §5.11: native code calls a method on a module-level struct with a copy of it. A method that
+-- also uses the variable by name (here through a helper) would lose a write: it is an error there.
+-- The C backend passes a real pointer and prints 111.
+print := import("std").io.print
+P: struct {
+    u64 x
+    nil bump(self) {
+        self.x = self.x + 1
+        poke()
+        self.x = self.x + 100
+    }
+}
+P g = P{ x: 0 }
+nil poke() { g.x = g.x + 10 }
+main(): u8 {
+    g.bump()
+    print(g.x)
+    return 0
+}
