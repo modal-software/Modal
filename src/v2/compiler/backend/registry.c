@@ -120,7 +120,6 @@ static void emit_mir(MirFunc *f)
     }
     audit_function(f);
     note_trap_codes(f);
-    mir_note_function(f);
     codegen.backend->function_mir(&codegen.job, f);
 }
 
@@ -212,7 +211,6 @@ int codegen_finish(void)
             }
             codegen.backend->function_mir(&codegen.job, &f);
         }
-        mir_check_receivers();
     }
     int errors = codegen.backend->end(&codegen.job);
     phase_end(PHASE_EMIT, t);

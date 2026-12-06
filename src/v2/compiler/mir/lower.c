@@ -102,58 +102,17 @@ static int is_global(SymId s, NodeId *init)
     return 1;
 }
 
-// A module-level struct variable has a global slot per scalar field (its leaves, nested
-// structs and arrays flattened, in declaration order; fields with no bytes have none): the same
-// global slots every backend has, so a struct needs no address of its own. `&g` is not given.
-static uint32_t global_leaves(TypeId t)
-{
-    if (type_kind(t) == T_ARRAY)
-    {
-        return type_len(t) * global_leaves(type_ref(t));
-    }
-    if (type_kind(t) != T_STRUCT)
-    {
-        return 1;
-    }
-    SymId st = type_ref(t);
-    Unit *home = &cx.units[SYM(st)->unit];
-    uint32_t n = 0;
-    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
-    {
-        if (NODE(home, m)->kind == AST_FIELD_DECL && !layout_member_gone(st, m))
-        {
-            n += global_leaves(sema_type_of(home, NODE(home, m)->a, st));
-        }
-    }
-    return n;
-}
-
-// The first leaf of field `field` inside struct type t.
-static uint32_t global_leaf_of(TypeId t, SymId field)
-{
-    SymId st = type_ref(t);
-    Unit *home = &cx.units[SYM(st)->unit];
-    uint32_t n = 0;
-    const Token *want = TOK(home, SYM(field)->tok);
-    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
-    {
-        if (NODE(home, m)->kind != AST_FIELD_DECL || layout_member_gone(st, m))
-        {
-            continue;
-        }
-        if (NODE(home, m)->tok == SYM(field)->tok || TOK(home, NODE(home, m)->tok) == want)
-        {
-            return n;
-        }
-        n += global_leaves(sema_type_of(home, NODE(home, m)->a, st));
-    }
-    return n;
-}
-
+// A module-level struct variable is a block of global slots holding the struct in its layout, as
+// a frame holds one: it has an address (GADDR), so a method called on it, or a pointer to it,
+// reaches the variable itself, and every backend reads and writes it as memory. (It was a slot
+// per scalar field, with no address: a method got a copy, and a method that also used the
+// variable by name lost a write; study §5.11.)
+static uint32_t slots_of(TypeId t);
+static uint64_t field_offset(SymId field);
 static uint32_t global_index(SymId s);
 
-// The leaves an expression names inside a module-level struct variable (`g`, `g.a`, `g.a.x`,
-// `util.g.x`): its variable and the first leaf. 0 if it is not one.
+// The place an expression names inside a module-level struct variable (`g`, `g.a`, `g.a.x`,
+// `util.g.x`): its variable and the byte offset in it. 0 if it is not one.
 static int global_path(NodeId id, SymId *var, uint32_t *leaf)
 {
     Unit *u = L.u;
@@ -168,17 +127,16 @@ static int global_path(NodeId id, SymId *var, uint32_t *leaf)
     }
     if (n->kind == AST_SELECTOR && s && SYM(s)->kind == SYM_FIELD && global_path(n->a, var, leaf))
     {
-        *leaf += global_leaf_of(u->types[n->a], s);
+        *leaf += (uint32_t)field_offset(s);
         return 1;
     }
     return 0;
 }
 
-// A struct of type t at address src + off, into the leaves of a global from `leaf` on.
-static void global_store_fields(uint32_t leaf, MirSlot src, uint32_t off, TypeId t);
-static void global_load_fields(uint32_t leaf, MirSlot dst, uint32_t off, TypeId t);
-static void receiver_note(uint32_t tok, SymId method, SymId var, uint32_t lo, uint32_t n);
-static MirSlot block_addr(MirSlot block, uint32_t slots);
+// A value of type t between a module-level variable (at byte goff) and an address (+ off).
+static void global_store_fields(SymId var, uint32_t goff, MirSlot src, uint32_t off, TypeId t);
+static void global_load_fields(SymId var, uint32_t goff, MirSlot dst, uint32_t off, TypeId t);
+static MirSlot global_addr(SymId var, uint32_t off);
 
 static uint32_t global_index(SymId s)
 {
@@ -198,7 +156,7 @@ static uint32_t global_index(SymId s)
     {
         TypeId t = sema_value_type(&cx.units[SYM(s)->unit], s);
         global_of[s] = nglobals + 1;
-        nglobals += type_kind(t) == T_STRUCT ? global_leaves(t) : 1; // a struct: a slot per field
+        nglobals += type_kind(t) == T_STRUCT ? slots_of(t) : 1; // a struct: its block
     }
     return global_of[s] - 1;
 }
@@ -2706,65 +2664,63 @@ static void copy_fields(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, 
     }
 }
 
-// The leaves of a global struct (from `leaf`) to and from a struct at an address, in each field's
-// width: a struct variable of the module is read or written whole this way.
-static void global_fields(uint32_t leaf, MirSlot mem, uint32_t off, TypeId t, int store)
+// A value of type t from address src + soff to dst + doff, field by field in each one's width.
+static void copy_typed(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, TypeId t)
 {
-    if (type_kind(t) == T_ARRAY || type_kind(t) != T_STRUCT)
+    if (is_struct(t))
     {
-        uint32_t n = type_kind(t) == T_ARRAY ? type_len(t) : 1;
-        TypeId et = type_kind(t) == T_ARRAY ? type_ref(t) : t;
-        uint32_t w = type_layout(et).size;
-        for (uint32_t e = 0; e < n; e++)
-        {
-            MirSlot v = temp();
-            if (store) // memory -> global
-            {
-                MirInst *ld = inst(MIR_LOAD);
-                ld->var = (uint8_t)mem_variant(et);
-                ld->d = v;
-                ld->a = mem;
-                ld->imm = off + e * w;
-                MirInst *g = inst(MIR_GSTORE);
-                g->a = v;
-                g->imm = leaf + e;
-            }
-            else
-            {
-                MirInst *g = inst(MIR_GLOAD);
-                g->d = v;
-                g->imm = leaf + e;
-                MirInst *st = inst(MIR_STORE);
-                st->var = (uint8_t)mem_variant(et);
-                st->a = mem;
-                st->b = v;
-                st->imm = off + e * w;
-            }
-        }
+        copy_fields(dst, doff, src, soff, type_ref(t));
         return;
     }
-    SymId st = type_ref(t);
-    Unit *home = &cx.units[SYM(st)->unit];
-    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    uint32_t n = is_array(t) ? type_len(t) : 1;
+    TypeId et = is_array(t) ? type_ref(t) : t;
+    uint32_t w = type_layout(et).size;
+    for (uint32_t e = 0; e < n; e++)
     {
-        if (NODE(home, m)->kind != AST_FIELD_DECL || layout_member_gone(st, m))
+        if (is_struct(et))
         {
+            copy_fields(dst, doff + e * w, src, soff + e * w, type_ref(et));
             continue;
         }
-        TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
-        global_fields(leaf, mem, off + layout_member_offset(st, m), ft, store);
-        leaf += global_leaves(ft);
+        MirSlot v = temp();
+        MirInst *ld = inst(MIR_LOAD);
+        ld->var = (uint8_t)mem_variant(et);
+        ld->d = v;
+        ld->a = src;
+        ld->imm = soff + e * w;
+        MirInst *st = inst(MIR_STORE);
+        st->var = (uint8_t)mem_variant(et);
+        st->a = dst;
+        st->b = v;
+        st->imm = doff + e * w;
     }
 }
 
-static void global_store_fields(uint32_t leaf, MirSlot src, uint32_t off, TypeId t)
+// The address of a module-level variable's block, plus off.
+static MirSlot global_addr(SymId var, uint32_t off)
 {
-    global_fields(leaf, src, off, t, 1);
+    MirInst *g = inst(MIR_GADDR);
+    g->d = temp();
+    g->imm = global_index(var);
+    if (!off)
+    {
+        return g->d;
+    }
+    MirSlot at = temp();
+    bini(MB_ADD, MV_U64, at, g->d, off);
+    return at;
 }
 
-static void global_load_fields(uint32_t leaf, MirSlot dst, uint32_t off, TypeId t)
+static void global_store_fields(SymId var, uint32_t goff, MirSlot src, uint32_t off, TypeId t)
 {
-    global_fields(leaf, dst, off, t, 0);
+    MirSlot base = global_addr(var, 0);
+    copy_typed(base, goff, src, off, t);
+}
+
+static void global_load_fields(SymId var, uint32_t goff, MirSlot dst, uint32_t off, TypeId t)
+{
+    MirSlot base = global_addr(var, 0);
+    copy_typed(dst, off, base, goff, t);
 }
 
 // k slots from src to dst, in the order that is safe when the blocks overlap.
@@ -3009,7 +2965,7 @@ static void lower_struct_into(NodeId id, MirSlot dst)
     uint32_t leaf;
     if ((n->kind == AST_IDENT || n->kind == AST_SELECTOR) && global_path(id, &gvar, &leaf))
     {
-        // a module-level struct variable (or a struct in one): its slots, field by field
+        // a module-level struct variable (or a struct in one): its block, field by field
         MirInst *z = inst(MIR_ZERO);
         z->a = dst;
         z->imm = k;
@@ -3017,7 +2973,7 @@ static void lower_struct_into(NodeId id, MirSlot dst)
         a->d = temp();
         a->a = dst;
         a->imm = k;
-        global_load_fields(global_index(gvar) + leaf, a->d, 0, t);
+        global_load_fields(gvar, leaf, a->d, 0, t);
         return;
     }
     if (n->kind == AST_UNARY_OP && TOK(u, n->tok)->kind == TOK_STAR) // `*p`: the struct p points to
@@ -3096,7 +3052,11 @@ static MirSlot lower_struct_addr(NodeId id)
     SymId field = n->kind == AST_SELECTOR ? u->refs[id] : 0;
     SymId gvar;
     uint32_t gleaf;
-    if (field && SYM(field)->kind == SYM_FIELD && is_struct(field_type(field)) && !global_path(id, &gvar, &gleaf))
+    if ((n->kind == AST_IDENT || n->kind == AST_SELECTOR) && global_path(id, &gvar, &gleaf))
+    {
+        return global_addr(gvar, gleaf); // a module-level struct (or one in it): where it is
+    }
+    if (field && SYM(field)->kind == SYM_FIELD && is_struct(field_type(field)))
     {
         // `p.right`: the field where it is, inside p (a method's write through it reaches p)
         int ok;
@@ -3582,10 +3542,6 @@ static MirSlot lower_call(NodeId id)
     uint32_t win = 0;
     int nargs = 0;
     NodeId later_args = arglist;
-    SymId gvar = 0; // a receiver that is a module-level struct: its variable, first leaf, block
-    uint32_t gleaf = 0;
-    TypeId gtype = T_NONE;
-    MirSlot gblock = 0;
     if (SYM(fn)->owner) // a method: the receiver comes first
     {
         MirSlot r;
@@ -3603,22 +3559,6 @@ static MirSlot lower_call(NodeId id)
                 a->d = temp();
                 a->a = SLOT_PERM | k;
                 a->imm = struct_slots(type_ref(base));
-                r = a->d;
-            }
-            else if (global_path(callee->a, &gvar, &gleaf))
-            {
-                inline_body = NULL; // a call, so mir_check_receivers sees what it reaches
-                // A module-level struct (or a struct in one) has no address: its fields are global
-                // slots. The method gets a block that holds them during the call (loaded after the
-                // arguments, which may change them, and stored back after it).
-                gtype = base;
-                uint32_t k = slots_of(base);
-                MirInst *a = inst(MIR_ADDR);
-                a->d = temp();
-                a->a = SLOT_PERM | L.perm;
-                a->imm = k;
-                gblock = SLOT_PERM | L.perm;
-                L.perm += k;
                 r = a->d;
             }
             else
@@ -3718,189 +3658,10 @@ static MirSlot lower_call(NodeId id)
         }
         free(from_caps);
     }
-    if (gtype == T_NONE)
-    {
-        return finish_call(id, fn, inline_body, args, argk, argw, nargs);
-    }
-    // The block's address is taken again for each copy: the one passed as the receiver goes to the
-    // call's window, and the optimizer may compute it there directly (a call that is not inlined).
-    receiver_note(callee->tok, fn, gvar, global_index(gvar) + gleaf, global_leaves(gtype));
-    MirInst *z = inst(MIR_ZERO);
-    z->a = gblock;
-    z->imm = slots_of(gtype);
-    global_load_fields(global_index(gvar) + gleaf, block_addr(gblock, slots_of(gtype)), 0, gtype);
-    MirSlot result = finish_call(id, fn, inline_body, args, argk, argw, nargs);
-    global_store_fields(global_index(gvar) + gleaf, block_addr(gblock, slots_of(gtype)), 0, gtype);
-    return result;
+    return finish_call(id, fn, inline_body, args, argk, argw, nargs);
 }
 
 static void guard_divisor(MirSlot b, uint32_t tok);
-
-static MirSlot block_addr(MirSlot block, uint32_t slots)
-{
-    MirInst *a = inst(MIR_ADDR);
-    a->d = temp();
-    a->a = block;
-    a->imm = slots;
-    return a->d;
-}
-
-// ---- A method called on a module-level struct: copy in, copy out ----------------------------------
-//
-// Native code holds a module-level struct as global slots, with no address: its method gets a copy
-// of the fields, stored back after the call. That is the struct's own behaviour unless something
-// the call runs also uses the variable by name: then one of the two writes would be lost, where the
-// C backend (a real pointer) keeps both. Each such call is noted while lowering; the functions
-// emitted say which slots they use and whom they call, and mir_check_receivers reports a call
-// whose method reaches its variable's slots (study §5.11).
-typedef struct
-{
-    Unit *u;
-    uint32_t tok;
-    SymId method, var;
-    uint32_t lo, n; // the variable's slots the copy holds
-} ReceiverCall;
-
-typedef struct
-{
-    uint32_t *slots, nslots, cslots; // global slots it loads, stores or takes the address of
-    SymId *calls;
-    uint32_t ncalls, ccalls;
-    uint8_t seen;
-} FnUses;
-
-static ReceiverCall *receivers;
-static uint32_t nreceivers, creceivers;
-static FnUses *fn_uses; // by SymId
-static uint32_t fn_uses_cap;
-
-static void *grow(void *p, uint32_t *cap, uint32_t need, size_t elem)
-{
-    if (need <= *cap)
-    {
-        return p;
-    }
-    uint32_t cap2 = *cap ? *cap : 8;
-    while (cap2 < need)
-    {
-        cap2 *= 2;
-    }
-    p = realloc(p, (size_t)cap2 * elem);
-    if (!p)
-    {
-        fprintf(stderr, "fatal: out of memory\n");
-        exit(2);
-    }
-    *cap = cap2;
-    return p;
-}
-
-static void receiver_note(uint32_t tok, SymId method, SymId var, uint32_t lo, uint32_t n)
-{
-    for (uint32_t i = 0; i < nreceivers; i++) // (a body lowered twice: for the compiler and the program)
-    {
-        if (receivers[i].u == L.u && receivers[i].tok == tok)
-        {
-            return;
-        }
-    }
-    receivers = grow(receivers, &creceivers, nreceivers + 1, sizeof(*receivers));
-    receivers[nreceivers++] = (ReceiverCall){L.u, tok, method, var, lo, n};
-}
-
-void mir_note_function(const MirFunc *f)
-{
-    if (!f->sym)
-    {
-        return;
-    }
-    if (f->sym >= fn_uses_cap)
-    {
-        uint32_t old = fn_uses_cap;
-        fn_uses = grow(fn_uses, &fn_uses_cap, (uint32_t)cx.syms.size + 1, sizeof(*fn_uses));
-        memset(fn_uses + old, 0, (fn_uses_cap - old) * sizeof(*fn_uses));
-    }
-    FnUses *e = &fn_uses[f->sym];
-    for (size_t i = 0; i < f->n; i++)
-    {
-        const MirInst *in = &f->code[i];
-        if (in->op == MIR_GLOAD || in->op == MIR_GSTORE || in->op == MIR_GADDR)
-        {
-            e->slots = grow(e->slots, &e->cslots, e->nslots + 1, sizeof(uint32_t));
-            e->slots[e->nslots++] = (uint32_t)in->imm;
-        }
-        else if (in->op == MIR_CALL)
-        {
-            e->calls = grow(e->calls, &e->ccalls, e->ncalls + 1, sizeof(SymId));
-            e->calls[e->ncalls++] = (SymId)in->imm;
-        }
-    }
-}
-
-// The first function `fn` reaches (itself included) that uses a slot in [lo, lo + n): 0 if none.
-static SymId reaches_slots(SymId fn, uint32_t lo, uint32_t n)
-{
-    if (fn >= fn_uses_cap || fn_uses[fn].seen)
-    {
-        return 0;
-    }
-    FnUses *e = &fn_uses[fn];
-    e->seen = 1;
-    for (uint32_t i = 0; i < e->nslots; i++)
-    {
-        if (e->slots[i] >= lo && e->slots[i] < lo + n)
-        {
-            return fn;
-        }
-    }
-    for (uint32_t i = 0; i < e->ncalls; i++)
-    {
-        SymId hit = reaches_slots(e->calls[i], lo, n);
-        if (hit)
-        {
-            return hit;
-        }
-    }
-    return 0;
-}
-
-void mir_check_receivers(void)
-{
-    for (uint32_t r = 0; r < nreceivers; r++)
-    {
-        for (uint32_t s = 0; s < fn_uses_cap; s++)
-        {
-            fn_uses[s].seen = 0;
-        }
-        const ReceiverCall *c = &receivers[r];
-        SymId hit = reaches_slots(c->method, c->lo, c->n);
-        if (hit)
-        {
-            int vlen, mlen, hlen;
-            const char *v = symbol_name(c->var, &vlen), *m = symbol_name(c->method, &mlen);
-            const char *h = symbol_name(hit, &hlen);
-            diag_at(c->u, c->tok, "error",
-                    "native code calls '%.*s' on a copy of the module-level '%.*s', and '%.*s' uses "
-                    "'%.*s' by name during the call: one of the two writes would be lost. Keep '%.*s' "
-                    "out of the method, or call it on a local and assign the local back",
-                    mlen, m, vlen, v, hlen, h, vlen, v, vlen, v);
-        }
-    }
-}
-
-static void receivers_reset(void)
-{
-    for (uint32_t s = 0; s < fn_uses_cap; s++)
-    {
-        free(fn_uses[s].slots);
-        free(fn_uses[s].calls);
-    }
-    free(fn_uses);
-    free(receivers);
-    fn_uses = NULL;
-    receivers = NULL;
-    fn_uses_cap = nreceivers = creceivers = 0;
-}
 
 static MirSlot lower_binop(NodeId id)
 {
@@ -4392,6 +4153,12 @@ static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok)
     {
         return any_descriptor(b->b); // `typeof(a).id`: read in place
     }
+    SymId gvar;
+    uint32_t goff;
+    if ((b->kind == AST_IDENT || b->kind == AST_SELECTOR) && global_path(base, &gvar, &goff))
+    {
+        return global_addr(gvar, goff); // `g.corner.x`: inside the module-level variable itself
+    }
     SymId inner = b->kind == AST_SELECTOR ? u->refs[base] : 0;
     if (inner && SYM(inner)->kind == SYM_FIELD && is_struct(field_type(inner)))
     {
@@ -4633,9 +4400,7 @@ static MirSlot lower_expr(NodeId id)
         uint32_t gleaf;
         if (t->kind == TOK_AMP && global_path(n->a, &gref, &gleaf))
         {
-            unsupported(n->tok, "a reference to a module-level struct variable (its fields live in "
-                                "slots of their own)");
-            return temp();
+            return global_addr(gref, gleaf); // the variable's own block
         }
         if (t->kind == TOK_AMP && is_struct(u->types[n->a]) &&
             ((NODE(u, n->a)->kind == AST_IDENT && !u->refs[n->a]) || NODE(u, n->a)->kind == AST_STRUCT_LIT))
@@ -4685,15 +4450,24 @@ static MirSlot lower_expr(NodeId id)
         SymId gvar;
         uint32_t leaf;
         if (member && SYM(member)->kind == SYM_FIELD && !is_struct(field_type(member)) &&
-            global_path(id, &gvar, &leaf)) // `g.a.x` of a module-level struct variable: its slot
+            global_path(id, &gvar, &leaf)) // `g.a.x` of a module-level struct variable: in its block
         {
             if (!field_stored(member))
             {
                 return field_constant(member);
             }
-            MirInst *i = inst(MIR_GLOAD);
+            MirSlot base = global_addr(gvar, 0);
+            if (is_array(field_type(member)))
+            {
+                MirSlot at = temp(); // an array goes by its address
+                bini(MB_ADD, MV_U64, at, base, leaf);
+                return at;
+            }
+            MirInst *i = inst(MIR_LOAD);
+            i->var = (uint8_t)mem_variant(field_type(member));
             i->d = temp();
-            i->imm = global_index(gvar) + leaf;
+            i->a = base;
+            i->imm = leaf;
             return i->d;
         }
         MirSlot own = fields_local_slot(id);
@@ -4809,10 +4583,10 @@ static MirSlot lower_expr(NodeId id)
         if ((target->kind == AST_IDENT || target->kind == AST_SELECTOR) && global_path(n->a, &gvar, &leaf))
         {
             TypeId tt = u->types[n->a];
-            if (is_struct(tt)) // `g = p`, `g.a = q`: every field of the value into its slot
+            if (is_struct(tt) || is_array(tt)) // `g = p`, `g.a = q`: every field of the value, in place
             {
-                MirSlot from = lower_struct_addr(n->b);
-                global_store_fields(global_index(gvar) + leaf, from, 0, tt);
+                MirSlot from = is_struct(tt) ? lower_struct_addr(n->b) : lower_as(n->b, tt);
+                global_store_fields(gvar, leaf, from, 0, tt);
                 return temp();
             }
             MirSlot value = lower_as(n->b, tt);
@@ -4820,9 +4594,12 @@ static MirSlot lower_expr(NodeId id)
             {
                 return value;
             }
-            MirInst *g = inst(MIR_GSTORE);
-            g->a = value;
-            g->imm = global_index(gvar) + leaf;
+            MirSlot base = global_addr(gvar, 0); // (before the store: it emits instructions)
+            MirInst *g = inst(MIR_STORE);
+            g->var = (uint8_t)mem_variant(tt);
+            g->a = base;
+            g->b = value;
+            g->imm = leaf;
             return value;
         }
         if ((target->kind == AST_IDENT || target->kind == AST_SELECTOR) && is_global(s, &tinit))
@@ -5298,7 +5075,9 @@ static MirSlot emit_const(uint64_t v);
 
 // The leaves of a struct global from `leaf` on, from the bytes at off of the value the compiler
 // computed (0 without one: a struct variable with no initializer starts at zero).
-static uint32_t global_init_leaves(uint32_t leaf, const ComptimeAggregate *c, uint32_t off, TypeId t)
+// A module-level struct's initial value, from the image the compiler computed (0 without one),
+// stored in its block at base + off, field by field.
+static void global_init_struct(MirSlot base, const ComptimeAggregate *c, uint32_t off, TypeId t)
 {
     if (type_kind(t) == T_STRUCT)
     {
@@ -5308,18 +5087,24 @@ static uint32_t global_init_leaves(uint32_t leaf, const ComptimeAggregate *c, ui
         {
             if (NODE(home, m)->kind == AST_FIELD_DECL && !layout_member_gone(st, m))
             {
-                leaf = global_init_leaves(leaf, c, off + layout_member_offset(st, m),
-                                          sema_type_of(home, NODE(home, m)->a, st));
+                global_init_struct(base, c, off + layout_member_offset(st, m),
+                                   sema_type_of(home, NODE(home, m)->a, st));
             }
         }
-        return leaf;
+        return;
     }
     uint32_t n = type_kind(t) == T_ARRAY ? type_len(t) : 1;
     TypeId et = type_kind(t) == T_ARRAY ? type_ref(t) : t;
     uint32_t w = type_layout(et).size;
-    for (uint32_t e = 0; e < n; e++, leaf++)
+    MirSlot mark = L.top; // (after base: the temporaries of each store are free again)
+    for (uint32_t e = 0; e < n; e++)
     {
         uint32_t at = off + e * w;
+        if (is_struct(et))
+        {
+            global_init_struct(base, c, at, et);
+            continue;
+        }
         MirSlot k;
         if (et == T_STR && c && at / 8 < c->n && c->str[at / 8])
         {
@@ -5335,12 +5120,13 @@ static uint32_t global_init_leaves(uint32_t leaf, const ComptimeAggregate *c, ui
             int var = int_variant(et);
             k = emit_const(var >= 0 ? mir_normalize(v, var) : v);
         }
-        MirInst *st = inst(MIR_GSTORE);
-        st->a = k;
-        st->imm = leaf;
-        L.top = k;
+        MirInst *st = inst(MIR_STORE);
+        st->var = (uint8_t)mem_variant(et);
+        st->a = base;
+        st->b = k;
+        st->imm = at;
+        L.top = mark;
     }
-    return leaf;
 }
 
 // main's prologue: every module-level variable of the program gets its initial value (a literal,
@@ -5361,7 +5147,9 @@ static void init_globals(void)
         TypeId gt = sema_value_type((Unit *)home, s);
         if (is_struct(gt)) // a struct variable: each leaf from the value the compiler computed
         {
-            global_init_leaves(global_index(s), text, 0, gt);
+            MirSlot mark = L.top;
+            global_init_struct(global_addr(s, 0), text, 0, gt);
+            L.top = mark;
             continue;
         }
         if (text && text->n == 1 && text->str[0]) // a string the compiler computed
@@ -6262,7 +6050,6 @@ uint32_t mir_param_slots(SymId fn)
 // nothing kept from the last one.
 void mir_reset(void)
 {
-    receivers_reset();
     inlinable = NULL;
     inlinable_cap = 0;
     global_of = NULL;

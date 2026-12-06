@@ -1,0 +1,31 @@
+-- study §5.11: module-level structs are blocks with an address: read and written by field, whole,
+-- through a pointer to a field (&g.corner), and by a method.
+print := import("std").io.print
+pt: struct {
+    u8 x,
+    u32 y,
+}
+box: struct {
+    u8 tag,
+    pt corner,
+    pt other,
+    i32 n,
+}
+box g = box{ tag: 7, corner: pt{ x: 4, y: 5 }, other: pt{ x: 6, y: 8 }, n: -3 }
+pt h = pt{ x: 1, y: 2 }
+nil grow(*pt p) { p.y = p.y + 40 }
+setc(self: box, v: u32) { self.corner.y = v
+ self.n = self.n - 1 }
+main(): u8 {
+    print(g.tag, g.corner.x, g.corner.y, g.other.y, g.n)
+    g.corner = h
+    grow(&g.corner)
+    grow(&h)
+    g.setc(g.corner.y + h.y)
+    g.other.x = g.other.x + g.tag
+    pt l = g.corner
+    h = g.other
+    box c = g
+    print(g.corner.x, g.corner.y, g.other.x, l.y, h.x, h.y, c.n, c.corner.y)
+    return 0
+}

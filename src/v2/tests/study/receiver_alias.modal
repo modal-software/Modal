@@ -1,6 +1,6 @@
--- study §5.11: native code calls a method on a module-level struct with a copy of it. A method that
--- also uses the variable by name (here through a helper) would lose a write: it is an error there.
--- The C backend passes a real pointer and prints 111.
+-- study §5.11: a method on a module-level struct that also uses the variable by name (here through
+-- a helper). Both writes reach it: 111 on every backend. Native code once gave the method a copy and
+-- printed 101; it then refused the program.
 print := import("std").io.print
 P: struct {
     u64 x

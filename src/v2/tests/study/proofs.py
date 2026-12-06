@@ -564,24 +564,19 @@ def big_method_program(statements):
 
 
 @proof("method-receiver", "§5.11 (consolidação)",
-       "Um método altera a struct que o chama mesmo quando ela é global ou campo de uma struct "
-       "local, inlinado ou não, e um argumento que altera a global antes da chamada é visto pelo "
-       "método. No nativo o método recebe uma cópia da global, guardada de volta depois. Um método "
-       "que também usa a global pelo nome, mesmo por uma função auxiliar, perderia uma escrita, e "
-       "o nativo recusa esse programa. O C passa um ponteiro real e dá 111. Antes da correção, as "
-       "escritas se perdiam; um método grande demais para inline terminava em segfault.")
+       "Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um "
+       "método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um "
+       "método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a "
+       "própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia "
+       "uma cópia, as escritas se perdiam e um método grande demais para inline terminava em "
+       "segfault.")
 def _(c):
     c.outputs("receiver.modal", "17 17 7 1 7 237", fixed("receiver.modal"), stencils=True)
     c.outputs("método sem inline (80 instruções)", "17 17",
               write("bigmethod.modal", big_method_program(40)), stencils=True)
-    src = fixed("rejected/receiver_alias.modal")
-    for cc in CCS:
-        c.eq("método que usa a global pelo nome, " + cc, "111", flat(run_c(src, cc)))
-    if ELF:
-        exe, log = build_elf(src)
-        c.has("método que usa a global pelo nome, elf",
-              "native code calls 'bump' on a copy of the module-level 'g', and 'poke' uses 'g'",
-              first_error(log))
+    c.outputs("método que usa a global pelo nome", "111", fixed("receiver_alias.modal"), stencils=True)
+    c.outputs("globals.modal", "7 4 5 8 -3 1 84 13 84 13 8 -4 84", fixed("globals.modal"),
+              stencils=True)
 
 
 @proof("native-sizes", "§5.7",

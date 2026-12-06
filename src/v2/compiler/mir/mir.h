@@ -173,10 +173,6 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out);
 void audit_function(const MirFunc *f); // --audit: its calls, writes and guards (sema/audit.c)
 SymId mir_entry_routine(void); // the program's entry when it has descriptors (else 0: main)
 void mir_reset(void); // a fresh compilation: no kept bodies, globals or output routines
-// A method called on a module-level struct gets a copy (lower.c): each function emitted is noted,
-// then a call whose method uses that variable by name is reported, once all are emitted.
-void mir_note_function(const MirFunc *f);
-void mir_check_receivers(void);
 
 // A module-level initializer as a function returning it (slot 0), for the compiler to run.
 int mir_lower_expr(Unit *u, NodeId expr, TypeId type, SymId fn, MirFunc *out);
