@@ -1,8 +1,8 @@
 # Provas executáveis de docs/study.md
 
-Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
+Gerado por `make study MD=/tmp/claude-1000/s/271064977374/scratchpad/wt/docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 365c833 (compiler modified), Linux x86_64, backends: gcc, clang, elf.
+Execução: fd7fe11, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -37,7 +37,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-body-product`](#cache-body-product) | §3.3, §6 (etapa F: F1) | confirmada | O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo. |
 | [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
-| [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
+| [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
 | [`comptime-inputs`](#comptime-inputs) | §4.2, §4.4, §6 (etapa E: E1, E3) | confirmada | `config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava. |
 | [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros. |
@@ -139,7 +139,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 6.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
@@ -237,13 +237,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-ie1ifb7g/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-bm_jt2fb/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.790 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.3x | ok |
+| fase link, 4.081 arquivos | — | 9.961 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.5x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -295,11 +295,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.346 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.8x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.523 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.339 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.6x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.576 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 5.1x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.7x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -327,7 +327,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 38.0x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 29.3x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -346,14 +346,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.389 ms | info |
+| check frio | — | 2.291 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.164 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.6x | ok |
-| light editado: o cache volta a acertar | >= 5x | 40.5x | ok |
+| check depois de editar light | — | 0.171 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 13.4x | ok |
+| light editado: o cache volta a acertar | >= 5x | 38.2x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 13.5x | ok |
-| y editado: o cache volta a acertar | >= 5x | 32.7x | ok |
+| y editado: check frio/depois da edição | >= 5x | 13.8x | ok |
+| y editado: o cache volta a acertar | >= 5x | 38.8x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -367,9 +367,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.239 ms | info |
-| check quente, 4401 arquivos | — | 1.178 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.9x | ok |
+| check quente, 1101 arquivos | — | 0.226 ms | info |
+| check quente, 4401 arquivos | — | 1.193 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.3x | ok |
 
 <a id="par-serial"></a>
 
@@ -654,14 +654,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 37.7x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 40.8x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 11.9x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.2x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 0.8x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -692,19 +692,19 @@ Reproduzir: `make study P=cache-measure`
 |---|---|---|---|
 | programas medidos (checam e dizem o que o cache pulou) | 63 | 63 | ok |
 | programas que carregam a std | — | 23 | info |
-| frio: check somado | — | 7.6 ms | info |
+| frio: check somado | — | 7.8 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 0.8 ms | info |
+| quente: check somado | — | 1.1 ms | info |
 | corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.2 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.5 ms) | info |
+| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.8 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
 
 <a id="type-each"></a>
 
 ## `type-each` (§4.3, §6 (etapa E: E2)): confirmada
 
-`grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro.
+`type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro.
 
 Reproduzir: `make study P=type-each`
 
