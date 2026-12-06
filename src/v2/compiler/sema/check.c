@@ -5366,8 +5366,14 @@ static TypeId check_call(Check *c, NodeId id)
         }
         else if (base == T_EXTERN)
         {
-            // `util.twice(2)`: a function of an imported module, checked like a local one.
+            // `util.twice(2)`: a function of an imported module, checked like a local one; and
+            // `io.say(3)`, a name a domain's mod.modal binds to a function (`say := import(...).say`).
             SymId member = module_member(u, cn->a, cn->tok);
+            if (member && SYM(member)->kind == SYM_IMPORT && sema_std_member(u, member) == STD_NONE &&
+                module_binding_function(member))
+            {
+                member = module_binding_function(member);
+            }
             if (member && SYM(member)->kind == SYM_METHOD)
             {
                 u->refs[callee] = member;

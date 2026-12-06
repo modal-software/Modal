@@ -1389,6 +1389,29 @@ def _(c):
     c.eq("limite com system", (0, "ok"), compiles(project("syscall_allow", ".allow(\"system\")")))
 
 
+@proof("domain-face-call", "§2.1, §6 (etapa C: C3)",
+       "Uma função que o `mod.modal` de um domínio liga a um nome (`say := import(\"./say\").say`), "
+       "chamada pelo domínio (`io.say(3)`), é essa função: roda em GCC, Clang, ELF e stencils, entra "
+       "na ficha de quem a chama e um limite de domínio a vê. Antes, a checagem aceitava a chamada sem "
+       "olhar a função: a ficha de `main` dizia `none`, o limite não a via e os backends recusavam "
+       "(`calling something that is not a Modal function`).")
+def _(c):
+    def project(name, build=None):
+        write(name + "/io/mod.modal", "version := \"0.1.0\"\nsay := import(\"./say\").say\n")
+        write(name + "/io/say.modal", "print := import(\"std\").io.print\nu8 say(u8 n) {\n    print(\"say\", n)\n    return n\n}\n")
+        if build:
+            write(name + "/build.modal", "build := import(\"std\").build\n" + build)
+        return write(name + "/main.modal", "io := import(\"./io\")\nmain(): u8 { return io.say(3) }\n")
+    src = project("face")
+    c.outputs("io.say(3)", "say 3", src, stencils=True)
+    st, log = sh([BIN, "--sig", "main.modal"], cwd=os.path.dirname(src))
+    lines = [l.strip() for l in log.splitlines()]
+    at = [i for i, l in enumerate(lines) if l.startswith("main()")]
+    c.eq("a ficha de main", "effects: prints", lines[at[0] + 1] if at else "")
+    c.eq("o limite vê a chamada", "build.modal:2:1: the limit of 'io' does not allow prints: 'say', called by 'main' "
+         "(main.modal), has it (prints, say.modal:3)", compiles(project("face_limit", "io := build.domain(\"io\")\n"))[1])
+
+
 @proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",
        "Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), "
        "o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a "
