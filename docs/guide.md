@@ -213,7 +213,8 @@ m := find(5).(nil: 1)                         -- 10 goes on
 
 `v.T{ a: f, b: expr }` computes each field from the value `v`: a name alone is a function given
 `v` (or a method of `v`'s struct), any other expression is computed as written. The result is a
-`T`. It runs in series, in the order written; a parallel executor may change only the time
+`T`. Written `v.{ ... }`, it makes the struct of the place it goes: a local's declared type, the
+result's, an assignment's target, a literal's field. It runs in series, in the order written; a parallel executor may change only the time
 (study.md §1.6). So the branches only read what they share: one that writes through `v` (a field
 of `self`, memory behind a pointer), writes a module variable or touches a device register is an
 error, with the place of the write.
@@ -221,6 +222,7 @@ error, with the place of the write.
 ```
 summary: struct { u64 size, u64 lines }
 s := text.summary{ size, lines: count_lines }   -- size(text), count_lines(text)
+summary t = text.{ size, lines: count_lines }   -- the same: summary is t's type
 r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 9`, util.modal:2
 ```
 

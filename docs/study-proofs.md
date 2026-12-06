@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: ac94f6f, Linux x86_64, backends: gcc, clang, elf.
+Execução: 5ba2bc3, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -40,7 +40,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
 | [`comptime-inputs`](#comptime-inputs) | §4.2, §4.4, §6 (etapa E: E1, E3) | confirmada | `config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava. |
-| [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros. |
+| [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Sem o tipo (`text.{ size, first }`), o garfo faz a struct do lugar para onde vai: o tipo da declaração, do resultado, da atribuição ou do campo. Sem tipo conhecido, com um tipo que não é struct, ou sobre algo que não é um nome, é erro. |
 | [`fork-reads`](#fork-reads) | §1.6, §6 (etapa G: G1) | confirmada | Os ramos de um garfo só leem o que compartilham. O checker anota, para cada função, os parâmetros pelos quais ela escreve memória de quem a chamou (um campo de `self`, um elemento ou campo atrás de um ponteiro), também pelas funções que ela chama e pelos locais que apontam para o mesmo lugar, e as variáveis de módulo que ela escreve. Um ramo que escreve no valor do garfo, ou numa variável de módulo, é erro, com o lugar da escrita. Ler (o ponteiro, uma variável de módulo) e escrever na própria cópia (um parâmetro por valor) continuam valendo. Com `--cache`, o erro aparece igual nas execuções quentes: o corpo de um arquivo que o cache pulou é checado quando um ramo o alcança. |
 | [`cache-late-errors`](#cache-late-errors) | §2.1, §6 (etapa F: F1) | confirmada | Um erro que o checker só acha depois de checar todos os corpos (um `if e` que não toma todo o conjunto de erros da chamada, um garfo cujo ramo escreve) aparece também na segunda execução com `--cache`. Antes, o arquivo era guardado como limpo antes desse erro, e a execução quente dizia `ok`. |
 
@@ -141,7 +141,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 4.1x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
@@ -239,13 +239,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-91b7rntb/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-v8drwl9i/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 10.008 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.8x | ok |
+| fase link, 4.081 arquivos | — | 9.648 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -297,11 +297,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.391 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 5.4x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.494 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.3x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.308 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.498 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.4x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.6x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -329,7 +329,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 41.7x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 41.5x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -348,14 +348,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.443 ms | info |
+| check frio | — | 3.318 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.173 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.1x | ok |
-| light editado: o cache volta a acertar | >= 5x | 41.4x | ok |
+| check depois de editar light | — | 0.163 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 20.4x | ok |
+| light editado: o cache volta a acertar | >= 5x | 57.2x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 14.5x | ok |
-| y editado: o cache volta a acertar | >= 5x | 41.4x | ok |
+| y editado: check frio/depois da edição | >= 5x | 19.3x | ok |
+| y editado: o cache volta a acertar | >= 5x | 56.2x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -369,9 +369,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.215 ms | info |
-| check quente, 4401 arquivos | — | 1.171 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
+| check quente, 1101 arquivos | — | 0.225 ms | info |
+| check quente, 4401 arquivos | — | 1.168 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.2x | ok |
 
 <a id="par-serial"></a>
 
@@ -656,14 +656,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 42.4x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 39.6x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 10.7x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 14.7x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.2x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -694,12 +694,12 @@ Reproduzir: `make study P=cache-measure`
 |---|---|---|---|
 | programas medidos (checam e dizem o que o cache pulou) | 63 | 63 | ok |
 | programas que carregam a std | — | 23 | info |
-| frio: check somado | — | 8.5 ms | info |
+| frio: check somado | — | 8.6 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 0.8 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.3 ms) | info |
+| quente: check somado | — | 0.7 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.4 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 3.9 ms) | info |
+| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 5.7 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
 
 <a id="type-each"></a>
@@ -764,7 +764,7 @@ Reproduzir: `make study P=comptime-inputs`
 
 ## `fork-struct` (§1.6, §6 (etapa G: G7, G4, G6)): confirmada
 
-O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Um garfo sem o tipo e um garfo sobre algo que não é um nome são erros.
+O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Sem o tipo (`text.{ size, first }`), o garfo faz a struct do lugar para onde vai: o tipo da declaração, do resultado, da atribuição ou do campo. Sem tipo conhecido, com um tipo que não é struct, ou sobre algo que não é um nome, é erro.
 
 Reproduzir: `make study P=fork-struct`
 
@@ -782,7 +782,12 @@ Reproduzir: `make study P=fork-struct`
 | um nome que é método do valor (`lx(self: point)`), clang | 3 8 | 3 8 | ok |
 | um nome que é método do valor (`lx(self: point)`), elf | 3 8 | 3 8 | ok |
 | um nome que é método do valor (`lx(self: point)`), elf stencils | 3 8 | 3 8 | ok |
-| sem-tipo | write the struct the fork makes | main.modal:5:12: write the struct the fork makes: `bytes.summary{ crc: crc32 }` (a fork without its type is not supported yet) | ok |
+| sem o tipo, o da declaração, do resultado, da atribuição e do campo, gcc | 3 97 97 97 3 97 | 3 97 97 97 3 97 | ok |
+| sem o tipo, o da declaração, do resultado, da atribuição e do campo, clang | 3 97 97 97 3 97 | 3 97 97 97 3 97 | ok |
+| sem o tipo, o da declaração, do resultado, da atribuição e do campo, elf | 3 97 97 97 3 97 | 3 97 97 97 3 97 | ok |
+| sem o tipo, o da declaração, do resultado, da atribuição e do campo, elf stencils | 3 97 97 97 3 97 | 3 97 97 97 3 97 | ok |
+| sem-tipo-nenhum | this fork has no struct to make | main.modal:5:12: this fork has no struct to make: it makes the struct of the place it goes, and no type is known here. Give one, `summary s = bytes.{ ... }`, or write it, `bytes.summary{ ... }` | ok |
+| sem-tipo-nao-struct | this fork makes the struct of the place it goes, and that is u64 here | main.modal:5:15: this fork makes the struct of the place it goes, and that is u64 here, not a struct: write the struct, `bytes.summary{ ... }` | ok |
 | sem-nome | a fork starts from a name | main.modal:4:15: a fork starts from a name: bind the value first, `b := ...` then `b.summary{ crc: crc32 }` | ok |
 
 <a id="fork-reads"></a>
