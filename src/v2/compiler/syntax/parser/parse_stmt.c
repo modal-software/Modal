@@ -29,7 +29,8 @@ NodeId parse_statement(Parser *p)
     {
         parser_advance(p);
         NodeId value = 0;
-        if (!at_statement_end(p))
+        // (`xs.len: return, _: ...`: a bare return as an arm's result, the next arm after it)
+        if (!at_statement_end(p) && p->current->kind != TOK_COMMA)
         {
             value = parse_expression(p);
             if (!value)
