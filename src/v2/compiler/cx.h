@@ -582,7 +582,8 @@ typedef struct
     NameId name;
     TypeId type;
 } Capture;
-uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap);
+uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap); // returns the full count
+Capture *sema_captures_all(SymId lit, uint32_t *n);             // the whole list: free() it
 #define MATCH_STAGE 4
 #define MATCH_PARTIAL 8
 #define MATCH_PASS 16

@@ -266,22 +266,32 @@ def captures_program(n):
             + "    print(soma())\n    return 0\n}\n")
 
 
+def callback_program(n):
+    return ('print := import("std").io.print\n\n'
+            "u64 apply(u64 x, f: function(u64): u64) { return f(x) + f(x) }\n\nmain(): u8 {\n"
+            + "".join("    u64 v%d = 1\n" % i for i in range(n))
+            + "    print(apply(5, (x: u64): u64 (x + " + " + ".join("v%d" % i for i in range(n))
+            + ")))\n    return 0\n}\n")
+
+
 @proof("captures", "§2.5",
-       "Os backends veem no máximo 64 capturas por literal: com 65 o Modal aceita e emite C que "
-       "não compila (`v_v64`), e o nativo recusa a closure.")
+       "A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um "
+       "literal, em todos os backends. O nativo só recusa quando a chamada passaria mais de 256 "
+       "valores, com um diagnóstico na chamada. Antes da correção, os consumidores copiavam no "
+       "máximo 64: com 65, o C emitido não compilava (`v_v64`) e o nativo recusava a closure.")
 def _(c):
-    for n in (2, 63, 64):
+    for n in (2, 63, 64, 65, 66, 200):
         src = write("captures%d.modal" % n, captures_program(n))
         for b, out in backends(src).items():
             c.eq("%d capturas, %s" % (n, b), str(n), flat(out))
-    for n in (65, 66):
-        src = write("captures%d.modal" % n, captures_program(n))
-        path, log = emit_c(src)
-        c.eq("%d capturas, modal emite C" % n, "sim", "sim" if path else "não")
-        for cc in CCS:
-            c.has("%d capturas, %s" % (n, cc), "v_v64", run_c(src, cc))
-        if ELF:
-            c.has("%d capturas, elf" % n, "(a closure) is not supported yet", run_elf(src))
+    src = write("callback70.modal", callback_program(70))
+    for b, out in backends(src, stencils=True).items():
+        c.eq("callback especializado com 70 capturas, " + b, "150", flat(out))
+    src = write("captures300.modal", captures_program(300))
+    if "gcc" in CCS:  # (clang 23 itself crashes on this C: a bug of clang, not of the C)
+        c.eq("300 capturas, gcc", "300", flat(run_c(src, "gcc")))
+    if ELF:
+        c.has("300 capturas, elf", "a call that passes more than 256 values", run_elf(src))
 
 
 def generic_program(n):

@@ -1498,7 +1498,6 @@ static void emit_call(Emit *e, NodeId id)
     {
         // a literal's captures: the caller's locals of those names (in a specialization made for
         // that literal, its own copies); then those of the literals a specialization is for
-        Capture caps[64];
         SymId mine[16];
         uint32_t nm_ = e->fn ? sema_spec_functions(e->fn, mine, 16) : 0;
         SymId lits[17];
@@ -1517,7 +1516,8 @@ static void emit_call(Emit *e, NodeId id)
             {
                 kept = mine[m] == lits[l];
             }
-            uint32_t nc = sema_captures(lits[l], caps, 64);
+            uint32_t nc;
+            Capture *caps = sema_captures_all(lits[l], &nc);
             for (uint32_t i = 0; i < nc; i++)
             {
                 const Name *nm = name_at(kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name);
@@ -1525,6 +1525,7 @@ static void emit_call(Emit *e, NodeId id)
                 put_n(e, nm->start, nm->len);
                 first = 0;
             }
+            free(caps);
         }
     }
     PUT(e, ")");
@@ -3146,8 +3147,8 @@ static void emit_signature(Emit *e, SymId fn)
         out_param_name(e, p, index);
         first = 0;
     }
-    Capture caps[64]; // a literal's captures: parameters after its own, named as the locals they are
-    uint32_t nc = sema_captures(fn, caps, 64);
+    uint32_t nc; // a literal's captures: parameters after its own, named as the locals they are
+    Capture *caps = sema_captures_all(fn, &nc);
     for (uint32_t i = 0; i < nc; i++)
     {
         put(e, first ? "" : ", ");
@@ -3157,20 +3158,23 @@ static void emit_signature(Emit *e, SymId fn)
         put_n(e, nm->start, nm->len);
         first = 0;
     }
+    free(caps);
     SymId given[16]; // a specialization made for literals that read their callers' locals: those too
     uint32_t ng = sema_spec_functions(fn, given, 16);
     for (uint32_t g = 0; g < ng; g++)
     {
-        uint32_t gc = sema_captures(given[g], caps, 64);
+        uint32_t gc;
+        Capture *gcaps = sema_captures_all(given[g], &gc);
         for (uint32_t i = 0; i < gc; i++)
         {
             put(e, first ? "" : ", ");
-            out_type(e, caps[i].type, 0);
-            const Name *nm = name_at(sema_capture_name(given[g], caps[i].name));
+            out_type(e, gcaps[i].type, 0);
+            const Name *nm = name_at(sema_capture_name(given[g], gcaps[i].name));
             PUT(e, " v_");
             put_n(e, nm->start, nm->len);
             first = 0;
         }
+        free(gcaps);
     }
     put(e, first ? "void)" : ")");
 }

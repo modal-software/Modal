@@ -3338,8 +3338,11 @@ typedef struct
     TypeId type;
 } CaptureFrom;
 
-static uint32_t captures_passed(SymId fn, Capture *caps, CaptureFrom *out, uint32_t cap)
+// The list is the caller's to free (*out); returns its length.
+static uint32_t captures_passed(SymId fn, CaptureFrom **out)
 {
+    uint32_t cap = 16;
+    *out = (CaptureFrom *)malloc(cap * sizeof(CaptureFrom));
     uint32_t n = 0;
     SymId mine[16]; // the literals the function being lowered was made for
     uint32_t nm = sema_spec_functions(L.f->sym, mine, 16);
@@ -3359,12 +3362,24 @@ static uint32_t captures_passed(SymId fn, Capture *caps, CaptureFrom *out, uint3
         {
             kept = mine[m] == lits[l];
         }
-        uint32_t c = sema_captures(lits[l], caps, 64);
-        for (uint32_t i = 0; i < c && n < cap; i++)
+        uint32_t c;
+        Capture *caps = sema_captures_all(lits[l], &c);
+        for (uint32_t i = 0; i < c; i++)
         {
-            out[n].name = kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name;
-            out[n++].type = caps[i].type;
+            if (n == cap)
+            {
+                cap *= 2;
+                *out = (CaptureFrom *)realloc(*out, cap * sizeof(CaptureFrom));
+            }
+            if (!*out)
+            {
+                fprintf(stderr, "fatal: out of memory\n");
+                exit(2);
+            }
+            (*out)[n].name = kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name;
+            (*out)[n++].type = caps[i].type;
         }
+        free(caps);
     }
     return n;
 }
@@ -3657,10 +3672,15 @@ static MirSlot lower_call(NodeId id)
         // a literal's captures, after the arguments: the caller's locals of those names (in a
         // specialization made for that literal, its own copies); then, for a specialization made
         // for literals that read their callers' locals, those
-        Capture caps[64];
-        CaptureFrom from_caps[96];
-        uint32_t nc = captures_passed(fn, caps, from_caps, 96);
-        for (uint32_t i = 0; i < nc && nargs < 256; i++)
+        CaptureFrom *from_caps;
+        uint32_t nc = captures_passed(fn, &from_caps);
+        if (nargs + nc > 256)
+        {
+            unsupported(callee->tok, "a call that passes more than 256 values (its arguments and the "
+                                     "locals its function literal reads)");
+            nc = 0;
+        }
+        for (uint32_t i = 0; i < nc; i++)
         {
             MirSlot from;
             int ref;
@@ -3688,6 +3708,7 @@ static MirSlot lower_call(NodeId id)
             argw[nargs] = win++;
             nargs++;
         }
+        free(from_caps);
     }
     if (gtype == T_NONE)
     {
@@ -5833,23 +5854,26 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
         }
     }
     {
-        Capture caps[64]; // what it reads of the function around it: parameters after its own
-        uint32_t nc = sema_captures(fn, caps, 64);
+        uint32_t nc; // what it reads of the function around it: parameters after its own
+        Capture *caps = sema_captures_all(fn, &nc);
         for (uint32_t i = 0; i < nc; i++)
         {
             uint32_t ck = slots_of(caps[i].type); // a struct: its slots
             push_local_n(caps[i].name, ck > 1 ? temp_n(ck) : temp(), ck);
         }
+        free(caps);
         SymId given[16]; // a specialization for literals that read their callers' locals: those, too
         uint32_t ng = sema_spec_functions(fn, given, 16);
         for (uint32_t g = 0; g < ng; g++)
         {
-            uint32_t gc = sema_captures(given[g], caps, 64);
+            uint32_t gc;
+            Capture *gcaps = sema_captures_all(given[g], &gc);
             for (uint32_t i = 0; i < gc; i++)
             {
-                uint32_t ck = slots_of(caps[i].type);
-                push_local_n(sema_capture_name(given[g], caps[i].name), ck > 1 ? temp_n(ck) : temp(), ck);
+                uint32_t ck = slots_of(gcaps[i].type);
+                push_local_n(sema_capture_name(given[g], gcaps[i].name), ck > 1 ? temp_n(ck) : temp(), ck);
             }
+            free(gcaps);
         }
     }
     uint32_t params_end = L.top;
@@ -6029,22 +6053,25 @@ static void region_start(void)
 uint32_t mir_param_slots(SymId fn)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
-    Capture caps[64];
     uint32_t k = SYM(fn)->owner != 0;
-    uint32_t ncap = sema_captures(fn, caps, 64); // a literal's captures, after its parameters
+    uint32_t ncap; // a literal's captures, after its parameters
+    Capture *caps = sema_captures_all(fn, &ncap);
     for (uint32_t i = 0; i < ncap; i++)
     {
         k += slots_of(caps[i].type);
     }
+    free(caps);
     SymId given[16];
     uint32_t ng = sema_spec_functions(fn, given, 16);
     for (uint32_t g = 0; g < ng; g++)
     {
-        uint32_t gc = sema_captures(given[g], caps, 64);
+        uint32_t gc;
+        Capture *gcaps = sema_captures_all(given[g], &gc);
         for (uint32_t i = 0; i < gc; i++)
         {
-            k += slots_of(caps[i].type);
+            k += slots_of(gcaps[i].type);
         }
+        free(gcaps);
     }
     for (NodeId p = sema_fn_params(u, fn); p; p = NEXT(u, p))
     {

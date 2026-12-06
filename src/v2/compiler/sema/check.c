@@ -1913,17 +1913,38 @@ static void note_capture(Check *c, const Token *t, const Local *l)
     captures[ncaptures++] = (Capture){c->literal, name, ty == T_INT_LIT ? T_INT : ty};
 }
 
+// A literal's captures, in order: the first `cap` into out. Returns how many it has (all of them,
+// even past cap), so a caller can tell a full list from a prefix.
 uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < ncaptures; i++)
     {
-        if (captures[i].lit == lit && n < cap)
+        if (captures[i].lit == lit)
         {
-            out[n++] = captures[i];
+            if (n < cap)
+            {
+                out[n] = captures[i];
+            }
+            n++;
         }
     }
     return n;
+}
+
+// All of a literal's captures, in a buffer the caller frees: every consumer (the signature, each
+// call and the lowering) reads the same complete list (study §2.5).
+Capture *sema_captures_all(SymId lit, uint32_t *n)
+{
+    *n = sema_captures(lit, NULL, 0);
+    Capture *all = (Capture *)malloc((*n ? *n : 1) * sizeof(Capture));
+    if (!all)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    sema_captures(lit, all, *n);
+    return all;
 }
 
 // ---- names -----------------------------------------------------------------------------------
