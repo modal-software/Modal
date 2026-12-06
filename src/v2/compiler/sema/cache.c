@@ -30,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -79,7 +80,9 @@ static uint32_t *entry_index;
 static size_t entry_index_cap;
 static size_t indexed; // entries[0 .. indexed) are in it; find_entry adds the rest (cache_record)
 static int changed;
-static char cache_path[PATH_MAX];
+static char cache_path[PATH_MAX], cache_dir[PATH_MAX];
+// The cache's size: when its files are over it, those used longest ago go (F4).
+#define CACHE_MAX_BYTES (50ull << 20)
 static void entries_room(size_t n);
 static CacheEntry *find_entry(uint64_t path);
 
@@ -117,6 +120,32 @@ uint64_t hash_bytes(const void *data, size_t len, uint64_t seed)
     return h ^ (h >> 32);
 }
 
+// A path as the cache names it, without where the project or the std is (F3: a project moved
+// with its cache keeps it): under the working directory, from there; under the std, from there;
+// anything else as it is.
+static uint64_t relative_hash(const char *canon, uint64_t seed)
+{
+    static char cwd[PATH_MAX], std[PATH_MAX];
+    static size_t cwd_len, std_len;
+    static int ready;
+    if (!ready)
+    {
+        ready = 1;
+        cwd_len = getcwd(cwd, sizeof(cwd)) ? strlen(cwd) : 0;
+        std_len = cx.std_dir && realpath(cx.std_dir, std) ? strlen(std) : 0;
+    }
+    size_t n = strlen(canon);
+    if (std_len && n > std_len && memcmp(canon, std, std_len) == 0 && canon[std_len] == '/')
+    {
+        return hash_bytes(canon + std_len, n - std_len, seed ^ 0x5354); // "ST"
+    }
+    if (cwd_len > 1 && n > cwd_len && memcmp(canon, cwd, cwd_len) == 0 && canon[cwd_len] == '/')
+    {
+        return hash_bytes(canon + cwd_len, n - cwd_len, seed ^ 0x5052); // "PR"
+    }
+    return hash_bytes(canon, n, seed);
+}
+
 void cache_unit_loaded(Unit *u)
 {
     if (!cx.cache)
@@ -124,7 +153,7 @@ void cache_unit_loaded(Unit *u)
         return;
     }
     u->src_hash = hash_bytes(u->src, u->len, 1);
-    u->path_hash = hash_bytes(u->canon, strlen(u->canon), 3);
+    u->path_hash = relative_hash(u->canon, 3);
 }
 
 static uint64_t path_hash(const Unit *u)
@@ -398,8 +427,9 @@ void cache_open(const char *entry)
     mkdir(dir, 0777); // fails harmlessly when it exists
     char abs[PATH_MAX];
     const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
+    snprintf(cache_dir, sizeof(cache_dir), "%s", dir);
     snprintf(cache_path, sizeof(cache_path), "%s/%016llx.cache", dir,
-             (unsigned long long)hash_bytes(name, strlen(name), 4));
+             (unsigned long long)relative_hash(name, 4));
 
     nentries = indexed = 0;
     ld_nedges = ld_nreach = 0;
@@ -412,6 +442,7 @@ void cache_open(const char *entry)
     {
         return;
     }
+    futimens(fd, NULL); // used now: the last to go when the cache is over its size (F4)
     // magic, the number of entries, their heads, then every entry's edges, then every reach
     uint64_t head[2] = {0, 0};
     struct stat st;
@@ -997,6 +1028,82 @@ static void reach_of(uint32_t x, CacheEntry *e)
     e->h.nedges = (uint32_t)(fr_nedges - e->edge_at);
 }
 
+typedef struct
+{
+    char name[64];
+    off_t size;
+    struct timespec used;
+} CacheFile;
+
+static int older_first(const void *a, const void *b)
+{
+    const CacheFile *x = (const CacheFile *)a, *y = (const CacheFile *)b;
+    if (x->used.tv_sec != y->used.tv_sec)
+    {
+        return x->used.tv_sec < y->used.tv_sec ? -1 : 1;
+    }
+    return x->used.tv_nsec < y->used.tv_nsec ? -1 : x->used.tv_nsec > y->used.tv_nsec;
+}
+
+// The cache's files over CACHE_MAX_BYTES: the ones used longest ago go, never this program's.
+static void cache_evict(void)
+{
+    DIR *d = opendir(cache_dir);
+    if (!d)
+    {
+        return;
+    }
+    CacheFile *files = NULL;
+    size_t n = 0, cap = 0;
+    unsigned long long total = 0;
+    const char *mine = strrchr(cache_path, '/') ? strrchr(cache_path, '/') + 1 : cache_path;
+    struct dirent *de;
+    while ((de = readdir(d)))
+    {
+        size_t len = strlen(de->d_name);
+        if (len < 7 || len >= 64 || strcmp(de->d_name + len - 6, ".cache") != 0)
+        {
+            continue;
+        }
+        char path[PATH_MAX + 80];
+        struct stat st;
+        snprintf(path, sizeof(path), "%s/%s", cache_dir, de->d_name);
+        if (stat(path, &st) != 0)
+        {
+            continue;
+        }
+        total += (unsigned long long)st.st_size;
+        if (strcmp(de->d_name, mine) == 0)
+        {
+            continue;
+        }
+        if (n == cap)
+        {
+            cap = cap ? cap * 2 : 64;
+            files = (CacheFile *)cache_grow(files, cap * sizeof(CacheFile));
+        }
+        snprintf(files[n].name, sizeof(files[n].name), "%s", de->d_name);
+        files[n].size = st.st_size;
+        files[n].used = st.st_mtim;
+        n++;
+    }
+    closedir(d);
+    if (total > CACHE_MAX_BYTES && n)
+    {
+        qsort(files, n, sizeof(CacheFile), older_first);
+        for (size_t k = 0; k < n && total > CACHE_MAX_BYTES; k++)
+        {
+            char path[PATH_MAX + 80];
+            snprintf(path, sizeof(path), "%s/%s", cache_dir, files[k].name);
+            if (remove(path) == 0)
+            {
+                total -= (unsigned long long)files[k].size;
+            }
+        }
+    }
+    free(files);
+}
+
 void cache_save(void)
 {
     if (!cx.cache || !changed || !cache_path[0])
@@ -1015,6 +1122,21 @@ void cache_save(void)
         {
             reach_of(x, &entries[k]);
         }
+    }
+    size_t kept = 0; // then, without the files this program no longer loads
+    for (size_t k = 0; k < nentries; k++)
+    {
+        uint32_t x;
+        if (unit_by_path(entries[k].h.path, &x))
+        {
+            entries[kept++] = entries[k];
+        }
+    }
+    nentries = kept;
+    indexed = 0;
+    if (entry_index)
+    {
+        memset(entry_index, 0, entry_index_cap * sizeof(uint32_t));
     }
     // Written aside and renamed over: a run that stops halfway never leaves a torn cache.
     char tmp[PATH_MAX + 16];
@@ -1046,5 +1168,7 @@ void cache_save(void)
     if (!ok || rename(tmp, cache_path) != 0)
     {
         remove(tmp);
+        return;
     }
+    cache_evict();
 }

@@ -1111,6 +1111,47 @@ def _(c):
     c.at_most("k := calc(): main é checado de novo (frio/depois)", 3, cold / max(after, 0.001))
 
 
+
+@proof("cache-relocate-size", "§6 (etapa F: F3, F4)",
+       "O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu "
+       "`.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os "
+       "arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. "
+       "Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache.")
+def _(c):
+    base = os.path.join(WORK, "cache-move")
+    shutil.rmtree(base, ignore_errors=True)
+    a = os.path.join(base, "a")
+    os.makedirs(a)
+    heavy = "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x }\n" % (i, i) for i in range(3000))
+    with open(os.path.join(a, "lib.modal"), "w") as f:
+        f.write(heavy)
+    with open(os.path.join(a, "main.modal"), "w") as f:
+        f.write('l := import("./lib")\nmain(): u8 { return u8(l.f1(1)) }\n')
+    st, _, cold = check_ms(a, {}, ["main.modal"])
+    st, _, warm = check_ms(a, {}, ["main.modal"])
+    c.at_least("no lugar: frio/quente", 5, cold / max(warm, 0.001))
+    b = os.path.join(base, "elsewhere", "b")
+    shutil.copytree(a, b)
+    st, _, moved = check_ms(b, {}, ["main.modal"])
+    c.eq("copiado: status", 0, st)
+    c.at_least("copiado com o cache: frio/primeira execução", 5, cold / max(moved, 0.001))
+    cache = os.path.join(b, ".modal-cache")
+    mine = [n for n in os.listdir(cache) if n.endswith(".cache")]
+    for k in range(6): # 60 MB of other programs' caches, older than this one
+        path = os.path.join(cache, "old%02d.cache" % k)
+        with open(path, "wb") as f:
+            f.truncate(10 << 20)
+        os.utime(path, (1000000 + k, 1000000 + k))
+    with open(os.path.join(b, "lib.modal"), "a") as f:
+        f.write("u64 extra(u64 x) { return x }\n") # an edit: the cache is written again
+    st, _, _ = check_ms(b, {}, ["main.modal"])
+    left = sorted(os.listdir(cache))
+    size = sum(os.path.getsize(os.path.join(cache, n)) for n in left)
+    c.at_most("tamanho da pasta depois de salvar (MB)", 50, size / float(1 << 20), unit="")
+    c.eq("o arquivo do programa fica", True, all(n in left for n in mine))
+    c.eq("os mais antigos saem primeiro", True, "old00.cache" not in left and "old05.cache" in left)
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):
