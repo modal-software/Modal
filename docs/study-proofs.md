@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: e6c5a53, Linux x86_64, backends: gcc, clang, elf.
+Execução: d2163ec, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -39,6 +39,11 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; `F: [N]F`, a prova `array-field`). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`array-field`](#array-field) | §4.3, §6 (etapa E: E2) | confirmada | Um campo array numa struct roda nos backends: ler e escrever `g.x[i]` (por `*grid`, por `self` e numa variável de módulo também), um array de structs como campo (`g.ps[i].y`), um campo array dentro de outro campo, o literal que recebe um array (de um local, de um parâmetro, de uma chamada, de outro campo), a struct passada e devolvida por valor e o campo como valor (ligado, devolvido, passado, `.len`). O exemplo da decisão E2, `type.each(point, F: [1024]F)`, roda. Mesma saída em GCC, Clang e ELF (registradores e stencils). Antes, ler o campo era recusado nos backends e escrever nele, na checagem; um campo imutável continua imutável. |
+| [`sys-call`](#sys-call) | §2.1, §6 (etapa G: G5, o pré-requisito) | confirmada | Código Modal faz uma chamada de sistema do Linux: `call := import("std").sys.call`, `call(n, a, ...)` com até seis argumentos (números, referências, `[]u8`) e um i64 de volta (negativo: -errno). `write`, `getpid`, um `close` que falha, um `pipe` que o sistema escreve por `&fds` e um `read` para `&buf` dão a mesma saída em GCC, Clang, ELF e stencils, sem a biblioteca C; o que o programa imprimiu antes sai antes. A ficha diz `system`; um limite de domínio sem `allow("system")` a recusa. Não roda em compilação, nem num ramo de garfo, nem num alvo que não é Linux. |
+| [`file-read`](#file-read) | Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito) | confirmada | `file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) passa na checagem e dá `panic.assert` ao rodar. |
+| [`domain-face-call`](#domain-face-call) | §2.1, §6 (etapa C: C3) | confirmada | Uma função que o `mod.modal` de um domínio liga a um nome (`say := import("./say").say`), chamada pelo domínio (`io.say(3)`), é essa função: roda em GCC, Clang, ELF e stencils, entra na ficha de quem a chama e um limite de domínio a vê. Antes, a checagem aceitava a chamada sem olhar a função: a ficha de `main` dizia `none`, o limite não a via e os backends recusavam (`calling something that is not a Modal function`). |
+| [`struct-result`](#struct-result) | §1.3 (paridade entre backends) | confirmada | Uma função cujo resultado é uma struct de mais de um slot, copiada de memória a que um parâmetro leva (`return xs[1]`, `return b.corner` por valor ou por `*box`, e a genérica `T first(xs: []T): xs[0]` de examples/run/type_vars.modal), dá o mesmo valor em GCC, Clang, ELF e stencils. Antes, o nativo escrevia o primeiro campo por cima do endereço de onde lia os seguintes e caía (segfault); `type_vars` só escapava porque o `y` de `point` não era lido, e a struct ficava com um slot. |
+| [`imported-constants`](#imported-constants) | §1.3 (paridade entre backends), §6 (etapa E) | confirmada | Um arquivo importado tem constantes sem tipo (`limit := 5`, `neg := -100`), uma constante que um `if` em nível de módulo escolhe pelo alvo (`n := if target.arch { "arm64": 63, _: 7 }`) e erros que as suas funções devolvem (`return bad`): a mesma saída em GCC, Clang, ELF e stencils, e o erro chega a quem chama pelo nome (`util.bad:`). Antes, o C recusava qualquer valor de nível de módulo num arquivo importado e escrevia o erro como uma variável que não existe (`g_bad`), e a constante do `if` era recusada como `too large for any integer type`. |
 | [`comptime-budget-where`](#comptime-budget-where) | §4.2, §6 (etapa E: E4) | confirmada | Quando um orçamento do comptime acaba (`comptime_steps`, `comptime_depth` no `build.modal`), o erro diz onde estava o trabalho: a função que rodava e as chamadas em curso até ela, a mais interna primeiro, uma sequência de chamadas da mesma função contada uma vez. Antes, o erro só apontava a ligação de módulo. |
 | [`comptime-inputs`](#comptime-inputs) | §4.2, §4.4, §6 (etapa E: E1, E3) | confirmada | `config := embed("data/a.txt")` no nível de módulo é uma string com os bytes do arquivo, lida enquanto compila, só de uma pasta que o `build.modal` declara (`data := build.read("data")`); um caminho fora dela, absoluto ou com `..`, sem `build.modal`, ou a chamada num corpo são erros. Mesma saída em GCC, Clang e ELF. O que a avaliação leu entra na chave de cache do arquivo: editar um arquivo da pasta que ninguém leu deixa tudo no cache; editar o lido faz checar de novo e o `assert` de módulo acha a mudança; editar o `build.modal` checa tudo de novo. Antes, com um `build.modal`, o cache desligava. |
 | [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Sem o tipo (`text.{ size, first }`), o garfo faz a struct do lugar para onde vai: o tipo da declaração, do resultado, da atribuição ou do campo. Sem tipo conhecido, com um tipo que não é struct, ou sobre algo que não é um nome, é erro. |
@@ -142,7 +147,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 4.1x | ok |
@@ -240,13 +245,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-fq4tdx_m/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-08yaorux/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.607 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.3x | ok |
+| fase link, 4.081 arquivos | — | 11.350 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 5.2x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -298,11 +303,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.319 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.4x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.504 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.6x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.327 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.6x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.478 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.6x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -330,7 +335,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 41.5x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 37.0x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -349,14 +354,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.801 ms | info |
+| check frio | — | 2.894 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.168 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 16.7x | ok |
-| light editado: o cache volta a acertar | >= 5x | 47.5x | ok |
+| check depois de editar light | — | 0.185 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 15.6x | ok |
+| light editado: o cache volta a acertar | >= 5x | 43.8x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 16.3x | ok |
-| y editado: o cache volta a acertar | >= 5x | 48.3x | ok |
+| y editado: check frio/depois da edição | >= 5x | 16.4x | ok |
+| y editado: o cache volta a acertar | >= 5x | 46.7x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -370,8 +375,8 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.214 ms | info |
-| check quente, 4401 arquivos | — | 1.182 ms | info |
+| check quente, 1101 arquivos | — | 0.212 ms | info |
+| check quente, 4401 arquivos | — | 1.171 ms | info |
 | check quente, 4400/1100 arquivos | <= 6x | 5.5x | ok |
 
 <a id="par-serial"></a>
@@ -581,7 +586,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 248.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 288.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -606,7 +611,7 @@ Reproduzir: `make study P=effect-limit`
 | sem limite, o --audit mostra o que net traz | net: prints, global, stops  (no limit) | net: prints, global, stops  (no limit) | ok |
 | a cadeia até o efeito | build.modal:2:1: the limit of 'net' does not allow prints: 'send', called by 'main' (main.modal), has it (prints, through 'say', log.modal:3) | build.modal:2:1: the limit of 'net' does not allow prints: 'send', called by 'main' (main.modal), has it (prints, through 'say', log.modal:3) | ok |
 | stops fora do limite | build.modal:2:1: the limit of 'net' does not allow stops: 'half', called by 'main' (main.modal), has it (a panic can stop the program, wire.modal:6) | build.modal:2:1: the limit of 'net' does not allow stops: 'half', called by 'main' (main.modal), has it (a panic can stop the program, wire.modal:6) | ok |
-| um efeito que não existe | 'print' is not an effect (prints, device, global, error, stops, allocates) | build.modal:2:1: 'net' cannot be computed by the compiler: 'allow' fails at build.modal:2:28: allow("print"): 'print' is not an effect (prints, device, global, error, stops, allocates) | ok |
+| um efeito que não existe | 'print' is not an effect (prints, device, global, error, stops, allocates, system) | build.modal:2:1: 'net' cannot be computed by the compiler: 'allow' fails at build.modal:2:28: allow("print"): 'print' is not an effect (prints, device, global, error, stops, allocates, system) | ok |
 | um domínio que não está no build | (1, "build.modal:2:1: no domain named 'nett' is part of this build: the limit would hold nothing") | (1, "build.modal:2:1: no domain named 'nett' is part of this build: the limit would hold nothing") | ok |
 
 <a id="build-settings"></a>
@@ -657,14 +662,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 41.1x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 32.9x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 9.7x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.7x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 0.8x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -693,15 +698,15 @@ Reproduzir: `make study P=cache-measure`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| programas medidos (checam e dizem o que o cache pulou) | 63 | 63 | ok |
-| programas que carregam a std | — | 23 | info |
-| frio: check somado | — | 9.0 ms | info |
+| programas medidos (checam e dizem o que o cache pulou) | 73 | 73 | ok |
+| programas que carregam a std | — | 25 | info |
+| frio: check somado | — | 11.6 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 0.7 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 4 de 23 (check 2.3 ms) | info |
+| quente: check somado | — | 1.3 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 6 de 25 (check 3.7 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 23 de 23 (check 4.2 ms) | info |
-| declaração nova na std: todos os que a carregam checam de novo | 23 | 23 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 25 de 25 (check 6.0 ms) | info |
+| declaração nova na std: todos os que a carregam checam de novo | 25 | 25 | ok |
 
 <a id="type-each"></a>
 
@@ -744,6 +749,99 @@ Reproduzir: `make study P=array-field`
 | o exemplo de E2, type.each(point, F: [1024]F), elf stencils | -2 1021 253 11253 0 21504 | -2 1021 253 11253 0 21504 | ok |
 | campo imutável | 'x' is immutable (declared `x: T`) | main.modal:4:12: 'x' is immutable (declared `x: T`). Declare it type-first, `T x`, to assign to its elements | ok |
 
+<a id="sys-call"></a>
+
+## `sys-call` (§2.1, §6 (etapa G: G5, o pré-requisito)): confirmada
+
+Código Modal faz uma chamada de sistema do Linux: `call := import("std").sys.call`, `call(n, a, ...)` com até seis argumentos (números, referências, `[]u8`) e um i64 de volta (negativo: -errno). `write`, `getpid`, um `close` que falha, um `pipe` que o sistema escreve por `&fds` e um `read` para `&buf` dão a mesma saída em GCC, Clang, ELF e stencils, sem a biblioteca C; o que o programa imprimiu antes sai antes. A ficha diz `system`; um limite de domínio sem `allow("system")` a recusa. Não roda em compilação, nem num ramo de garfo, nem num alvo que não é Linux.
+
+Reproduzir: `make study P=sys-call`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| write, getpid, close que falha, pipe, read, gcc | first hi 3 true -9 0 3 3 97 99 0 | first hi 3 true -9 0 3 3 97 99 0 | ok |
+| write, getpid, close que falha, pipe, read, clang | first hi 3 true -9 0 3 3 97 99 0 | first hi 3 true -9 0 3 3 97 99 0 | ok |
+| write, getpid, close que falha, pipe, read, elf | first hi 3 true -9 0 3 3 97 99 0 | first hi 3 true -9 0 3 3 97 99 0 | ok |
+| write, getpid, close que falha, pipe, read, elf stencils | first hi 3 true -9 0 3 3 97 99 0 | first hi 3 true -9 0 3 3 97 99 0 | ok |
+| a ficha de say e de main | ['effects: system', 'effects: prints, system'] | ['effects: system', 'effects: prints, system'] | ok |
+| macos | std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its system-call numbers private | main.modal:4:15: std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its system-call numbers private | ok |
+| bare | the target is x86_64-none: bare metal has no system | main.modal:4:15: std.sys.call makes a Linux system call, and the target is x86_64-none: bare metal has no system | ok |
+| comptime | 'k' cannot be computed by the compiler: 'pid' makes a system call (std.sys.call), which the compiler does not make | main.modal:4:1: 'k' cannot be computed by the compiler: 'pid' makes a system call (std.sys.call), which the compiler does not make | ok |
+| garfo | a system call is made in an order, and this one is in a branch of a fork: make it before or after the fork | main.modal:7:21: a system call is made in an order, and this one is in a branch of a fork: make it before or after the fork | ok |
+| garfo-funcao | a system call is made in an order, and 'pid_of' makes one in a branch of a fork (main.modal:5): make it before or after the fork | main.modal:8:21: a system call is made in an order, and 'pid_of' makes one in a branch of a fork (main.modal:5): make it before or after the fork | ok |
+| argumento | a system call takes numbers, references (`&buf`) and []u8, not point | main.modal:6:13: a system call takes numbers, references (`&buf`) and []u8, not point | ok |
+| aridade | std.sys.call takes the call's number and up to six arguments | main.modal:4:5: std.sys.call takes the call's number and up to six arguments: call(n, a, b, ...) | ok |
+| limite sem system | build.modal:2:1: the limit of 'io' does not allow system: 'pid', called by 'main' (main.modal), has it (a system call, pid.modal:2) | build.modal:2:1: the limit of 'io' does not allow system: 'pid', called by 'main' (main.modal), has it (a system call, pid.modal:2) | ok |
+| limite com system | (0, 'ok') | (0, 'ok') | ok |
+
+<a id="file-read"></a>
+
+## `file-read` (Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito)): confirmada
+
+`file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) passa na checagem e dá `panic.assert` ao rodar.
+
+Reproduzir: `make study P=file-read`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, gcc | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, clang | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, elf | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, elf stencils | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
+| a ficha de main | effects: prints, stops, system | effects: prints, stops, system | ok |
+| alvo macOS | file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos | /home/zero/Projects/Modal/std/file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its system-call numbers private | ok |
+| um buffer de u32, gcc | error panic.assert | error panic.assert | ok |
+| um buffer de u32, clang | error panic.assert | error panic.assert | ok |
+| um buffer de u32, elf | error panic.assert | error panic.assert | ok |
+| um buffer de u32, elf stencils | error panic.assert | error panic.assert | ok |
+
+<a id="domain-face-call"></a>
+
+## `domain-face-call` (§2.1, §6 (etapa C: C3)): confirmada
+
+Uma função que o `mod.modal` de um domínio liga a um nome (`say := import("./say").say`), chamada pelo domínio (`io.say(3)`), é essa função: roda em GCC, Clang, ELF e stencils, entra na ficha de quem a chama e um limite de domínio a vê. Antes, a checagem aceitava a chamada sem olhar a função: a ficha de `main` dizia `none`, o limite não a via e os backends recusavam (`calling something that is not a Modal function`).
+
+Reproduzir: `make study P=domain-face-call`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| io.say(3), gcc | say 3 | say 3 | ok |
+| io.say(3), clang | say 3 | say 3 | ok |
+| io.say(3), elf | say 3 | say 3 | ok |
+| io.say(3), elf stencils | say 3 | say 3 | ok |
+| a ficha de main | effects: prints | effects: prints | ok |
+| o limite vê a chamada | build.modal:2:1: the limit of 'io' does not allow prints: 'say', called by 'main' (main.modal), has it (prints, say.modal:3) | build.modal:2:1: the limit of 'io' does not allow prints: 'say', called by 'main' (main.modal), has it (prints, say.modal:3) | ok |
+
+<a id="struct-result"></a>
+
+## `struct-result` (§1.3 (paridade entre backends)): confirmada
+
+Uma função cujo resultado é uma struct de mais de um slot, copiada de memória a que um parâmetro leva (`return xs[1]`, `return b.corner` por valor ou por `*box`, e a genérica `T first(xs: []T): xs[0]` de examples/run/type_vars.modal), dá o mesmo valor em GCC, Clang, ELF e stencils. Antes, o nativo escrevia o primeiro campo por cima do endereço de onde lia os seguintes e caía (segfault); `type_vars` só escapava porque o `y` de `point` não era lido, e a struct ficava com um slot.
+
+Reproduzir: `make study P=struct-result`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| campo, elemento e genérica, por valor e por referência, gcc | 7 8 7 8 5 6 30 4 1 | 7 8 7 8 5 6 30 4 1 | ok |
+| campo, elemento e genérica, por valor e por referência, clang | 7 8 7 8 5 6 30 4 1 | 7 8 7 8 5 6 30 4 1 | ok |
+| campo, elemento e genérica, por valor e por referência, elf | 7 8 7 8 5 6 30 4 1 | 7 8 7 8 5 6 30 4 1 | ok |
+| campo, elemento e genérica, por valor e por referência, elf stencils | 7 8 7 8 5 6 30 4 1 | 7 8 7 8 5 6 30 4 1 | ok |
+
+<a id="imported-constants"></a>
+
+## `imported-constants` (§1.3 (paridade entre backends), §6 (etapa E)): confirmada
+
+Um arquivo importado tem constantes sem tipo (`limit := 5`, `neg := -100`), uma constante que um `if` em nível de módulo escolhe pelo alvo (`n := if target.arch { "arm64": 63, _: 7 }`) e erros que as suas funções devolvem (`return bad`): a mesma saída em GCC, Clang, ELF e stencils, e o erro chega a quem chama pelo nome (`util.bad:`). Antes, o C recusava qualquer valor de nível de módulo num arquivo importado e escrevia o erro como uma variável que não existe (`g_bad`), e a constante do `if` era recusada como `too large for any integer type`.
+
+Reproduzir: `make study P=imported-constants`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| constantes, constante por alvo e erro de um arquivo importado, gcc | bad 0 15 5 -100 7 | bad 0 15 5 -100 7 | ok |
+| constantes, constante por alvo e erro de um arquivo importado, clang | bad 0 15 5 -100 7 | bad 0 15 5 -100 7 | ok |
+| constantes, constante por alvo e erro de um arquivo importado, elf | bad 0 15 5 -100 7 | bad 0 15 5 -100 7 | ok |
+| constantes, constante por alvo e erro de um arquivo importado, elf stencils | bad 0 15 5 -100 7 | bad 0 15 5 -100 7 | ok |
+
 <a id="comptime-budget-where"></a>
 
 ## `comptime-budget-where` (§4.2, §6 (etapa E: E4)): confirmada
@@ -775,9 +873,9 @@ Reproduzir: `make study P=comptime-inputs`
 | absoluto | not absolute, without `.` or `..` | main.modal:2:12: embed reads a file of the project: a path from the build.modal's folder, not absolute, without `.` or `..` | ok |
 | num-corpo | embed reads a file while compiling: bind it at module level | main.modal:3:10: embed reads a file while compiling: bind it at module level, `config := embed("data/config.json")`, and use `config` | ok |
 | sem build.modal | the build does not read 'a.txt' | main.modal:2:12: the build does not read 'a.txt': declare its folder or the file in build.modal, `data := build.read("a.txt")` | ok |
-| quente: só o build.modal checa de novo | 8 | 8 | ok |
-| b.txt (não lido) editado: os mesmos pulados | 8 | 8 | ok |
-| a.txt (lido) editado: main checa de novo | 7 | 7 | ok |
+| quente: só o build.modal checa de novo | 11 | 11 | ok |
+| b.txt (não lido) editado: os mesmos pulados | 11 | 11 | ok |
+| a.txt (lido) editado: main checa de novo | 10 | 10 | ok |
 | e o assert de módulo acha a mudança | assert(config.len == 25) is false (6 == 25) | assert(config.len == 25) is false (6 == 25) | ok |
 | build.modal editado: nada pulado | 0 | 0 | ok |
 
