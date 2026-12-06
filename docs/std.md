@@ -455,6 +455,18 @@ functions, with no cost to speed and nothing that helps reverse engineering.
   `load`) reads field number i, i known while compiling. A parameter given to it is known while compiling (no marker), so the function is
   made per value; arms on those values are decided while compiling, which ends a recursion:
   `(_, _, fieldsof(T)): 0` then `_: u64(field(v, i)) + soma(T, v, i + 1)`.
+- **A struct made from another's fields** (study E2, built 2026-12-06): at module level,
+  `grid := type.each(point, F: [1024]F)` binds a struct with point's fields, in their order,
+  with their names and mutability; the type of each is the rule's body with `F` standing for
+  that field's type in point. Every name is still written by hand, in point. The compiler writes
+  the struct as text, a unit of its own (`grid: struct { [1024]F x, [1024]F y }`, shown as
+  `main.modal (grid := type.each)` in a diagnostic), declares it like any file, and `grid` names
+  it in the file that wrote the binding, before any body is checked: the rule's other names
+  resolve there, and a method with `self: grid` is attached to it. point may be of another file
+  (`type.each(geo.point, ...)`, `p := import("./geo").point`) or made the same way. Field
+  initial values and point's methods are not carried. A struct that is not one, a register
+  block, and a call in a body are errors. Not yet: an array field (`[N]F`), which no backend
+  lays out inside a struct today.
 
 ## 12. `--audit` (built, context.md §39)
 

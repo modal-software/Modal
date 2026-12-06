@@ -175,6 +175,13 @@ budget := build.max_ram / 2
 assert(target.ptr_size == 8)
 ```
 
+A struct can be made from another's fields by a rule over each field's type (std.md §11):
+
+```
+type := import("std").type
+names := type.each(point, F: []u8)  -- point's fields, same names, each a []u8
+```
+
 ## 5c. A result of two sides: `, error` and `, nil`
 
 `f(...): T, error` can fail (`docs/guards.md` §5). `f(...): T, nil` gives a value or nothing:
