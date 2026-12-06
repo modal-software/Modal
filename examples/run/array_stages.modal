@@ -1,4 +1,4 @@
--- An array's methods as stages (study, I1): `xs.(each(f))` is `xs.each(f)`, its value given first.
+-- std/array.modal's functions as stages (study, I1): `xs.(each(f))` is `each(xs, f)`, its value given first.
 -- A `.(nil: ...)` after the stage takes find's nil.
 print := import("std").io.print
 u64 twice(x: u32): u64(x) * 2

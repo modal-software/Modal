@@ -1,4 +1,5 @@
--- Arrays (collections, context.md §64): functions over a pure array, taken as `xs: []T` and its
+-- Arrays (collections, context.md §64): functions over the language's raw arrays, which have no
+-- methods (R39): a stage gives the array to them, `xs.(each(f))`. Over a pure array, taken as `xs: []T` and its
 -- length read as `xs.len`; each is made once per type, length and function given (nothing is
 -- passed at run time for them, and a small function given is inlined). Written in Modal: a loop
 -- is a recursion that ends with an arm on i. T, U and A are type variables (context.md §67): the
@@ -37,8 +38,8 @@ fold_from(xs: []T, u64 i, acc: A, f: function(A, T): A): A {
     }
 }
 
--- each: f of each element, in order. `xs.each(x: print(x))`; with two parameters f also gets the
--- index, `xs.each((i, x): ...)`. The index is each's own: no caller passes it.
+-- each: f of each element, in order. `xs.(each(x: print(x)))`; with two parameters f also gets the
+-- index, `xs.(each((i, x): ...))`. The index is each's own: no caller passes it.
 nil each(xs: []T, f: function(T)) {
     each_from(xs, 0, f)
 }
@@ -67,7 +68,7 @@ nil each_at(xs: []T, u64 i, f: function(u64, T)) {
     }
 }
 
--- find: the first element f takes, or nil. `xs.find(x: x > 3).(nil: 0)`
+-- find: the first element f takes, or nil. `xs.(find(x: x > 3)).(nil: 0)`
 find(xs: []T, f: function(T): bool): T, nil {
     return find_from(xs, 0, f)
 }

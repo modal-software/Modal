@@ -1,0 +1,9 @@
+-- The language's arrays are raw: no methods. std's functions over them go through a stage (R39).
+print := import("std").io.print
+main(): u8 {
+    [3]u32 xs
+    xs.each(v: print(v))
+    s := "ab"
+    s.each(c: print(c))
+    return 0
+}

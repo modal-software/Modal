@@ -363,25 +363,25 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
-- **Methods (study, I1):** `xs.f(args)` on an array (`[N]T`, `*[N]T`, a `[]T` parameter) is
-  `f(xs, args)` of std/array.modal, which the compiler loads when a program first calls one (the
-  `print` of `import("std").io` alone does not load std). The index is the method's own: no
+- **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
+  storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
+  are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the
+  name, so a chain reads `xs.(map(twice)).(fold(u64(0), add))` and `xs.(find(f)).(nil: 0)`. The
+  compiler loads std/array.modal (std/bytes.modal for a []u8) when a program first names one (the
+  `print` of `import("std").io` alone does not load std). The index is the function's own: no
   caller passes it.
-  - `xs.each(x: ...)`, `xs.each((i, x): ...)`: f of each element, in order; with two parameters
-    it gets the index too (the literal's parameters choose the definition).
-  - `xs.map(x: ...)`, a new array; `xs.fold(acc, (a, x): ...)`, one value.
-  - `xs.find(x: cond)`: the first element taken, or nil (`xs.find(x: x > 3).(nil: 0)`).
-  - `xs.walk((i, x): n)`: a cursor for steps that vary (a token, a record). The step says how many
-    elements to move on from i; 0 stops, and so does the end, so every turn moves on or ends.
+  - `xs.(each(x: ...))`, `xs.(each((i, x): ...))`: f of each element, in order; with two
+    parameters it gets the index too (the literal's parameters choose the definition).
+  - `xs.(map(x: ...))`, a new array; `xs.(fold(acc, (a, x): ...))`, one value.
+  - `xs.(find(x: cond))`: the first element taken, or nil (`xs.(find(x: x > 3)).(nil: 0)`).
+  - `xs.(walk((i, x): n))`: a cursor for steps that vary (a token, a record). The step says how
+    many elements to move on from i; 0 stops, and so does the end, so every turn moves on or ends.
   - A literal's body may be a block, `(i, x): { ... }`, when it gives nothing.
-  - As a stage (§14): `xs.(each(f))` is `xs.each(f)`, the stage's value first, when no free
-    function has the name; so a chain reads `xs.(map(twice)).(fold(u64(0), add))` and
-    `xs.(find(f)).(nil: 0)`.
-  - **A `[]u8` has no methods** (it is not the array type: its length is known only when the
-    program runs). It reaches std/bytes.modal's `each`, `fold`, `find` and `walk` through a
-    stage, `s.(each(c: ...))`, `s.(find(c: c == 32)).(nil: 0)`; `s.each(...)` is an error that
-    says so. They are one function for every []u8, not one per length; no `map` yet (its result
-    would have a length only the run knows).
+  - A `[]u8` (its length known only when the program runs) reaches std/bytes.modal's `each`,
+    `fold`, `find` and `walk`, one function for every []u8, not one per length; no `map` yet (its
+    result would have a length only the run knows).
+  - **Methods** will belong to a std type, in std/array.modal, for a program that uses std: the
+    owner's design, still open (study, "À espera do dono: o tipo array da std").
 - **`for` (study, I1):** the guide's §6 has it: `for x: xs`, `for i, x: xs`, `for i: lo..hi`.
 - **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
   out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`

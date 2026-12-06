@@ -570,6 +570,8 @@ PD=$EX/errors/param_defaults.modal
 expect_output "defaults: the ones after need one" "param_defaults.modal:3:.*'b' comes after a parameter with a default" $PD
 expect_output "defaults: a literal" "param_defaults.modal:4:.*a parameter's default is a literal" $PD
 expect_output "file.read: a buffer of bytes, at compile time" "file_buffer.modal:6:.*'read' asserts \`sizeof(B) == 1\`, which is false for this call: B is u32" $EX/errors/file_buffer.modal
+expect_output "a raw array has no methods" "raw_array_method.modal:5:.*\[3\]u32 is one of the language's arrays, which have no methods" $EX/errors/raw_array_method.modal
+expect_output "a []u8 has no methods" "raw_array_method.modal:7:.*\[\]u8 is one of the language's arrays" $EX/errors/raw_array_method.modal
 BC=$EX/errors/bound.modal
 expect_output "bound: a bound call takes no arguments" "bound.modal:7:.*holds a call with its arguments already given" $BC
 expect_output "bound: a bound call is not its result" "bound.modal:8:.*cannot be applied to function inc and int" $BC

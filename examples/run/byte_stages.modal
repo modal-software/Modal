@@ -1,5 +1,5 @@
--- A []u8 reaches std/bytes.modal through a stage, `s.(each(c: ...))`; an array has the same
--- functions as methods, `xs.each(...)` (study, I1).
+-- A []u8 reaches std/bytes.modal through a stage, `s.(each(c: ...))`, and an array
+-- std/array.modal's the same way, `xs.(each(...))`: the language's arrays have no methods (R39).
 print := import("std").io.print
 u64 add(n: u64, c: u8): n + u64(c)
 -- a step of walk: a word's start and how far to its next one
@@ -10,7 +10,7 @@ u64 word(i: u64, c: u8) {
 main(): u8 {
     [3]u32 xs
     xs[1] = 7
-    xs.each(v: print(v))
+    xs.(each(v: print(v)))
     s := "hey you"
     s.(each(c: print(c)))
     s.(each((i, c): print(i, c)))

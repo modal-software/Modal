@@ -247,7 +247,8 @@ r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 
   `for`, recursion and `and`/`or`. `for x: xs { }`, `for i, x: xs { }` (an array, a `[]T` or a
   `[]u8`, read by name) and `for i: lo..hi { }` (both ends included, as in an arm; nothing when
   lo > hi). The index is the loop's own; the body writes the locals around it. No `break` yet:
-  a search is `xs.find(...)`, a cursor `xs.walk(...)` (std.md §9). A match works at module level
+  a search is `xs.(find(...))`, a cursor `xs.(walk(...))` (std.md §9: the language's arrays have
+  no methods; std's functions take them through a stage). A match works at module level
   too (`family: []u8 = if target.arch { "arm64": "arm", _: "other" }`: the compiler picks).
   A recursion is a loop too: a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
   sum(n - 1, acc + n)`): that call is a jump, so it runs in constant stack on every backend, and

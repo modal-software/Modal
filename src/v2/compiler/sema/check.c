@@ -6039,33 +6039,21 @@ static TypeId check_call(Check *c, NodeId id)
                 return call_function(c, id, cn->tok, member);
             }
         }
-        else if (base != T_NONE && array_receiver(base))
+        else if (base != T_NONE && stage_function(base, name))
         {
-            SymId fn = std_array_function(name);
-            if (fn) // `xs.map(f)`: std's array function, xs its first argument (study, I1)
-            {
-                receiver_first(c, id, cn->a);
-                NODE(u, callee)->kind = AST_IDENT; // the call is `map(xs, f)` from here on
-                NODE(u, callee)->a = 0;
-                u->refs[callee] = fn;
-                set_type(c, callee, type_make(T_FUNC, fn));
-                return call_function(c, id, cn->tok, fn);
-            }
+            // The language's arrays ([N]T, []T, []u8) are raw: no methods (the owner, R39). std's
+            // functions over them are reached through a stage, `xs.(each(f))`.
             char got[64];
-            diag_at(u, cn->tok, "error",
-                    std_array_unit() ? "a value of type %s has no method '%.*s' (an array's are std/array.modal's "
-                                       "functions: each, map, fold, find, walk, ...)"
-                                     : "a value of type %s has no method '%.*s' (an array's methods are std's, "
-                                       "and there is no std folder)",
-                    type_str(base, got, sizeof(got)), name->len, TSTART(name));
-        }
-        else if (base == T_STR && std_bytes_function(name))
-        {
             const Token *v = TOK(u, NODE(u, cn->a)->tok);
             diag_at(u, cn->tok, "error",
-                    "a []u8 has no methods: std's '%.*s' for bytes is reached through a stage, "
-                    "`%.*s.(%.*s(...))` (an array has them as methods, `xs.%.*s(...)`)",
-                    name->len, TSTART(name), v->len, TSTART(v), name->len, TSTART(name), name->len, TSTART(name));
+                    "%s is one of the language's arrays, which have no methods: std's '%.*s' takes it "
+                    "through a stage, `%.*s.(%.*s(...))`",
+                    type_str(base, got, sizeof(got)), name->len, TSTART(name), v->len, TSTART(v), name->len,
+                    TSTART(name));
+            cx.quiet++; // (its literal, untyped without the function: nothing more to say about it)
+            check_args(c, args, 0);
+            cx.quiet--;
+            return T_NONE;
         }
         else if (base != T_NONE)
         {
@@ -7308,18 +7296,6 @@ static int call_with(Check *c, NodeId call, int (*is)(SymId))
     {
         Local *l = NODE(c->u, cn->a)->kind == AST_IDENT ? local_named(c, cn->a) : NULL;
         TypeId rt = l ? l->type : T_NONE;
-        if (array_receiver(rt)) // `xs.find(f)`: std's array function (study, I1)
-        {
-            SymId m = std_array_function(TOK(c->u, cn->tok));
-            for (; m; m = SYM(m)->next_overload)
-            {
-                if (SYM(m)->kind == SYM_METHOD && is(m))
-                {
-                    return 1;
-                }
-            }
-            return 0;
-        }
         if (type_kind(rt) == T_PTR)
         {
             rt = type_ref(rt);
