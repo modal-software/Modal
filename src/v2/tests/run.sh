@@ -151,7 +151,7 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values; do
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional; do
     if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
@@ -229,7 +229,7 @@ fi
 
 # the native backend (copy-and-patch): same output and exit status as the C backend
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional; do
         if $BIN --backend native --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
         else
@@ -259,7 +259,7 @@ if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
 fi
 # x86-64: on an x86-64 host, or on Apple Silicon through Rosetta
 if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional; do
         if $BIN --backend x86_64 --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
         else
@@ -290,7 +290,7 @@ for cpu in arm64 x86_64; do
     else
         continue
     fi
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional; do
         if $BIN --target $cpu-linux -o "$ELF" $EX/run/$prog.modal >/dev/null 2>&1 &&
             $runner "$ELF" 2>&1 | untrap "$ELF.traps" | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal as a Linux $cpu ELF prints the expected output"
@@ -633,6 +633,11 @@ expect_output "code over max_code is an error" "deep.modal:21:.*code is [0-9]* b
 expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (build.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
 rm -f "$BG"
 BM=${TMPDIR:-/tmp}/modal-test-bare-$$
+expect_output "a nil no arm takes is an error" "nil_untaken.modal:12:.*'find' can give nil, and no arm takes it: add \`nil: ...\`" $EX/errors/nil_untaken.modal
+expect_output "a call that can give nil, unconsumed, is an error" "nil_untaken.modal:13:.*'find' gives a value or nil, and nothing here takes its nil" $EX/errors/nil_untaken.modal
+expect_output "a nil result has no error side" "nil_untaken.modal:14:.*'find' gives a value or nil, never an error" $EX/errors/nil_untaken.modal
+expect_output "a nil result is not a boundary" "nil_untaken.modal:15:.*'find' gives a value or nil, not an error" $EX/errors/nil_untaken.modal
+expect_output "a nil passed on keeps its value type" "nil_untaken.modal:9:.*this call gives u64 or nil, and this function u32 or nil" $EX/errors/nil_untaken.modal
 expect_output "a setting of the build is refused in mod.modal" "build_key/mod.modal:2:.*'max_ram' is the build's, not the domain's: write it in build.modal" $EX/errors/build_key/main.modal
 expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its build.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
 expect_output "bare metal has no system output: print needs an out" "hello.modal:5:.*arm64-none has no system output" $EX/run/hello.modal --target arm64-none -o "$BM"

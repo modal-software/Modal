@@ -285,6 +285,7 @@ typedef struct
     int returning_ref;     // checking `return &point{ ... }`: built in self's storage
     int local_ref;         // checking a local's `&point{ ... }`: built in this function's frame
     int fails;             // the function being checked says `, error`: an error may go up
+    int gives_nil;         // ... says `, nil`: `return nil` is its nil side
     SymId body_owner;      // the function whose body (its tokens and nodes) is being checked
     SymId lits[16];        // the literals being checked, outermost first, and each one's first local:
     int lit_base[16];      // a local below a literal's base is one it captures (context.md §60)
@@ -4711,6 +4712,9 @@ static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, cons
 
 // A literal whose parameter is a pattern alone, `f := (0..10) { ... }`, waits for its first call:
 // that call's argument gives the parameter its type (use decides), and the body is checked then,
+static void nil_not_taken(Check *c, uint32_t at, SymId fn);
+static int call_with(Check *c, NodeId call, int (*is)(SymId));
+
 // seeing the locals that were there where it is written.
 typedef struct
 {
@@ -4799,6 +4803,10 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
+    }
+    if (fn && sema_fn_nil(fn) && c->handled != id)
+    {
+        nil_not_taken(c, at, fn); // `n := find(k)`: nil has nowhere to go
     }
     note_edge(c, fn, (uint8_t)((sema_fn_fails(fn) && c->handled != id ? EE_ERRORS : 0) | (c->guard != id ? EE_PANICS : 0) |
                                EE_CALLS));
@@ -5280,6 +5288,36 @@ int sema_fn_fails(SymId fn)
     return sig && NODE(u, callable)->kind != AST_DEFINE && (NODE(u, sig)->aux & SIG_FAILS);
 }
 
+// Does fn say `, nil` in its result (a value or nothing)?
+int sema_fn_nil(SymId fn)
+{
+    if (!fn || SYM(fn)->kind != SYM_METHOD || !SYM(fn)->decl)
+    {
+        return 0;
+    }
+    const Unit *u = &cx.units[SYM(fn)->unit];
+    NodeId decl = SYM(fn)->decl;
+    NodeId callable = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
+    NodeId sig = NODE(u, callable)->b;
+    return sig && NODE(u, callable)->kind != AST_DEFINE && (NODE(u, sig)->aux & SIG_NIL);
+}
+
+int sema_fn_two(SymId fn)
+{
+    return sema_fn_fails(fn) || sema_fn_nil(fn);
+}
+
+// A call that can give nil, and nothing here takes its nil.
+static void nil_not_taken(Check *c, uint32_t at, SymId fn)
+{
+    int len;
+    const char *name = symbol_name(fn, &len);
+    diag_at(c->u, at, "error",
+            "'%.*s' gives a value or nil, and nothing here takes its nil: take it where it is called, "
+            "`%.*s(...).(nil: ...)`, or return it from a function that says `, nil` too",
+            len, name, len, name);
+}
+
 // An error that is not handled here goes up: the function must say so.
 static void error_goes_up(Check *c, uint32_t at, SymId fn)
 {
@@ -5301,8 +5339,28 @@ static void check_return(Check *c, NodeId id, NodeId value)
     const AstNode *v = value ? NODE(c->u, value) : NULL;
     c->returning_ref = v && v->kind == AST_UNARY_OP && TOK(c->u, v->tok)->kind == TOK_AMP &&
                        NODE(c->u, v->a)->kind == AST_STRUCT_LIT;
+    NodeId saved_handled = c->handled;
+    if (c->gives_nil && v && v->kind == AST_CALL && call_with(c, value, sema_fn_nil))
+    {
+        c->handled = value; // `return find(k)` in a function that says `, nil`: its nil passes through
+    }
     TypeId got = value ? check_expr(c, value) : T_VOID;
+    c->handled = saved_handled;
     c->returning_ref = 0;
+    if (c->gives_nil && got == T_NIL)
+    {
+        return; // `return nil`: the nil side
+    }
+    if (c->gives_nil && v && v->kind == AST_CALL && sema_fn_nil(c->u->refs[value]))
+    {
+        char x[64], y[64];
+        if (got != c->ret)
+        {
+            diag_at(c->u, v->tok, "error", "this call gives %s or nil, and this function %s or nil",
+                    type_str(got, x, sizeof(x)), type_str(c->ret, y, sizeof(y)));
+        }
+        return;
+    }
     if (value && got == T_ERROR && (c->fails || c->ret == T_ERROR))
     {
         uint64_t eid;
@@ -5840,9 +5898,9 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
     return 0;
 }
 
-// Is `call` (not checked yet) a call to a function that says `, error`? Its callee is looked up
-// by name, as check_call will.
-static int call_fails(Check *c, NodeId call)
+// Is `call` (not checked yet) a call to a function that says `, error` (or, with call_with, that
+// `is` says)? Its callee is looked up by name, as check_call will.
+static int call_with(Check *c, NodeId call, int (*is)(SymId))
 {
     const AstNode *cn = NODE(c->u, NODE(c->u, call)->a);
     if (cn->kind == AST_SELECTOR) // `b.grow(4)`: a method of the receiver's struct, or a function (UFCS)
@@ -5860,7 +5918,7 @@ static int call_fails(Check *c, NodeId call)
         SymId m = scope_find_token(struct_scope(type_ref(rt)), TOK(c->u, cn->tok));
         if (m)
         {
-            return SYM(m)->kind == SYM_METHOD && sema_fn_fails(m);
+            return SYM(m)->kind == SYM_METHOD && is(m);
         }
     }
     else if (cn->kind != AST_IDENT)
@@ -5876,12 +5934,17 @@ static int call_fails(Check *c, NodeId call)
     }
     for (SymId f = (k == NAME_SYMBOL || k == NAME_MEMBER) ? sym : 0; f; f = SYM(f)->next_overload)
     {
-        if (SYM(f)->kind == SYM_METHOD && sema_fn_fails(f))
+        if (SYM(f)->kind == SYM_METHOD && is(f))
         {
             return 1;
         }
     }
     return 0;
+}
+
+static int call_fails(Check *c, NodeId call)
+{
+    return call_with(c, call, sema_fn_fails) || call_with(c, call, sema_fn_nil);
 }
 
 // What an arm of a stage on a call that can fail tests (guards.md §5): a type as a pattern says
@@ -5948,6 +6011,7 @@ static TypeId check_error_match(Check *c, NodeId id)
     c->handled = saved;
     SymId fn = u->refs[subject];
     int errors_taken = 0, values_taken = 0, value_arms = 1;
+    int gives_nil = fn && sema_fn_nil(fn); // `find(k).(u64: ..., nil: 0)`: the other side is nil
     TypeId result = T_NONE;
     char x[64], y[64];
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
@@ -5981,7 +6045,19 @@ static TypeId check_error_match(Check *c, NodeId id)
         uint64_t eid;
         int cls = sema_error_arm(u, pat, vt, &eid);
         Pattern pt;
-        if (cls == EARM_ANY)
+        if (gives_nil && (cls == EARM_ERROR || (cls == EARM_NAME && eid)))
+        {
+            int len;
+            const char *name = symbol_name(fn, &len);
+            diag_at(u, pn->tok, "error", "'%.*s' gives a value or nil, never an error: its other side is `nil:`",
+                    len, name);
+            continue;
+        }
+        if (gives_nil && cls == EARM_NAME)
+        {
+            errors_taken = 1; // `nil:`
+        }
+        else if (cls == EARM_ANY)
         {
             errors_taken = values_taken = 1;
         }
@@ -6034,8 +6110,15 @@ static TypeId check_error_match(Check *c, NodeId id)
                     type_str(t, x, sizeof(x)), type_str(result, y, sizeof(y)));
         }
     }
-    m->aux |= MATCH_ERRORS;
-    if (!errors_taken && c->handled != id && fn)
+    m->aux |= MATCH_ERRORS | (gives_nil ? MATCH_NIL : 0);
+    if (gives_nil && !errors_taken && c->handled != id)
+    {
+        int len;
+        const char *name = symbol_name(fn, &len);
+        diag_at(u, m->tok, "error", "'%.*s' can give nil, and no arm takes it: add `nil: ...` (or `_: ...`)",
+                len, name);
+    }
+    else if (!gives_nil && !errors_taken && c->handled != id && fn)
     {
         error_goes_up(c, m->tok, fn);
         note_edge(c, fn, EE_ERRORS);
@@ -6620,10 +6703,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->has_self = (flags & AST_F_SELF) ? 1 : (kind == AST_FN_LIT && saved_self);
     c->in_callable = 1;
     c->ret = resolve_type(u, ret_node, owner, 1);
-    int saved_fails = c->fails;
+    int saved_fails = c->fails, saved_gives_nil = c->gives_nil;
     {
         NodeId sig = NODE(u, fn)->b;
         c->fails = sig && (NODE(u, sig)->aux & SIG_FAILS);
+        c->gives_nil = sig && (NODE(u, sig)->aux & SIG_NIL);
     }
     c->block_base = c->nlocals;
 
@@ -6693,6 +6777,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->nlocals = saved_locals;
     c->ret = saved_ret;
     c->fails = saved_fails;
+    c->gives_nil = saved_gives_nil;
 
     if (sym)
     {
@@ -7219,6 +7304,14 @@ static TypeId check_expr(Check *c, NodeId id)
             {
                 diag_at(u, n->b, "error", "'%.*s' would be the error of a call: `n, e := f(...)`", second->len,
                         TSTART(second));
+            }
+            else if (sema_fn_nil(callee))
+            {
+                int len;
+                const char *fname = symbol_name(callee, &len);
+                diag_at(u, n->b, "error", "'%.*s' gives a value or nil, not an error: `, %.*s` would be nothing to "
+                        "take. Take its nil where it is called, `%.*s(...).(nil: ...)`",
+                        len, fname, second->len, TSTART(second), len, fname);
             }
             else if (type == T_ERROR && !sema_fn_fails(callee))
             {

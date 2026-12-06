@@ -596,12 +596,18 @@ NodeId sema_arm_cond(Unit *u, NodeId pat);              // a condition pattern (
 // on as the match's value.
 // AST_SIG aux: SIG_FAILS, the result says `, error` (`parse(...): u64, error`, guards.md §5).
 #define SIG_FAILS 1
+// SIG_NIL: the result says `, nil` (`find(...): u64, nil`): a value or nothing, the first of the
+// general unions (study.md). Its representation is the one of `, error`: the value, then a word,
+// 0 for the value and 1 for nil; nothing about it goes up.
+#define SIG_NIL 2
 // AST_DEFINE aux: DEFINE_UNREAD, `n, e := f()` with an e no line reads.
 #define DEFINE_UNREAD 1
 // DEFINE_ROLLBACK: a boundary whose call takes the `arena` context and lets nothing it allocates
 // stay reachable: on an error the arena is put back as it was (guards.md §5 step 7).
 #define DEFINE_ROLLBACK 2
 int sema_fn_fails(SymId fn); // the result says `, error`
+int sema_fn_nil(SymId fn);   // the result says `, nil`
+int sema_fn_two(SymId fn);   // either: the result is the value, then one more word
 // The errors fn can give its caller (guards.md §5 step 6): the panics (bit kind - 1), the errors it
 // returns, and whether one is not known (it returns one it holds). Returns 1 when every function
 // it reaches was checked (the set is whole).
@@ -625,6 +631,9 @@ Capture *sema_captures_all(SymId lit, uint32_t *n);             // the whole lis
 // MATCH_ERRORS: a stage on a call that can fail, `parse(s).(u64: double, error: 0)`: each arm tests
 // its value or its error (sema_error_arm); what no arm takes goes on (a value passes, an error up).
 #define MATCH_ERRORS 32
+// MATCH_NIL (with MATCH_ERRORS): the call gives a value or nil (`find(k).(u64: ..., nil: 0)`): the
+// word is the side, and `nil:` tests it as `error:` would; nothing goes up.
+#define MATCH_NIL 64
 enum
 {
     EARM_ANY,        // `_`: everything

@@ -378,7 +378,7 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
     Unit *u = p->unit;
     int has_self = 0;
     NodeId body = 0;
-    int deferred = 0, fails = 0;
+    int deferred = 0, fails = 0, gives_nil = 0;
     NodeId params = parse_params(p, &has_self);
 
     if (p->panic)
@@ -421,6 +421,13 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
                 parser_advance(p);
                 fails = 1;
             }
+            else if (ret && p->current->kind == TOK_COMMA && p->current[1].kind == TOK_IDENTIFIER &&
+                     p->current[1].len == 3 && memcmp(TSTART(p->current + 1), "nil", 3) == 0)
+            {
+                parser_advance(p); // `: T, nil`: a value or nothing (study, general unions)
+                parser_advance(p);
+                gives_nil = 1;
+            }
         }
         else if (!is_body_start(p->current) && !(p->current->nl) && type_starts_at(p->current))
         {
@@ -449,7 +456,7 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
     NODE(u, method)->flags |=
         (uint8_t)(flags | (has_self ? AST_F_SELF : 0) | (deferred ? AST_F_LAZY : 0));
     NODE(u, NODE(u, method)->b)->flags |= deferred ? AST_F_LAZY : 0; // its signature node knows too
-    NODE(u, NODE(u, method)->b)->aux |= fails ? SIG_FAILS : 0;
+    NODE(u, NODE(u, method)->b)->aux |= (fails ? SIG_FAILS : 0) | (gives_nil ? SIG_NIL : 0);
     return method;
 }
 

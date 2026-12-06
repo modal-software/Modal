@@ -175,6 +175,29 @@ budget := build.max_ram / 2
 assert(target.ptr_size == 8)
 ```
 
+## 5c. A result of two sides: `, error` and `, nil`
+
+`f(...): T, error` can fail (`docs/guards.md` §5). `f(...): T, nil` gives a value or nothing:
+`return nil` is its nil side. Where it is called, a stage takes the sides; the nil must be taken,
+by `nil:` or `_:`, or the call does not compile. A value no arm takes goes on.
+
+```
+find(u64 k): u64, nil {
+    if k {
+        0: return nil
+        _: return k * 2
+    }
+}
+again(u64 k): u64, nil { return find(k) }    -- passes both sides on
+n := find(3).(u64: double, nil: 0)            -- a function named in an arm is given the value
+m := find(5).(nil: 1)                         -- 10 goes on
+```
+
+- `n := find(3)` alone, `n, e := find(3)` and `error:` on it are errors: nil is not an error,
+  nothing about it goes up.
+- A value of `T, nil` lives only where it is called (no local holds both sides yet), and the
+  second side is `error` or `nil`: `A, B` of any two types is the next step (study.md §6).
+
 ## 6. Known gaps (what to expect)
 
 - **Control flow:** pattern clauses, arms (`if value { ... }`, a body of arms), `if` / `else`,

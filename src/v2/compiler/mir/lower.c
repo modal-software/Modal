@@ -54,6 +54,8 @@ typedef struct
     int has_self;   // slot 0 holds self (a reference)
     int struct_abi; // a parameter or the result is a struct value: never inlined
     int fails;      // the function says `, error`: its error is the slot after its value
+    int gives_nil;  // ... says `, nil`: the slot after its value is 1 for nil
+    int two;        // either: the result has that slot
     NodeId handled_call;  // `n, e := f()`: the call whose error the binding takes
     NodeId guard_call;    // and the call that is a boundary (a panic below comes back to it)
     MirSlot handled_error; // and that error, once the call is lowered
@@ -3169,7 +3171,7 @@ static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, Mi
         L.handled_error = err;
         return val;
     }
-    if (sema_fn_fails(fn)) // the value, then its error in the next slot (guards.md §5)
+    if (sema_fn_two(fn)) // the value, then its error (or 1 for nil) in the next slot (guards.md §5)
     {
         TypeId rt = sema_fn_ret(u, fn);
         uint32_t k = rt == T_VOID ? 0 : slots_of(rt);
@@ -3187,7 +3189,7 @@ static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, Mi
         {
             L.handled_error = err; // `n, e := f()`: the binding takes it
         }
-        else
+        else if (sema_fn_fails(fn))
         {
             error_up(err); // `n := f()`: an error goes up
         }
@@ -4771,6 +4773,49 @@ static void error_up(MirSlot err)
 static void lower_return(NodeId value)
 {
     const AstNode *v = value ? NODE(L.u, value) : NULL;
+    if (L.gives_nil) // `return nil`: the value at zero and 1; `return find(k)`: its two words; else the value and 0
+    {
+        uint32_t k = slots_of(L.ret);
+        if (value && v->kind == AST_CALL && sema_fn_nil(L.u->refs[value]))
+        {
+            NodeId saved = L.handled_call;
+            L.handled_call = value;
+            L.handled_error = 0;
+            MirSlot val = lower_expr(value);
+            MirSlot side = L.handled_error;
+            L.handled_call = saved;
+            if (k > 1)
+            {
+                copy_slots(0, val, k);
+            }
+            else
+            {
+                into(val, 0);
+            }
+            into(side, k);
+        }
+        else if (value && L.u->types[value] == T_NIL)
+        {
+            into(emit_const(1), k); // first: the constant's slot may be one of the value's
+            MirInst *z = inst(MIR_ZERO);
+            z->a = 0;
+            z->imm = k;
+        }
+        else
+        {
+            if (value && is_struct(L.ret))
+            {
+                lower_struct_into(value, 0);
+            }
+            else if (value)
+            {
+                into(lower_as(value, L.ret), 0);
+            }
+            into(emit_const(0), k);
+        }
+        inst(MIR_RET);
+        return;
+    }
     if (L.fails) // `return x` gives no error; `return bad_input` an error and the value at zero
     {
         uint32_t k = L.ret == T_VOID ? 0 : slots_of(L.ret);
@@ -5566,6 +5611,7 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
     NodeId subject = m->a;
     TypeId vt = u->types[subject];
     int handled = L.handled_call == id; // `n, e := parse(s).(...)`
+    int gives_nil = (m->aux & MATCH_NIL) != 0;
     NodeId saved = L.handled_call;
     L.handled_call = subject;
     L.handled_error = 0;
@@ -5594,6 +5640,10 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
         uint32_t next = new_label();
         uint64_t eid;
         int cls = sema_error_arm(u, a->a, vt, &eid);
+        if (gives_nil && cls == EARM_NAME)
+        {
+            cls = EARM_ERROR; // `nil:`: the other side
+        }
         if (cls == EARM_ERROR || cls == EARM_VALUE_TYPE || cls == EARM_VALUE)
         {
             MirInst *j = inst(cls == EARM_ERROR ? MIR_JZ : MIR_JNZ); // an error / no error
@@ -5657,7 +5707,7 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
         inst(MIR_JUMP)->imm = end;
         place_label(next);
     }
-    if (!handled)
+    if (!handled && !gives_nil)
     {
         error_up(err); // an error no arm took
     }
@@ -5847,13 +5897,15 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
     L.ret = sema_fn_ret(u, fn);
     L.has_self = SYM(fn)->owner != 0;
     L.fails = sema_fn_fails(fn);
-    L.struct_abi = is_struct(L.ret) || is_array(L.ret) || L.fails; // (a result with its error: never inlined, for now)
+    L.gives_nil = sema_fn_nil(fn);
+    L.two = L.fails || L.gives_nil;
+    L.struct_abi = is_struct(L.ret) || is_array(L.ret) || L.two; // (a result with its error: never inlined, for now)
     L.loops = (SYM(fn)->flags & SYM_F_LOOPS) != 0; // it calls itself (the checker saw it)
     L.for_compiler = 0;
     L.handled_call = 0;
     L.guard_call = 0;
-    *out = (MirFunc){.u = u, .sym = fn, .returns = L.ret != T_VOID || L.fails,
-                     .ret_slots = (L.ret == T_VOID ? 0 : slots_of(L.ret)) + (uint32_t)L.fails};
+    *out = (MirFunc){.u = u, .sym = fn, .returns = L.ret != T_VOID || L.two,
+                     .ret_slots = (L.ret == T_VOID ? 0 : slots_of(L.ret)) + (uint32_t)L.two};
     if (!mir_lowerable(u, fn, 0))
     {
         unsupported(SYM(fn)->tok, "a module-level function that takes `self`");

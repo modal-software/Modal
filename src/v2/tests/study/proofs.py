@@ -1030,6 +1030,39 @@ def _(c):
         c.has("max_code calculado, no nativo", "over max_code = 20 (build.modal)", log)
 
 
+
+@proof("optional-result", "§6 (uniões gerais: U1)",
+       "Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; "
+       "onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser "
+       "tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF "
+       "(registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação.")
+def _(c):
+    src = write("opt/main.modal",
+                "print := import(\"std\").io.print\n"
+                "point: struct { u64 x, u64 y }\n"
+                "find(u64 k): u64, nil {\n    if k {\n        0: return nil\n        _: return k * 2\n    }\n}\n"
+                "again(u64 k): u64, nil {\n    return find(k)\n}\n"
+                "corner(u64 k): point, nil {\n    if k > 10 {\n        return nil\n    }\n"
+                "    return point{ x: k, y: k + 1 }\n}\n"
+                "u64 double(u64 n) { return n * 2 }\n"
+                "early := find(0).(nil: 5)\n"
+                "main(): u8 {\n"
+                "    print(find(3).(u64: double, nil: 0), find(0).(nil: 9), again(4).(nil: 1), again(0).(_: 1))\n"
+                "    p := corner(20).(nil: point{ x: 7, y: 8 })\n"
+                "    print(p.x, p.y, early)\n"
+                "    return 0\n}\n")
+    c.outputs("valor, nil, passado adiante, struct, na compilação", "12 9 8 1 7 8 5", src, stencils=True)
+    def refused(name, line, expected):
+        bad = write("opt_" + name + "/main.modal",
+                    "find(u64 k): u64, nil {\n    if k {\n        0: return nil\n        _: return k * 2\n    }\n}\n"
+                    "main(): u8 {\n    " + line + "\n    return 0\n}\n")
+        c.has(name, expected, compiles(bad)[1])
+    refused("nil-sem-braco", "a := find(1).(u64: 5)", "'find' can give nil, and no arm takes it")
+    refused("nil-sem-estagio", "a := find(1)", "'find' gives a value or nil, and nothing here takes its nil")
+    refused("braco-de-erro", "a := find(1).(error: 3, nil: 4)", "'find' gives a value or nil, never an error")
+    refused("fronteira", "a, e := find(1)", "'find' gives a value or nil, not an error")
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

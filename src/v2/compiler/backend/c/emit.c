@@ -350,7 +350,7 @@ static int is_array_type(TypeId t)
 // Is fn's result an array written in the caller's place? (Its C result is void; `m_ret` first.)
 static int returns_array(SymId fn)
 {
-    return fn && !sema_fn_fails(fn) && is_array_type(sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
+    return fn && !sema_fn_two(fn) && is_array_type(sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
 }
 
 static uint8_t *arr_emitted;
@@ -400,6 +400,35 @@ static void emit_arr_type(Emit *e, TypeId t)
 static void emit_as(Emit *e, NodeId id, TypeId want);
 static void emit_fail_return(Emit *e, NodeId value, TypeId ret)
 {
+    if (e->fn && sema_fn_nil(e->fn)) // `, nil`: .e is the side, 1 for nil
+    {
+        if (value && NODE(e->u, value)->kind == AST_CALL && sema_fn_nil(e->u->refs[value]))
+        {
+            NodeId saved = e->handled;
+            e->handled = value;
+            PUT(e, "return ");
+            emit_expr(e, value); // `return find(k)`: its value and its side, as they are
+            e->handled = saved;
+            PUT(e, ";\n");
+            return;
+        }
+        PUT(e, "return (");
+        out_res_name(e, ret);
+        if (value && e->u->types[value] == T_NIL)
+        {
+            PUT(e, "){ .e = 1 };\n");
+            return;
+        }
+        PUT(e, "){ ");
+        if (value)
+        {
+            PUT(e, ".v = ");
+            emit_as(e, value, ret);
+            PUT(e, ", ");
+        }
+        PUT(e, ".e = 0 };\n");
+        return;
+    }
     PUT(e, "return (");
     out_res_name(e, ret);
     PUT(e, "){ ");
@@ -1684,9 +1713,10 @@ static void emit_error_match(Emit *e, NodeId id)
     SymId fn = u->refs[subject];
     TypeId vt = u->types[subject], type = u->types[id];
     int handled = e->handled == id;
-    int value = !(m->aux & MATCH_STATEMENT) && type != T_VOID && type != T_NONE;
+    int gives_nil = (m->aux & MATCH_NIL) != 0;
     // a scalar value is converted to the stage's type; a string or a struct is assigned as it is
     int scalar = type_kind(type) != T_STRUCT && type != T_STR && type_kind(type) != T_ARRAY;
+    int value = !(m->aux & MATCH_STATEMENT) && type != T_VOID && type != T_NONE;
     char s[32], r[32], sv[40], se[40];
     snprintf(s, sizeof(s), "m_s%u", (unsigned)id);
     snprintf(r, sizeof(r), "m_r%u", (unsigned)id);
@@ -1714,6 +1744,10 @@ static void emit_error_match(Emit *e, NodeId id)
         const AstNode *a = NODE(u, arm);
         uint64_t eid;
         int cls = sema_error_arm(u, a->a, vt, &eid);
+        if (gives_nil && cls == EARM_NAME)
+        {
+            cls = EARM_ERROR; // `nil:`: the other side
+        }
         char cond[64];
         PUT(e, "if (");
         if (cls == EARM_ANY)
@@ -1786,7 +1820,7 @@ static void emit_error_match(Emit *e, NodeId id)
         put(e, value ? "); } else " : "; } else ");
     }
     PUT(e, "{ ");
-    if (!handled)
+    if (!handled && !gives_nil)
     {
         emit_error_up(e, se);
     }
@@ -1968,7 +2002,7 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             {
                 emit_tail(e, r);
             }
-            else if (e->fn && sema_fn_fails(e->fn))
+            else if (e->fn && sema_fn_two(e->fn))
             {
                 out_indent(e);
                 emit_fail_return(e, r, ret);
@@ -2603,7 +2637,7 @@ static int tail_call(Emit *e, NodeId id)
     const AstNode *callee_node = NODE(u, n->a);
     SymId fn = u->refs[id];
     uint64_t size;
-    if (sema_fn_fails(fn) || sema_fn_fails(caller))
+    if (sema_fn_two(fn) || sema_fn_two(caller))
     {
         return 0; // a result with its error: a struct, not the scalar musttail takes here
     }
@@ -3002,7 +3036,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
         PUT(e, ";\n");
         return;
     case AST_RETURN:
-        if (e->fn && sema_fn_fails(e->fn))
+        if (e->fn && sema_fn_two(e->fn))
         {
             out_indent(e);
             emit_fail_return(e, n->a, ret);
@@ -3094,9 +3128,9 @@ static void emit_signature(Emit *e, SymId fn)
     int first = 1;
 
     PUT(e, "static ");
-    if (sema_fn_fails(fn))
+    if (sema_fn_two(fn))
     {
-        out_res_name(e, sema_fn_ret(u, fn)); // the value and its error
+        out_res_name(e, sema_fn_ret(u, fn)); // the value and its error (or its side)
     }
     else if (is_array_type(sema_fn_ret(u, fn)))
     {
@@ -3285,7 +3319,7 @@ static void emit_function(Emit *e, SymId fn)
     if (n->flags & AST_F_ONELINE)
     {
         NodeId body = fn_body(u, (NodeId)(n - u->nodes.data));
-        if (is_array_type(ret) && !sema_fn_fails(fn))
+        if (is_array_type(ret) && !sema_fn_two(fn))
         {
             emit_array_return(e, body, ret);
         }
@@ -3929,7 +3963,7 @@ static void backend_c_begin(const BackendJob *job)
         }
         if (emittable(e, fn, 1))
         {
-            if (sema_fn_fails(fn))
+            if (sema_fn_two(fn))
             {
                 emit_res_type(e, sema_fn_ret(home, fn));
             }
@@ -3983,7 +4017,7 @@ static void backend_c_declare(const BackendJob *job, SymId fn)
     e->u = &cx.units[SYM(fn)->unit];
     if (emittable(e, fn, 0))
     {
-        if (sema_fn_fails(fn))
+        if (sema_fn_two(fn))
         {
             emit_res_type(e, sema_fn_ret(e->u, fn));
         }

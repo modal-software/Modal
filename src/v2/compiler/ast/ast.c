@@ -224,6 +224,10 @@ static char *ast_sig_str(const Unit *u, NodeId decl, char *buf, size_t cap)
         {
             str_puts(&s, ", error");
         }
+        if (u->nodes.data[fid].b && (u->nodes.data[u->nodes.data[fid].b].aux & 2)) // SIG_NIL
+        {
+            str_puts(&s, ", nil");
+        }
     }
     return buf;
 }
