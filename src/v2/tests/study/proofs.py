@@ -1389,6 +1389,55 @@ def _(c):
     c.eq("limite com system", (0, "ok"), compiles(project("syscall_allow", ".allow(\"system\")")))
 
 
+@proof("file-read", "Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito)",
+       "`file := import(\"std\").file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` "
+       "põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. "
+       "É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só "
+       "`&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo "
+       "que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, "
+       "um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz "
+       "`system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que "
+       "não é de bytes (`[4]u32`) passa na checagem e dá `panic.assert` ao rodar.")
+def _(c):
+    folder = os.path.join(WORK, "fileread")
+    write("fileread/notes.txt", "hello file\nline two\n")
+    write("fileread/empty.txt", "")
+    os.makedirs(os.path.join(folder, "adir"), exist_ok=True)
+    def at(name):
+        return os.path.join(folder, name)
+    head = "print := import(\"std\").io.print\nfile := import(\"std\").file\n"
+    show = ("show(e: error) {\n    if e {\n        nil: print(\"ok\")\n        file.missing: print(\"missing\")\n"
+            "        file.denied: print(\"denied\")\n        file.too_long: print(\"too_long\")\n"
+            "        file.failed: print(\"failed\")\n        _: print(\"other\", e)\n    }\n}\n")
+    src = write("fileread/main.modal", head + show +
+                "main(): u8 {\n    [8]u8 small\n    n, e1 := file.read(\"%s\", &small)\n    show(e1)\n"
+                "    [64]u8 big\n    m, e2 := file.read(\"%s\", &big)\n    show(e2)\n"
+                "    k, e3 := file.read(\"%s\", &big)\n    show(e3)\n"
+                "    z, e4 := file.read(\"%s\", &big)\n    show(e4)\n"
+                "    d, e5 := file.read(\"%s\", &big)\n    show(e5)\n"
+                "    l, e6 := file.read(\"%s\", &big)\n    show(e6)\n"
+                "    print(n, small[0], small[7], m, big[m - 1], k, z)\n    return 0\n}\n"
+                % (at("notes.txt"), at("notes.txt"), at("nothing-here.txt"), at("empty.txt"), at("adir"),
+                   at("b" * 300)))
+    if platform.system() != "Linux":
+        c.skip("a mesma saída nos backends", "needs Linux")
+    else:
+        c.outputs("8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo",
+                  "ok ok missing ok failed too_long 8 104 105 20 10 0 0", src, stencils=True)
+    st, log = sh([BIN, "--sig", "main.modal"], cwd=folder)
+    lines = [l.strip() for l in log.splitlines()]
+    mains = [i for i, l in enumerate(lines) if l.startswith("main()")]
+    c.eq("a ficha de main", "effects: prints, stops, system", lines[mains[0] + 1] if mains else "")
+    c.has("alvo macOS", "file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos",
+          compiles(src, "--target", "x86_64-macos")[1])
+    if platform.system() == "Linux":
+        wide = write("fileread_wide/main.modal", head +
+                     "main(): u8 {\n    [4]u32 w\n    n, e := file.read(\"%s\", &w)\n"
+                     "    if e {\n        nil: print(\"ok\", n)\n        _: print(\"error\", e)\n    }\n"
+                     "    return 0\n}\n" % at("notes.txt"))
+        c.outputs("um buffer de u32", "error panic.assert", wide, stencils=True)
+
+
 @proof("domain-face-call", "§2.1, §6 (etapa C: C3)",
        "Uma função que o `mod.modal` de um domínio liga a um nome (`say := import(\"./say\").say`), "
        "chamada pelo domínio (`io.say(3)`), é essa função: roda em GCC, Clang, ELF e stencils, entra "

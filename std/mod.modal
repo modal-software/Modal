@@ -14,6 +14,7 @@ type := import("./type").type
 T := import("./type").T
 field := import("./type").field
 panic := import("./panic")
+file := import("./file")
 build := import("./build")
 embed := import("./build").embed
 map := import(array).map

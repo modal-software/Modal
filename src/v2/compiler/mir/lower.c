@@ -4490,6 +4490,19 @@ static MirSlot lower_expr(NodeId id)
         {
             return array_addr(n->a, n->tok);
         }
+        if (t->kind == TOK_AMP && NODE(u, n->a)->kind == AST_INDEX && u->types[NODE(u, n->a)->a] != T_STR)
+        {
+            // &a[i]: the element's address (its index checked as a read's is)
+            uint32_t off;
+            MirSlot at = element_addr(n->a, &off);
+            if (!off)
+            {
+                return at;
+            }
+            MirSlot moved = temp();
+            bini(MB_ADD, MV_U64, moved, at, off);
+            return moved;
+        }
         if (t->kind == TOK_AMP && NODE(u, n->a)->kind == AST_IDENT && !u->refs[n->a] &&
             !is_struct(u->types[n->a]) && !is_array(u->types[n->a]) && !is_self_ident(n->a))
         {
