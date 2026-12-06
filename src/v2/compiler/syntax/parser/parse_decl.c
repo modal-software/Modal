@@ -176,11 +176,39 @@ NodeId parse_type(Parser *p)
 // A type applies backwards to the untyped names before it: (n3, n4: u8).
 // `self` is the only parameter that may stay untyped, and it never joins a group:
 // (self, n3: u8) leaves self as the owner.
+// A parameter's default, after its `=` (study, I6): a literal, which a call that leaves the
+// parameter out gets in its place (`u64 i = 4`, `step: i32 = -1`, `[]u8 sep = ", "`).
+static NodeId parse_default(Parser *p)
+{
+    Unit *u = p->unit;
+    parser_advance(p); // =
+    const Token *at = p->current;
+    NodeId v = parse_expression(p);
+    if (!v)
+    {
+        return 0;
+    }
+    const AstNode *n = NODE(u, v);
+    const Token *t = TOK(u, n->tok);
+    int literal = n->kind == AST_NUMBER_LIT || n->kind == AST_STRING_LIT ||
+                  (n->kind == AST_UNARY_OP && t->kind == TOK_MINUS && NODE(u, n->a)->kind == AST_NUMBER_LIT) ||
+                  (n->kind == AST_IDENT && ((t->len == 4 && memcmp(TSTART(t), "true", 4) == 0) ||
+                                            (t->len == 5 && memcmp(TSTART(t), "false", 5) == 0)));
+    if (!literal)
+    {
+        parser_error_at(p, at, "a parameter's default is a literal (`u64 i = 4`, `[]u8 sep = \", \"`): "
+                               "a value computed at each call is an argument");
+        return 0;
+    }
+    return v;
+}
+
 NodeId parse_params(Parser *p, int *has_self)
 {
     Unit *u = p->unit;
     int pending = -1; // first name still waiting for its type: an index in the list
     int index = 0;
+    int defaults = 0; // a parameter with a default was seen: the ones after it need one
 
     *has_self = 0;
     if (!parser_consume(p, TOK_LPAREN, "expected '(' to open the parameter list"))
@@ -296,6 +324,21 @@ NodeId parse_params(Parser *p, int *has_self)
             NODE(u, param)->flags |= AST_F_MUT;
             node_list_push(u, &params, param);
             index++;
+            if (p->current->kind == TOK_EQ)
+            {
+                list_at(&params, params.count - 1)->b = parse_default(p);
+                if (!list_at(&params, params.count - 1)->b)
+                {
+                    break;
+                }
+                defaults = 1;
+            }
+            else if (defaults)
+            {
+                parser_error_at(p, name, "'%.*s' comes after a parameter with a default, so it needs one too",
+                                name->len, TSTART(name));
+                break;
+            }
             // `u32 a, b`: a name alone after a type-first one takes its type, mutable too (study,
             // I5), as `a, b: u32` gives both theirs. A run of names that ends in `: T` could take
             // either type: an error.
@@ -378,6 +421,26 @@ NodeId parse_params(Parser *p, int *has_self)
             for (int i = pending; i >= 0 && i < mine; i++)
             {
                 list_at(&params, (uint32_t)i)->a = type; // a type applies backwards
+            }
+            if (p->current->kind == TOK_EQ)
+            {
+                if (pending >= 0)
+                {
+                    parser_error_at(p, p->current, "a default is one parameter's: give the names their own types");
+                    break;
+                }
+                list_at(&params, (uint32_t)mine)->b = parse_default(p);
+                if (!list_at(&params, (uint32_t)mine)->b)
+                {
+                    break;
+                }
+                defaults = 1;
+            }
+            else if (defaults && !is_self)
+            {
+                parser_error_at(p, name, "'%.*s' comes after a parameter with a default, so it needs one too",
+                                name->len, TSTART(name));
+                break;
             }
             pending = -1;
         }

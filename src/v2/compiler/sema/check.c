@@ -5383,9 +5383,94 @@ static SymId select_by_literals(Check *c, NodeId args, SymId first, int argc)
     return 0;
 }
 
+// A call that leaves parameters out, when no definition takes that many arguments: the first
+// definition whose missing parameters all have defaults gets copies of them (study, I6). A
+// default is a literal of the definition's file, read by its token there, so a call from another
+// file is an error for now (a file's tokens do not grow once it is read).
+static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc)
+{
+    Unit *u = c->u;
+    for (SymId s = first; s; s = SYM(s)->kind == SYM_METHOD ? SYM(s)->next_overload : 0)
+    {
+        if (SYM(s)->kind != SYM_METHOD)
+        {
+            return 0;
+        }
+        int arity = arity_of(s), contexts = count_contexts(u, s);
+        if (arity == argc || (contexts && arity - contexts == argc))
+        {
+            return 0; // one takes these arguments as they are
+        }
+    }
+    for (SymId s = first; s; s = SYM(s)->next_overload)
+    {
+        const Unit *home = &cx.units[SYM(s)->unit];
+        if (arity_of(s) <= argc || count_contexts(u, s))
+        {
+            continue;
+        }
+        NodeId p = fn_params(home, s);
+        for (int k = 0; k < argc && p; k++)
+        {
+            p = NEXT(home, p);
+        }
+        int all = 1;
+        for (NodeId q = p; q && all; q = NEXT(home, q))
+        {
+            all = NODE(home, q)->b && !(NODE(home, q)->flags & AST_F_PATTERN);
+        }
+        if (!all)
+        {
+            continue;
+        }
+        if (home != u)
+        {
+            int len;
+            const char *name = symbol_name(s, &len);
+            diag_at(u, at, "error",
+                    "'%.*s' fills the parameters left out with its defaults only when called from its own "
+                    "file, for now: pass them here",
+                    len, name);
+            return 1;
+        }
+        AstNode args[257];
+        int n = 0;
+        for (NodeId a = NODE(u, id)->b; a && n < 256; a = NEXT(u, a))
+        {
+            args[n++] = *NODE(u, a);
+        }
+        for (NodeId q = p; q && n < 256; q = NEXT(u, q))
+        {
+            args[n++] = *NODE(u, NODE(u, q)->b); // the literal, by its own token
+        }
+        NodeId head = (NodeId)u->nodes.size;
+        for (int i = 0; i < n; i++)
+        {
+            args[i].flags = (uint8_t)((args[i].flags & ~AST_F_LAST) | (i + 1 == n ? AST_F_LAST : 0));
+            node_append(u, args[i]);
+        }
+        side_tables(u, head);
+        int i = 0;
+        for (NodeId a = NODE(u, id)->b; a && i < argc; a = NEXT(u, a), i++)
+        {
+            u->types[head + i] = u->types[a]; // (an argument already checked keeps its type)
+            u->refs[head + i] = u->refs[a];
+        }
+        NODE(u, id)->b = head;
+        return 0;
+    }
+    return 0;
+}
+
 static void error_goes_up(Check *c, uint32_t at, SymId fn);
 static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
 {
+    if (fill_defaults(c, id, at, first, count_list(c->u, NODE(c->u, id)->b)))
+    {
+        check_args(c, NODE(c->u, id)->b, 0);
+        c->u->refs[id] = 0;
+        return T_NONE;
+    }
     NodeId args = NODE(c->u, id)->b;
     int argc = count_list(c->u, args);
     SymId by_literal = select_by_literals(c, args, first, argc);
