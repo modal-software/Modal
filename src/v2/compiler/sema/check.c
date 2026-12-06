@@ -5632,6 +5632,27 @@ static SymId std_array_function(const Token *name)
     return s && SYM(s)->kind == SYM_METHOD ? s : 0;
 }
 
+// std/bytes.modal's: the same functions for a []u8, whose length only the run knows.
+static SymId std_bytes_function(const Token *name)
+{
+    static uint32_t id = UINT32_MAX;
+    if (id == UINT32_MAX)
+    {
+        Unit *b = module_std_file("bytes");
+        id = b && !b->broken && b->scope ? b->id : UINT32_MAX - 1;
+    }
+    const Unit *b = id < cx.nunits ? &cx.units[id] : NULL;
+    SymId s = b ? scope_find_token(b->scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+// The function a stage of a value of type t names (`s.(each(f))`): array.modal's for an array,
+// bytes.modal's for a []u8; 0 when there is none.
+static SymId stage_function(TypeId t, const Token *name)
+{
+    return t == T_STR ? std_bytes_function(name) : array_receiver(t) ? std_array_function(name) : 0;
+}
+
 // The call's arguments laid out again as consecutive nodes, `receiver` first (the old ones are
 // left inert).
 static void receiver_first(Check *c, NodeId call, NodeId receiver)
@@ -5689,12 +5710,12 @@ static int stage_method(Check *c, NodeId id)
     const Token *name = TOK(u, NODE(u, NODE(u, call)->a)->tok);
     SymId sym;
     TypeId type;
-    if (find_name(c, name, &sym, &type) != NAME_MISSING || !std_array_function(name))
+    if (find_name(c, name, &sym, &type) != NAME_MISSING)
     {
         return 0;
     }
     NodeId value = n->a;
-    if (!array_receiver(check_expr(c, value)))
+    if (!stage_function(check_expr(c, value), name))
     {
         return 0;
     }
@@ -5725,8 +5746,8 @@ static TypeId check_call(Check *c, NodeId id)
 
         if (kind == NAME_MISSING && args && NODE(u, args)->tok < cn->tok) // `xs.(sum)`: the stage's value first
         {
-            SymId fn = std_array_function(t);
-            if (fn && array_receiver(check_expr(c, args)))
+            SymId fn = stage_function(check_expr(c, args), t);
+            if (fn)
             {
                 u->refs[callee] = fn; // an array's method, as in `xs.sum()` (study, I1)
                 set_type(c, callee, type_make(T_FUNC, fn));
@@ -5955,6 +5976,14 @@ static TypeId check_call(Check *c, NodeId id)
                                      : "a value of type %s has no method '%.*s' (an array's methods are std's, "
                                        "and there is no std folder)",
                     type_str(base, got, sizeof(got)), name->len, TSTART(name));
+        }
+        else if (base == T_STR && std_bytes_function(name))
+        {
+            const Token *v = TOK(u, NODE(u, cn->a)->tok);
+            diag_at(u, cn->tok, "error",
+                    "a []u8 has no methods: std's '%.*s' for bytes is reached through a stage, "
+                    "`%.*s.(%.*s(...))` (an array has them as methods, `xs.%.*s(...)`)",
+                    name->len, TSTART(name), v->len, TSTART(v), name->len, TSTART(name), name->len, TSTART(name));
         }
         else if (base != T_NONE)
         {
@@ -7238,7 +7267,8 @@ static int call_with(Check *c, NodeId call, int (*is)(SymId))
     if (k == NAME_MISSING && first && NODE(c->u, first)->tok < cn->tok) // `xs.(find(f))`: stage_method's
     {
         k = NAME_SYMBOL;
-        sym = std_array_function(TOK(c->u, cn->tok));
+        TypeId ft = c->u->types[first];
+        sym = stage_function(ft, TOK(c->u, cn->tok)); // (its value, checked: the copy has its type)
     }
     for (SymId f = (k == NAME_SYMBOL || k == NAME_MEMBER) ? sym : 0; f; f = SYM(f)->next_overload)
     {

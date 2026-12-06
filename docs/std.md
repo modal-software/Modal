@@ -49,6 +49,7 @@ std/
   io.modal       -- io.file (io.print is still the compiler's, §4)
   file.modal     -- file.read(path, &buf): Linux, over sys.call
   array.modal    -- an array's methods: each, map, fold, find, walk (§9)
+  bytes.modal    -- the same for a []u8, through a stage: s.(each(...)) (§9)
 ```
 
 - **`std.build`** (study C2, `docs/study.md`): what a project's own `build.modal` uses. That file
@@ -376,6 +377,11 @@ at compile time, so what the program does at run time is known before it runs:
   - As a stage (§14): `xs.(each(f))` is `xs.each(f)`, the stage's value first, when no free
     function has the name; so a chain reads `xs.(map(twice)).(fold(u64(0), add))` and
     `xs.(find(f)).(nil: 0)`.
+  - **A `[]u8` has no methods** (it is not the array type: its length is known only when the
+    program runs). It reaches std/bytes.modal's `each`, `fold`, `find` and `walk` through a
+    stage, `s.(each(c: ...))`, `s.(find(c: c == 32)).(nil: 0)`; `s.each(...)` is an error that
+    says so. They are one function for every []u8, not one per length; no `map` yet (its result
+    would have a length only the run knows).
 - **`for` (study, I1):** the guide's §6 has it: `for x: xs`, `for i, x: xs`, `for i: lo..hi`.
 - **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
   out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`
