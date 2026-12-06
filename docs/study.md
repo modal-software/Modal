@@ -4,28 +4,32 @@
 
 ## Como navegar
 
-- [Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
-- [Pipes paralelas, tipos lineares e junção](#16-pipes-com-execução-paralela-e-junção)
-- [Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
-- [Koru, conexões entre etapas e programação por efeitos](#24-koru-conexões-entre-etapas-e-programação-por-efeitos)
-- [Par e Koru por dentro](#25-par-e-koru-por-dentro-da-sintaxe-à-execução)
-- [Tipos, módulos e ABI](#3-tipos-módulos-e-abi)
-- [Metaprogramação, Lean e DSLs](#4-metaprogramação-em-estágios-e-a-lição-de-lean)
-- [Compilação em escala](#5-compilação-em-escala)
-- [Backends por dentro e Forge](#57-por-dentro-dos-backends-da-mir-aos-bytes)
-- [Percursos de implementação por projeto](#58-percursos-de-implementação-por-projeto)
-- [Junções, promoção de slots e seleção no QBE e no Modal](#59-o-que-a-mesma-junção-revela-no-qbe-e-no-modal)
-- [Reentrada e ambientes de wires no Modal e no Koru](#510-a-mesma-reentrada-no-modal-e-no-koru)
-- [Dumps de otimização em LLVM, Go e LuaJIT](#511-o-que-os-dumps-exigem-de-uma-otimização-no-modal)
-- [Sequência de pesquisa](#6-sequência-de-pesquisa-e-critérios-de-avanço)
-- [Especificações para os alvos](#61-especificações-que-faltam-para-compilar-a-mesma-pipe-em-todos-os-alvos)
-- [Decisões sobre tipos, domínios, macros e otimização](#62-decisões-que-atravessam-tipos-domínios-macros-e-otimização)
-- [Referências comparadas de linguagem e compilador](#apêndices-de-pesquisa)
-- [Casos de aceitação e leitura cruzada](#casos-de-aceitação-e-leitura-cruzada)
-- [Auditoria aprofundada das 20 linguagens](#auditoria-aprofundada-das-20-linguagens)
-- [Perfis aprofundados por referência](#perfis-aprofundados-por-referência)
-- [Provas executáveis](#provas-executáveis)
-- [Implementação](#implementação)
+- [Provas executáveis](#provas-executáveis): cada afirmação sobre o Modal e o programa que a verifica
+- [Implementação](#implementação): o que já foi feito no branch `study/proofs`
+  - [Estado por etapa](#estado-por-etapa)
+  - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão) e [à espera do dono: U2](#à-espera-do-dono-u2)
+  - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
+- [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
+  - [1.6 Pipes paralelas, tipos lineares e junção](#16-pipes-com-execução-paralela-e-junção)
+- [2. Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
+  - [2.4 Koru, conexões entre etapas e programação por efeitos](#24-koru-conexões-entre-etapas-e-programação-por-efeitos)
+  - [2.5 Par e Koru por dentro](#25-par-e-koru-por-dentro-da-sintaxe-à-execução)
+- [3. Tipos, módulos e ABI](#3-tipos-módulos-e-abi)
+- [4. Metaprogramação, Lean e DSLs](#4-metaprogramação-em-estágios-e-a-lição-de-lean)
+- [5. Compilação em escala](#5-compilação-em-escala)
+  - [5.7 Backends por dentro e Forge](#57-por-dentro-dos-backends-da-mir-aos-bytes)
+  - [5.8 Percursos de implementação por projeto](#58-percursos-de-implementação-por-projeto)
+  - [5.9 Junções, promoção de slots e seleção no QBE e no Modal](#59-o-que-a-mesma-junção-revela-no-qbe-e-no-modal)
+  - [5.10 Reentrada e ambientes de wires no Modal e no Koru](#510-a-mesma-reentrada-no-modal-e-no-koru)
+  - [5.11 Dumps de otimização em LLVM, Go e LuaJIT](#511-o-que-os-dumps-exigem-de-uma-otimização-no-modal)
+- [6. Sequência de pesquisa](#6-sequência-de-pesquisa-e-critérios-de-avanço)
+  - [6.1 Especificações para os alvos](#61-especificações-que-faltam-para-compilar-a-mesma-pipe-em-todos-os-alvos)
+  - [6.2 Decisões sobre tipos, domínios, macros e otimização](#62-decisões-que-atravessam-tipos-domínios-macros-e-otimização)
+- [Referências diretas do código do Modal](#referências-diretas-do-código-do-modal)
+- [Apêndices: referências comparadas de linguagem e compilador](#apêndices-de-pesquisa)
+  - [Casos de aceitação e leitura cruzada](#casos-de-aceitação-e-leitura-cruzada)
+  - [Auditoria aprofundada das 20 linguagens](#auditoria-aprofundada-das-20-linguagens)
+  - [Perfis aprofundados por referência](#perfis-aprofundados-por-referência)
 
 ## Decisões que orientam o estudo
 
@@ -87,7 +91,28 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 
 ## Implementação
 
-As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) foram implementadas no branch `study/proofs`. Cada correção transformou a prova do defeito numa prova do comportamento corrigido, que falha com o compilador anterior. Depois de cada commit, `make test` manteve as 38 falhas da linha de base, e `make fuzz` (C, ELF com registradores e ELF com stencils) não mostrou divergência. Com `make asan`, a suíte, as provas e o fuzzer rodam sem relatório de AddressSanitizer ou UBSan, exceto vazamentos.
+As etapas de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) são implementadas no branch `study/proofs`, na ordem A, B, D, C, uniões gerais, F, E e G. Esta seção descreve o commit `9ea07d5` (2026-12-06): o estado de cada etapa, o que mudou commit a commit, os defeitos achados no caminho, o que fica por escolha de desenho e as decisões, tanto as do dono quanto as que esperam a revisão dele. Cada correção transformou a prova do defeito numa prova do comportamento corrigido, que falha com o compilador anterior.
+
+**Verificação no `9ea07d5`.** As 33 provas valem (`make study`; relatório em [study-proofs.md](study-proofs.md)). `make test` mantém as 38 falhas da linha de base, com 433 casos passando. `make fuzz` testou 71 programas (de 100 gerados, 5 com trap) sem divergência entre os backends. Nas etapas A, B e D, depois de cada commit, `make test` manteve as 38 falhas e `make fuzz` (C, ELF com registradores e ELF com stencils) não mostrou divergência; com `make asan`, a suíte, as provas e o fuzzer rodaram sem relatório de AddressSanitizer ou UBSan, exceto vazamentos.
+
+### Estado por etapa
+
+O escopo de C, F, E e G é o das decisões do dono (C1–C4, F1–F5, E1–E4, G1–G7), mais estreito que a entrega listada em §6 para cada etapa. A coluna *Falta* diz também o que de §6 ficou de fora.
+
+| Etapa | Feito | Provas | Falta |
+|---|---|---|---|
+| A. Correção verificável | Braços de uma cadeia, ordem de avaliação, capturas, aridade de genéricos, VM (descritores e saída do retry), cache depois de editar um corpo. | `arms-count`, `arms-quadratic`, `eval-order`, `captures`, `generic-arity`, `vm-descriptors`, `vm-retry-output`, `cache-stale-comptime`, `cache-kinds` | Nada. |
+| B. Custo previsível | Interner com `len` no hash, chaves de cache numa passada, índices de unidades, pastas, manifestos e entradas, chave de Merkle sobre os imports. | `interner-lengths`, `cache-warm-linear`, `unit-ceiling`, `cache-unrelated-edit` | Nada. |
+| D. Ergonomia | `.(+ 2)` e `else:`. | `proposals` | De §6: o codec em std, o perfil de plataforma e o tipo nominal com ABI testada não começaram. |
+| C. Contratos comuns | Ficha de efeitos por função e por especialização (C1, C4); limites por domínio no `build.modal` (C2, C3); as configurações do build no `build.modal`. | `effect-card`, `effect-limit`, `build-settings` | A ficha no cache: com limites de domínio, o cache desliga. De §6: plano de chamada, proveniência e exportação estruturada de um domínio não começaram. |
+| Uniões gerais | U1: `F, nil`. | `optional-result` | U2, a união como tipo, que depende de [três escolhas de sintaxe](#à-espera-do-dono-u2). |
+| F. Escala de produção | F1 no produto corpo; F3 (sem caminhos absolutos); F4 (50 MB, sai o usado há mais tempo); F5 (o projeto de medição). | `cache-body-product`, `cache-relocate-size`, `cache-measure` | F2 e, de F1, os produtos valor de comptime e corpo inline. |
+| E. Metaprogramação | `type.each` (E2); `embed` e `build.read`, com os bytes lidos na chave de cache (E1, E3); orçamentos que dizem onde estava o trabalho (E4). | `type-each`, `comptime-inputs`, `comptime-budget-where` | `type.make`, a segunda primitiva de E2. |
+| G. Paralelismo do programa | O garfo em struct, em série: a referência (G6, G7). | `fork-struct`, `par-serial` | O executor de green threads (G5), a prova de que os ramos só leem (G1) e a prova de sobreposição real. |
+
+O caminho proposto para o que falta está em [O que falta](#o-que-falta-e-o-caminho-proposto).
+
+### O que mudou, commit a commit
 
 | Etapa | O que mudou | Prova | Commit |
 |---|---|---|---|
@@ -102,22 +127,24 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | B | As chaves de cache saem de uma passada só (antes: um XOR mantido durante o carregamento). As entradas do cache são achadas por índice. | `cache-warm-linear` | `99d1348`, `68c39b8`, `95815b1` |
 | B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `64af449`, `a080ed9` |
 | B | A chave de cache de um arquivo é uma árvore de Merkle sobre o que ele importa e o `mod.modal` do domínio, com um ciclo como um nó só. Editar um arquivo não invalida quem não depende dele. | `cache-unrelated-edit`, `cache-stale-comptime` | `95815b1` |
+| D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `8d2773e` |
 | C | Ficha de efeitos por função e por especialização (C1, C4), coletada com ou sem `--sig` e impressa por ele. As chamadas são uma tabela só de arestas com flags, fechada uma vez por componentes fortemente conexos (Tarjan iterativo), no lugar dos dois pontos fixos (kinds e conjuntos de erros). | `effect-card` | `b432cad` |
 | C | `build.modal` em Modal, ao lado da entrada, com `std.build`: o limite de efeitos de um domínio (C2). Uma chamada de fora a uma função cuja ficha passa do limite é erro no limite; sem limite, o `--audit` lista o que cada domínio traz (C3). | `effect-limit` | `3296ae2` |
 | C | As configurações do build saem do `mod.modal` para o `build.modal`, como valores calculados em Modal; o `build.modal` é checado antes de todos os arquivos. A imagem bare-metal de `examples/board` ficou idêntica. | `build-settings` | `e7f2ba1` |
-| U1 | `F, nil`: o primeiro passo das uniões gerais, com a representação de `T, error` (o valor e uma palavra, 0 ou 1) e nada subindo. O nil tem de ser tomado onde a função é chamada. | `optional-result` | `eee465c` |
-| F1 | Cache por produto, no produto corpo: a chave cobre o próprio texto e as declarações do que o arquivo importa; a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas, e as chamadas que viu (também as dos genéricos que especializou). | `cache-body-product`, `cache-measure` | `cb1f67c`, `aa15a93` |
-| F3, F4 | Sem caminhos absolutos (relativos à pasta de trabalho ou à std); no máximo 50 MB, saem os arquivos usados há mais tempo; entradas de arquivos que o programa não carrega mais saem. | `cache-relocate-size` | `3cca53d` |
+| U1 | `F, nil`: o primeiro passo das uniões gerais, com a representação de `T, error` (o valor e uma palavra, 0 ou 1) e nada subindo. O nil tem de ser tomado onde a função é chamada. Decisões: [R2–R4](#decisões-de-claude-à-espera-de-revisão). | `optional-result` | `eee465c` |
+| F1 | Cache por produto, no produto corpo: a chave cobre o próprio texto e as declarações do que o arquivo importa; a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas, e as chamadas que viu (também as dos genéricos que especializou). Decisões: R5–R7. | `cache-body-product`, `cache-measure` | `cb1f67c`, `aa15a93` |
+| F3, F4 | Sem caminhos absolutos (relativos à pasta de trabalho ou à std); no máximo 50 MB, saem os arquivos usados há mais tempo; entradas de arquivos que o programa não carrega mais saem. Decisão: R8. | `cache-relocate-size` | `3cca53d` |
 | F5 | O projeto de medição: `examples/run` sobre uma cópia da std; `--stats` diz quantos arquivos o cache pulou. | `cache-measure` | `90516b3` |
-| E2 | `type.each(T, F: regra)` em std: o compilador escreve a struct como texto, uma unidade própria (`grid: struct { [1024]F x, ... }`), declarada como qualquer arquivo; `F` no campo i é o tipo do campo i de T. Decidido por Claude, à espera da sua revisão: a ligação vira a struct no arquivo que a escreveu; métodos com `self: grid` se prendem a ela; valores iniciais e métodos de T não passam. Limite atual: campo de tipo array (`[N]F`) ainda não é suportado pelos backends dentro de struct. | `type-each` | `1915518` |
-| E4 | Os orçamentos `comptime_steps` e `comptime_depth` já existiam no `build.modal`; o erro agora diz onde estava o trabalho: a função que rodava e a cadeia de chamadas em curso, uma sequência de chamadas da mesma função contada uma vez. | `comptime-budget-where` | `011aa1a` |
-| E1, E3 | `embed(path)` em std e `build.read(pasta)` no `build.modal`. O compilador lê o arquivo antes de checar e a ligação vira `config := "..."` no próprio arquivo; os bytes lidos (o manifesto das entradas) entram na chave de cache do arquivo que os leu, e o texto do `build.modal` na de todos. Decidido por Claude, à espera da sua revisão: o caminho é um literal, relativo à pasta do `build.modal`, sem `..`; até 8 MB por arquivo; o cache continua ligado com um `build.modal` sem limites de domínio (com limites, desliga, como antes). | `comptime-inputs` | `365c833` |
-| G7 (série) | O garfo em struct, `v.T{ a: f, b: expr }`: o parser o escreve como `T{ a: f(v), b: expr }`, calculado em série, na ordem do código, que é a referência serial (G6: o executor só pode mudar o tempo). Decidido por Claude, à espera da sua revisão: o primeiro passo exige o tipo (`v.T{`, colado como num literal) e um nome à esquerda; `nome` sozinho é `nome: nome`, a função aplicada ao valor. | `fork-struct` | `e3383aa` |
-| D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `8d2773e` |
+| E2 | `type.each(T, F: regra)` em std: o compilador escreve a struct como texto, uma unidade própria (`grid: struct { [1024]F x, ... }`), declarada como qualquer arquivo; `F` no campo i é o tipo do campo i de T. Decisões: R9, R10. Um campo array (`[N]F`) é checado mas ainda não roda: ver [O que fica](#o-que-fica-escolhas-de-desenho-e-limites-conhecidos). | `type-each` | `1915518` |
+| E4 | Os orçamentos `comptime_steps` e `comptime_depth` já existiam no `build.modal`; o erro agora diz onde estava o trabalho: a função que rodava e a cadeia de chamadas em curso, uma sequência de chamadas da mesma função contada uma vez. Decisão: R13. | `comptime-budget-where` | `011aa1a` |
+| E1, E3 | `embed(path)` em std e `build.read(pasta)` no `build.modal`. O compilador lê o arquivo antes de checar e a ligação vira `config := "..."` no próprio arquivo; os bytes lidos (o manifesto das entradas) entram na chave de cache do arquivo que os leu, e o texto do `build.modal` na de todos. Decisões: R9, R11, R12. | `comptime-inputs` | `365c833` |
+| G7 (série) | O garfo em struct, `v.T{ a: f, b: expr }`: o parser o escreve como `T{ a: f(v), b: expr }`, calculado em série, na ordem do código, que é a referência serial (G6: o executor só pode mudar o tempo). Decisões: R14, R15. | `fork-struct` | `e3383aa` |
 
-**Correções encontradas durante a implementação.** Sete defeitos apareceram fora da lista do estudo:
+### Defeitos achados fora da lista do estudo
 
-- **Método em struct global ou aninhada no nativo** (`8ec22b1`, `b97b0c4`, `6ad9035`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas.
+Sete defeitos apareceram durante a implementação, cada um corrigido com um caso que o fixa:
+
+- **Método em struct global ou aninhada no nativo** (`8ec22b1`, `b97b0c4`, `6ad9035`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas. Prova `method-receiver`.
 - **Ponteiros nulos com tamanho zero** (`68c39b8`, `441a0b7`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
 - **Panics que não subiam** (`d097b39`). O conjunto de erros só seguia chamadas diretas. Uma cláusula cujo padrão não casa passa à seguinte sem aresta, então `within` e `main` diziam não poder parar enquanto `primitives.modal` para em `check`. Uma função nomeada num braço (`.(u64: half)`) e uma chamada ligada também deixavam as panics para trás.
 - **`--sig` quadrático e sem memória** (`b432cad`). A testemunha de cada motivo reservava vetores do tamanho do grafo na arena por função, e a linha era contada desde o início do arquivo. Uma cadeia de 20.000 funções que imprimem esgotava 1 GB; agora leva 56 ms. No `big` do bench, de 996 para 148 ms.
@@ -125,22 +152,19 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 - **Estágio sobre método e com valor string ou struct** (achado em U1). `b.grow(4).(error: 0)` não era reconhecido como estágio sobre chamada que pode falhar (a busca era só por nome), e um estágio cujo valor é string ou struct não compilava: o C iniciava o valor com `= 0` e convertia a struct com um cast, o nativo recusava o valor struct. Os dois valem agora para `, error` e para `, nil` (`62f1f54`, `examples/run/stage_values.modal`).
 - **Build em glibc** (`2556f11`, `962680c`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
 
-**Os limites que restavam foram removidos** (`6ad9035`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`). O alias de receptor global no nativo, os tetos de representação e a chave de cache conservadora não existem mais. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica é escolha de desenho, não teto:
+### O que fica: escolhas de desenho e limites conhecidos
 
-- **Um teto de arquivos ainda existe, alto.** 1.048.576 arquivos: o `Symbol` guarda o arquivo em 20 bits para continuar com 24 bytes. A tabela de arquivos é espaço de endereçamento reservado (`MAP_NORESERVE`, sem huge pages), e só o que carrega é tocado: a partida não ficou mais lenta.
+Os tetos de representação que o estudo encontrou foram removidos (`6ad9035`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`): o alias de receptor global no nativo, os limites de capturas, parâmetros e arquivos e a chave de cache conservadora. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica:
+
+- **Um teto de arquivos, alto.** 1.048.576 arquivos: o `Symbol` guarda o arquivo em 20 bits para continuar com 24 bytes. A tabela de arquivos é espaço de endereçamento reservado (`MAP_NORESERVE`, sem huge pages), e só o que carrega é tocado: a partida não ficou mais lenta.
 - **Um arquivo com `import` num corpo não entra no cache**, nem quem depende dele: seu corpo pode depender de arquivos que nenhuma declaração nomeia. A std não tem nenhum.
-- **A granularidade do cache é o arquivo.** Editar o corpo de uma dependência invalida quem a importa, mesmo que esse corpo nunca seja lido em comptime nem inlinado. Invalidar só quem consultou o produto alterado (assinatura, valor de comptime, corpo inline) é a etapa F.
+- **O que se checa de novo é o arquivo inteiro.** Desde F1, editar um corpo só invalida os arquivos que o alcançam por chamadas, mas um arquivo invalidado é checado por inteiro. Valor de comptime e corpo inline ainda não são produtos com chave própria (o resto de F1).
+- **Com limites de domínio no `build.modal`, o cache desliga**, porque a ficha de efeitos não está no cache. Sem limites, o cache vale, e o texto do `build.modal` entra em toda chave.
+- **Um campo array feito por `type.each` é checado mas não roda.** Com `grid := type.each(point, F: [4]F)`, `grid g` passa na checagem; ler `g.x[1]` dá `backend c: a value of type [4]u8 is not supported yet` no C e `indexing an array that is not a local or a parameter is not supported yet` no nativo, e escrever `g.x[1] = 7` é recusado já na checagem (`only the elements of an array local or parameter can be assigned`). O exemplo da decisão E2, `F: [1024]F`, depende de campos array em struct; a prova `type-each` usa `F: F`, `F: u64` e `F: []u8`.
 
-**Roteiro das etapas C, E, F e G.** São desenho de longo prazo: cada uma fixa um contrato que os três caminhos (C, VM e nativo) precisam respeitar, e o primeiro passo de cada uma é uma prova que ainda não pode passar.
+### Decisões do dono
 
-| Etapa | O que já existe | Primeiro passo verificável |
-|---|---|---|
-| C. Contratos comuns | **Feita** (`effect-card`, `effect-limit`, `build-settings`): a ficha única, calculada sempre e uma vez, lida por `--sig`, `--audit` e pelos limites do `build.modal`, observada em C, ELF e VM; as configurações do build no `build.modal`. | O que fica para outras etapas: a ficha no cache (F), para que o cache volte a valer com um `build.modal`; `cache_max` (F) e o executor (G) entram no `build.modal` quando existirem. VM e nativo **não** passam a decidir pela ficha: o código é gerado enquanto o programa é checado, quando a ficha de quem vem depois ainda não está fechada, e recalcular o fecho a cada consulta tornaria a compilação quadrática; a VM continua recusando pela instrução, que é a rede de segurança de qualquer forma. |
-| E. Metaprogramação | Reflexão por `typeof(T).at(i)` na VM, com descritores agora sem limite. | Manifesto das entradas que uma avaliação de comptime leu (arquivos, descritores, configuração do domínio) e chave de cache derivada dele. A prova edita uma entrada não lida e mostra que o resultado é reaproveitado. |
-| F. Escala de produção | Cache por arquivo, com chave de Merkle sobre as dependências; índices que crescem com o build em unidades, pastas, manifestos e entradas; até 1.048.576 arquivos. | Cache por produto: assinatura, valor de comptime e corpo inline com chaves próprias, invalidando só quem os consultou (§3.3). A prova estende `cache-stale-comptime` a uma edição de corpo que nenhum cliente observa. |
-| G. Paralelismo do programa | A referência serial (`par-serial`) e a sintaxe proposta, rejeitada pelo parser (`proposals`). | `.(par a: f, b: g)` sobre leituras sem alias, executado em série primeiro, com a mesma saída da referência; depois um executor hospedado e a prova de sobreposição real. |
-
-**Decisões do dono para C, E, F e G** (2026-12-06). Cada linha foi aprovada; o que está marcado *em aberto* ainda não.
+Aprovadas em 2026-12-06.
 
 | # | Decisão |
 |---|---|
@@ -166,29 +190,57 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | G6 | O garfo nunca muda o resultado, só o tempo. Em bare metal, roda como green threads num núcleo. |
 | G7 | Sintaxe: **o garfo em struct**, `bytes.{ crc: crc32, linhas: contar_linhas }` (o tipo pode vir escrito: `bytes.resumo{ ... }`). Cada campo é um estágio: um nome sozinho é uma função que recebe o valor, e uma expressão é calculada. `nome:` dentro de `.{ }` é sempre campo, nunca braço. Sem palavra-chave `par`. |
 
-**Uniões gerais: decisões de U1, tomadas por Claude e à espera da sua revisão** (2026-12-06, com o trabalho autônomo aprovado). (1) O lado que um `return` escolhe vem do tipo do valor: `return nil` é o lado nil. (2) Diferente de `error`, o nil de `F, nil` precisa ser tomado onde a função é chamada (`nil:` ou `_:`), senão é erro de compilação; nada sobe. (3) O primeiro passo é só `F, nil`, com a representação que `T, error` já tem: o valor e uma palavra (0 para o valor, 1 para nil). Um valor `F, nil` vive só onde a chamada está (nenhum local guarda os dois lados), e `return f()` passa os dois lados adiante numa função com o mesmo resultado. O próximo passo (U2) é a união como tipo: `A, B` quaisquer, guardada em local e campo, e `field(v, i)` sobre os lados.
+**Uniões gerais** (aprovadas; logo depois de C). O resultado de dois lados que já existe (`parse(s): u64, error`, consumido com `.(u64: ..., error: ...)`) passa a aceitar tipos quaisquer: `A, B`, e mais de dois. O opcional é `F, nil`, sem operador novo (`achar(3).(u64: usar, nil: 0)`), e `field(v, i)` percorre os lados. Antes de U1, o parser recusava tudo que não fosse `T, error`; hoje aceita também `F, nil`.
 
-**Etapa F: o que fiz e decidi (Claude, à espera da sua revisão).** (1) A identidade de uma função no cache é o nó da sua declaração no arquivo, estável enquanto o texto das declarações é o mesmo, o que a chave confere primeiro. (2) Um genérico só é checado nas especializações; as chamadas do seu corpo ficam guardadas na entrada do arquivo que o especializou, e só um genérico cujas chamadas ninguém viu traz o arquivo e os imports inteiros. (3) Um nome ligado a uma função no nível de módulo (`map := import(array).map`) não conta como chamada. (4) O tamanho máximo é fixo em 50 MB: `cache_max` só entra no `build.modal` quando o cache valer com um `build.modal` (com limites de domínio ele desliga o cache, porque a ficha de efeitos não está no cache; sem limites, desde a etapa E, o cache vale e o texto do `build.modal` entra em toda chave). **Falta de F:** F2 (o código de máquina por função no cache) e, de F1, os produtos valor de comptime e corpo inline. Os dois pedem que a geração de código use o cache, que hoje vale só para checar: o código de uma função depende dos corpos que ela inline e das constantes que ela dobra, que viram parte da chave.
+**Arquivos: duas coisas diferentes, as duas em std** (aprovado). A **leitura de arquivo** (`io.read`) é I/O em tempo de execução, escrita em Modal sobre as chamadas de sistema; pede o mesmo pré-requisito de G5, código Modal pedir operações ao sistema (abrir, ler, fechar), e hoje só existe `std.sys.put`. O **`embed`** roda na compilação: os bytes do arquivo viram uma constante do programa, como já acontece com uma string que o compilador calcula. O desenho aprovado punha no compilador só um porteiro na VM de compilação, ao lado do diário de saída (`ct_out`), que aceita só arquivos declarados no `build.modal`, anota cada um como entrada da avaliação (para o cache) e recusa ambiente e relógio. A implementação (`365c833`) cumpre as três regras por outro caminho, descrito em R9.
 
-**Etapa E: o que fiz e decidi (Claude, à espera da sua revisão).** (1) `type.each` e `embed` são funções da std; o compilador reconhece a ligação de módulo a elas e, antes de checar qualquer corpo, escreve o resultado como texto Modal: a struct (`grid: struct { [1024]F x, ... }`, uma unidade gerada) e a string (`config := "..."`, no próprio arquivo). Fora de uma ligação de módulo, as duas são erro. (2) O comptime lê só arquivos sob um `build.read(...)` do `build.modal`, por caminho literal, relativo e sem `..`; nunca ambiente ou relógio (E1, E3). (3) O manifesto das entradas lidas é o hash dos bytes que cada arquivo embutiu, na chave de cache dele; o texto do `build.modal` entra na chave de todos. (4) Os orçamentos (E4) contam a cadeia de chamadas em curso no erro. **Falta de E:** `type.make` (um tipo com nomes vindos de dados, `type.make(embed("config.json"))`). Pede que o compilador rode código Modal antes de checar os arquivos (o ler do JSON escrito em Modal, na std), e hoje a avaliação só acontece depois da checagem. O caminho proposto: uma função da std devolve o texto dos campos (`"u64 port, host: []u8"`), o compilador a roda primeiro, só com o que ela alcança na std, e escreve a struct como em `type.each`; cada campo guarda a origem (arquivo e posição no JSON) para o diagnóstico.
+**`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O tamanho do cache e o executor ainda não estão lá: o tamanho é fixo (R8), e o executor (G5) não existe. O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
 
-**Etapa G: o que fiz e o que falta.** O garfo em struct roda em série e é a referência (G6). **Falta de G:** o executor de green threads (G5) e a prova de sobreposição real. O executor precisa de troca de contexto no runtime de cada backend (pilha por tarefa, ponto de troca na junção) e, para a biblioteca de threads do sistema, do pré-requisito de G5: código Modal chamar funções do sistema (`clone`/`futex` no Linux). Antes de qualquer execução paralela, o checker precisa provar G1: os ramos só leem o valor (hoje é verdade porque o garfo parte de um nome passado por valor; com `*T` nos ramos, a prova de que não há escrita é o próximo trabalho).
+**Roadmap, sem data:** rede na std (em tempo de execução) e, se fizer sentido, na compilação, com as mesmas regras do porteiro.
 
-**Uniões gerais: U2, em aberto (precisa do seu aval: é sintaxe).** U1 (`F, nil`) não precisou de forma nova. `A, B` quaisquer precisa de três escolhas que ficam na linguagem:
+### Decisões de Claude à espera de revisão
+
+Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido, Claude adotou a própria recomendação e seguiu. Cada linha diz a escolha e o commit que a implementa. Para revisar, basta responder pelo número (por exemplo, «R14: quero a forma sem tipo já»).
+
+| # | Etapa | Decisão | Commit |
+|---|---|---|---|
+| R1 | C | VM e nativo **não** decidem pela ficha. O código é gerado enquanto o programa é checado, quando a ficha de quem vem depois ainda não está fechada, e recalcular o fecho a cada consulta tornaria a compilação quadrática. A VM continua recusando pela instrução, que é a rede de segurança de qualquer forma. | `b432cad` |
+| R2 | U1 | O lado que um `return` escolhe vem do tipo do valor: `return nil` é o lado nil. | `eee465c` |
+| R3 | U1 | Diferente de `error`, o nil de `F, nil` precisa ser tomado onde a função é chamada (`nil:` ou `_:`), senão é erro de compilação; nada sobe. | `eee465c` |
+| R4 | U1 | O primeiro passo é só `F, nil`, com a representação que `T, error` já tem: o valor e uma palavra (0 para o valor, 1 para nil). Um valor `F, nil` vive só onde a chamada está (nenhum local guarda os dois lados), e `return f()` passa os dois lados adiante numa função com o mesmo resultado. | `eee465c` |
+| R5 | F1 | A identidade de uma função no cache é o nó da sua declaração no arquivo, estável enquanto o texto das declarações é o mesmo, o que a chave confere primeiro. | `cb1f67c` |
+| R6 | F1 | Um genérico só é checado nas especializações; as chamadas do seu corpo ficam guardadas na entrada do arquivo que o especializou, e só um genérico cujas chamadas ninguém viu traz o arquivo e os imports inteiros. | `aa15a93` |
+| R7 | F1 | Um nome ligado a uma função no nível de módulo (`map := import(array).map`) não conta como chamada. | `cb1f67c` |
+| R8 | F4 | O tamanho máximo é fixo em 50 MB. `cache_max` só entra no `build.modal` quando o cache valer com qualquer `build.modal`: com limites de domínio ele desliga, porque a ficha de efeitos não está no cache. | `3cca53d` |
+| R9 | E1, E2 | `type.each` e `embed` são funções da std; o compilador reconhece a ligação de módulo a elas e, antes de checar qualquer corpo, escreve o resultado como texto Modal: a struct (uma unidade gerada) e a string (`config := "..."`, no próprio arquivo). Fora de uma ligação de módulo, as duas são erro. Para `embed`, isso difere do porteiro na VM aprovado em «Arquivos»: o arquivo é lido antes da checagem, e a VM não vê a leitura. | `1915518`, `365c833` |
+| R10 | E2 | A ligação de `type.each` vira a struct no arquivo que a escreveu; métodos com `self: grid` se prendem a ela; valores iniciais e métodos de T não passam. | `1915518` |
+| R11 | E1 | O caminho de `embed` é um literal, relativo à pasta do `build.modal`, sem `..`, e só sob um `build.read(...)`; até 8 MB por arquivo. | `365c833` |
+| R12 | E1, E3 | O manifesto das entradas é o hash dos bytes que cada arquivo embutiu, na chave de cache dele; o texto do `build.modal` entra na chave de todos. O cache continua ligado com um `build.modal` sem limites de domínio (com limites, desliga, como antes). | `365c833` |
+| R13 | E4 | O erro de orçamento mostra a função que rodava e a cadeia de chamadas em curso; uma sequência de chamadas da mesma função conta uma vez (`spin, which called itself N times in a row`). | `011aa1a` |
+| R14 | G7 | O primeiro passo do garfo exige o tipo (`v.T{`, colado como num literal) e um nome à esquerda. A forma sem tipo da decisão G7, `bytes.{ ... }`, ainda não existe. | `e3383aa` |
+| R15 | G7 | Dentro do garfo, `nome` sozinho é `nome: nome`, a função aplicada ao valor. | `e3383aa` |
+
+### À espera do dono: U2
+
+U1 (`F, nil`) não precisou de forma nova. `A, B` quaisquer precisa de três escolhas que ficam na linguagem, e por isso esperam o aval do dono:
 
 1. *Como um braço nomeia um lado cujo tipo não é um nome.* Um padrão é um nome ou um literal: `u64:` e `point:` funcionam, `[]u8:` não tem como ser escrito. Recomendação: um lado é nomeado pelo nome do seu tipo; um tipo sem nome ganha um (`text: []u8`, um apelido) e o braço usa `text:`.
 2. *Como escrever o tipo de uma união num campo ou num parâmetro.* Hoje `u64, nil` só aparece depois do `:` de um resultado; numa lista de campos ou parâmetros a vírgula já separa itens. Recomendação: a união tem nome, declarada como uma struct, mas sem palavra: `valor: u64, text, nil` em nível de módulo, e então `valor v` num campo ou parâmetro. Um resultado `: A, B` continua sendo a união sem nome.
 3. *Se os lados têm nome além do tipo* (`circle c, square s`). Recomendação: não. O tipo é o nome do lado, como já é em `u64:` e `error:`; dois lados do mesmo tipo são erro.
 
-A representação proposta junta tudo: os slots de cada lado em ordem e uma palavra no fim, 0 para o primeiro lado. `T, error` e `F, nil` já são casos dela (um segundo lado sem slots, a palavra carregando o erro ou 1).
+A representação proposta junta tudo: os slots de cada lado em ordem e uma palavra no fim, 0 para o primeiro lado. `T, error` e `F, nil` já são casos dela (um segundo lado sem slots, a palavra carregando o erro ou 1). Depois de U2 vêm a união guardada em local e campo e `field(v, i)` sobre os lados.
 
-**Uniões gerais** (aprovadas; logo depois de C). O resultado de dois lados que já existe (`parse(s): u64, error`, consumido com `.(u64: ..., error: ...)`) passa a aceitar tipos quaisquer: `A, B`, e mais de dois. O opcional é `F, nil`, sem operador novo (`achar(3).(u64: usar, nil: 0)`), e `field(v, i)` percorre os lados. Hoje o parser recusa tudo que não seja `T, error`.
+### O que falta e o caminho proposto
 
-**Arquivos: duas coisas diferentes, as duas em std** (aprovado). A **leitura de arquivo** (`io.read`) é I/O em tempo de execução, escrita em Modal sobre as chamadas de sistema. O **`embed`** roda na compilação: os bytes do arquivo viram uma constante do programa, como já acontece com uma string que o compilador calcula. No compilador fica só o porteiro da VM de compilação, ao lado do diário de saída (`ct_out`): ele aceita só arquivos declarados no `build.modal`, anota cada um como entrada da avaliação (para o cache) e recusa ambiente e relógio. Pré-requisito em comum com G5: código Modal pedir operações ao sistema (abrir, ler, fechar); hoje só existe `std.sys.put`.
+**F: F2 e o resto de F1.** O código de máquina por função no cache (F2) e os produtos valor de comptime e corpo inline (F1) pedem que a geração de código use o cache, que hoje vale só para checar. O código de uma função depende dos corpos que ela inline e das constantes que ela dobra, e essas dependências viram parte da chave.
 
-**Roadmap, sem data:** rede na std (em tempo de execução) e, se fizer sentido, na compilação, com as mesmas regras do porteiro.
+**E: `type.make`.** Um tipo com nomes vindos de dados, `type.make(embed("config.json"))`, pede que o compilador rode código Modal antes de checar os arquivos (o leitor de JSON, escrito em Modal, na std), e hoje a avaliação só acontece depois da checagem. O caminho proposto: uma função da std devolve o texto dos campos (`"u64 port, host: []u8"`), o compilador a roda primeiro, só com o que ela alcança na std, e escreve a struct como em `type.each`; cada campo guarda a origem (arquivo e posição no JSON) para o diagnóstico.
 
-**`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, tamanho do cache, executor, `profile`, `stack`, `output_buffer`, os orçamentos `max_code` e `max_ram`, e o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`). O `mod.modal` fica com o que é do módulo: os arquivos que formam a face do domínio, `implicit_self`, `nil_return` e `version`.
+**G: o executor e a prova de G1.** O executor de green threads (G5) precisa de troca de contexto no runtime de cada backend (pilha por tarefa, ponto de troca na junção) e, para a biblioteca de threads do sistema, do pré-requisito de G5: código Modal chamar funções do sistema (`clone`/`futex` no Linux). Antes de qualquer execução paralela, o checker precisa provar G1, que os ramos só leem o valor. Hoje isso vale porque o garfo parte de um nome passado por valor; com `*T` nos ramos, a prova de que não há escrita é o próximo trabalho.
+
+**Uniões gerais: U2**, à espera do dono ([acima](#à-espera-do-dono-u2)).
+
+**D e C, o resto de §6.** O codec em std, o perfil de plataforma e o tipo nominal com ABI testada (D), e o plano de chamada, a proveniência e a exportação estruturada de um domínio (C), ficaram fora das decisões do dono e não têm etapa marcada.
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
@@ -1277,7 +1329,7 @@ O padrão que os ensaios sugerem para o Modal é medir cada fronteira usando a m
 | F. Escala de produção | Cache por produto, artefatos relocáveis, seletor de um alvo e paralelismo medido. | Builds grandes e edições locais mantêm custo auditável sem perder paridade de comportamento? |
 | G. Paralelismo do programa | Grupo binário de leitura, referência serial, executor hospedado e evidência de sobreposição real. Expandir para fatias exclusivas depois de verificar a separação. | O contrato resiste a alias, contexto implícito, erro duplo e grupo aninhado com um trabalhador? |
 
-Estado: A, B, C e D estão implementadas no branch `study/proofs`, cada uma com prova; das uniões gerais, o primeiro passo, `F, nil` (prova `optional-result`); de F, o cache por corpo, sem caminhos absolutos, com tamanho máximo e medido (provas `cache-body-product`, `cache-relocate-size`, `cache-measure`); de C, a ficha de efeitos, os limites por domínio e as configurações no `build.modal` (provas `effect-card`, `effect-limit` e `build-settings`); de E, `type.each`, `embed` com o manifesto das entradas na chave de cache e os orçamentos que apontam o trabalho (provas `type-each`, `comptime-inputs`, `comptime-budget-where`); de G, o garfo em struct em série (prova `fork-struct`). O que falta de E, F e G está nos parágrafos de cada etapa em [Implementação](#implementação).
+**Estado.** A e B estão feitas; C, no escopo de C1–C4; D, na parte de sintaxe (`.(+ 2)` e `else:`); das uniões gerais, de F, de E e de G, os primeiros passos. O que cada etapa entregou, com as provas, o que falta e as decisões à espera de revisão estão em [Estado por etapa](#estado-por-etapa). As etapas C a G foram redefinidas pelas decisões do dono (C1–C4, F1–F5, E1–E4, G1–G7); a tabela acima é a proposta original do estudo.
 
 O caso transversal mais produtivo é **um codec binário sobre buffer fornecido pelo chamador**. Em desktop, uma entrada em memória testa sucesso, falha e replay. Em firmware, a aplicação fornece capacidades de plataforma. A mesma API usa `.(...)`, pode consultar metadados gerados, retorna erro ou valor, conserva a procedência do buffer e exige pouca alocação. As propriedades testáveis passam pelo frontend, análise, interpretação MIR e emissão nativa. Esse caso dá ao projeto uma linha de base antes de generalizar handlers, functors, macros de gramática e paralelismo.
 
