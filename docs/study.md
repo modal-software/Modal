@@ -284,7 +284,7 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R38 | Arquivos (R27) | Um `assert` de std no corpo de uma função feita uma vez por tipo, cuja condição o compilador sabe calcular para aquela especialização (`assert(sizeof(B) == 1)` com B ligado), é verificado na compilação: falso é erro **na chamada que fez a especialização**, de onde veio o tipo errado, com a condição, os tipos ligados e o lugar do assert. Vale para comparações (`== != < > <= >=`) entre valores exatos (números, `sizeof`, constantes, valores ligados) e para `true`/`false`. Assim `read` continua aceitando qualquer array de bytes e recusa `[4]u32` ao compilar, sem regra nova na linguagem: o assert que já estava em `file.modal` passa a valer antes. Um assert que depende de valores do programa continua rodando ao rodar. | `3c9fcba` |
 | R39 | I1 | **Decisão do dono:** os arrays da linguagem (`[N]T`, `[]T`, `[]u8`) são crus, sem métodos. `xs.each(...)` num deles é erro que aponta o estágio, e as funções de std/array.modal e std/bytes.modal chegam a eles só pelo estágio, `xs.(each(...))`. Os métodos vão ser de um tipo da std, em std/array.modal, para quem usa a std; o desenho dele está [à espera do dono](#à-espera-do-dono-o-tipo-array-da-std). | `51b4121` |
 | R40 | Tipo array da std | `[..]T`, o **slice** (decisão do dono: tamanho só ao rodar), está feito como **tipo de parâmetro imutável**: dois slots, endereço e tamanho, montados na chamada a partir de `[N]T` ou `*[N]T` (ou passados adiante). `xs[i]` checa o limite ao rodar, `xs.len` lê o segundo slot, `for` percorre, e variável de tipo funciona (`T first(xs: [..]T)`). É só leitura, como o `[]u8`: escrever um elemento é erro. Local, resultado, campo, variável de módulo e parâmetro mutável de `[..]T` são erro por enquanto, porque pedem decidir de quem é a memória, que é o papel de `array` e `vec`. `[..]u8` é um `[..]T` como os outros; o `[]u8` continua com a representação de string (ponteiro para tamanho e bytes), e unificar os dois fica para depois. No nativo, uma função com parâmetro `[..]T` não é inlinada (um argumento de dois slots, como uma struct). As funções da std (`each`, `fold`, ...) ainda não chegam a um `[..]T` por estágio. | `4092c7a` |
-| R41 | Tipo array da std | A forma de estágio que o dono escreveu, `xs.(push: v)` e `xs.(pop)`: um braço cujo padrão é o nome de uma função (livre, ou da std para o tipo do valor) é a chamada dela com o valor do estágio primeiro, `push(xs, v)`. O nome de um valor continua sendo padrão (`n.(limit: 0)`), e `error`/`nil` também. Numa cadeia, um braço de chamada que vem primeiro é separado dos outros: `xs.(find: f).(nil: 0)` chama `find` e o `nil` toma o resultado. Para decidir, olha-se só o nome, sem checar o valor (um braço depois pode ser o que toma o erro dele). Um argumento só por braço; mais de um ainda não tem forma. | — |
+| R41 | Tipo array da std | A forma de estágio que o dono escreveu, `xs.(push: v)` e `xs.(pop)`: um braço cujo padrão é o nome de uma função (livre, ou da std para o tipo do valor) é a chamada dela com o valor do estágio primeiro, `push(xs, v)`. O nome de um valor continua sendo padrão (`n.(limit: 0)`), e `error`/`nil` também. Numa cadeia, um braço de chamada que vem primeiro é separado dos outros: `xs.(find: f).(nil: 0)` chama `find` e o `nil` toma o resultado. Para decidir, olha-se só o nome, sem checar o valor (um braço depois pode ser o que toma o erro dele). Um argumento só por braço; mais de um ainda não tem forma. | `a805648` |
 
 ### À espera do dono: o tipo array da std
 
@@ -302,12 +302,28 @@ Decidido pelo dono (2026-12-06), depois de R39, e redefinido depois de R40:
 - Dois tipos da std, `array` e `vec`, são modalidades diferentes, com os métodos (`each`, `map`, `fold`, `find`, `walk`, ...). Os arrays crus da linguagem continuam sem métodos (R39).
 - O `[]u8` de hoje é um caso de array de bytes com tamanho ao rodar, ainda com representação de string.
 
-Ainda em aberto, com a proposta de Claude:
+Respostas do dono (2026-12-06):
 
-1. *O que faz um `[]T` crescer e encolher.* Proposta: expressões que já existem dizem o novo tamanho, `xs = xs + [v]` (cresce um), `xs = xs[..n]` (encolhe a n), em vez de métodos (o array cru não tem métodos). Alternativa: funções da std por estágio, `xs.(push(v))`, `xs.(pop())`.
-2. *Quando a execução não diz o tamanho na compilação.* "Medido na compilação pela execução" vale quando o compilador consegue contar: um laço de contagem conhecida, ramos de tamanhos conhecidos (o maior deles). Quando o crescimento depende de um dado de entrada (`for` sobre um arquivo lido), o compilador não pode medir. Proposta: aí é erro, que pede um limite (`[]T` com teto escrito) ou um `vec` da std, que usa um alocador. Assim `[]T` continua sem alocação escondida.
-3. *O array que só cresce e o que só encolhe.* Sem símbolos, a proposta é um nome: os modos de `array` e `vec` da std (`vec` só cresce, ou cresce e encolhe; `array` de capacidade fixa encolhe e volta até ela), ou uma palavra antes do tipo, como `grows []T` e `shrinks []T`. Fica para o dono.
-4. *Struct genérica.* `array` e `vec` precisam de uma struct com `T` (`array: struct { [..]T items, u64 cap }`), que a linguagem ainda não tem.
+```modal
+xs: vec(u8) = {}     -- o tipo da std: os métodos de std/array.modal valem nele
+xs.push(v)
+xs.pop()
+
+xs: []u8 = {}        -- o array cru: as mesmas funções, por estágio
+xs.(push: v)         -- feito: R41
+xs.(pop)
+```
+
+- O tamanho de um `[]T` que cresce é dito no tipo: depois de crescer um, ele é `[N + 1]T`.
+- Encolher: `xs[..n]`. Crescer: `xs[n..]`.
+
+Ainda em aberto:
+
+1. *`xs[n..]` cresce até n?* Em Rust, Go e Python, `xs[n..]` é "de n até o fim" (o que também encolhe: tira os n primeiros). Se em Modal `xs[n..]` for "cresce até n", um leitor vindo dessas linguagens lê o contrário. Claude pede a confirmação antes de implementar.
+2. *`[N + 1]T` e laços.* Se cada `push` muda o tipo de `[N]T` para `[N + 1]T`, um `push` dentro de um `for` de contagem conhecida dá um tipo conhecido no fim, mas dentro de um laço que depende de um dado de entrada o compilador não sabe o N. Proposta: aí é erro, que pede um teto escrito ou um `vec`.
+3. *De onde vem a memória de um `vec(u8) = {}`.* Proposta: do contexto `arena` (o alocador que a linguagem já tem), sem alocação escondida.
+4. *O array que só cresce e o que só encolhe* continuam sem forma.
+5. *Struct genérica.* `vec(u8)` pede uma struct com `T`, que a linguagem ainda não tem.
 
 ### À espera do dono: U2
 
