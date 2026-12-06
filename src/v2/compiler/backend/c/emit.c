@@ -723,6 +723,10 @@ static void out_type(Emit *e, TypeId t, uint32_t at)
     {
         out_struct_name(e, type_ref(t));
     }
+    else if (k == T_DYN)
+    {
+        PUT(e, "m_dyn");
+    }
     else if (k == T_PTR && type_kind(type_ref(t)) == T_ARRAY) // *[N]T: a pointer to its first element
     {
         out_type(e, type_ref(type_ref(t)), at);
@@ -944,6 +948,16 @@ static void emit_as(Emit *e, NodeId id, TypeId want)
         out_desc_address(e, type_ref(have));
         PUT(e, " })");
         (void)tid;
+        return;
+    }
+    if (type_kind(want) == T_DYN && type_kind(have) != T_DYN) // an array (or a reference to one): its address and length
+    {
+        TypeId a = type_kind(have) == T_PTR ? type_ref(have) : have;
+        char len[40];
+        snprintf(len, sizeof(len), "), %lluull})", (unsigned long long)type_len(a));
+        PUT(e, "((m_dyn){(const void *)(");
+        emit_expr(e, id);
+        put(e, len);
         return;
     }
     if (type_kind(want) == T_PTR && type_kind(have) == T_STRUCT)
@@ -2315,6 +2329,27 @@ static void emit_index(Emit *e, NodeId id)
         PUT(e, ")]; })");
         return;
     }
+    if (type_kind(at) == T_DYN) // `xs[i]` of a `[..]T`: in its length, which the run knows
+    {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "m_i%u", id);
+        PUT(e, "({ m_dyn ");
+        put(e, tmp);
+        PUT(e, " = ");
+        emit_expr(e, n->a);
+        PUT(e, "; ((const ");
+        out_type(e, type_ref(at), n->tok);
+        PUT(e, " *)");
+        put(e, tmp);
+        PUT(e, ".ptr)[m_index((uint64_t)(");
+        emit_expr(e, n->b);
+        PUT(e, "), ");
+        put(e, tmp);
+        PUT(e, ".len, ");
+        out_place(e, n->tok, "index out of range (past the array's length)");
+        PUT(e, ")]; })");
+        return;
+    }
     emit_expr(e, n->a);
     at = type_kind(at) == T_PTR ? type_ref(at) : at; // `p: *[N]T`: indexed in place
     const AstNode *ix = NODE(u, n->b);
@@ -2655,7 +2690,8 @@ static void emit_expr(Emit *e, NodeId id)
     case AST_SELECTOR:
     {
         SymId member = u->refs[id];
-        if (u->types[n->a] == T_STR && TOK(u, n->tok)->len == 3 && memcmp(TSTART(TOK(u, n->tok)), "len", 3) == 0)
+        if ((u->types[n->a] == T_STR || type_kind(u->types[n->a]) == T_DYN) && TOK(u, n->tok)->len == 3 &&
+            memcmp(TSTART(TOK(u, n->tok)), "len", 3) == 0)
         {
             PUT(e, "((uint64_t)("); // `s.len`
             emit_expr(e, n->a);
@@ -3070,7 +3106,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
             PUT(e, "uint64_t ");
             put(e, hi);
             PUT(e, " = ");
-            if (at == T_STR)
+            if (at == T_STR || type_kind(at) == T_DYN)
             {
                 PUT(e, "(");
                 emit_expr(e, h->a);
@@ -3961,6 +3997,12 @@ static const char *const prelude =
     "    const uint8_t *ptr;\n"
     "    size_t len;\n"
     "} m_str;\n"
+    "\n"
+    "typedef struct\n" // `[..]T`: a length only the run knows
+    "{\n"
+    "    const void *ptr;\n"
+    "    uint64_t len;\n"
+    "} m_dyn;\n"
     "\n"
     "#define M_STR(s) ((m_str){(const uint8_t *)(s), sizeof(s) - 1})\n"
     // std.sys.call: a Linux system call, made here (no C library function is called for it).

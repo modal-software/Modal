@@ -1399,6 +1399,11 @@ static int fits(TypeId from, TypeId to)
     {
         return 1; // any reference is an *any: it takes the type of what it points to along
     }
+    if (type_kind(to) == T_DYN) // `[..]T` takes an array of T, or a reference to one: its address and length
+    {
+        TypeId a = type_kind(from) == T_PTR ? type_ref(from) : from;
+        return type_kind(a) == T_ARRAY && type_ref(a) == type_ref(to);
+    }
     return 0; // a value is never a reference by itself: `&x` makes one (and `*p` reads one)
 }
 
@@ -1783,6 +1788,10 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
     case AST_TYPE_SLICE:
     {
         TypeId elem = resolve_type(u, n->a, owner, loud);
+        if (n->aux == 1) // `[..]T`: a length only the run knows
+        {
+            return elem == T_NONE ? T_NONE : type_make(T_DYN, elem);
+        }
         return elem == T_U8 ? T_STR : elem == T_NONE ? T_NONE : type_make(T_SLICE, elem);
     }
     case AST_TYPE_PTR:
@@ -4042,6 +4051,14 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
         {
             at = type_ref(at);
         }
+        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_kind(at) == T_DYN)
+        {
+            at = type_ref(at); // `[..]T` given a `[..]u32`
+        }
+        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_kind(at) == T_PTR && type_kind(type_ref(at)) == T_ARRAY)
+        {
+            at = type_ref(type_ref(at)); // `[..]T` given `&xs`
+        }
         else if (n->kind == AST_TYPE_PTR && NODE(u, n->a)->kind == AST_TYPE_SLICE && type_kind(at) == T_ARRAY)
         {
             at = type_ref(at); // `out: *[]U` given `&out`: (a reference to) the array
@@ -4550,7 +4567,7 @@ static NodeId length_name_node(const Unit *u, NodeId param)
     {
         t = NODE(u, t)->a;
     }
-    if (!t || NODE(u, t)->kind != AST_TYPE_SLICE)
+    if (!t || NODE(u, t)->kind != AST_TYPE_SLICE || NODE(u, t)->aux == 1) // (`[..]T`: its length is the run's)
     {
         return 0;
     }
@@ -6133,9 +6150,9 @@ static TypeId check_for(Check *c, NodeId id)
     {
         TypeId xt = check_expr(c, what);
         TypeId at = type_kind(xt) == T_PTR ? type_ref(xt) : xt;
-        TypeId elem = at == T_STR                                                  ? T_U8
-                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE ? type_ref(at)
-                                                                             : T_NONE;
+        TypeId elem = at == T_STR ? T_U8
+                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE || type_kind(at) == T_DYN ? type_ref(at)
+                                                                                                         : T_NONE;
         if (xt != T_NONE && xt != T_EXTERN && elem == T_NONE)
         {
             char got[64];
@@ -6267,7 +6284,7 @@ static TypeId check_selector(Check *c, NodeId id)
     TypeId base = (is_self_node(u, n->a) && c->has_self) ? set_type(c, n->a, self_type(c))
                                                          : check_expr(c, n->a);
     SymId s = struct_of(base);
-    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY ||
+    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY || type_kind(base) == T_DYN ||
                                  (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)))
     {
         return T_U64; // every collection's length (an array's: a constant)
@@ -7990,6 +8007,15 @@ static int is_arena(TypeId t)
     return len == 5 && memcmp(name, "arena", 5) == 0;
 }
 
+// `[..]T` is, for now, the type of an immutable parameter only: a view of the caller's array,
+// read in place. A local, a result or a field of it waits for the std types array and vec.
+static void dyn_only_param(Unit *u, uint32_t tok)
+{
+    diag_at(u, tok, "error",
+            "[..]T is, for now, the type of an immutable parameter only (`xs: [..]u32`): it reads the "
+            "caller's array in place. A local, a result, a field or a mutable one is not built yet");
+}
+
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 {
     Unit *u = c->u;
@@ -8108,6 +8134,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     result_of = kind == AST_FN_LIT ? 0 : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(u, ret_node, owner, 1);
     result_of = outer_result;
+    if (type_kind(c->ret) == T_DYN)
+    {
+        dyn_only_param(u, ret_node ? NODE(u, ret_node)->tok : NODE(u, fn)->tok);
+        c->ret = T_NONE;
+    }
     int saved_fails = c->fails, saved_gives_nil = c->gives_nil;
     {
         NodeId sig = NODE(u, fn)->b;
@@ -8129,8 +8160,12 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         }
         if (!is_self_token(TSTART(name), (int)name->len))
         {
-            push_local(c, NODE(u, p)->tok, param_type(u, p, owner, 1),
-                       (NODE(u, p)->flags & AST_F_MUT) != 0);
+            TypeId pt = param_type(u, p, owner, 1);
+            if (type_kind(pt) == T_DYN && (NODE(u, p)->flags & AST_F_MUT))
+            {
+                dyn_only_param(u, NODE(u, p)->tok); // `[..]u32 xs`: the view is read, never written
+            }
+            push_local(c, NODE(u, p)->tok, pt, (NODE(u, p)->flags & AST_F_MUT) != 0);
             if (kind != AST_FN_LIT && c->locals[c->nlocals - 1].key)
             {
                 pw_roots[c->locals[c->nlocals - 1].key] = pw_bit(param_at); // (a literal's: what any may reach)
@@ -8608,6 +8643,12 @@ static TypeId check_expr(Check *c, NodeId id)
             type = T_U8;
             break;
         }
+        if (type_kind(base) == T_DYN) // `xs[i]` of a `[..]T`: its length is checked when it runs
+        {
+            note_panic(c, PANIC_INDEX);
+            type = type_ref(base);
+            break;
+        }
         if (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)
         {
             base = type_ref(base); // `p: *[24]u8`: p[i] is the array's element, in place
@@ -8718,7 +8759,9 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             diag_at(u, n->tok, "error",
                     u->types[t->a] == T_STR ? "a []u8 is read only: its bytes cannot be assigned"
-                                            : "only the elements of an array local, parameter or field can be assigned");
+                    : type_kind(u->types[t->a]) == T_DYN
+                        ? "a [..]T is read only: it reads the caller's array, and its elements cannot be assigned"
+                        : "only the elements of an array local, parameter or field can be assigned");
         }
         else if (t->kind == AST_INDEX)
         {
@@ -8831,6 +8874,11 @@ static TypeId check_expr(Check *c, NodeId id)
         c->handled = saved_handled;
         c->guard = saved_guard;
         c->local_ref = 0;
+        if (type_kind(type) == T_DYN)
+        {
+            dyn_only_param(u, n->tok); // `ys := xs`: a local of it waits for array and vec
+            type = T_NONE;
+        }
         if (n->b) // the value, then the error (guards.md §5)
         {
             const Token *second = TOK(u, n->b);
@@ -8930,6 +8978,11 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_FIELD_DECL: // a local with its type: `name: T = v`, `T name [= v]` (parse_local)
     {
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
+        if (type_kind(declared) == T_DYN)
+        {
+            dyn_only_param(u, n->tok);
+            declared = T_NONE;
+        }
         if (declared == T_VOID || declared == T_NIL)
         {
             const Token *name = TOK(u, n->tok);
@@ -9210,6 +9263,11 @@ static void check_field(Check *c, NodeId decl, SymId owner)
 {
     const AstNode *n = NODE(c->u, decl);
     TypeId declared = resolve_type(c->u, n->a, owner, 1);
+    if (type_kind(declared) == T_DYN) // a field, or a module variable, of it: waits for array and vec
+    {
+        dyn_only_param(c->u, n->tok);
+        return;
+    }
     if (owner)
     {
         check_register(c, decl, owner, declared);

@@ -639,6 +639,8 @@ Layout type_layout(TypeId t)
         return (Layout){tg->ptr_size, tg->ptr_size};
     case T_STRUCT:
         return struct_layout(type_ref(t));
+    case T_DYN: // `[..]T`: the elements' address, then how many
+        return (Layout){16, 8};
     case T_ARRAY: // its elements, one after another
     {
         Layout e = type_layout(type_ref(t));

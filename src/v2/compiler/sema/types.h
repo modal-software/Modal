@@ -39,6 +39,7 @@ typedef enum
     T_FUNC,                   // ref = function symbol (first of its overload set)
     T_TYPE,                   // ref = struct symbol: the type itself used as a value, `T.new()`
     T_ARRAY,                  // ref = element type, len = its count: `[24]u8`
+    T_DYN,                    // ref = element type: `[..]T`, a length only the run knows (an address and a length)
 } TypeKind;
 
 typedef struct

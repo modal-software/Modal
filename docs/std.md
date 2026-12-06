@@ -363,6 +363,14 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
+- **`[..]T`: a length only the run knows** (the owner, R40). `sum(xs: [..]u32)` is one function
+  for every length: it takes a `[4]u32`, a `[7]u32` or `&a`, as an address and a length (two
+  words), where `xs: []T` makes one function per length. `xs[i]` is checked against `xs.len`
+  when it runs, `for x: xs` walks it, and it is passed on as it is; a type variable works
+  (`T first(xs: [..]T): xs[0]`). For now it is an immutable parameter's type only, read in place:
+  its elements cannot be assigned, and a local, a result, a field or a mutable parameter of it
+  is an error until std's `array` and `vec` (study, "À espera do dono: o tipo array da std").
+  `[]u8` keeps its own representation (the string's: a pointer to its length and bytes).
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

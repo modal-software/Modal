@@ -27,6 +27,7 @@ typedef enum
     AST_TYPE_NAME,   // first ident  (aux = number of extra `.segment`s)
     AST_TYPE_SLICE,  // '['          element
     AST_TYPE_ARRAY,  // '['          element, length (an expression: a literal or a constant's name)
+                     // (AST_TYPE_SLICE with aux 1 is `[..]T`, a length only the run knows)
     AST_TYPE_PTR,    // '*'          pointee
     AST_TYPE_STRUCT, // 'struct'     members
     AST_FN_LIT,      // '('          params       signature (AST_SIG: return type, body)

@@ -1,0 +1,15 @@
+-- [..]T: read only, and for now an immutable parameter's type only.
+nil set(xs: [..]u32) {
+    xs[0] = 1
+}
+[..]u32 make(xs: [..]u32): xs
+nil local(xs: [..]u32) {
+    [..]u32 ys = xs
+    zs := xs
+}
+nil mutable([..]u32 xs) {
+}
+holder: struct { [..]u32 xs }
+main(): u8 {
+    return 0
+}

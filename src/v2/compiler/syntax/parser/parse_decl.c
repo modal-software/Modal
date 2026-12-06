@@ -28,7 +28,8 @@ int type_starts_at(const Token *t)
         return 1;
     case TOK_LBRACKET: // `[]T`, `[N]T` with N a number or a constant's name, or `[xs.len]T`
         return t[1].kind == TOK_RBRACKET ||
-               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT) &&
+               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT ||
+                 t[1].kind == TOK_DOTDOT) &&
                 t[2].kind == TOK_RBRACKET) ||
                (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
                 t[4].kind == TOK_RBRACKET);
@@ -60,6 +61,20 @@ NodeId parse_type(Parser *p)
             {
                 NodeId elem = parse_type(p);
                 type = elem ? node_new(u, AST_TYPE_ARRAY, tok_idx(p, t), elem, length) : 0;
+            }
+            break;
+        }
+        if (p->current->kind == TOK_DOTDOT) // [..]T: a length only the run knows (the owner, after R39)
+        {
+            parser_advance(p);
+            if (parser_consume(p, TOK_RBRACKET, "expected ']' after '[..' (an array whose length the run knows: [..]T)"))
+            {
+                NodeId elem = parse_type(p);
+                type = elem ? node_new(u, AST_TYPE_SLICE, tok_idx(p, t), elem, 0) : 0;
+                if (type)
+                {
+                    NODE(u, type)->aux = 1;
+                }
             }
             break;
         }
@@ -228,8 +243,9 @@ NodeId parse_params(Parser *p, int *has_self)
              (t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT || t[1].kind == TOK_NUMBER ||
               t[1].kind == TOK_STRING || (t[1].kind == TOK_MINUS && t[2].kind == TOK_NUMBER))) ||
             t->kind == TOK_STAR || (t->kind == TOK_LBRACKET && t[1].kind == TOK_RBRACKET) ||
-            (t->kind == TOK_LBRACKET && (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER) &&
-             t[2].kind == TOK_RBRACKET); // [N]T: an array, passed by reference
+            (t->kind == TOK_LBRACKET && (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER ||
+                                         t[1].kind == TOK_DOTDOT) &&
+             t[2].kind == TOK_RBRACKET); // [N]T: an array, passed by reference ([..]T: refused by the checker)
         // A pattern alone (`(0..10) { ... }`, a literal's): its type is the first call's (context.md §60)
         int bare = t->kind == TOK_NUMBER || (t->kind == TOK_MINUS && t[1].kind == TOK_NUMBER) ||
                    t->kind == TOK_STRING;
@@ -752,8 +768,9 @@ int local_decl_at(const Token *t)
             k += 2;
         }
         else if (k->kind == TOK_LBRACKET &&
-                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_DOT) &&
-                 k[2].kind == TOK_RBRACKET) // [N]T, [.]T
+                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_DOT ||
+                  k[1].kind == TOK_DOTDOT) &&
+                 k[2].kind == TOK_RBRACKET) // [N]T, [.]T, [..]T
         {
             k += 3;
         }

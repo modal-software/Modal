@@ -1018,9 +1018,19 @@ static int is_array(TypeId t)
     return type_kind(t) == T_ARRAY;
 }
 
+// `[..]T`: two slots, the elements' address and then how many (a length only the run knows).
+static int is_dyn(TypeId t)
+{
+    return type_kind(t) == T_DYN;
+}
+
 // The frame slots a value of type t takes (an array local: its elements, packed).
 static uint32_t slots_of(TypeId t)
 {
+    if (is_dyn(t))
+    {
+        return 2;
+    }
     if (!is_struct(t) && !is_array(t))
     {
         return 1;
@@ -1698,6 +1708,28 @@ static MirSlot lower_expr(NodeId id);
 static MirSlot lower_call(NodeId id);
 static MirSlot lower_struct_addr(NodeId id);
 static MirSlot element_addr(NodeId id, uint32_t *off);
+static void unsupported(uint32_t tok, const char *what);
+
+// The two slots of a `[..]T` (its address, then its length): a parameter's, the one place a
+// `[..]T` comes from for now.
+static MirSlot dyn_slots(NodeId id)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    MirSlot slot;
+    int ref;
+    if (n->kind == AST_IDENT && find_local_ref(token_name(TOK(u, n->tok)), &slot, &ref) && !ref)
+    {
+        return slot;
+    }
+    unsupported(n->tok, "a [..]T that is not a parameter's name");
+    return temp_n(2);
+}
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
 static MirSlot array_addr(NodeId arr, uint32_t tok);
 static void lower_struct_into(NodeId id, MirSlot dst);
@@ -3343,7 +3375,7 @@ static uint32_t bound_args(SymId fn, uint32_t *argk, uint32_t *argw, int *nargs)
     for (NodeId p = sema_fn_params(u, fn); p; p = NEXT(home, p))
     {
         TypeId pt = sema_param_type(u, fn, p);
-        uint32_t k = is_struct(pt) ? slots_of(pt) : 1;
+        uint32_t k = is_struct(pt) || is_dyn(pt) ? slots_of(pt) : 1;
         argk[n] = k;
         argw[n++] = win;
         win += k;
@@ -3742,6 +3774,26 @@ static MirSlot lower_call(NodeId id)
             calls_after |= contains_call(b);
         }
         argw[nargs] = win;
+        if (is_dyn(pt)) // `[..]T`: the address and length of the array given, or the `[..]T` passed on
+        {
+            MirSlot b = calls_after || inline_body ? temp_n(2) : (SLOT_WIN | win);
+            TypeId at = u->types[a];
+            if (is_dyn(at))
+            {
+                copy_slots(b, dyn_slots(a), 2);
+            }
+            else
+            {
+                TypeId arr = type_kind(at) == T_PTR ? type_ref(at) : at;
+                into(type_kind(at) == T_PTR ? lower_expr(a) : array_addr(a, NODE(u, a)->tok), b);
+                into(emit_const(type_len(arr)), b + 1);
+            }
+            args[nargs] = b;
+            argk[nargs] = 2;
+            win += 2;
+            nargs++;
+            continue;
+        }
         if (is_struct(pt)) // a struct value: its slots, copied
         {
             uint32_t k = slots_of(pt);
@@ -4124,6 +4176,51 @@ static MirSlot element_addr(NodeId id, uint32_t *off)
         add->a = s;
         add->b = i;
         *off = 8;
+        return addr;
+    }
+    if (is_dyn(at)) // `xs[i]` of a `[..]T`: checked against the length slot, then address + i * size
+    {
+        MirSlot v = dyn_slots(n->a);
+        MirSlot i = lower_as(n->b, T_U64);
+        uint32_t ok = new_label();
+        MirSlot t = temp();
+        MirInst *c = inst(MIR_BIN);
+        c->sub = MB_LT;
+        c->var = MV_U64;
+        c->d = t;
+        c->a = i;
+        c->b = v + 1;
+        MirInst *j = inst(MIR_JNZ);
+        j->a = t;
+        j->imm = ok;
+        int line, col;
+        source_pos(u->src, TSTART(TOK(u, n->tok)), &line, &col);
+        char text[600], place[540], shown[540];
+        int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
+        trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown,
+                   sizeof(shown));
+        int k = snprintf(text, sizeof(text), "%s: index out of range (past the array's length)\n", shown);
+        k = k < 0 ? 0 : k >= (int)sizeof(text) ? (int)sizeof(text) - 1 : k;
+        MirSlot msg = string_slot((const uint8_t *)text, (size_t)k);
+        MirInst *tr = inst(MIR_TRAP);
+        tr->a = msg;
+        tr->imm = PANIC_INDEX;
+        L.f->strings[L.f->nstrings - 1].panic = (uint8_t)tr->imm;
+        place_label(ok);
+        uint32_t size = type_layout(type_ref(at)).size;
+        MirSlot o = i;
+        if (size != 1)
+        {
+            o = temp();
+            bini(MB_MUL, MV_U64, o, i, size);
+        }
+        MirSlot addr = temp();
+        MirInst *add = inst(MIR_BIN);
+        add->sub = MB_ADD;
+        add->var = MV_U64;
+        add->d = addr;
+        add->a = v;
+        add->b = o;
         return addr;
     }
     MirSlot base = array_addr(n->a, n->tok);
@@ -4619,6 +4716,10 @@ static MirSlot lower_expr(NodeId id)
         return lower_binop(id);
     case AST_SELECTOR:
     {
+        if (is_dyn(u->types[n->a]) && text_is_len(TOK(u, n->tok))) // `xs.len` of a `[..]T`: its second slot
+        {
+            return dyn_slots(n->a) + 1;
+        }
         if (u->types[n->a] == T_STR && text_is_len(TOK(u, n->tok))) // `s.len`: its length word
         {
             MirSlot sp = lower_expr(n->a);
@@ -5086,7 +5187,11 @@ static void lower_for(NodeId id)
         TypeId at = u->types[h->a];
         at = type_kind(at) == T_PTR ? type_ref(at) : at;
         into(emit_const(0), i);
-        if (at == T_STR)
+        if (is_dyn(at))
+        {
+            into(dyn_slots(h->a) + 1, last);
+        }
+        else if (at == T_STR)
         {
             MirSlot s = lower_expr(h->a);
             MirInst *ld = inst(MIR_LOAD);
@@ -6195,7 +6300,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
             continue; // `f: function(...)`: known while compiling, no slot (its calls name the function)
         }
         uint32_t k = param_slots(pt);
-        L.struct_abi |= is_struct(pt);
+        L.struct_abi |= is_struct(pt) || is_dyn(pt); // (several slots for one argument: never inlined)
         MirSlot slot = temp_n(k);
         uint64_t value;
         if (!sema_pattern(u, p, SYM(fn)->owner, &value, 0))
