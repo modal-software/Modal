@@ -15,6 +15,7 @@
 //   unit->refs[node]   the declaration a name or an invocation resolved to
 #include "v2/compiler/cx.h"
 #include "v2/compiler/syntax/parser/parser.h"
+#include "v2/compiler/ast/visitor.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,6 +97,8 @@ static void bound_free(Bound *b)
 #define SPEC_BLOCKS_MAX 4096 // blocks: 4M specializations
 #define SPEC_DEPTH_MAX 8192 // a recursion over fields is as deep as its struct has fields
 static int resolving_signature; // a parameter's or a result's type: `[N]T` may name a length to bind
+static SymId result_of;         // the function whose result type is being read: `[.]T` asks its body
+static TypeId inferred_result(SymId fn);
 static NodeId length_name_node(const Unit *u, NodeId param);
 static NameId length_bound_name(const Token *param);
 static int is_length_param(SymId fn, int i, NameId name);
@@ -1804,6 +1807,29 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         {
             return T_NONE;
         }
+        if (!n->b) // [.]T: a function's result, as long as the array its body returns
+        {
+            TypeId t = result_of ? inferred_result(result_of) : T_NONE;
+            if (t != T_NONE && type_ref(t) != elem)
+            {
+                char a[64], b[64];
+                if (loud)
+                {
+                    diag_at(u, n->tok, "error", "the result is [.]%s, but the body returns %s",
+                            type_str(elem, a, sizeof(a)), type_str(t, b, sizeof(b)));
+                }
+                return T_NONE;
+            }
+            if (t == T_NONE && loud)
+            {
+                diag_at(u, n->tok, "error",
+                        result_of ? "[.]: the length comes from what the body returns: a local declared "
+                                    "`[N]T name`, an array parameter, or a call with an array result. "
+                                    "Return one, or write the length"
+                                  : "[.] is a function's result only: write the length here");
+            }
+            return t;
+        }
         int known = exact_value(u, n->b, &len);
         if (!known && NODE(u, n->b)->kind == AST_IDENT && u->scope)
         {
@@ -2119,10 +2145,221 @@ static TypeId fn_ret_type(Unit *u, SymId fn)
         return t == T_INT_LIT ? T_INT : t == T_NONE ? T_VOID : t;
     }
     const Spec *old = bind_for(fn);
+    SymId old_result = result_of;
+    result_of = fn;
     resolving_signature++;
     TypeId t = resolve_type(u, fn_ret_node(u, callable), SYM(fn)->owner, 0);
     resolving_signature--;
+    result_of = old_result;
     binding = old;
+    return t;
+}
+
+// ---- `[.]T` results (study, I3) ----------------------------------------------------------------
+//
+// The length is the array the body returns: a local declared `[N]T name` (or `name := ...` of
+// one), an array parameter, or a call to another function with an array result. A call of the
+// function itself gives nothing (`return find(n + 1)`: the other returns say). The body is read
+// while the signature is: one not parsed yet is parsed quietly and given back. The checker then
+// holds every return to the type found, as for a written length.
+
+static void side_tables(Unit *u, NodeId from);
+static SymId called_function(const Unit *u, SymId fn, const Token *name);
+static int result_busy(SymId fn);
+
+typedef struct
+{
+    NodeId rets[64];
+    int nrets;
+    NodeId decls[256]; // AST_FIELD_DECL and AST_DEFINE, in the order written
+    int ndecls;
+    NodeId root;
+} ResultScan;
+
+static int scan_result(Unit *u, NodeId id, uint32_t depth, void *ctx)
+{
+    (void)depth;
+    ResultScan *r = (ResultScan *)ctx;
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_FN_LIT && id != r->root)
+    {
+        return VISIT_SKIP; // a literal's returns are its own
+    }
+    if (n->kind == AST_RETURN && n->a && r->nrets < 64)
+    {
+        r->rets[r->nrets++] = n->a;
+    }
+    if ((n->kind == AST_FIELD_DECL || n->kind == AST_DEFINE) && r->ndecls < 256)
+    {
+        r->decls[r->ndecls++] = id;
+    }
+    // The walk does not know arms: a match's subject and arms, an arm's result, an if's branches.
+    NodeId kids[2] = {0, 0};
+    if (n->kind == AST_MATCH)
+    {
+        kids[0] = n->b; // the arms (a list)
+    }
+    else if (n->kind == AST_ARM)
+    {
+        kids[0] = n->b; // its result
+    }
+    else if (n->kind == AST_IF)
+    {
+        kids[0] = n->b; // an AST_ARM: a = then, b = else
+    }
+    for (NodeId k = kids[0]; k; k = n->kind == AST_MATCH ? NEXT(u, k) : 0)
+    {
+        if (n->kind == AST_IF)
+        {
+            const AstNode *br = NODE(u, k);
+            walk_ast_iterative(u, br->a, scan_result, r);
+            walk_ast_iterative(u, br->b, scan_result, r);
+        }
+        else
+        {
+            walk_ast_iterative(u, k, scan_result, r);
+        }
+    }
+    return VISIT_CONTINUE;
+}
+
+static TypeId result_value(Unit *u, SymId fn, NodeId callable, const ResultScan *r, NodeId v, int depth)
+{
+    const AstNode *n = NODE(u, v);
+    if (depth > 8)
+    {
+        return T_NONE;
+    }
+    if (n->kind == AST_PAREN_GROUP)
+    {
+        return result_value(u, fn, callable, r, n->a, depth + 1);
+    }
+    if (n->kind == AST_CALL && NODE(u, n->a)->kind == AST_IDENT)
+    {
+        SymId callee = called_function(u, fn, TOK(u, NODE(u, n->a)->tok)); // 0 for fn itself
+        TypeId t = callee && !result_busy(callee) ? fn_ret_type(u, callee) : T_NONE;
+        return type_kind(t) == T_ARRAY ? t : T_NONE;
+    }
+    if (n->kind != AST_IDENT)
+    {
+        return T_NONE;
+    }
+    NameId name = token_name(TOK(u, n->tok));
+    for (int i = 0; i < r->ndecls; i++)
+    {
+        const AstNode *d = NODE(u, r->decls[i]);
+        if (token_name(TOK(u, d->tok)) != name)
+        {
+            continue;
+        }
+        if (d->kind == AST_DEFINE)
+        {
+            return result_value(u, fn, callable, r, d->a, depth + 1);
+        }
+        if (d->a && NODE(u, d->a)->kind == AST_TYPE_ARRAY && NODE(u, d->a)->b)
+        {
+            TypeId t = resolve_type(u, d->a, SYM(fn)->owner, 0);
+            return type_kind(t) == T_ARRAY ? t : T_NONE;
+        }
+        return d->a ? T_NONE : result_value(u, fn, callable, r, d->b, depth + 1);
+    }
+    for (NodeId p = NODE(u, callable)->a; p; p = NEXT(u, p)) // an array parameter
+    {
+        const AstNode *pn = NODE(u, p);
+        if (pn->kind == AST_PARAM && token_name(TOK(u, pn->tok)) == name && pn->a &&
+            NODE(u, pn->a)->kind == AST_TYPE_ARRAY && NODE(u, pn->a)->b)
+        {
+            TypeId t = resolve_type(u, pn->a, SYM(fn)->owner, 0);
+            return type_kind(t) == T_ARRAY ? t : T_NONE;
+        }
+    }
+    return T_NONE;
+}
+
+static struct
+{
+    SymId fn;
+    TypeId t;
+    uint8_t busy;
+} results[256];
+static int nresults;
+
+static int result_busy(SymId fn)
+{
+    for (int i = 0; i < nresults; i++)
+    {
+        if (results[i].fn == fn)
+        {
+            return results[i].busy;
+        }
+    }
+    return 0;
+}
+
+static TypeId inferred_result(SymId fn)
+{
+    for (int i = 0; i < nresults; i++)
+    {
+        if (results[i].fn == fn)
+        {
+            return results[i].busy ? T_NONE : results[i].t;
+        }
+    }
+    if (nresults == 256)
+    {
+        return T_NONE;
+    }
+    int slot = nresults++;
+    results[slot].fn = fn;
+    results[slot].t = T_NONE;
+    results[slot].busy = 1;
+
+    Unit *u = &cx.units[SYM(fn)->unit];
+    NodeId decl = SYM(fn)->decl;
+    NodeId callable = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
+    NodeId sig = NODE(u, callable)->b;
+    size_t mark = u->nodes.size, tok_mark = u->tokens.size;
+    int errors = u->errors, all_errors = cx.errors, quiet_errors = cx.quiet_errors;
+    NodeId body = fn_body(u, callable);
+    int lazy = sig && (NODE(u, sig)->flags & AST_F_LAZY);
+    if (lazy)
+    {
+        cx.quiet++;
+        body = parse_function_body(u, body);
+        cx.quiet--;
+        if (cx.quiet_errors != quiet_errors)
+        {
+            body = 0; // its errors are reported when it is checked
+        }
+        else if (body)
+        {
+            side_tables(u, (NodeId)mark);
+        }
+    }
+    TypeId t = T_NONE;
+    if (body)
+    {
+        ResultScan r = {.root = callable};
+        if (NODE(u, callable)->flags & AST_F_ONELINE)
+        {
+            r.rets[r.nrets++] = body; // `: value`
+        }
+        walk_ast_iterative(u, body, scan_result, &r);
+        for (int i = 0; i < r.nrets && t == T_NONE; i++)
+        {
+            t = result_value(u, fn, callable, &r, r.rets[i], 0);
+        }
+    }
+    if (lazy) // as it was: not parsed
+    {
+        u->nodes.size = mark;
+        u->tokens.size = tok_mark;
+        u->errors = errors;
+        cx.errors = all_errors;
+        cx.quiet_errors = quiet_errors;
+    }
+    results[slot].t = t;
+    results[slot].busy = 0;
     return t;
 }
 
@@ -7394,7 +7631,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     {
         pw_body_begin(c, &pw_body);
     }
+    SymId outer_result = result_of;
+    result_of = kind == AST_FN_LIT ? 0 : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(u, ret_node, owner, 1);
+    result_of = outer_result;
     int saved_fails = c->fails, saved_gives_nil = c->gives_nil;
     {
         NodeId sig = NODE(u, fn)->b;

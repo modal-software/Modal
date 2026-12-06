@@ -28,7 +28,8 @@ int type_starts_at(const Token *t)
         return 1;
     case TOK_LBRACKET: // `[]T`, `[N]T` with N a number or a constant's name, or `[xs.len]T`
         return t[1].kind == TOK_RBRACKET ||
-               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER) && t[2].kind == TOK_RBRACKET) ||
+               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT) &&
+                t[2].kind == TOK_RBRACKET) ||
                (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
                 t[4].kind == TOK_RBRACKET);
     default:
@@ -59,6 +60,16 @@ NodeId parse_type(Parser *p)
             {
                 NodeId elem = parse_type(p);
                 type = elem ? node_new(u, AST_TYPE_ARRAY, tok_idx(p, t), elem, length) : 0;
+            }
+            break;
+        }
+        if (p->current->kind == TOK_DOT) // [.]T: a result array whose length the body gives (study, I3)
+        {
+            parser_advance(p);
+            if (parser_consume(p, TOK_RBRACKET, "expected ']' after '[.' (a result array: [.]T)"))
+            {
+                NodeId elem = parse_type(p);
+                type = elem ? node_new(u, AST_TYPE_ARRAY, tok_idx(p, t), elem, 0) : 0;
             }
             break;
         }
@@ -634,8 +645,9 @@ int local_decl_at(const Token *t)
         {
             k += 2;
         }
-        else if (k->kind == TOK_LBRACKET && (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER) &&
-                 k[2].kind == TOK_RBRACKET) // [N]T
+        else if (k->kind == TOK_LBRACKET &&
+                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_DOT) &&
+                 k[2].kind == TOK_RBRACKET) // [N]T, [.]T
         {
             k += 3;
         }

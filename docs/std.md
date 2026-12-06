@@ -355,6 +355,11 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
+- **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
+  out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`
+  (or `r := ...` of one), an array parameter, or a call with an array result; a call of the
+  function itself gives nothing, so a recursion's other return says. Every return is held to the
+  type found, as for a written length. `[.]` is a result only.
 
 ## 10. Struct literals and visibility by use (built, context.md §36, §37)
 
