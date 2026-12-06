@@ -109,6 +109,7 @@ struct Unit
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
     uint64_t src_hash;   // --cache: the whole file
+    uint64_t path_hash;  // --cache: its canonical path (the entry it has in the cache)
     int errors;
 };
 
@@ -387,6 +388,9 @@ void cache_open(const char *entry); // reads the cache of this program, if any
 int cache_lookup(Unit *u);          // 1: unchanged and checked clean before; counters replayed
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
+// Does u's text say `import` more times than its declarations import (one in a body, or in a
+// block comment)? Its bodies may then depend on files its declarations do not name.
+int module_body_imports(const Unit *u);
 
 // resolve.c
 void sema_declare(Unit *u);

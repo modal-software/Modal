@@ -1688,6 +1688,11 @@ static uint32_t text_imports(const char *src, size_t len)
     return n;
 }
 
+int module_body_imports(const Unit *u)
+{
+    return text_imports(u->src, u->len) != u->module_imports;
+}
+
 static void reach_compute(void)
 {
     reach_state = 2;

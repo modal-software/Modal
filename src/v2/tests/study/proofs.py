@@ -530,10 +530,11 @@ def check_ms(cwd, env, args):
 
 
 @proof("cache-stale-comptime", "§2.1",
-       "A chave de cache de um arquivo inclui o fonte inteiro dos outros: editar só o corpo de uma "
-       "dependência faz o build quente checar de novo e encontrar a divisão por zero em comptime. "
-       "Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos "
-       "outros, e o build quente aceitava o erro.")
+       "A chave de cache de um arquivo inclui o fonte inteiro do que ele importa, direta ou "
+       "indiretamente: editar só o corpo de uma dependência, ou de uma dependência dela, faz o "
+       "build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o "
+       "cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o "
+       "build quente aceitava o erro.")
 def _(c):
     d = os.path.join(WORK, "cache-stale")
     os.makedirs(d, exist_ok=True)
@@ -559,6 +560,83 @@ def _(c):
     c.has("depois da edição, cache quente: erro", "'k' divides by zero", first_error(log))
     st, log = sh([BIN, "main.modal"], cwd=d)
     c.eq("depois da edição, sem cache: status", 1, st)
+    # one step further: main imports mid, mid imports dep, and main's value runs dep's body
+    with open(dep, "w") as f:
+        f.write("u64 k(u64 a) { return 10 / (a + 1) }\n")
+    with open(os.path.join(d, "mid.modal"), "w") as f:
+        f.write('d := import("./dep")\nu64 m(u64 a) { return d.k(a) }\n')
+    with open(main, "w") as f:
+        f.write('m := import("./mid")\nu64 v = m.m(0)\nmain(): u8 { return 0 }\n')
+    for _ in range(2):
+        st, _, _ = check_ms(d, env, ["main.modal"])
+    c.eq("transitiva, sem edição: status", 0, st)
+    with open(dep, "w") as f:
+        f.write("u64 k(u64 a) { return 10 / a }\n")
+    st, log, _ = check_ms(d, env, ["main.modal"])
+    c.eq("transitiva, depois de editar o arquivo que mid importa: status", 1, st)
+    c.has("transitiva: erro", "'k' divides by zero", first_error(log))
+
+
+@proof("cache-unrelated-edit", "§3.3",
+       "A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` "
+       "do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó "
+       "só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um "
+       "arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. "
+       "Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo.")
+def _(c):
+    d = os.path.join(WORK, "cache-unrelated")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    files = {
+        "main.modal": 'h := import("./heavy")\nl := import("./light")\nx := import("./x")\n'
+                      "main(): u8 { return u8(h.f0(1) + l.g(1) + x.p(1)) }\n",
+        "heavy.modal": "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x }\n" % (i, i)
+                               for i in range(3000)),
+        "light.modal": "u64 g(u64 x) { return x + 1 }\n",
+        "x.modal": 'y := import("./y")\nu64 p(u64 a) { return a + 1 }\nu64 q(u64 a) { return y.r(a) }\n',
+        "y.modal": 'x := import("./x")\nu64 r(u64 a) { return a + 2 }\nu64 s(u64 a) { return x.p(a) }\n',
+    }
+    for name, text in files.items():
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    st, _, cold = check_ms(d, env, ["main.modal"])
+    c.eq("frio: status", 0, st)
+    c.info("check frio", "%.3f ms" % cold)
+
+    def edited(name, text):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+        st, _, after = check_ms(d, env, ["main.modal"])
+        warm = min(check_ms(d, env, ["main.modal"])[2] for _ in range(3))
+        return st, after, warm
+
+    st, after, warm = edited("light.modal", "u64 g(u64 x) { return x + 2 }\n")
+    c.eq("light editado: status", 0, st)
+    c.info("check depois de editar light", "%.3f ms" % after)
+    c.at_least("light editado: check frio/depois da edição (heavy fica em cache)", 5,
+               cold / max(after, 0.001))
+    c.at_least("light editado: o cache volta a acertar", 5, cold / max(warm, 0.001))
+    st, after, warm = edited("y.modal", files["y.modal"].replace("a + 2", "a + 3"))
+    c.eq("y (num ciclo com x) editado: status", 0, st)
+    c.at_least("y editado: check frio/depois da edição", 5, cold / max(after, 0.001))
+    c.at_least("y editado: o cache volta a acertar", 5, cold / max(warm, 0.001))
+    # the domain's mod.modal is a dependency: a setting it changes reaches the cached file
+    sub = os.path.join(d, "sub")
+    os.makedirs(sub, exist_ok=True)
+    with open(os.path.join(sub, "mod.modal"), "w") as f:
+        f.write("implicit_self := true\n")
+    with open(os.path.join(sub, "s.modal"), "w") as f:
+        f.write("P: struct { u64 n }\nu64 get(self: P): n\n")
+    with open(os.path.join(d, "usesub.modal"), "w") as f:
+        f.write('s := import("./sub/s")\nmain(): u8 { return 0 }\n')
+    st, _, _ = check_ms(d, env, ["usesub.modal"])
+    st, _, _ = check_ms(d, env, ["usesub.modal"])
+    c.eq("mod.modal com implicit_self: status", 0, st)
+    with open(os.path.join(sub, "mod.modal"), "w") as f:
+        f.write("implicit_self := false\n")
+    st, log, _ = check_ms(d, env, ["usesub.modal"])
+    c.eq("implicit_self desligado no mod.modal, cache quente: status", 1, st)
 
 
 def imports_dir(n, tag):
@@ -575,8 +653,8 @@ def imports_dir(n, tag):
 
 
 @proof("cache-warm-linear", "§2.1, §6 (etapa B)",
-       "No build quente, a fase `check` cresce linearmente com o número de arquivos: a chave de "
-       "cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam, "
+       "No build quente, a fase `check` cresce linearmente com o número de arquivos: as chaves "
+       "saem de uma passada só pelo grafo de imports (componentes de Tarjan, de baixo para cima), "
        "e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros "
        "arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms "
        "de `check` com tudo em cache.")

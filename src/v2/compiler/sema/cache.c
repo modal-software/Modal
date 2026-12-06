@@ -1,15 +1,19 @@
 // cache.c (v2): skipping files that have not changed (Go's build cache, per file).
 //
-// A file's bodies are checked against its own text and against the declarations of the other
-// files of the program; never against their bodies, which the one-function pipeline does not
-// even keep. So when neither changed, checking the bodies again gives the same answer, and a
-// check-only run can skip it: no body is scanned, parsed or checked.
+// Checking a file's bodies reads its own text and what it depends on: the files its declarations
+// import, its domain's mod.modal, and what those depend on in turn. Their bodies too: checking
+// may run them while compiling, inline or specialize them (study §2.1: with declarations only, a
+// body edit hid a division by zero). So when none of them changed, checking again gives the same
+// answer, and a check-only run can skip it: no body is scanned, parsed or checked.
 //
-//   key(file) = hash(version, flags, the whole file, every other file's path and declarations)
+//   key(file) = hash(version, flags, target, the file, key(each file it depends on))
 //
-// Only clean results are kept (a file with errors is always checked, so they are printed),
-// and a file whose bodies import other files is never cached (the import changes which files
-// are loaded). The cache of a program is one small file: one open and read per run.
+// computed bottom-up as a Merkle tree (files that import one another in a cycle: one node, every
+// text of the cycle in it), so an edit reaches exactly the files that depend on the edited one
+// (study §3.3: the key covered every other file, and any edit missed them all). A file whose text
+// says `import` in a body, or that depends on one, may depend on files no declaration names: it
+// is never cached. Only clean results are kept (a file with errors is always checked, so they
+// are printed). The cache of a program is one small file: one open and read per run.
 #define _XOPEN_SOURCE 700
 #include "v2/compiler/cx.h"
 #include <fcntl.h>
@@ -20,7 +24,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CACHE_MAGIC 0x32454843444f4dull // "MODCHE2": keys cover the other files whole
+#define CACHE_MAGIC 0x33454843444f4dull // "MODCHE3": keys cover what a file depends on
 
 typedef struct
 {
@@ -71,38 +75,236 @@ void cache_unit_loaded(Unit *u)
         return;
     }
     u->src_hash = hash_bytes(u->src, u->len, 1);
+    u->path_hash = hash_bytes(u->canon, strlen(u->canon), 3);
 }
 
 static uint64_t path_hash(const Unit *u)
 {
-    return hash_bytes(u->canon, strlen(u->canon), 3);
+    return u->path_hash; // (cache_unit_loaded)
 }
 
-// A file's key: its own text, the compiler, and every other loaded file, order-free (XOR of each
-// file's term). Each other file counts whole, bodies too: checking this one may run their bodies
-// while compiling, inline them or specialize them, so an edit to a body there can change a result
-// here (study §2.1: with declarations only, a body edit hid a division by zero). The XOR of all
-// terms is kept as files load, and a key takes its own term back out instead of walking all the
-// others (U files made a warm build walk U² of them; study §6, B).
-static uint64_t all_terms;
-static uint32_t all_terms_n;
+// Per unit: the key of what it depends on (its own text included), and whether a body of it or
+// of a file it depends on may import more (then it is not cached). Found for every unit loaded
+// when a lookup first needs them, before any body is parsed (a parsed body brings its nodes, and
+// the edges of a file must be those of its declarations); a unit a body brings in later gets its
+// own when it is looked up, from the keys already found.
+static uint64_t *dep_key;
+static uint8_t *dep_taint;
+static uint32_t dep_n, dep_cap;
 
 static uint64_t unit_term(const Unit *v)
 {
     return hash_bytes(&v->src_hash, 8, path_hash(v));
 }
 
-static uint64_t unit_key(const Unit *u)
+// A set of keys hashed in any order: the sum of each one mixed (a sum keeps a key that comes
+// twice, where a XOR would cancel it; sorting them cost more than the rest of the walk).
+static uint64_t mix(uint64_t x)
 {
-    uint64_t key = hash_bytes(MODAL_VERSION, sizeof(MODAL_VERSION) - 1, u->src_hash);
-    key = hash_bytes(&(uint32_t){cx.eager}, 4, key);
-    for (; all_terms_n < cx.nunits; all_terms_n++)
-    {
-        all_terms ^= unit_term(&cx.units[all_terms_n]);
-    }
-    return hash_bytes(&(uint64_t){all_terms ^ unit_term(u)}, 8, key);
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    return x ^ (x >> 31);
 }
 
+static void *cache_grow(void *p, size_t bytes)
+{
+    p = realloc(p, bytes ? bytes : 1);
+    if (!p)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    return p;
+}
+
+// The units [lo, n) depend on: each one's imports (an AST_IMPORT node holds 1 + its target) and
+// its domain's mod.modal. As compressed rows: deps[at[i - lo] .. at[i - lo + 1]).
+static uint32_t *dep_edges(uint32_t lo, uint32_t n, uint32_t **at_out)
+{
+    uint32_t *at = (uint32_t *)cache_grow(NULL, (size_t)(n - lo + 1) * sizeof(uint32_t));
+    size_t cap = 1024, k = 0;
+    uint32_t *deps = (uint32_t *)cache_grow(NULL, cap * sizeof(uint32_t));
+    for (uint32_t i = lo; i < n; i++)
+    {
+        const Unit *u = &cx.units[i];
+        at[i - lo] = (uint32_t)k;
+        uint32_t manifest = cx.manifest_unit[u->domain];
+        for (NodeId id = 1; id <= u->nodes.size; id++)
+        {
+            uint32_t to;
+            if (id < u->nodes.size)
+            {
+                const AstNode *nd = NODE(u, id);
+                if (nd->kind != AST_IMPORT || !nd->a)
+                {
+                    continue;
+                }
+                to = nd->a - 1;
+            }
+            else if (manifest)
+            {
+                to = manifest - 1;
+            }
+            else
+            {
+                break;
+            }
+            if (to == i || to >= n)
+            {
+                continue;
+            }
+            if (k == cap)
+            {
+                cap *= 2;
+                deps = (uint32_t *)cache_grow(deps, cap * sizeof(uint32_t));
+            }
+            deps[k++] = to;
+        }
+    }
+    at[n - lo] = (uint32_t)k;
+    *at_out = at;
+    return deps;
+}
+
+// Keys for units [dep_n, cx.nunits): Tarjan's components, iterative, each finished after those it
+// depends on. A unit below dep_n has its key already.
+static void dep_keys(void)
+{
+    uint32_t lo = dep_n, n = cx.nunits;
+    if (lo >= n)
+    {
+        return;
+    }
+    if (n > dep_cap)
+    {
+        dep_cap = n * 2;
+        dep_key = (uint64_t *)cache_grow(dep_key, dep_cap * sizeof(uint64_t));
+        dep_taint = (uint8_t *)cache_grow(dep_taint, dep_cap);
+    }
+    uint32_t *at;
+    uint32_t *deps = dep_edges(lo, n, &at);
+    uint32_t m = n - lo;
+    uint32_t *index = (uint32_t *)cache_grow(NULL, (size_t)m * sizeof(uint32_t)); // 0: not seen
+    uint32_t *low = (uint32_t *)cache_grow(NULL, (size_t)m * sizeof(uint32_t));
+    uint32_t *edge = (uint32_t *)cache_grow(NULL, (size_t)m * sizeof(uint32_t)); // next edge to walk
+    uint32_t *calls = (uint32_t *)cache_grow(NULL, (size_t)m * sizeof(uint32_t)); // the walk
+    uint32_t *stack = (uint32_t *)cache_grow(NULL, (size_t)m * sizeof(uint32_t)); // Tarjan's stack
+    uint8_t *on = (uint8_t *)cache_grow(NULL, m);
+    memset(index, 0, (size_t)m * sizeof(uint32_t));
+    memset(on, 0, m);
+    uint32_t next = 1, sp = 0;
+    for (uint32_t root = 0; root < m; root++)
+    {
+        if (index[root])
+        {
+            continue;
+        }
+        uint32_t depth = 0;
+        calls[depth++] = root;
+        index[root] = low[root] = next++;
+        edge[root] = at[root];
+        stack[sp++] = root;
+        on[root] = 1;
+        while (depth)
+        {
+            uint32_t v = calls[depth - 1];
+            if (edge[v] < at[v + 1])
+            {
+                uint32_t w = deps[edge[v]++];
+                if (w < lo)
+                {
+                    continue; // a key already found
+                }
+                w -= lo;
+                if (!index[w])
+                {
+                    index[w] = low[w] = next++;
+                    edge[w] = at[w];
+                    stack[sp++] = w;
+                    on[w] = 1;
+                    calls[depth++] = w;
+                }
+                else if (on[w] && index[w] < low[v])
+                {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            depth--;
+            if (depth && low[v] < low[calls[depth - 1]])
+            {
+                low[calls[depth - 1]] = low[v];
+            }
+            if (low[v] != index[v])
+            {
+                continue;
+            }
+            // v heads a component: its members are on the stack down to v
+            uint32_t first = sp;
+            do
+            {
+                first--;
+            } while (stack[first] != v);
+            uint64_t terms = 0, outs = 0, counts[2] = {0, 0};
+            uint8_t taint = 0;
+            for (uint32_t s = first; s < sp; s++)
+            {
+                uint32_t x = stack[s];
+                const Unit *u = &cx.units[x + lo];
+                terms += mix(unit_term(u));
+                counts[0]++;
+                taint |= (uint8_t)module_body_imports(u);
+                for (uint32_t e = at[x]; e < at[x + 1]; e++)
+                {
+                    uint32_t w = deps[e];
+                    int inside = w >= lo && on[w - lo] && index[w - lo] >= index[v];
+                    if (inside)
+                    {
+                        continue;
+                    }
+                    outs += mix(dep_key[w]); // finished: a component it depends on
+                    counts[1]++;
+                    taint |= dep_taint[w];
+                }
+            }
+            uint64_t key = hash_bytes(counts, sizeof(counts), 5);
+            key = hash_bytes(&terms, 8, key);
+            key = hash_bytes(&outs, 8, key);
+            for (uint32_t s = first; s < sp; s++)
+            {
+                on[stack[s]] = 0;
+                dep_key[stack[s] + lo] = key;
+                dep_taint[stack[s] + lo] = taint;
+            }
+            sp = first;
+        }
+    }
+    free(deps);
+    free(at);
+    free(index);
+    free(low);
+    free(edge);
+    free(calls);
+    free(stack);
+    free(on);
+    dep_n = n;
+}
+
+// A file's key, or 0 when it is not cached (it or what it depends on imports in a body).
+static uint64_t unit_key(const Unit *u)
+{
+    dep_keys();
+    if (dep_taint[u->id])
+    {
+        return 0;
+    }
+    uint64_t key = hash_bytes(MODAL_VERSION, sizeof(MODAL_VERSION) - 1, u->src_hash);
+    key = hash_bytes(&(uint32_t){cx.eager}, 4, key);
+    const char *target = target_get()->name; // sizes and layouts: what comptime computes
+    key = hash_bytes(target, strlen(target), key);
+    key = hash_bytes(&dep_key[u->id], 8, key);
+    return key ? key : 1;
+}
 
 void cache_open(const char *entry)
 {
@@ -111,8 +313,7 @@ void cache_open(const char *entry)
         return;
     }
     const char *dir = getenv("MODAL_CACHE") ? getenv("MODAL_CACHE") : ".modal-cache";
-    all_terms = 0; // (the cache is opened once, before the compilation that uses it)
-    all_terms_n = 0;
+    dep_n = 0; // (the cache is opened once, before the compilation that uses it)
     mkdir(dir, 0777); // fails harmlessly when it exists
     char abs[PATH_MAX];
     const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
@@ -213,8 +414,9 @@ int cache_lookup(Unit *u)
     {
         return 0;
     }
-    const CacheEntry *e = find_entry(path_hash(u));
-    if (!e || e->key != unit_key(u))
+    uint64_t key = unit_key(u);
+    const CacheEntry *e = key ? find_entry(path_hash(u)) : NULL;
+    if (!e || e->key != key)
     {
         return 0;
     }
@@ -230,6 +432,11 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
     {
         return;
     }
+    uint64_t key = unit_key(u);
+    if (!key)
+    {
+        return; // never looked up as unchanged: it may depend on files no declaration names
+    }
     uint64_t path = path_hash(u);
     CacheEntry *e = find_entry(path);
     if (!e)
@@ -237,7 +444,7 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
         entries_room(nentries + 1);
         e = &entries[nentries++];
     }
-    *e = (CacheEntry){path, unit_key(u), names, calls};
+    *e = (CacheEntry){path, key, names, calls};
     changed = 1;
 }
 
