@@ -463,6 +463,37 @@ def _(c):
     c.eq("depois da edição, sem cache: status", 1, st)
 
 
+def imports_dir(n, tag):
+    d = os.path.join(WORK, "%s%d" % (tag, n))
+    os.makedirs(d, exist_ok=True)
+    lines = []
+    for i in range(n):
+        with open(os.path.join(d, "m%d.modal" % i), "w") as f:
+            f.write("u8 k%d = %d\nu64 g%d(u64 x) { return x * %d + 1 }\n" % (i, i % 200, i, i))
+        lines.append('m%d := import("./m%d")' % (i, i))
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write("\n".join(lines) + "\nmain(): u8 { return 0 }\n")
+    return d
+
+
+@proof("cache-warm-linear", "§2.1, §6 (etapa B)",
+       "No build quente, a fase `check` cresce linearmente com o número de arquivos: a chave de "
+       "cada arquivo tira o próprio termo de um XOR de todos, mantido enquanto os arquivos carregam. "
+       "Antes, cada chave percorria todos os outros arquivos, e 1.023 imports gastavam ~25 ms de "
+       "`check` com tudo em cache.")
+def _(c):
+    small, big = 255, 1020
+    warm = {}
+    for n in (small, big):
+        d = imports_dir(n, "warm")
+        env = {"MODAL_CACHE": os.path.join(d, "cache")}
+        shutil.rmtree(env["MODAL_CACHE"], ignore_errors=True)
+        check_ms(d, env, ["main.modal"])
+        warm[n] = min(check_ms(d, env, ["main.modal"])[2] for _ in range(5))
+        c.info("check quente, %d arquivos" % (n + 1), "%.3f ms" % warm[n])
+    c.at_most("check quente, %d/%d arquivos" % (big, small), 8, warm[big] / max(warm[small], 0.001))
+
+
 @proof("par-serial", "§1.6",
        "A referência serial da pipe paralela roda igual nos três caminhos; duas referências "
        "alcançam a mesma célula; `par` já é um nome válido de função.")

@@ -71,25 +71,31 @@ static uint64_t path_hash(const Unit *u)
     return hash_bytes(u->canon, strlen(u->canon), 3);
 }
 
+// A file's key: its own text, the compiler, and every other loaded file, order-free (XOR of each
+// file's term). Each other file counts whole, bodies too: checking this one may run their bodies
+// while compiling, inline them or specialize them, so an edit to a body there can change a result
+// here (study §2.1: with declarations only, a body edit hid a division by zero). The XOR of all
+// terms is kept as files load, and a key takes its own term back out instead of walking all the
+// others (U files made a warm build walk U² of them; study §6, B).
+static uint64_t all_terms;
+static uint16_t all_terms_n;
+
+static uint64_t unit_term(const Unit *v)
+{
+    return hash_bytes(&v->src_hash, 8, path_hash(v));
+}
+
 static uint64_t unit_key(const Unit *u)
 {
     uint64_t key = hash_bytes(MODAL_VERSION, sizeof(MODAL_VERSION) - 1, u->src_hash);
     key = hash_bytes(&(uint32_t){cx.eager}, 4, key);
-    // Order-free (the same files may load in another order): XOR of each file's term. Each other
-    // file counts whole, bodies too: checking this one may run their bodies while compiling, inline
-    // them or specialize them, so an edit to a body there can change a result here (study §2.1:
-    // with declarations only, a body edit hid a division by zero a module-level value computes).
-    uint64_t others = 0;
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (; all_terms_n < cx.nunits; all_terms_n++)
     {
-        const Unit *v = &cx.units[i];
-        if (v != u)
-        {
-            others ^= hash_bytes(&v->src_hash, 8, path_hash(v));
-        }
+        all_terms ^= unit_term(&cx.units[all_terms_n]);
     }
-    return hash_bytes(&others, 8, key);
+    return hash_bytes(&(uint64_t){all_terms ^ unit_term(u)}, 8, key);
 }
+
 
 void cache_open(const char *entry)
 {
@@ -98,6 +104,8 @@ void cache_open(const char *entry)
         return;
     }
     const char *dir = getenv("MODAL_CACHE") ? getenv("MODAL_CACHE") : ".modal-cache";
+    all_terms = 0; // (the cache is opened once, before the compilation that uses it)
+    all_terms_n = 0;
     mkdir(dir, 0777); // fails harmlessly when it exists
     char abs[PATH_MAX];
     const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
