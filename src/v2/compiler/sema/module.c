@@ -58,11 +58,21 @@ const char *domain_name(uint16_t domain)
     return cx.domain_names[domain];
 }
 
+// The folders by path: open addressing, 1 + a domain (0: empty), at most half full. An entry past
+// cx.ndomains is one of the last compilation's (--repeat) and is passed over, then emptied.
+static uint16_t domain_by_path[2 * MAX_DOMAINS];
+
 static uint16_t domain_intern(const char *dir, size_t len)
 {
-    for (uint16_t i = 0; i < cx.ndomains; i++)
+    if (cx.ndomains == 0)
     {
-        if (strlen(cx.domains[i]) == len && memcmp(cx.domains[i], dir, len) == 0)
+        memset(domain_by_path, 0, sizeof(domain_by_path));
+    }
+    uint32_t mask = 2 * MAX_DOMAINS - 1, h = (uint32_t)hash_bytes(dir, len, 9) & mask;
+    for (; domain_by_path[h]; h = (h + 1) & mask)
+    {
+        uint16_t i = (uint16_t)(domain_by_path[h] - 1);
+        if (i < cx.ndomains && strlen(cx.domains[i]) == len && memcmp(cx.domains[i], dir, len) == 0)
         {
             return i;
         }
@@ -74,6 +84,7 @@ static uint16_t domain_intern(const char *dir, size_t len)
     }
     cx.domains[cx.ndomains] = arena_strndup(dir, len);
     cx.domain_names[cx.ndomains] = base_name(cx.domains[cx.ndomains]);
+    domain_by_path[h] = (uint16_t)(cx.ndomains + 1);
     return cx.ndomains++;
 }
 
@@ -193,6 +204,73 @@ static const char *read_source(const char *path, size_t *len, uint64_t *dev, uin
 static Unit *unit_from_source(const char *path, const char *canon, size_t canon_len, const char *src,
                               size_t len, uint64_t dev, uint64_t ino);
 
+// The loaded units by canonical path and by inode: open addressing, 1 + an index in cx.units (0:
+// empty), at most half full. Emptied when a compilation loads its first unit; until then (--repeat)
+// an entry past cx.nunits is a unit of the last compilation, and is passed over.
+#define UNIT_INDEX (2 * MAX_UNITS)
+static uint16_t unit_by_path[UNIT_INDEX], unit_by_inode[UNIT_INDEX];
+
+static uint32_t path_slot(const char *canon, size_t len)
+{
+    return (uint32_t)hash_bytes(canon, len, 7) & (UNIT_INDEX - 1);
+}
+
+static uint32_t inode_slot(uint64_t dev, uint64_t ino)
+{
+    uint64_t k[2] = {dev, ino};
+    return (uint32_t)hash_bytes(k, sizeof(k), 8) & (UNIT_INDEX - 1);
+}
+
+static Unit *unit_by_canon(const char *canon, size_t len)
+{
+    for (uint32_t h = path_slot(canon, len); unit_by_path[h]; h = (h + 1) & (UNIT_INDEX - 1))
+    {
+        Unit *u = &cx.units[unit_by_path[h] - 1];
+        if (unit_by_path[h] - 1 < cx.nunits && strcmp(u->canon, canon) == 0)
+        {
+            return u;
+        }
+    }
+    return NULL;
+}
+
+static Unit *unit_by_file(uint64_t dev, uint64_t ino)
+{
+    for (uint32_t h = inode_slot(dev, ino); unit_by_inode[h]; h = (h + 1) & (UNIT_INDEX - 1))
+    {
+        Unit *u = &cx.units[unit_by_inode[h] - 1];
+        if (unit_by_inode[h] - 1 < cx.nunits && u->dev == dev && u->ino == ino)
+        {
+            return u;
+        }
+    }
+    return NULL;
+}
+
+static void unit_index_add(const Unit *u)
+{
+    if (u->id == 0)
+    {
+        memset(unit_by_path, 0, sizeof(unit_by_path));
+        memset(unit_by_inode, 0, sizeof(unit_by_inode));
+    }
+    uint32_t h = path_slot(u->canon, strlen(u->canon));
+    while (unit_by_path[h])
+    {
+        h = (h + 1) & (UNIT_INDEX - 1);
+    }
+    unit_by_path[h] = (uint16_t)(u->id + 1);
+    if (u->dev || u->ino) // (a unit made from text has no file)
+    {
+        h = inode_slot(u->dev, u->ino);
+        while (unit_by_inode[h])
+        {
+            h = (h + 1) & (UNIT_INDEX - 1);
+        }
+        unit_by_inode[h] = (uint16_t)(u->id + 1);
+    }
+}
+
 Unit *unit_load(const char *path)
 {
     char canon[PATH_MAX];
@@ -202,12 +280,10 @@ Unit *unit_load(const char *path)
         return NULL;
     }
     // Same path as a loaded file: no system call at all.
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    Unit *known = unit_by_canon(canon, canon_len);
+    if (known)
     {
-        if (strcmp(cx.units[i].canon, canon) == 0)
-        {
-            return &cx.units[i];
-        }
+        return known;
     }
 
     // Opening is the existence test: a missing file costs one failed open(), and leaves
@@ -221,13 +297,10 @@ Unit *unit_load(const char *path)
         arena_release(mark);
         return NULL;
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    if ((known = unit_by_file(dev, ino)))
     {
-        if (cx.units[i].dev == dev && cx.units[i].ino == ino)
-        {
-            arena_release(mark); // the same file under another name (a link)
-            return &cx.units[i];
-        }
+        arena_release(mark); // the same file under another name (a link)
+        return known;
     }
     return unit_from_source(path, canon, canon_len, src, len, dev, ino);
 }
@@ -251,6 +324,10 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     size_t dir_len = base > u->canon + 1 ? (size_t)(base - u->canon) - 1 : 1;
     u->domain = domain_intern(u->canon, dir_len);
     u->is_manifest = strcmp(base, "mod.modal") == 0;
+    if (u->is_manifest && !cx.manifest_unit[u->domain]) // (one per folder: paths and inodes dedupe)
+    {
+        cx.manifest_unit[u->domain] = (uint16_t)(u->id + 1);
+    }
 
     if (u->is_manifest)
     {
@@ -265,6 +342,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     }
 
     cx.nunits++;
+    unit_index_add(u);
 
     uint64_t t = clock_ns();
     int lex_errors = scan_all(u->path, u->src, u->len, cx.eager, &u->tokens, &u->max_body);
@@ -308,12 +386,11 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
 // The module is made from text, once per compilation, and needs no file.
 Unit *module_target_unit(void)
 {
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    static const char path[] = "/(compiler)/target.modal";
+    Unit *known = unit_by_canon(path, sizeof(path) - 1); // (no file has this path)
+    if (known && known->provided)
     {
-        if (cx.units[i].provided)
-        {
-            return &cx.units[i];
-        }
+        return known;
     }
     const MachineTarget *t = target_get();
     static const char *const arch[] = {[TCPU_ARM64] = "arm64", [TCPU_X86_64] = "x86_64"};
@@ -327,7 +404,6 @@ Unit *module_target_unit(void)
                      (t->caps & TCAP_SYSOUT) ? "true" : "false", t->big_endian ? "true" : "false");
     char *src = (char *)arena_alloc((size_t)n + 1);
     memcpy(src, text, (size_t)n + 1);
-    static const char path[] = "/(compiler)/target.modal";
     Unit *u = unit_from_source(path, path, sizeof(path) - 1, src, (size_t)n, 0, 0);
     if (u)
     {
@@ -870,16 +946,20 @@ static void read_manifest(Unit *m)
     }
 }
 
+// The domain's mod.modal, when it is loaded and clean.
+static const Unit *domain_manifest_unit(uint16_t domain)
+{
+    uint16_t at = cx.manifest_unit[domain];
+    const Unit *m = at ? &cx.units[at - 1] : NULL;
+    return m && !m->broken ? m : NULL;
+}
+
 int domain_config_bool(uint16_t domain, const char *key, int fallback)
 {
     size_t klen = strlen(key);
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(domain);
+    if (m)
     {
-        const Unit *m = &cx.units[i];
-        if (!m->is_manifest || m->domain != domain || m->broken)
-        {
-            continue;
-        }
         for (NodeId d = NODE(m, m->root)->a; d; d = NEXT(m, d))
         {
             const Token *name = TOK(m, NODE(m, d)->tok);
@@ -896,13 +976,9 @@ int domain_config_bool(uint16_t domain, const char *key, int fallback)
 uint64_t domain_config_int(uint16_t domain, const char *key, uint64_t fallback)
 {
     size_t klen = strlen(key);
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(domain);
+    if (m)
     {
-        const Unit *m = &cx.units[i];
-        if (!m->is_manifest || m->domain != domain || m->broken)
-        {
-            continue;
-        }
         for (NodeId d = NODE(m, m->root)->a; d; d = NEXT(m, d))
         {
             const Token *name = TOK(m, NODE(m, d)->tok);
@@ -929,20 +1005,17 @@ SymId module_domain_function(const Unit *u, const Token *name)
     {
         return 0; // its own scope already has them
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(u->domain);
+    if (!m)
     {
-        const Unit *m = &cx.units[i];
-        if (m->is_manifest && m->domain == u->domain && !m->broken)
-        {
-            SymId s = scope_find_token(m->scope, name);
-            if (s && SYM(s)->kind == SYM_CONST && is_config(m, SYM(s)->decl))
-            {
-                return s; // the domain's configuration: a compile-time value (`max_ram`)
-            }
-            return s && SYM(s)->kind == SYM_METHOD ? s : 0;
-        }
+        return 0;
     }
-    return 0;
+    SymId s = scope_find_token(m->scope, name);
+    if (s && SYM(s)->kind == SYM_CONST && is_config(m, SYM(s)->decl))
+    {
+        return s; // the domain's configuration: a compile-time value (`max_ram`)
+    }
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
 }
 
 int module_wildcard_provides(Unit *u, const char *name, size_t len)

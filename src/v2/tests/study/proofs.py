@@ -325,24 +325,41 @@ def _(c):
               "'I' is one type parameter too many: a function takes at most 8", first_error(log))
 
 
+def import_tree(n, tag, folders=False):
+    """An entry importing n files: in one folder, or each in its own (a domain each)."""
+    d = os.path.join(WORK, "%s%d" % (tag, n))
+    os.makedirs(d, exist_ok=True)
+    lines = []
+    for i in range(n):
+        rel = "d%d/m" % i if folders else "m%d" % i
+        os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
+        with open(os.path.join(d, rel + ".modal"), "w") as f:
+            f.write("u64 g%d(u64 x) { return x * %d + 1 }\n" % (i, i))
+        lines.append('m%d := import("./%s")' % (i, rel))
+    main = os.path.join(d, "main.modal")
+    with open(main, "w") as f:
+        f.write('print := import("std").io.print\n' + "\n".join(lines)
+                + "\nmain(): u8 {\n    print(m%d.g%d(1), m1.g1(2))\n    return 0\n}\n" % (n - 1, n - 1))
+    return main
+
+
 @proof("unit-ceiling", "§3.3",
-       "O build carrega no máximo 1.024 arquivos: 1.023 imports mais a entrada passam, 1.024 "
-       "saem com status 2.")
+       "O build carrega até 16.384 arquivos, e uma pasta por arquivo (um domínio cada). Arquivos, "
+       "inodes, domínios e manifestos são achados por índice, e a fase `link` cresce linearmente. "
+       "Antes, o teto era 1.024 arquivos e 256 pastas, e cada busca percorria todas as unidades: "
+       "4× mais arquivos custavam 11× em `link`.")
 def _(c):
-    for n, want in ((1023, (0, "1024 files")), (1024, (2, "too many source files (limit is 1024)"))):
-        d = os.path.join(WORK, "imports%d" % n)
-        os.makedirs(d, exist_ok=True)
-        lines = []
-        for i in range(n):
-            with open(os.path.join(d, "m%d.modal" % i), "w") as f:
-                f.write("u8 k%d = %d\n" % (i, i % 200))
-            lines.append('m%d := import("./m%d")' % (i, i))
-        main = os.path.join(d, "main.modal")
-        with open(main, "w") as f:
-            f.write("\n".join(lines) + "\nmain(): u8 { return 0 }\n")
-        st, log = sh([BIN, main])
+    st, log = sh([BIN, "--run", import_tree(2000, "folders", folders=True)])
+    c.eq("2.000 pastas (um domínio cada), C", "2000 3", flat(log))
+    if ELF:
+        c.eq("2.000 pastas, elf", "2000 3", flat(run_elf(os.path.join(WORK, "folders2000", "main.modal"))))
+    for n, want in ((16383, (0, "16384 files")), (16384, (2, "too many source files (limit is 16384)"))):
+        st, log = sh([BIN, import_tree(n, "imports")])
         c.eq("%d imports: status" % n, want[0], st)
         c.has("%d imports: mensagem" % n, want[1], log)
+    small, big = (best_phase(import_tree(n, "imports"), "link", 5) for n in (1020, 4080))
+    c.info("fase link, 4.081 arquivos", "%.3f ms" % big)
+    c.at_most("fase link, 4.080/1.020 imports", 6, big / small)
 
 
 def descriptors_program(n):

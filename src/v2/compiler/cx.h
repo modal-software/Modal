@@ -70,9 +70,12 @@ typedef struct
     size_t used;
 } ArenaMark;
 
-#define MAX_UNITS 1024 // (in cx: about 200 bytes each, pages touched only as files load)
+// About 200 bytes each in cx, pages touched only as files load (a unit's id is a uint16_t). Found
+// by path, inode and domain through indexes, so a build's work grows with its files, not their
+// square (study §3.3: the limit was 1024, and lookups walked every loaded file).
+#define MAX_UNITS 16384
 #define MAX_REPORTED 20 // errors printed in full; the rest are only counted
-#define MAX_DOMAINS 256
+#define MAX_DOMAINS MAX_UNITS // one per folder: at most one per file
 
 // A source file. The file is also a module: `example/john.modal` is module `john` in domain
 // (folder) `example`, and `example/mod.modal` is the domain's public face.
@@ -193,6 +196,7 @@ typedef struct
     const char *domains[MAX_DOMAINS];      // canonical folder paths
     const char *domain_names[MAX_DOMAINS]; // their last component, computed once
     uint8_t domain_manifest[MAX_DOMAINS];  // 0: not looked for yet, 1: looked for (loaded or none)
+    uint16_t manifest_unit[MAX_DOMAINS];   // 1 + the index of the domain's loaded mod.modal; 0: none
 } context;
 
 extern context cx;
