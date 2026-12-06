@@ -80,26 +80,26 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 
 | Etapa | O que mudou | Prova | Commit |
 |---|---|---|---|
-| A | A contagem de braços de uma cadeia satura em vez de dar a volta em 256, e os braços são dispostos uma vez. | `arms-count`, `arms-quadratic` | `773606e` |
-| A | O C avalia receptor e argumentos da esquerda para a direita quando mais de um valor pode chamar algo; `musttail` continua valendo. | `eval-order` | `28d9410` |
-| A | Todos os backends leem a lista inteira de capturas. Uma chamada nativa passa quantos valores tiver, e um especializado guarda todas as suas funções. | `captures` | `1aeda25`, `43b3193` |
-| A | Uma função toma quantos parâmetros conhecidos em compilação precisar (antes, o nono virava `unknown type` e depois era recusado), e um `function(...)` tipa quantos parâmetros tiver. | `generic-arity` | `ef5cc1a`, `3b0c825`, `43b3193` |
-| A | A tabela de descritores da VM cresce, com índice por `TypeId`. | `vm-descriptors` | `5ea0ea3` |
-| A | A saída de comptime vai para um diário por tentativa; só a última é publicada. | `vm-retry-output` | `6fa4c29` |
-| A | A chave de cache cobre os outros arquivos inteiros; `--sig` e `--audit` checam todos os corpos. | `cache-stale-comptime`, `cache-kinds` | `e7d8759` |
-| B | O interner mistura `len` no hash. | `interner-lengths` | `b124000` |
-| B | As chaves de cache saem de uma passada só (antes: um XOR mantido durante o carregamento). As entradas do cache são achadas por índice. | `cache-warm-linear` | `958bd72`, `284dabd`, `95815b1` |
-| B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `bf80c71`, `a080ed9` |
+| A | A contagem de braços de uma cadeia satura em vez de dar a volta em 256, e os braços são dispostos uma vez. | `arms-count`, `arms-quadratic` | `e91bd8d` |
+| A | O C avalia receptor e argumentos da esquerda para a direita quando mais de um valor pode chamar algo; `musttail` continua valendo. | `eval-order` | `23d8bf7` |
+| A | Todos os backends leem a lista inteira de capturas. Uma chamada nativa passa quantos valores tiver, e um especializado guarda todas as suas funções. | `captures` | `adf563c`, `43b3193` |
+| A | Uma função toma quantos parâmetros conhecidos em compilação precisar (antes, o nono virava `unknown type` e depois era recusado), e um `function(...)` tipa quantos parâmetros tiver. | `generic-arity` | `c5551d7`, `3b0c825`, `43b3193` |
+| A | A tabela de descritores da VM cresce, com índice por `TypeId`. | `vm-descriptors` | `07dd61d` |
+| A | A saída de comptime vai para um diário por tentativa; só a última é publicada. | `vm-retry-output` | `bffc285` |
+| A | A chave de cache cobre os outros arquivos inteiros; `--sig` e `--audit` checam todos os corpos. | `cache-stale-comptime`, `cache-kinds` | `5a4082b` |
+| B | O interner mistura `len` no hash. | `interner-lengths` | `ff8bb2a` |
+| B | As chaves de cache saem de uma passada só (antes: um XOR mantido durante o carregamento). As entradas do cache são achadas por índice. | `cache-warm-linear` | `99d1348`, `68c39b8`, `95815b1` |
+| B | Unidades por caminho e inode, pastas por caminho e manifesto por domínio têm índice, que cresce com o build. IDs de unidade de 32 bits (20 no `Symbol`, que continua com 24 bytes). Teto: 1.048.576 arquivos, uma pasta cada. | `unit-ceiling` | `64af449`, `a080ed9` |
 | B | A chave de cache de um arquivo é uma árvore de Merkle sobre o que ele importa e o `mod.modal` do domínio, com um ciclo como um nó só. Editar um arquivo não invalida quem não depende dele. | `cache-unrelated-edit`, `cache-stale-comptime` | `95815b1` |
-| D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `491c633` |
+| D | `.(+ 2)`: um estágio que começa por operador binário sem forma prefixa recebe à esquerda o valor que chega. `else:` é o último braço. | `proposals` | `8d2773e` |
 
 **Correções encontradas durante a implementação.** Três defeitos apareceram fora da lista do estudo:
 
-- **Método em struct global ou aninhada no nativo** (`a5327a5`, `956c6e3`, `b8bd7ce`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas.
-- **Ponteiros nulos com tamanho zero** (`284dabd`, `712ec0a`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
-- **Build em glibc** (`7944bad`, `5c39f03`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
+- **Método em struct global ou aninhada no nativo** (`8ec22b1`, `b97b0c4`, `6ad9035`). O método recebia uma cópia, e as escritas se perdiam (`17 12` em vez de `17 17`). Agora uma global de struct é um bloco com o layout real e um endereço (`GADDR`): o receptor, `&g.campo` e as leituras e escritas de campos passam por ele, e um método que também usa a global pelo nome vê as próprias escritas.
+- **Ponteiros nulos com tamanho zero** (`68c39b8`, `441a0b7`). `memcpy` na junção de cláusulas e `qsort` sem pares de cláusulas ou sem usos em `--audit` recebiam NULL, e o UBSan parava neles.
+- **Build em glibc** (`2556f11`, `962680c`). `-D_GNU_SOURCE`, `<stdlib.h>` em `resolve.c` e `_XOPEN_SOURCE` sem redefinição.
 
-**Os limites que restavam foram removidos** (`b8bd7ce`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`). O alias de receptor global no nativo, os tetos de representação e a chave de cache conservadora não existem mais. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica é escolha de desenho, não teto:
+**Os limites que restavam foram removidos** (`6ad9035`, `3b0c825`, `43b3193`, `a080ed9`, `95815b1`). O alias de receptor global no nativo, os tetos de representação e a chave de cache conservadora não existem mais. Cada um tem a prova do comportamento novo, e cada prova falha com o compilador anterior. O que fica é escolha de desenho, não teto:
 
 - **Um teto de arquivos ainda existe, alto.** 1.048.576 arquivos: o `Symbol` guarda o arquivo em 20 bits para continuar com 24 bytes. A tabela de arquivos é espaço de endereçamento reservado (`MAP_NORESERVE`, sem huge pages), e só o que carrega é tocado: a partida não ficou mais lenta.
 - **Um arquivo com `import` num corpo não entra no cache**, nem quem depende dele: seu corpo pode depender de arquivos que nenhuma declaração nomeia. A std não tem nenhum.
