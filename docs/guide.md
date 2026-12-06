@@ -39,7 +39,9 @@ n := 5               -- bound to a value: immutable, its type taken from the val
 
 The same rule applies to fields, parameters (`a: u8` cannot be assigned, `u8 a` can), locals
 (`name: T = v`, `T name [= v]`) and methods (`f(..): T` is defined once; `T f(..)` may be
-overloaded). The position also decides *when* code runs (`docs/comptime.md`): module level
+overloaded). Names group the same way in both positions: `a, b: u32` are two immutable u32,
+`u32 a, b` two mutable ones (a local group starts at zero; a name between two types, as `b` in
+`(u32 a, b, c: u8)`, is an error). The position also decides *when* code runs (`docs/comptime.md`): module level
 is the compiler.
 
 ## 3. Declarations

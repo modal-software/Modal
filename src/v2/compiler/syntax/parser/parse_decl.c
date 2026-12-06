@@ -296,6 +296,49 @@ NodeId parse_params(Parser *p, int *has_self)
             NODE(u, param)->flags |= AST_F_MUT;
             node_list_push(u, &params, param);
             index++;
+            // `u32 a, b`: a name alone after a type-first one takes its type, mutable too (study,
+            // I5), as `a, b: u32` gives both theirs. A run of names that ends in `: T` could take
+            // either type: an error.
+            while (!p->untyped_params && p->current->kind == TOK_COMMA &&
+                   p->current[1].kind == TOK_IDENTIFIER &&
+                   (p->current[2].kind == TOK_COMMA || p->current[2].kind == TOK_RPAREN))
+            {
+                const Token *k = p->current + 1;
+                while (k[1].kind == TOK_COMMA && k[2].kind == TOK_IDENTIFIER &&
+                       (k[3].kind == TOK_COMMA || k[3].kind == TOK_COLON || k[3].kind == TOK_RPAREN))
+                {
+                    k += 2;
+                }
+                if (k[1].kind == TOK_COLON)
+                {
+                    const Token *b = p->current + 1;
+                    parser_error_at(p, b,
+                                    "'%.*s' could take the type before it or the one after: write its type "
+                                    "(`T %.*s` or `%.*s: T`)",
+                                    b->len, TSTART(b), b->len, TSTART(b), b->len, TSTART(b));
+                    while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
+                    {
+                        parser_advance(p); // to the list's end: the rest is not read as a body
+                    }
+                    break;
+                }
+                parser_advance(p); // ,
+                const Token *more = p->current;
+                parser_advance(p);
+                if (is_self_token(TSTART(more), more->len))
+                {
+                    parser_error_at(p, more, "'self' must be the first parameter");
+                    break;
+                }
+                NodeId also = node_new(u, AST_PARAM, tok_idx(p, more), type, 0);
+                NODE(u, also)->flags |= AST_F_MUT;
+                node_list_push(u, &params, also);
+                index++;
+            }
+            if (p->panic)
+            {
+                break;
+            }
             if (!parser_match(p, TOK_COMMA))
             {
                 break;
@@ -694,11 +737,30 @@ int parse_local(Parser *p, NodeList *into)
             return 0;
         }
         node_list_push(u, into, decl);
+        // `u32 a, b`: more names of the same type, each mutable and starting at zero (study, I5)
+        const AstNode *d0 = NODE(u, decl);
+        while (d0->kind == AST_FIELD_DECL && !d0->b && p->current->kind == TOK_COMMA && !p->current->nl &&
+               p->current[1].kind == TOK_IDENTIFIER && !p->current[1].nl)
+        {
+            parser_advance(p); // ,
+            NodeId more = node_new(u, AST_FIELD_DECL, tok_idx(p, p->current), d0->a, 0);
+            NODE(u, more)->flags |= AST_F_MUT;
+            parser_advance(p);
+            node_list_push(u, into, more);
+            d0 = NODE(u, decl); // (the node array may have moved)
+        }
+        if (into->count - first > 1 && (p->current->kind == TOK_EQ || p->current->kind == TOK_COMMA))
+        {
+            parser_error_at(p, p->current, "`T a, b` declares locals that start at zero: give a value "
+                                           "to each on its own line (`T a = 1`)");
+            list_truncate(into, first);
+            return 0;
+        }
     }
 
     const char *wrong = NULL;
     const AstNode *d = list_at(into, first);
-    if (into->count - first > 1)
+    if (into->count - first > 1 && !(d->flags & AST_F_MUT))
     {
         wrong = "a local declares one name: `a: T = value`, then `b: T = value` (one value "
                 "shared by several names would be computed again for each)";
