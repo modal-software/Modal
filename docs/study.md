@@ -129,7 +129,7 @@ As etapas A, B e D de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) f
 | F4 | Tamanho máximo, padrão **50 MB**; quando enche, sai o usado há mais tempo. |
 | F5 | O projeto de medição é montado a partir de `examples/` e da std. |
 | E1 | O comptime lê arquivos do projeto declarados explicitamente; nunca ambiente, relógio ou rede. |
-| E2 | Primeiro, gerar declarações a partir de dados. Depois, uma forma legível de modelo, sem delimitadores novos (`⟪ ⟫`, `< >`): o mínimo no compilador, o resto em Modal. *Em aberto: a primitiva.* |
+| E2 | O mínimo no compilador, o resto em Modal, sem delimitadores novos (`⟪ ⟫`, `< >`). Primeira primitiva: **`type.each(T, F: ...)`**, um tipo com os campos de T, cada um transformado pela regra escrita como literal (`type.each(Ponto, F: [1024]F)`): todo nome continua escrito à mão. Segunda: um tipo com nomes vindos de dados (`.json` embutido), cada nome com a sua origem. Sem `?F` para opcionais: um opcional é um resultado de dois lados, como `u64, error` já é. *Em aberto: o nome da segunda primitiva (`type.make`, `type.new` ou `type.embed`) e a generalização dos resultados de dois lados.* |
 | E3 | O comptime é determinístico: mesmas entradas, mesmo resultado. |
 | E4 | Orçamento de trabalho do comptime, ajustável, com erro que aponta onde estava o trabalho. |
 | G1 | Os ramos compartilham só leitura; depois, escrita em partes provadamente separadas; nunca trava implícita. |
