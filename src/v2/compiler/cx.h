@@ -462,7 +462,9 @@ int module_reachable(SymId fn);    // can the entry reach fn, from the program's
 void module_reachable_reset(void); // a new program: found again
 void module_reachable_prepare(void); // found now (codegen_begin)
 TypeId sema_bound_type(SymId fn, NameId name); // in specialization fn, the type `name: type` is bound to (or T_NONE)
-uint32_t sema_spec_functions(SymId fn, SymId *out, uint32_t cap); // the functions a specialization is for
+// The functions a specialization is for (given to its `function(...)` parameters), as many as it
+// takes: *out points at them, valid while the specialization lives (NULL for none); their count.
+uint32_t sema_spec_functions(SymId fn, const SymId **out);
 NameId sema_capture_name(SymId lit, NameId name); // a specialization's own name for a capture of lit
 void sema_drain_specs(void);     // check the specializations waiting for their turn
 int sema_capturing(void);        // lowering a function for the compiler to run (comptime.c)

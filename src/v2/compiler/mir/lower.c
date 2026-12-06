@@ -886,8 +886,14 @@ static MirSlot splice(const Inlinable *k, const MirSlot *args, int nargs)
         f->strings[f->nstrings++] = k->strings[i];
     }
 
-    uint8_t written[256] = {0}; // parameters the body has written so far
-    for (int p = 0; p < nargs && p < 256; p++)
+    uint8_t few[64] = {0}; // parameters the body has written so far (one per argument)
+    uint8_t *written = nargs <= 64 ? few : (uint8_t *)calloc((size_t)nargs, 1);
+    if (!written)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (int p = 0; p < nargs; p++)
     {
         int ever = 0;
         for (uint32_t i = 0; i < k->n; i++)
@@ -908,7 +914,7 @@ static MirSlot splice(const Inlinable *k, const MirSlot *args, int nargs)
         for (int o = 0; o < 2; o++)
         {
             MirSlot s = ops[o];
-            ops[o] = s < (MirSlot)nargs && s < 256 && !written[s] ? args[s] : (SLOT_WIN | s);
+            ops[o] = s < (MirSlot)nargs && !written[s] ? args[s] : (SLOT_WIN | s);
         }
         if (in.op == MIR_RET) // an arm's return: on to the end of the body
         {
@@ -920,7 +926,7 @@ static MirSlot splice(const Inlinable *k, const MirSlot *args, int nargs)
         out->a = ops[0];
         out->b = ops[1];
         out->d = SLOT_WIN | in.d;
-        if (in.d < 256 && (int)in.d < nargs && inst_writes(&in, in.d))
+        if ((int)in.d < nargs && inst_writes(&in, in.d))
         {
             written[in.d] = 1;
         }
@@ -941,17 +947,26 @@ static MirSlot splice(const Inlinable *k, const MirSlot *args, int nargs)
     if (returns)
     {
         place_label(done);
+        if (written != few)
+        {
+            free(written);
+        }
         return SLOT_WIN | 0; // every return left its value there
     }
     // A result computed by the body's last instruction goes to a temporary: the caller can then
     // aim it straight at its destination.
     MirInst *last = f->n ? &f->code[f->n - 1] : NULL;
+    MirSlot result = nargs > 0 && !written[0] ? args[0] : (SLOT_WIN | 0);
+    if (written != few)
+    {
+        free(written);
+    }
     if (k->n && last->d == (SLOT_WIN | 0) && inst_writes(&k->code[k->n - 1], 0))
     {
         last->d = temp();
         return last->d;
     }
-    return nargs > 0 && !written[0] ? args[0] : (SLOT_WIN | 0);
+    return result;
 }
 
 // ---- building ---------------------------------------------------------------------------------
@@ -3188,6 +3203,44 @@ static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, Mi
     return r->d;
 }
 
+// A call's values, as many as it passes: each one's slot, the slots it takes and where in the
+// callee's window (study §3.4: they were 256 at most). One allocation; call_args_free.
+typedef struct
+{
+    MirSlot *args;
+    uint32_t *argk, *argw;
+} CallArgs;
+
+static CallArgs call_args(uint32_t n)
+{
+    n = n ? n : 1;
+    char *m = (char *)calloc(n, sizeof(MirSlot) + 2 * sizeof(uint32_t));
+    if (!m)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    CallArgs c = {(MirSlot *)m, (uint32_t *)(m + n * sizeof(MirSlot)),
+                  (uint32_t *)(m + n * (sizeof(MirSlot) + sizeof(uint32_t)))};
+    return c;
+}
+
+static void call_args_free(CallArgs *c)
+{
+    free(c->args); // (the start of the one allocation)
+}
+
+// The values a call of fn passes before a literal's captures: the receiver and each parameter.
+static uint32_t call_values(SymId fn)
+{
+    uint32_t n = SYM(fn)->owner ? 1 : 0;
+    for (NodeId p = sema_fn_params(L.u, fn); p; p = NEXT(&cx.units[SYM(fn)->unit], p))
+    {
+        n++;
+    }
+    return n;
+}
+
 // A bound call's arguments (`a := f(x)`, then `a()`), as f's window takes them: the receiver,
 // then each parameter (a struct: its slots). Returns the slots they take in all.
 static uint32_t bound_args(SymId fn, uint32_t *argk, uint32_t *argw, int *nargs)
@@ -3201,7 +3254,7 @@ static uint32_t bound_args(SymId fn, uint32_t *argk, uint32_t *argw, int *nargs)
         argw[n++] = win++;
     }
     const Unit *home = &cx.units[SYM(fn)->unit];
-    for (NodeId p = sema_fn_params(u, fn); p && n < 256; p = NEXT(home, p))
+    for (NodeId p = sema_fn_params(u, fn); p; p = NEXT(home, p))
     {
         TypeId pt = sema_param_type(u, fn, p);
         uint32_t k = is_struct(pt) ? slots_of(pt) : 1;
@@ -3221,9 +3274,10 @@ static void lower_bound_args(NodeId define, uint32_t top)
     const AstNode *call = NODE(u, n->a);
     const AstNode *callee = NODE(u, call->a);
     SymId fn = u->refs[n->a];
-    uint32_t argk[257], argw[257];
+    CallArgs ca = call_args(call_values(fn));
+    uint32_t *argw = ca.argw;
     int na;
-    uint32_t k = bound_args(fn, argk, argw, &na);
+    uint32_t k = bound_args(fn, ca.argk, argw, &na);
     MirSlot block = temp_n(k ? k : 1);
     int i = 0;
     if (SYM(fn)->owner)
@@ -3248,6 +3302,7 @@ static void lower_bound_args(NodeId define, uint32_t top)
             into(lower_as(a, pt), block + argw[i]);
         }
     }
+    call_args_free(&ca);
     push_local_n(token_name(TOK(u, n->tok)), block, k ? k : 1);
     L.top = top + (k ? k : 1);
 }
@@ -3273,8 +3328,9 @@ static MirSlot lower_bound_call(NodeId id)
     {
         inline_body = NULL;
     }
-    MirSlot args[257];
-    uint32_t argk[257], argw[257];
+    CallArgs ca = call_args(call_values(fn));
+    MirSlot *args = ca.args;
+    uint32_t *argk = ca.argk, *argw = ca.argw;
     int na;
     bound_args(fn, argk, argw, &na);
     for (int i = 0; i < na; i++)
@@ -3294,7 +3350,9 @@ static MirSlot lower_bound_call(NodeId id)
             args[i] = c;
         }
     }
-    return finish_call(id, fn, inline_body, args, argk, argw, na);
+    MirSlot made = finish_call(id, fn, inline_body, args, argk, argw, na);
+    call_args_free(&ca);
+    return made;
 }
 
 // What a call to fn passes after its arguments, and under which name the caller has each: a
@@ -3312,26 +3370,20 @@ static uint32_t captures_passed(SymId fn, CaptureFrom **out)
     uint32_t cap = 16;
     *out = (CaptureFrom *)malloc(cap * sizeof(CaptureFrom));
     uint32_t n = 0;
-    SymId mine[16]; // the literals the function being lowered was made for
-    uint32_t nm = sema_spec_functions(L.f->sym, mine, 16);
-    SymId lits[17];
-    uint32_t nl = 0;
-    lits[nl++] = fn;
-    SymId given[16];
-    uint32_t ng = sema_spec_functions(fn, given, 16);
-    for (uint32_t g = 0; g < ng && nl < 17; g++)
+    const SymId *mine; // the literals the function being lowered was made for
+    uint32_t nm = sema_spec_functions(L.f->sym, &mine);
+    const SymId *given; // fn itself, then the literals it was made for
+    uint32_t ng = sema_spec_functions(fn, &given);
+    for (uint32_t l = 0; l <= ng; l++)
     {
-        lits[nl++] = given[g];
-    }
-    for (uint32_t l = 0; l < nl; l++)
-    {
+        SymId lit = l ? given[l - 1] : fn;
         int kept = 0; // this caller keeps the literal's captures under its own names
         for (uint32_t m = 0; m < nm && !kept; m++)
         {
-            kept = mine[m] == lits[l];
+            kept = mine[m] == lit;
         }
         uint32_t c;
-        Capture *caps = sema_captures_all(lits[l], &c);
+        Capture *caps = sema_captures_all(lit, &c);
         for (uint32_t i = 0; i < c; i++)
         {
             if (n == cap)
@@ -3344,7 +3396,7 @@ static uint32_t captures_passed(SymId fn, CaptureFrom **out)
                 fprintf(stderr, "fatal: out of memory\n");
                 exit(2);
             }
-            (*out)[n].name = kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name;
+            (*out)[n].name = kept ? sema_capture_name(lit, caps[i].name) : caps[i].name;
             (*out)[n++].type = caps[i].type;
         }
         free(caps);
@@ -3537,8 +3589,14 @@ static MirSlot lower_call(NodeId id)
     {
         inline_body = NULL; // larger than a call outside a loop is worth; or a boundary
     }
-    MirSlot args[256];
-    uint32_t argk[256], argw[256]; // slots each argument takes, and where in the window
+    // a literal's captures, after the arguments: the caller's locals of those names (in a
+    // specialization made for that literal, its own copies); then, for a specialization made
+    // for literals that read their callers' locals, those
+    CaptureFrom *from_caps;
+    uint32_t nc = captures_passed(fn, &from_caps);
+    CallArgs ca = call_args(call_values(fn) + nc);
+    MirSlot *args = ca.args;
+    uint32_t *argk = ca.argk, *argw = ca.argw; // slots each value takes, and where in the window
     uint32_t win = 0;
     int nargs = 0;
     NodeId later_args = arglist;
@@ -3583,11 +3641,6 @@ static MirSlot lower_call(NodeId id)
     NodeId param = sema_fn_params(u, fn);
     for (NodeId a = arglist; a && param; a = NEXT(u, a), param = NEXT(home, param))
     {
-        if (nargs == 256)
-        {
-            unsupported(NODE(u, a)->tok, "a call with more than 256 arguments");
-            break;
-        }
         TypeId pt = sema_param_type(u, fn, param);
         if (type_kind(pt) == T_FUNC)
         {
@@ -3617,17 +3670,6 @@ static MirSlot lower_call(NodeId id)
         nargs++;
     }
     {
-        // a literal's captures, after the arguments: the caller's locals of those names (in a
-        // specialization made for that literal, its own copies); then, for a specialization made
-        // for literals that read their callers' locals, those
-        CaptureFrom *from_caps;
-        uint32_t nc = captures_passed(fn, &from_caps);
-        if (nargs + nc > 256)
-        {
-            unsupported(callee->tok, "a call that passes more than 256 values (its arguments and the "
-                                     "locals its function literal reads)");
-            nc = 0;
-        }
         for (uint32_t i = 0; i < nc; i++)
         {
             MirSlot from;
@@ -3658,7 +3700,9 @@ static MirSlot lower_call(NodeId id)
         }
         free(from_caps);
     }
-    return finish_call(id, fn, inline_body, args, argk, argw, nargs);
+    MirSlot made = finish_call(id, fn, inline_body, args, argk, argw, nargs);
+    call_args_free(&ca);
+    return made;
 }
 
 static void guard_divisor(MirSlot b, uint32_t tok);
@@ -5827,8 +5871,8 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
             push_local_n(caps[i].name, ck > 1 ? temp_n(ck) : temp(), ck);
         }
         free(caps);
-        SymId given[16]; // a specialization for literals that read their callers' locals: those, too
-        uint32_t ng = sema_spec_functions(fn, given, 16);
+        const SymId *given; // a specialization for literals that read their callers' locals: those, too
+        uint32_t ng = sema_spec_functions(fn, &given);
         for (uint32_t g = 0; g < ng; g++)
         {
             uint32_t gc;
@@ -6026,8 +6070,8 @@ uint32_t mir_param_slots(SymId fn)
         k += slots_of(caps[i].type);
     }
     free(caps);
-    SymId given[16];
-    uint32_t ng = sema_spec_functions(fn, given, 16);
+    const SymId *given;
+    uint32_t ng = sema_spec_functions(fn, &given);
     for (uint32_t g = 0; g < ng; g++)
     {
         uint32_t gc;

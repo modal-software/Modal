@@ -1498,29 +1498,23 @@ static void emit_call(Emit *e, NodeId id)
     {
         // a literal's captures: the caller's locals of those names (in a specialization made for
         // that literal, its own copies); then those of the literals a specialization is for
-        SymId mine[16];
-        uint32_t nm_ = e->fn ? sema_spec_functions(e->fn, mine, 16) : 0;
-        SymId lits[17];
-        uint32_t nl = 0;
-        lits[nl++] = fn;
-        SymId given[16];
-        uint32_t ng = sema_spec_functions(fn, given, 16);
-        for (uint32_t g = 0; g < ng && nl < 17; g++)
+        const SymId *mine = NULL;
+        uint32_t nm_ = e->fn ? sema_spec_functions(e->fn, &mine) : 0;
+        const SymId *given; // fn itself, then the literals it was made for
+        uint32_t ng = sema_spec_functions(fn, &given);
+        for (uint32_t l = 0; l <= ng; l++)
         {
-            lits[nl++] = given[g];
-        }
-        for (uint32_t l = 0; l < nl; l++)
-        {
+            SymId lit = l ? given[l - 1] : fn;
             int kept = 0;
             for (uint32_t m = 0; m < nm_ && !kept; m++)
             {
-                kept = mine[m] == lits[l];
+                kept = mine[m] == lit;
             }
             uint32_t nc;
-            Capture *caps = sema_captures_all(lits[l], &nc);
+            Capture *caps = sema_captures_all(lit, &nc);
             for (uint32_t i = 0; i < nc; i++)
             {
-                const Name *nm = name_at(kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name);
+                const Name *nm = name_at(kept ? sema_capture_name(lit, caps[i].name) : caps[i].name);
                 put(e, first ? "v_" : ", v_");
                 put_n(e, nm->start, nm->len);
                 first = 0;
@@ -2610,10 +2604,10 @@ static int tail_call(Emit *e, NodeId id)
     {
         return 0; // a literal's captures are parameters the other does not have
     }
-    SymId given[16];
     for (int side = 0; side < 2; side++)
     {
-        uint32_t ng = sema_spec_functions(side ? caller : fn, given, 16);
+        const SymId *given;
+        uint32_t ng = sema_spec_functions(side ? caller : fn, &given);
         for (uint32_t g = 0; g < ng; g++)
         {
             if (sema_captures(given[g], caps, 1))
@@ -3159,8 +3153,8 @@ static void emit_signature(Emit *e, SymId fn)
         first = 0;
     }
     free(caps);
-    SymId given[16]; // a specialization made for literals that read their callers' locals: those too
-    uint32_t ng = sema_spec_functions(fn, given, 16);
+    const SymId *given; // a specialization made for literals that read their callers' locals: those too
+    uint32_t ng = sema_spec_functions(fn, &given);
     for (uint32_t g = 0; g < ng; g++)
     {
         uint32_t gc;

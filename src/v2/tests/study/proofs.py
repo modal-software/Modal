@@ -281,24 +281,53 @@ def callback_program(n):
             + ")))\n    return 0\n}\n")
 
 
+def many_args_program(n):
+    """Two functions of n parameters: one small (inlined), one long (called); both read them all."""
+    ps = ", ".join("u64 a%d" % i for i in range(n))
+    args = ", ".join(str(i) for i in range(n))
+    steps = "".join("    s = s * 3 + a%d\n" % i for i in range(n))
+    return ('print := import("std").io.print\n\n'
+            "u64 small(%s): a0 + a%d + a%d\n"
+            "u64 big(%s) {\n    u64 s = 0\n%s    return s\n}\n\n"
+            "main(): u8 {\n    print(small(%s), big(%s))\n    return 0\n}\n"
+            % (ps, n // 2, n - 1, ps, steps, args, args))
+
+
+def many_args_expected(n):
+    s = 0
+    for i in range(n):
+        s = (s * 3 + i) % 2 ** 64
+    return "%d %d" % (n // 2 + n - 1, s)
+
+
 @proof("captures", "§2.5",
        "A assinatura, cada chamada e o lowering leem a mesma lista completa de capturas de um "
-       "literal, em todos os backends. O nativo só recusa quando a chamada passaria mais de 256 "
-       "valores, com um diagnóstico na chamada. Antes da correção, os consumidores copiavam no "
-       "máximo 64: com 65, o C emitido não compilava (`v_v64`) e o nativo recusava a closure.")
+       "literal, em todos os backends, e o nativo passa quantos valores a chamada tiver: "
+       "argumentos e capturas vão em vetores do tamanho da chamada. Antes, os consumidores "
+       "copiavam no máximo 64 capturas (com 65, o C não compilava: `v_v64`), e depois o nativo "
+       "recusava a chamada que passasse mais de 256 valores.")
 def _(c):
     for n in (2, 63, 64, 65, 66, 200):
         src = write("captures%d.modal" % n, captures_program(n))
         for b, out in backends(src).items():
             c.eq("%d capturas, %s" % (n, b), str(n), flat(out))
-    src = write("callback70.modal", callback_program(70))
-    for b, out in backends(src, stencils=True).items():
-        c.eq("callback especializado com 70 capturas, " + b, "150", flat(out))
+    for n in (70, 300):
+        src = write("callback%d.modal" % n, callback_program(n))
+        for b, out in backends(src, stencils=True).items():
+            if n == 300 and b == "clang":
+                continue  # (clang 23 itself crashes on C this large: a bug of clang, not of the C)
+            c.eq("callback especializado com %d capturas, %s" % (n, b), str(2 * (5 + n)), flat(out))
     src = write("captures300.modal", captures_program(300))
     if "gcc" in CCS:  # (clang 23 itself crashes on this C: a bug of clang, not of the C)
         c.eq("300 capturas, gcc", "300", flat(run_c(src, "gcc")))
     if ELF:
-        c.has("300 capturas, elf", "a call that passes more than 256 values", run_elf(src))
+        c.eq("300 capturas, elf", "300", flat(run_elf(src)))
+        c.eq("300 capturas, elf stencils", "300", flat(run_elf(src, regs=False)))
+        src = write("captures1000.modal", captures_program(1000))
+        c.eq("1.000 capturas, elf", "1000", flat(run_elf(src)))
+    src = write("args300.modal", many_args_program(300))
+    for b, out in backends(src, stencils=True).items():
+        c.eq("300 argumentos (inline e chamada), " + b, many_args_expected(300), flat(out))
 
 
 def generic_program(n):
@@ -328,8 +357,10 @@ def function_program(n):
 
 @proof("generic-arity", "§3.4",
        "Uma função toma quantos parâmetros conhecidos em compilação precisar: tipos, valores, "
-       "funções e comprimentos. A especialização guarda as ligações em vetores do seu tamanho. "
-       "Antes, `SPEC_MAX_BOUND` as limitava a 8: o nono era recusado ou virava `unknown type`.")
+       "funções e comprimentos. A especialização guarda as ligações em vetores do seu tamanho, e "
+       "um `function(...)` tipa quantos parâmetros tiver. Antes, `SPEC_MAX_BOUND` limitava as "
+       "ligações a 8 (o nono era recusado ou virava `unknown type`), e um literal só recebia os "
+       "tipos dos 16 primeiros parâmetros.")
 def _(c):
     for n in (8, 9, 26, 100):
         src = write("generic%d.modal" % n, generic_program(n))
@@ -339,6 +370,13 @@ def _(c):
     want = "%d %d" % (sum(i * (i + 1) for i in range(12)), sum(i % 3 + 1 for i in range(12)))
     for b, out in backends(src, stencils=True).items():
         c.eq("12 funções e 12 comprimentos, " + b, want, flat(out))
+    ft = ", ".join("u64" for _ in range(20))
+    src = write("function20.modal", 'print := import("std").io.print\n\n'
+                "u64 call(f: function(%s): u64) { return f(%s) }\n\n"
+                "main(): u8 {\n    print(call((%s): x0 + x19))\n    return 0\n}\n"
+                % (ft, ", ".join(str(i) for i in range(20)), ", ".join("x%d" % i for i in range(20))))
+    for b, out in backends(src, stencils=True).items():
+        c.eq("um literal de 20 parâmetros sem tipo, " + b, "19", flat(out))
 
 
 def import_tree(n, tag, folders=False):

@@ -36,6 +36,8 @@ typedef struct
     NodeId *texpr;    // the signature's types written as values (`T.at(i).of`)
     TypeId *ttype;    // and the types they stand for, here
     uint32_t nt;
+    SymId *fns;       // the functions it is for (those of values with is_value 2), nfns of them
+    uint32_t nfns;
     uint8_t generated, queued;      // checked for the backend / waiting for its turn
     uint8_t failed;                 // a type of its signature could not be computed: reported
     uint32_t index;                 // its place: SPEC_AT(index) is this one
@@ -122,6 +124,9 @@ static void spec_bindings_free(Spec *sp)
     free(sp->values);
     free(sp->texpr);
     free(sp->ttype);
+    free(sp->fns);
+    sp->fns = NULL;
+    sp->nfns = 0;
     sp->values = NULL;
     sp->names = NULL;
     sp->types = NULL;
@@ -1541,18 +1546,11 @@ static const Spec *spec_of(SymId fn)
 }
 
 // The functions a specialization was made for (its `function(...)` parameters), in order.
-uint32_t sema_spec_functions(SymId fn, SymId *out, uint32_t cap)
+uint32_t sema_spec_functions(SymId fn, const SymId **out)
 {
     const Spec *sp = fn ? spec_of(fn) : NULL;
-    uint32_t n = 0;
-    for (uint32_t i = 0; sp && i < sp->n && n < cap; i++)
-    {
-        if (SPEC_IS_VALUE(sp, i) == 2)
-        {
-            out[n++] = (SymId)sp->values[i];
-        }
-    }
-    return n;
+    *out = sp ? sp->fns : NULL;
+    return sp ? sp->nfns : 0;
 }
 
 // The name a specialization keeps a capture of literal `lit` under: its own, so no local of the
@@ -4209,8 +4207,33 @@ static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
 // The function given to parameter `pi` of fn (`function(T): U`): a function's name, or a literal.
 // A literal with a parameter of no type (`x: x * 2`) takes the signature's types, the type
 // parameters bound as this call binds them, and is checked now, where it is written.
+static SymId function_argument_into(Check *c, SymId fn, int pi, NodeId a, const NameId *names,
+                                    TypeId *types, int ntypes, TypeId *want);
+
+// (The signature's parameter types are read into an array of their count: `function(...)` takes
+// any number.)
 static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameId *names, TypeId *types,
                                int ntypes)
+{
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(home, fn);
+    for (int j = 0; p && j < pi; j++)
+    {
+        p = NEXT(home, p);
+    }
+    size_t n = 1;
+    for (NodeId t = NODE(home, NODE(home, p)->a)->a; t; t = NEXT(home, t))
+    {
+        n++;
+    }
+    TypeId *want = (TypeId *)grow_or_die(NULL, n * sizeof(TypeId));
+    SymId given = function_argument_into(c, fn, pi, a, names, types, ntypes, want);
+    free(want);
+    return given;
+}
+
+static SymId function_argument_into(Check *c, SymId fn, int pi, NodeId a, const NameId *names,
+                                    TypeId *types, int ntypes, TypeId *want)
 {
     Unit *u = c->u;
     Unit *home = &cx.units[SYM(fn)->unit];
@@ -4228,9 +4251,8 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
     tmp.is_value = NULL; // all types: no values
     const Spec *old = binding;
     binding = &tmp;
-    TypeId want[16];
     int nwant = 0;
-    for (NodeId t = ft->a; t && nwant < 16; t = NEXT(home, t))
+    for (NodeId t = ft->a; t; t = NEXT(home, t))
     {
         want[nwant++] = resolve_type(home, t, SYM(fn)->owner, 0);
     }
@@ -4549,6 +4571,15 @@ static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, cons
         for (int j = ntypes; j < k; j++)
         {
             sp->is_value[j] = is_function_param(fn, index[j]) ? 2 : 1; // 2: a function (its symbol)
+            sp->nfns += sp->is_value[j] == 2;
+        }
+        sp->fns = sp->nfns ? (SymId *)grow_or_die(NULL, sp->nfns * sizeof(SymId)) : NULL;
+        for (uint32_t j = 0, f = 0; j < sp->n; j++)
+        {
+            if (sp->is_value[j] == 2)
+            {
+                sp->fns[f++] = (SymId)sp->values[j];
+            }
         }
         spec_sym(fn)->made++;
         spec_insert(sp); // found from here on, as a nested specialize found it in the table before
