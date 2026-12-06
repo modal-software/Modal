@@ -11,6 +11,7 @@
   - [Estado por etapa](#estado-por-etapa)
   - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão) e [à espera do dono: U2](#à-espera-do-dono-u2)
   - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
+  - [Desempenho: diferenças medidas, a resolver depois](#desempenho-diferenças-medidas-a-resolver-depois)
 - [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
   - [1.6 Pipes paralelas, tipos lineares e junção](#16-pipes-com-execução-paralela-e-junção)
 - [2. Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
@@ -302,6 +303,35 @@ A representação proposta junta tudo: os slots de cada lado em ordem e uma pala
 **Uniões gerais: U2**, à espera do dono ([acima](#à-espera-do-dono-u2)).
 
 **D e C, o resto de §6.** O codec em std, o perfil de plataforma e o tipo nominal com ABI testada (D), e o plano de chamada, a proveniência e a exportação estruturada de um domínio (C), ficaram fora das decisões do dono e não têm etapa marcada.
+
+### Desempenho: diferenças medidas, a resolver depois
+
+O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu que as diferenças de desempenho ficassem documentadas para depois, porque o foco agora é outro (R26, R27). Medidas em 2026-12-06, na máquina do dono (x86-64, Linux, 4 núcleos, GCC 16.2), commit `599e39f`. Cada número é o melhor de 3 execuções. "C -O2" é a saída do backend C compilada com `gcc -O2`; "nativo" é `--backend native --target x86_64-linux`.
+
+**1. `--run` com o backend C compila em `-O0`.** É a maior parte da lentidão sentida. O `cc` leva cerca de 50 ms por programa, e o código em `-O0` roda de 20 a 40 vezes mais devagar que em `-O2`:
+
+| Laço (20.000 × somar 4.096 u32) | `-O0` (o que `--run` faz) | C -O2 | nativo |
+|---|---|---|---|
+| `for x: xs` | 219 ms | 10,5 ms | 88,7 ms |
+| `xs.fold(u64(0), add)` | 431 ms | 11,4 ms | 131,3 ms |
+| recursão em cauda (`sum(xs, i + 1, acc)`) | — | 10,9 ms | 132,9 ms |
+| C escrito à mão, `gcc -O2` | | 13,4 ms | |
+
+`--run` do backend C, de ponta a ponta: 227 ms (`for`) e 491 ms (`fold`); do nativo, 77 ms e 136 ms. Caminho proposto: `--run` com `-O1` ou `-O2` quando o programa é grande ou roda muito, ou o nativo como padrão do `--run`, que não chama toolchain.
+
+**2. O nativo é de 8 a 12 vezes mais lento que o C -O2 em laços.** Nos três laços da tabela, o C -O2 vetoriza e desenrola, e o nativo (cópia e remendo de stencils) faz uma volta por elemento, com o índice e a soma em slots. O índice de um array no `for` já não tem checagem de limite (R33). O que falta está na MIR: promover o índice e o acumulador a registradores ao longo do laço, tirar do laço a carga do endereço-base, e um stencil de soma de array.
+
+**3. No nativo, `fold` e a recursão custam 1,5 vez o `for`** (131 e 133 ms contra 89 ms). O literal passado a `fold` não é inlinado no laço do nativo, e cada volta da recursão em cauda ainda move os argumentos pelos slots da janela de chamada. No C -O2 os três empatam: o GCC inlina e transforma a cauda em laço.
+
+**4. `print` não é gargalo.** 200.000 números: 4,0 ms (C -O2) e 7,5 ms (nativo), contra 15,9 ms do `printf` do C. O buffer de saída é escrito de uma vez. A lentidão vista no Euler não vem da saída.
+
+**5. O nativo, sem `--target`, gera para macOS também no Linux.** `--backend native -o prog` escreve um executável Mach-O ("default: this Mac"), e por isso `std.sys.call` (e `std.io.file`) é recusado no nativo com "a target that is not Linux". O `--run` funciona porque roda pelo próprio carregador. Caminho proposto: o alvo padrão ser a máquina onde o compilador roda.
+
+**6. Custo fixo da checagem num arquivo pequeno.** `--time` no `euler.modal` (40 linhas): 4,4 ms no total, dos quais 2,75 ms (62%) são `scan`. Num arquivo pequeno, o custo fixo de ler e preparar domina. A razão "fase parse, cadeia, 4096/1024" das provas oscila entre execuções (4,1x e 7,0x em duas regenerações do mesmo dia; o limite é 8x): vale medir com mais repetições antes de confiar nela.
+
+**7. Já conhecido:** a formatação de números em Modal está atrás dos stencils do C (std.md §6, a porta de velocidade), e por isso `print` ainda é do compilador.
+
+Para reproduzir os laços: os três programas `it_*.modal` estão descritos na tabela; compilar com `./modal --backend c -o x.c` e depois `gcc -O2 -x c x.c`, ou com `./modal --backend native --target x86_64-linux -o x`.
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
