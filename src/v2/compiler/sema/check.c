@@ -7768,7 +7768,31 @@ static TypeId check_expr(Check *c, NodeId id)
         }
         TypeId through = t->kind == AST_INDEX ? u->types[t->a] : T_NONE;
         int by_pointer = type_kind(through) == T_PTR && type_kind(type_ref(through)) == T_ARRAY;
-        if (by_pointer)
+        // `g.x[i] = v`: an element of an array field, written as the field itself would be (`g.n = v`)
+        SymId afield = t->kind == AST_INDEX && named->kind == AST_SELECTOR ? u->refs[t->a] : 0;
+        afield = afield && SYM(afield)->kind == SYM_FIELD && type_kind(through) == T_ARRAY ? afield : 0;
+        if (afield)
+        {
+            const Token *name = TOK(u, named->tok);
+            if (!(SYM(afield)->flags & SYM_F_MUT))
+            {
+                diag_at(u, n->tok, "error",
+                        "'%.*s' is immutable (declared `%.*s: T`). Declare it type-first, `T %.*s`, "
+                        "to assign to its elements",
+                        name->len, TSTART(name), name->len, TSTART(name), name->len, TSTART(name));
+            }
+            else if (!fits(value, target))
+            {
+                char a[64], b[64];
+                diag_at(u, n->tok, "error", "cannot assign %s to %s", type_str(value, a, sizeof(a)),
+                        type_str(target, b, sizeof(b)));
+            }
+            else
+            {
+                check_bounds(c, n->b, target);
+            }
+        }
+        else if (by_pointer)
         {
             // `p[i] = v` with p: *[N]T: the array p points at is written, as the caller asked by
             // passing `&a` (the pointer itself is not changed)
@@ -7784,7 +7808,7 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             diag_at(u, n->tok, "error",
                     u->types[t->a] == T_STR ? "a []u8 is read only: its bytes cannot be assigned"
-                                            : "only the elements of an array local or parameter can be assigned");
+                                            : "only the elements of an array local, parameter or field can be assigned");
         }
         else if (t->kind == AST_INDEX)
         {

@@ -1224,8 +1224,7 @@ def _(c):
 @proof("type-each", "§4.3, §6 (etapa E: E2)",
        "`type.each(point, F: regra)` no nível de módulo é uma struct com os campos de "
        "`point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra "
-       "com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; um campo array, `F: [N]F`, é checado "
-       "mas ainda não roda nos backends). Funciona com `point` de outro arquivo, por um nome importado, "
+       "com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; `F: [N]F`, a prova `array-field`). Funciona com `point` de outro arquivo, por um nome importado, "
        "e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, "
        "Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que "
        "não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, "
@@ -1277,6 +1276,60 @@ def _(c):
     write("each_cache/shapes.modal", "point: struct { i32 y }\n")
     st, log = sh([BIN, "--cache", "main.modal"], cwd=d)
     c.has("--cache, x tirado de point", "'names' has no member 'x'", first_error(log))
+
+
+@proof("array-field", "§4.3, §6 (etapa E: E2)",
+       "Um campo array numa struct roda nos backends: ler e escrever `g.x[i]` (por `*grid`, por "
+       "`self` e numa variável de módulo também), um array de structs como campo (`g.ps[i].y`), "
+       "um campo array dentro de outro campo, o literal que recebe um array (de um local, de um "
+       "parâmetro, de uma chamada, de outro campo), a struct passada e devolvida por valor e o campo "
+       "como valor (ligado, devolvido, passado, `.len`). O exemplo da decisão E2, "
+       "`type.each(point, F: [1024]F)`, roda. Mesma saída em GCC, Clang e ELF (registradores e "
+       "stencils). Antes, ler o campo era recusado nos backends e escrever nele, na checagem; um "
+       "campo imutável continua imutável.")
+def _(c):
+    src = write("arrfield/main.modal",
+                "print := import(\"std\").io.print\n"
+                "point: struct { u8 x, u8 y }\n"
+                "cell: struct { [2]u16 v, u8 tag }\n"
+                "grid: struct {\n    [4]u8 x\n    u8 n\n    [2]point ps\n    cell c\n"
+                "    push(self: grid, v: u8): u8 { self.x[self.n] = v; self.n = self.n + 1; return self.n }\n}\n"
+                "grid kept\n"
+                "[4]u8 four() {\n    [4]u8 f\n    f[0] = 1\n    f[3] = 4\n    return f\n}\n"
+                "cell of(a: [2]u16, t: u8) { return cell{ v: a, tag: t } }\n"
+                "grid make(n: u8) {\n    [2]point ps\n    grid g = grid{ x: four(), n: n, ps: ps, c: of(four2(), 1) }\n"
+                "    g.ps[1].y = 10\n    return g\n}\n"
+                "[2]u16 four2() {\n    [2]u16 f\n    f[0] = 300\n    f[1] = 5\n    return f\n}\n"
+                "u16 sum(g: grid) { return u16(g.x[0] + g.x[3] + g.n + g.ps[1].y) + g.c.v[0] }\n"
+                "bump(g: *grid): u8 { g.x[2] = 50; g.ps[0].x = 70; return 0 }\n"
+                "[4]u8 get(g: grid) { return g.x }\n"
+                "u8 at(a: [4]u8, i: u64) { return a[i] }\n"
+                "main(): u8 {\n"
+                "    grid g = make(5)\n    print(g.x[1], sum(g))\n"
+                "    bump(&g)\n    g.x[1] = 20\n    i := 3\n"
+                "    print(g.x[1], g.x[2], g.x[i], g.ps[0].x, g.c.v[1])\n"
+                "    [4]u8 copy = g.x\n    copy[0] = 99\n    d := get(g)\n"
+                "    print(copy[0], g.x[0], d[3], at(g.x, 2), get(g)[2], g.x.len)\n"
+                "    cell other = cell{ v: g.c.v, tag: 2 }\n"
+                "    kept.push(8)\n    kept.x[3] = 7\n    grid h\n    h.n = 1\n    h.push(9)\n"
+                "    print(other.v[0], kept.x[0], kept.x[3], h.x[1], h.n)\n"
+                "    return 0\n}\n")
+    c.outputs("struct com campos array", "0 320 20 50 4 70 5 99 1 4 50 50 4 300 8 7 9 2", src, stencils=True)
+    soa = write("arrfield_soa/main.modal",
+                "print := import(\"std\").io.print\n"
+                "type := import(\"std\").type\n"
+                "vec: struct { i64 a, i64 b }\n"
+                "point: struct { i32 x, u8 y, vec v }\n"
+                "soa := type.each(point, F: [1024]F)\n"
+                "soa fill(soa s, u64 i) {\n    s.x[i] = i32(i) - 2\n    s.y[i] = u8(i * 3)\n"
+                "    s.v[i].a = i64(i)\n    s.v[i].b = i64(i) * 10\n    return s\n}\n"
+                "main(): u8 {\n    soa s\n    s = fill(s, 0)\n    s = fill(s, 1023)\n    j := 1023\n"
+                "    print(s.x[0], s.x[j], s.y[j], s.v[j].a + s.v[j].b, s.v[1].b, sizeof(soa))\n"
+                "    return 0\n}\n")
+    c.outputs("o exemplo de E2, type.each(point, F: [1024]F)", "-2 1021 253 11253 0 21504", soa, stencils=True)
+    bad = write("arrfield_imutavel/main.modal",
+                "grid: struct { x: [4]u8 }\nmain(): u8 {\n    grid g\n    g.x[1] = 3\n    return 0\n}\n")
+    c.has("campo imutável", "'x' is immutable (declared `x: T`)", compiles(bad)[1])
 
 
 @proof("comptime-budget-where", "§4.2, §6 (etapa E: E4)",

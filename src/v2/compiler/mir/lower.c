@@ -2647,6 +2647,7 @@ static TypeId field_type(SymId field)
 // The struct st at src + soff, copied to dst + doff (both addresses), one field at a time in its
 // width: a struct held in another sits at any offset its alignment allows, so it is not whole
 // slots. A field with no bytes is not copied; padding is not either.
+static void copy_typed(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, TypeId t);
 static void copy_fields(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, SymId st)
 {
     Unit *home = &cx.units[SYM(st)->unit];
@@ -2658,27 +2659,7 @@ static void copy_fields(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, 
         }
         TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
         uint32_t off = layout_member_offset(st, m);
-        if (is_struct(ft))
-        {
-            copy_fields(dst, doff + off, src, soff + off, type_ref(ft));
-            continue;
-        }
-        uint32_t n = is_array(ft) ? type_len(ft) : 1, w = is_array(ft) ? type_layout(type_ref(ft)).size : 0;
-        TypeId et = is_array(ft) ? type_ref(ft) : ft;
-        for (uint32_t e = 0; e < n; e++)
-        {
-            MirSlot v = temp();
-            MirInst *ld = inst(MIR_LOAD);
-            ld->var = (uint8_t)mem_variant(et);
-            ld->d = v;
-            ld->a = src;
-            ld->imm = soff + off + e * w;
-            MirInst *stv = inst(MIR_STORE);
-            stv->var = (uint8_t)mem_variant(et);
-            stv->a = dst;
-            stv->b = v;
-            stv->imm = doff + off + e * w;
-        }
+        copy_typed(dst, doff + off, src, soff + off, ft); // a struct, an array (of structs too), a scalar
     }
 }
 
@@ -2816,6 +2797,15 @@ static void struct_literal_at(NodeId id, MirSlot block)
         {
             MirSlot from = lower_struct_addr(NODE(u, f)->a);
             copy_fields(addr, (uint32_t)field_offset(member), from, 0, type_ref(field_type(member)));
+            continue;
+        }
+        if (is_array(field_type(member))) // an array held in it: its elements, from where they are
+        {
+            MirSlot from = array_addr(NODE(u, f)->a, NODE(u, f)->tok);
+            if (field_stored(member))
+            {
+                copy_typed(addr, (uint32_t)field_offset(member), from, 0, field_type(member));
+            }
             continue;
         }
         MirSlot value = lower_as(NODE(u, f)->a, field_type(member));
@@ -3874,7 +3864,20 @@ static MirSlot array_addr(NodeId arr, uint32_t tok)
         a->imm = k;
         return a->d;
     }
-    unsupported(tok, "indexing an array that is not a local or a parameter");
+    SymId field = n->kind == AST_SELECTOR ? u->refs[arr] : 0;
+    if (field && SYM(field)->kind == SYM_FIELD) // `g.x`: the field where it is, inside g
+    {
+        int ok;
+        MirSlot outer = lower_field_base(n->a, n->tok, &ok);
+        if (!ok)
+        {
+            return outer;
+        }
+        MirSlot at = temp();
+        bini(MB_ADD, MV_U64, at, outer, field_offset(field));
+        return at;
+    }
+    unsupported(tok, "indexing an array that is not a local, a parameter or a field");
     return temp();
 }
 

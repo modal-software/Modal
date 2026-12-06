@@ -395,6 +395,30 @@ static void emit_arr_type(Emit *e, TypeId t)
     PUT(e, ";\n");
 }
 
+// An array value as its struct `m_arr_t` (an array field holds one, emit_struct): a call gives
+// one already; an array where it is (a local, a parameter, a field) is read through the struct.
+static void emit_expr(Emit *e, NodeId id);
+static void emit_call(Emit *e, NodeId id);
+static void emit_arr_value(Emit *e, NodeId id, TypeId t)
+{
+    const AstNode *n = NODE(e->u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(e->u, id);
+    }
+    if (n->kind == AST_CALL && sema_primitive(e->u, id) == PRIM_NONE)
+    {
+        emit_call(e, id);
+        return;
+    }
+    PUT(e, "(*(const ");
+    out_arr_name(e, t);
+    PUT(e, " *)(");
+    emit_expr(e, id);
+    PUT(e, "))");
+}
+
 // `return` of the function being written, when it says `, error`: the value with no error, or an
 // error and no value.
 static void emit_as(Emit *e, NodeId id, TypeId want);
@@ -2348,7 +2372,11 @@ static void emit_expr(Emit *e, NodeId id)
                     }
                 }
             }
-            if (f)
+            if (f && is_array_type(sema_value_type(&cx.units[SYM(field)->unit], field)))
+            {
+                emit_arr_value(e, NODE(u, f)->a, sema_value_type(&cx.units[SYM(field)->unit], field));
+            }
+            else if (f)
             {
                 emit_as(e, NODE(u, f)->a, sema_value_type(&cx.units[SYM(field)->unit], field));
             }
@@ -2533,6 +2561,10 @@ static void emit_expr(Emit *e, NodeId id)
             put(e, type_kind(u->types[n->a]) == T_PTR ? ")->" : ").");
         }
         out_tok(e, n->tok);
+        if (is_array_type(u->types[id]))
+        {
+            PUT(e, ".a"); // an array field: the array in its struct (emit_struct)
+        }
         break;
     }
     case AST_CALL:
@@ -3468,6 +3500,18 @@ static int emittable(Emit *e, SymId fn, int report)
     return 1;
 }
 
+// The field symbol a field declaration of struct st declares (an accessor may share its name).
+static SymId field_of_decl(const Unit *u, SymId st, NodeId m)
+{
+    const Token *field = TOK(u, NODE(u, m)->tok);
+    SymId s = scope_find(scope_at(SYM(st)->scope_ref), TSTART(field), field->len);
+    while (s && SYM(s)->kind != SYM_FIELD)
+    {
+        s = SYM(s)->next;
+    }
+    return s;
+}
+
 static void emit_struct(Emit *e, NodeId decl)
 {
     Unit *u = e->u;
@@ -3478,6 +3522,19 @@ static void emit_struct(Emit *e, NodeId decl)
     int block = self && sema_is_register_block(self);
     uint32_t pos = 0;
 
+    for (NodeId m = n->a; m && self; m = NEXT(u, m)) // an array field is a struct `m_arr_t` (C has no
+    {                                                // array values): declared first
+        if (NODE(u, m)->kind != AST_FIELD_DECL || layout_member_gone(self, m))
+        {
+            continue;
+        }
+        SymId f = field_of_decl(u, self, m);
+        TypeId ft = f ? sema_value_type(u, f) : T_NONE;
+        if (is_array_type(ft))
+        {
+            emit_arr_type(e, ft);
+        }
+    }
     PUT(e, "struct ");
     out_struct_name(e, self);
     PUT(e, "\n{\n");
@@ -3535,7 +3592,14 @@ static void emit_struct(Emit *e, NodeId decl)
             pos = at + type_layout(sema_value_type(u, s)).size;
         }
         put(e, block ? "    volatile " : "    ");
-        out_type(e, s ? sema_value_type(u, s) : T_NONE, member->tok);
+        if (s && is_array_type(sema_value_type(u, s)))
+        {
+            out_arr_name(e, sema_value_type(u, s));
+        }
+        else
+        {
+            out_type(e, s ? sema_value_type(u, s) : T_NONE, member->tok);
+        }
         put_c(e, ' ');
         put_n(e, TSTART(field), field->len);
         PUT(e, ";\n");
@@ -3626,6 +3690,10 @@ static void emit_struct_after_fields(Emit *e, SymId st, uint8_t *defined)
             f = SYM(f)->next;
         }
         TypeId t = f ? sema_value_type(home, f) : T_NONE;
+        while (type_kind(t) == T_ARRAY)
+        {
+            t = type_ref(t); // `[4]point ps`: point first
+        }
         if (f && type_kind(t) == T_STRUCT)
         {
             emit_struct_after_fields(e, type_ref(t), defined);
