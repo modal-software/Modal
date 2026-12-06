@@ -751,6 +751,8 @@ void cache_note_unit(Unit *u)
 
 // ---- lookup and record -------------------------------------------------------------------------
 
+static int array_loaded; // (cache_lookup)
+
 int cache_lookup(Unit *u)
 {
     if (!cx.cache)
@@ -774,6 +776,13 @@ int cache_lookup(Unit *u)
     {
         const CacheReach *row = &ld_reach[e->reach_at + r];
         uint32_t w;
+        if (!unit_by_path(row->path, &w) && !array_loaded)
+        {
+            // std/array.modal is loaded when checking meets an array's method, which a skipped
+            // file does not (study, I1): a reach into it loads it here, once
+            array_loaded = 1;
+            module_std_file("array");
+        }
         if (!unit_by_path(row->path, &w) || body_hash(&cx.units[w], row->id) != row->hash)
         {
             return 0;

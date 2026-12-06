@@ -1943,8 +1943,10 @@ Unit *module_std_file(const char *name)
     {
         return NULL;
     }
+    uint32_t before = cx.nunits;
     Unit *u = unit_load(path);
     link_new_units();
+    cx.std_demand += cx.nunits - before; // with the files it imports
     return u;
 }
 
@@ -2446,11 +2448,13 @@ void modules_link(void)
         uint64_t t = clock_ns();
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint32_t units = cx.nunits;
+        uint32_t units = cx.nunits, demand = cx.std_demand;
         cache_note_begin(u);
         sema_check_bodies(u);
         cache_note_unit(u); // what its declarations name, for the reach of the files that depend on it
-        if (!u->errors && cx.nunits == units) // clean, and no body brought in another file
+        // clean, and no body brought in another file (std/array.modal, for a method, is in its
+        // reach: a file loaded after the keys is reached whole, by its text)
+        if (!u->errors && cx.nunits - units == cx.std_demand - demand)
         {
             cache_record(u, cx.names_resolved - names + decl_names[i], cx.calls_resolved - calls + decl_calls[i]);
         }
@@ -2480,11 +2484,11 @@ void modules_link(void)
         }
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint32_t units = cx.nunits;
+        uint32_t units = cx.nunits, demand = cx.std_demand;
         cache_note_begin(u);
         sema_check(u);
         cache_note_unit(u);
-        if (!u->errors && cx.nunits == units)
+        if (!u->errors && cx.nunits - units == cx.std_demand - demand)
         {
             cache_record(u, cx.names_resolved - names, cx.calls_resolved - calls);
         }

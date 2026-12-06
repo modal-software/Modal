@@ -163,6 +163,7 @@ typedef struct
 {
     Region regions[REGION__COUNT];
     uint32_t nunits;
+    uint32_t std_demand; // files module_std_file brought in (std/array.modal for an array's method)
     uint32_t linked;                  // units whose imports and manifest have been processed
     uint32_t ndomains;
     SymVec syms;    // slot 0 is reserved as "no symbol"
