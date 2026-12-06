@@ -1221,6 +1221,63 @@ def _(c):
     again, _, t, _ = run_all(1)
     c.eq("declaração nova na std: todos os que a carregam checam de novo", loaders, again)
 
+@proof("type-each", "§4.3, §6 (etapa E: E2)",
+       "`grid := type.each(point, F: [1024]F)` no nível de módulo é uma struct com os campos de "
+       "`point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra "
+       "com F no lugar do tipo do campo. Funciona com `point` de outro arquivo, por um nome importado, "
+       "e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, "
+       "Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que "
+       "não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, "
+       "tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro.")
+def _(c):
+    write("each/geo/shapes.modal",
+          "type := import(\"std\").type\n"
+          "vec: struct { i64 a, i64 b }\n"
+          "point: struct { i32 x, u8 y, vec v, label: []u8 }\n"
+          "flat := type.each(point, F: F)\n")
+    src = write("each/main.modal",
+                "print := import(\"std\").io.print\n"
+                "type := import(\"std\").type\n"
+                "geo := import(\"./geo/shapes\")\n"
+                "p := import(\"./geo/shapes\").point\n"
+                "same := type.each(p, F: F)\n"
+                "wide := type.each(geo.point, F: u64)\n"
+                "names := type.each(p, F: []u8)\n"
+                "deep := type.each(geo.flat, F: F)\n"
+                "sum(self: wide): u64 { return self.x + self.y + self.v }\n"
+                "main(): u8 {\n"
+                "    same s\n    s.x = -4\n    s.v.b = 9\n"
+                "    wide w\n    w.x = 40\n    w.y = 2\n    w.v = 100\n"
+                "    names n\n    n.y = \"why\"\n"
+                "    deep d\n    d.y = 255\n"
+                "    print(s.x, s.v.b, w.sum(), n.y, d.y, sizeof(same) == sizeof(p), sizeof(wide), typeof(deep).fields)\n"
+                "    return 0\n}\n")
+    c.outputs("mesmo arquivo, importada, encadeada, com método", "-4 9 142 why 255 true 32 4", src, stencils=True)
+    def refused(name, decls, line, expected):
+        bad = write("each_" + name + "/main.modal",
+                    "type := import(\"std\").type\npoint: struct { i32 x, label: []u8 }\n" + decls +
+                    "main(): u8 {\n    " + line + "\n    return 0\n}\n")
+        c.has(name, expected, compiles(bad)[1])
+    refused("imutavel", "same := type.each(point, F: F)\n", "same s\n    s.label = \"no\"",
+            "'label' is immutable (declared `label: T`)")
+    refused("nao-struct", "g := type.each(u64, F: F)\n", "", "type.each makes a struct from a struct: 'u64' is not one")
+    refused("registradores", "uart: struct { u32 dr @ 0x00 }\ng := type.each(uart, F: F)\n", "",
+            "type.each over a register block")
+    refused("num-corpo", "", "g := type.each(point, F: F)", "type.each makes a struct while compiling: bind it at module level")
+    # the cache: the binding's file is checked again when the struct it is made from changes
+    d = os.path.dirname(write("each_cache/shapes.modal", "point: struct { i32 x, i32 y }\n"))
+    write("each_cache/main.modal",
+          "type := import(\"std\").type\npoint := import(\"./shapes\").point\n"
+          "names := type.each(point, F: []u8)\nmain(): u8 {\n    names n\n    n.x = \"ok\"\n    return 0\n}\n")
+    shutil.rmtree(os.path.join(d, ".modal-cache"), ignore_errors=True)
+    sh([BIN, "--cache", "main.modal"], cwd=d)
+    st, _ = sh([BIN, "--cache", "main.modal"], cwd=d)
+    c.eq("--cache, quente: status", 0, st)
+    write("each_cache/shapes.modal", "point: struct { i32 y }\n")
+    st, log = sh([BIN, "--cache", "main.modal"], cwd=d)
+    c.has("--cache, x tirado de point", "'names' has no member 'x'", first_error(log))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

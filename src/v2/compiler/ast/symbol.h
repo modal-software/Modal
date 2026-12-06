@@ -159,6 +159,7 @@ Scope *scope_at(uint32_t ref);
 
 SymId symbol_new(Unit *u, SymKind kind, uint8_t flags, uint32_t tok, SymId owner, NodeId decl);
 void scope_insert(Scope *s, SymId id);
+void scope_replace(Scope *s, SymId old, SymId id); // id takes old's place in s
 // Looks in this scope only.
 SymId scope_find(const Scope *s, const char *name, size_t len);
 SymId scope_find_name(const Scope *s, NameId name);

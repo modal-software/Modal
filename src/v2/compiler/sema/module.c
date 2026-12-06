@@ -1312,6 +1312,346 @@ void contract_print(void)
     }
 }
 
+// ---- type.each: a struct made from another's fields (std.md §11, study E2) --------------------
+//
+// `grid := type.each(point, F: [1024]F)` at module level binds a struct with point's fields, in
+// their order, with their names and mutability; the type of each is the rule's body with F
+// standing for that field's type. Nothing new is in the compiler's checks: the struct is written
+// as text, a unit of its own,
+//     grid: struct { [1024]F x, [1024]F y }
+// declared like any file, and `grid` names it in the file that wrote the binding. Its type
+// names resolve there; F, in field i, is point's field i's type (module_each_type).
+typedef struct
+{
+    uint32_t unit;     // the unit made
+    SymId from;        // the struct its fields come from
+    NameId param;      // the rule's parameter, `F`
+    NodeId *fields;    // the made struct's field declarations, in order
+    NodeId *types;     // the type node of the field of `from` each comes from
+    uint32_t n;
+} EachMade;
+
+static EachMade *each_made;
+static uint32_t each_nmade, each_cap;
+
+typedef struct
+{
+    uint32_t unit;
+    NodeId method, binding; // `show(self: grid)`, and `grid := type.each(...)`
+} EachMethod;
+
+static EachMethod *each_methods;
+static uint32_t each_nmethods, each_methods_cap;
+
+void module_each_method(Unit *u, NodeId method, NodeId binding)
+{
+    if (each_nmethods == each_methods_cap)
+    {
+        each_methods_cap = each_methods_cap ? each_methods_cap * 2 : 8;
+        each_methods = (EachMethod *)realloc(each_methods, each_methods_cap * sizeof(EachMethod));
+    }
+    each_methods[each_nmethods++] = (EachMethod){u->id, method, binding};
+}
+static uint32_t each_scanned; // units below this were looked at for type.each bindings
+
+// The callee of a call is std's type.each: `type.each(...)`, `std.type.each(...)`.
+static int std_each_call(Unit *u, NodeId call)
+{
+    const AstNode *c = NODE(u, call);
+    if (c->kind != AST_CALL || NODE(u, c->a)->kind != AST_SELECTOR)
+    {
+        return 0;
+    }
+    const AstNode *sel = NODE(u, c->a);
+    const Token *name = TOK(u, sel->tok);
+    SymId st = sema_std_type();
+    if (!st || name->len != 4 || memcmp(TSTART(name), "each", 4) != 0)
+    {
+        return 0;
+    }
+    const AstNode *base = NODE(u, sel->a);
+    SymId s = base->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, base->tok)))
+              : base->kind == AST_SELECTOR ? module_member(u, base->a, base->tok)
+                                           : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    return s == st;
+}
+
+static SymId each_expand(Unit *u, NodeId d, uint32_t depth);
+
+// The struct an expression names (`point`, `geo.point`, `p := import("./geo").point`), made
+// first when it is itself a type.each binding not made yet; 0 if it names no struct.
+static SymId each_struct_of(Unit *u, NodeId e, uint32_t depth)
+{
+    const AstNode *n = NODE(u, e);
+    SymId s = n->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, n->tok)))
+              : n->kind == AST_SELECTOR ? module_member(u, n->a, n->tok)
+                                        : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    if (s && SYM(s)->kind != SYM_STRUCT)
+    {
+        Unit *h = &cx.units[SYM(s)->unit];
+        const AstNode *dn = NODE(h, SYM(s)->decl);
+        s = dn->kind == AST_DEFINE && std_each_call(h, dn->a) ? each_expand(h, SYM(s)->decl, depth + 1) : 0;
+    }
+    return s && SYM(s)->kind == SYM_STRUCT ? s : 0;
+}
+
+static void text_put(char **buf, size_t *len, size_t *cap, const char *p, size_t n)
+{
+    if (*len + n + 1 > *cap)
+    {
+        *cap = (*len + n + 1) * 2;
+        *buf = (char *)realloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, p, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+// Makes the struct of the binding d (`grid := type.each(point, F: [1024]F)`); its symbol, or 0
+// after an error. The binding's name then names the struct, and the binding leaves the file's
+// declarations (its node is left as nothing): nothing is computed for it or emitted.
+static SymId each_expand(Unit *u, NodeId d, uint32_t depth)
+{
+    const AstNode *dn = NODE(u, d);
+    const Token *name = TOK(u, dn->tok);
+    SymId bound = scope_find_token(u->scope, name);
+    if (bound && SYM(bound)->kind == SYM_STRUCT && cx.units[SYM(bound)->unit].generated)
+    {
+        return bound; // made already (another binding's rule named it)
+    }
+    if (depth > 64)
+    {
+        diag_at(u, dn->tok, "error", "type.each: '%.*s' is made from itself", (int)name->len, TSTART(name));
+        return 0;
+    }
+    const AstNode *call = NODE(u, dn->a);
+    NodeId from = call->b, rule = from ? NEXT(u, from) : 0;
+    const AstNode *rn = rule ? NODE(u, rule) : NULL;
+    if (!rn || NEXT(u, rule) || rn->kind != AST_FN_LIT || !(rn->flags & AST_F_ONELINE))
+    {
+        diag_at(u, call->tok, "error",
+                "type.each takes a struct and a rule for its fields' types: `type.each(point, F: [1024]F)`");
+        return 0;
+    }
+    int errors = cx.errors;
+    SymId st = each_struct_of(u, from, depth);
+    if (!st && cx.errors > errors)
+    {
+        return 0; // (reported where it was made from)
+    }
+    if (!st)
+    {
+        const Token *t = TOK(u, NODE(u, from)->tok);
+        diag_at(u, NODE(u, from)->tok, "error", "type.each makes a struct from a struct: '%.*s' is not one",
+                (int)t->len, TSTART(t));
+        return 0;
+    }
+    if (sema_is_register_block(st))
+    {
+        diag_at(u, NODE(u, from)->tok, "error",
+                "type.each over a register block: its fields are at fixed offsets, a rule cannot keep them");
+        return 0;
+    }
+
+    // The rule's body as written: from after `F:` to the `,` or `)` that ends the argument.
+    uint32_t first = rn->tok + 2, last = first;
+    for (uint32_t k = first; k < u->tokens.size; k++)
+    {
+        const Token *t = TOK(u, k);
+        if (t->kind == TOK_COMMA || t->kind == TOK_RPAREN || t->kind == TOK_EOF)
+        {
+            break;
+        }
+        if ((t->kind == TOK_LPAREN || t->kind == TOK_LBRACKET || t->kind == TOK_LBRACE) && t->match > k)
+        {
+            k = t->match;
+        }
+        last = k;
+    }
+    const Token *rf = TOK(u, first), *rl = TOK(u, last);
+    const char *body = TSTART(rf);
+    size_t body_len = (size_t)(TSTART(rl) + rl->len - body);
+
+    Unit *home = &cx.units[SYM(st)->unit];
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    char line[256];
+    int ln = snprintf(line, sizeof(line), "-- made by the compiler: %s, %.*s := type.each(...)\n%.*s: struct {\n",
+                      u->path, (int)name->len, TSTART(name), (int)name->len, TSTART(name));
+    text_put(&text, &len, &cap, line, (size_t)ln);
+    uint32_t nf = 0;
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        const AstNode *f = NODE(home, m);
+        if (f->kind != AST_FIELD_DECL)
+        {
+            continue; // methods and constants work on the struct they are written in
+        }
+        const Token *fname = TOK(home, f->tok);
+        text_put(&text, &len, &cap, "    ", 4);
+        if (f->flags & AST_F_MUT) // `u32 x` stays mutable: `[1024]F x`
+        {
+            text_put(&text, &len, &cap, body, body_len);
+            text_put(&text, &len, &cap, " ", 1);
+            text_put(&text, &len, &cap, TSTART(fname), fname->len);
+        }
+        else // `x: u32` stays immutable: `x: [1024]F`
+        {
+            text_put(&text, &len, &cap, TSTART(fname), fname->len);
+            text_put(&text, &len, &cap, ": ", 2);
+            text_put(&text, &len, &cap, body, body_len);
+        }
+        text_put(&text, &len, &cap, ",\n", 2);
+        nf++;
+    }
+    text_put(&text, &len, &cap, "}\n", 2);
+    char *src = (char *)arena_alloc(len + 1);
+    memcpy(src, text, len + 1);
+    free(text);
+
+    // A path of its own: the binding's file (as given, never absolute when the file is not) and
+    // name. The made unit is in the binding's domain, which can see what the binding can.
+    char path[PATH_MAX], canon[PATH_MAX];
+    snprintf(path, sizeof(path), "%s (%.*s := type.each)", u->path, (int)name->len, TSTART(name));
+    int cn = snprintf(canon, sizeof(canon), "/(compiler)/each/%s.%.*s", u->path, (int)name->len, TSTART(name));
+    for (int i = (int)sizeof("/(compiler)/each/") - 1; i < cn && canon[i]; i++)
+    {
+        canon[i] = canon[i] == '/' ? '|' : canon[i];
+    }
+    Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
+    if (!g || g->broken)
+    {
+        diag_at(u, dn->tok, "error", "type.each: the struct made from this rule does not parse (the rule's body is a type: `F: [1024]F`)");
+        return 0;
+    }
+    g->generated = 1;
+    g->domain = u->domain;
+    g->bound = u->bound;
+    SymId made = scope_find_token(g->scope, name);
+    if (!made || SYM(made)->kind != SYM_STRUCT)
+    {
+        return 0;
+    }
+
+    if (each_nmade == each_cap)
+    {
+        each_cap = each_cap ? each_cap * 2 : 8;
+        each_made = (EachMade *)realloc(each_made, each_cap * sizeof(EachMade));
+    }
+    EachMade *row = &each_made[each_nmade++];
+    *row = (EachMade){.unit = g->id, .from = st, .param = token_name(TOK(u, rn->tok)), .n = nf};
+    row->fields = (NodeId *)malloc((nf ? nf : 1) * sizeof(NodeId));
+    row->types = (NodeId *)malloc((nf ? nf : 1) * sizeof(NodeId));
+    uint32_t i = 0;
+    for (NodeId m = NODE(g, SYM(made)->decl)->a; m && i < nf; m = NEXT(g, m))
+    {
+        if (NODE(g, m)->kind == AST_FIELD_DECL)
+        {
+            row->fields[i++] = m;
+        }
+    }
+    i = 0;
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m && i < nf; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind == AST_FIELD_DECL)
+        {
+            row->types[i++] = NODE(home, m)->a;
+        }
+    }
+
+    // `grid` names the struct where the binding was written; the struct's names resolve there.
+    if (bound)
+    {
+        scope_replace(u->scope, bound, made);
+    }
+    scope_at(SYM(made)->scope_ref)->parent = u->scope;
+    g->scope = u->scope;
+    NODE(u, d)->kind = AST_NONE; // (siblings are consecutive nodes: it stays, as nothing)
+    for (uint32_t k = 0; k < each_nmethods; k++)
+    {
+        if (each_methods[k].unit == u->id && each_methods[k].binding == d)
+        {
+            sema_declare_method(u, each_methods[k].method, made);
+            each_methods[k].binding = 0; // attached
+        }
+    }
+    return made;
+}
+
+int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out)
+{
+    for (uint32_t r = 0; r < each_nmade; r++)
+    {
+        const EachMade *row = &each_made[r];
+        if (row->unit != u->id)
+        {
+            continue;
+        }
+        if (name != row->param)
+        {
+            return 0;
+        }
+        uint32_t i = 0; // the field whose type tn is in
+        for (; i < row->n; i++)
+        {
+            NodeId t = NODE(u, row->fields[i])->a;
+            while (t && t != tn && (NODE(u, t)->kind == AST_TYPE_PTR || NODE(u, t)->kind == AST_TYPE_SLICE ||
+                                    NODE(u, t)->kind == AST_TYPE_ARRAY))
+            {
+                t = NODE(u, t)->a;
+            }
+            if (t == tn)
+            {
+                break;
+            }
+        }
+        if (i == row->n)
+        {
+            return 0;
+        }
+        Unit *home = &cx.units[SYM(row->from)->unit];
+        *out = sema_type_of(home, row->types[i], row->from);
+        return 1;
+    }
+    return 0;
+}
+
+// Makes the structs of the type.each bindings of the units loaded since the last time.
+static void each_expand_new(void)
+{
+    while (each_scanned < cx.nunits)
+    {
+        Unit *u = &cx.units[each_scanned++];
+        if (u->broken || u->generated || !u->root)
+        {
+            continue;
+        }
+        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        {
+            if (NODE(u, d)->kind == AST_DEFINE && std_each_call(u, NODE(u, d)->a))
+            {
+                each_expand(u, d, 0);
+            }
+        }
+    }
+    for (uint32_t k = 0; k < each_nmethods; k++) // a self whose binding was not std's type.each
+    {
+        if (each_methods[k].binding)
+        {
+            sema_method_self_error(&cx.units[each_methods[k].unit], each_methods[k].method);
+            each_methods[k].binding = 0;
+        }
+    }
+}
+
 // ---- linking ---------------------------------------------------------------------------------
 
 // Brings every unit loaded so far up to date: its domain's mod.modal is loaded, its imports
@@ -1351,6 +1691,10 @@ static void link_new_units(void)
         cx.phase_ns[PHASE_LINK] += clock_ns() - t -
                                    (cx.phase_ns[PHASE_SCAN] + cx.phase_ns[PHASE_PARSE] +
                                     cx.phase_ns[PHASE_DECLARE] - loading);
+    }    if (each_scanned < cx.nunits && (sema_std_type() || each_nmethods))
+    {
+        each_expand_new(); // the units it makes have no imports: nothing more to link
+        cx.linked = cx.nunits;
     }
 }
 

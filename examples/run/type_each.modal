@@ -1,0 +1,31 @@
+-- type.each: a struct made from another's fields (std.md §11). `same`, `wide` and `names` have
+-- point's fields, x and y and label, in that order; each field's type is the rule's body with F
+-- the field's type in point.
+print := import("std").io.print
+type := import("std").type
+
+point: struct { i32 x, u8 y, label: []u8 }
+
+same := type.each(point, F: F)       -- struct { i32 x, u8 y, label: []u8 }
+wide := type.each(point, F: u64)     -- struct { u64 x, u64 y, label: u64 }
+names := type.each(point, F: []u8)   -- struct { []u8 x, []u8 y, label: []u8 }
+again := type.each(wide, F: F)       -- made from a made struct
+
+u64 total(self: wide): self.x + self.y   -- a method, as on any struct of this file
+
+main(): u8 {
+    same s
+    s.x = -3
+    s.y = 200
+    wide w
+    w.x = 40
+    w.y = 2
+    names n
+    n.x = "ex"
+    n.y = "why"
+    again a
+    a.y = 7
+    print(s.x, s.y, w.total(), n.x, n.y, a.y)
+    print(sizeof(same) == sizeof(point), sizeof(wide), typeof(again).fields)
+    return 0
+}

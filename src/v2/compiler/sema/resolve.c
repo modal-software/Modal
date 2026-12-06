@@ -447,6 +447,25 @@ static Scope *callable_home(Unit *u, NodeId params, SymId *owner)
             return scope_at(SYM(target)->scope_ref);
         }
 
+        // `show(self: grid)` with `grid := type.each(...)` bound in this file: the struct is made
+        // after every file is declared (module.c), and the method is attached to it then.
+        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        {
+            const AstNode *dn = NODE(u, d);
+            const AstNode *v = dn->kind == AST_DEFINE ? NODE(u, dn->a) : NULL;
+            const Token *dt = TOK(u, dn->tok);
+            if (v && v->kind == AST_CALL && NODE(u, v->a)->kind == AST_SELECTOR && dt->len == t->len &&
+                memcmp(TSTART(dt), TSTART(t), t->len) == 0)
+            {
+                const Token *callee = TOK(u, NODE(u, v->a)->tok);
+                if (callee->len == 4 && memcmp(TSTART(callee), "each", 4) == 0)
+                {
+                    *owner = d; // (a node, not a symbol: module_each_method takes it from here)
+                    return NULL;
+                }
+            }
+        }
+
         if (is_self_token(TSTART(t), t->len) ||
             (t->len == u->name_len && memcmp(TSTART(t), u->name, (size_t)t->len) == 0) ||
             (strlen(domain) == (size_t)t->len && memcmp(TSTART(t), domain, (size_t)t->len) == 0))
@@ -660,6 +679,10 @@ void sema_declare(Unit *u)
             if (home)
             {
                 declare_callable(u, home, owner, n->tok, d, n->flags & AST_F_MUT, owner != 0);
+            }
+            else if (owner)
+            {
+                module_each_method(u, d, owner); // attached when the struct is made
             }
             break;
         }
@@ -954,4 +977,20 @@ static void clause_chain(Unit *u, SymId head, uint8_t *seen, SymId first_sym)
             i = end;
         }
     }
+}
+
+// A method whose self is a struct type.each made (module.c): attached to it now that it is made.
+void sema_declare_method(Unit *u, NodeId decl, SymId owner)
+{
+    const AstNode *n = NODE(u, decl);
+    declare_callable(u, scope_at(SYM(owner)->scope_ref), owner, n->tok, decl, n->flags & AST_F_MUT, 1);
+}
+
+// The error callable_home holds back for a method whose self names a binding that turned out
+// not to be a type.each.
+void sema_method_self_error(Unit *u, NodeId decl)
+{
+    diag_at(u, NODE(u, NODE(u, NODE(u, decl)->a)->a)->tok, "error",
+            "the type of `self` must be this module or a struct declared in this file: a "
+            "method can only be attached to a type of its own domain");
 }

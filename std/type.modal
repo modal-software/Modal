@@ -38,3 +38,13 @@ at(self: type, u32 i): member {
 field(T: type, v: *T, u32 i): T.at(i).of {
     return load(T.at(i).of, v, T.at(i).offset)
 }
+
+-- A struct with T's fields, in their order, with their names and mutability; the type of each
+-- is what the rule makes of that field's type, F. Bound at module level, the name is that struct:
+--   grid := type.each(point, F: [1024]F)    -- grid: struct { [1024]i32 x, [1024]i32 y }
+--   grid g                                  -- g.x[3]
+-- The compiler makes it before any body is checked (study E2); a call in a body is an error.
+each(self: type, T: type, rule: function(type): type): type {
+    trap("type.each makes a struct: bind it at module level, `grid := type.each(point, F: [1024]F)`\n")
+    return self
+}

@@ -349,7 +349,9 @@ static NodeId led_call(Parser *p, NodeId left)
             parser_advance(p);
             parser_advance(p);
             NodeId param = node_new(u, AST_PARAM, tok_idx(p, t), 0, 0);
-            NodeId body = parse_precedence(p, PREC_ASSIGN);
+            // `F: [1024]F`: a literal whose body is a type, a rule from a type to a type
+            // (type.each, std.md §11); no expression starts with '['
+            NodeId body = p->current->kind == TOK_LBRACKET ? parse_type(p) : parse_precedence(p, PREC_ASSIGN);
             if (!body)
             {
                 break;

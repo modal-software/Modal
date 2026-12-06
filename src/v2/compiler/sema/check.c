@@ -1567,6 +1567,11 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         {
             return T_EXTERN; // a dotted path: a type of another module
         }
+        TypeId made;
+        if (u->generated && module_each_type(u, tn, token_name(t), &made))
+        {
+            return made; // `F` in a struct type.each made: the field's type in the struct it is made from
+        }
         TypeId prim = prim_type(t);
         if (prim != T_NONE)
         {
@@ -4786,6 +4791,19 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
                 "'%.*s' is declared in mod.modal, so it runs only in the compiler. To use its value here, "
                 "bind it at module level: `name := %.*s(...)`",
                 t->len, TSTART(t), t->len, TSTART(t));
+    }
+    if (fn && SYM(fn)->owner && SYM(fn)->owner == sema_std_type() && text_is(TOK(cx.units + SYM(fn)->unit, SYM(fn)->tok), "each"))
+    {
+        // a module-level binding of it was made into a struct before checking (module.c), or
+        // reported there when it could not be
+        if (c->fn || !c->u->errors)
+        {
+            diag_at(c->u, at, "error",
+                    "type.each makes a struct while compiling: bind it at module level, "
+                    "`grid := type.each(point, F: [1024]F)`, and use `grid` as a type");
+        }
+        c->u->refs[id] = 0;
+        return T_NONE;
     }
     if (fn && sema_is_generic(fn))
     {

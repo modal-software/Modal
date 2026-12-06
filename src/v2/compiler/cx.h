@@ -106,6 +106,7 @@ struct Unit
     uint8_t provided;    // made by the compiler, not read from disk: import("target")
     uint8_t bound;       // the domain's mod.modal binds this module: it is part of the face
     uint8_t is_build;    // the build.modal beside the entry: run while compiling, never generated
+    uint8_t generated;   // made by the compiler: the struct a module-level type.each binds
     uint8_t broken;      // did not scan, parse or declare cleanly: later phases skip it
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
@@ -381,6 +382,13 @@ uint64_t domain_config_int(uint32_t domain, const char *key, uint64_t fallback);
 int module_wildcard_provides(Unit *u, const char *name, size_t len);
 SymId module_domain_function(const Unit *u, const Token *name); // declared in the domain's mod.modal
 Unit *module_target_unit(void); // import("target"): made by the compiler
+// In a unit type.each made, the type its rule's parameter (`F`) stands for at the type node tn
+// (that field's type in the struct it was made from); 0 when tn is not that parameter.
+int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out);
+// A method of u whose self names `binding` (`grid := type.each(...)` in u): attached once it is made.
+void module_each_method(Unit *u, NodeId method, NodeId binding);
+void sema_declare_method(Unit *u, NodeId decl, SymId owner); // resolve.c
+void sema_method_self_error(Unit *u, NodeId decl);
 
 // cache.c: Go's build cache, at the granularity of a file. Check-only runs.
 uint64_t hash_bytes(const void *data, size_t len, uint64_t seed);
