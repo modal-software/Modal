@@ -302,6 +302,72 @@ void audit_print(void)
     }
     printf(shown ? "\n" : "  none\n");
 
+    // 1b. Effects across domains (study C3): what the functions a domain is called through do.
+    // A limit in build.modal refuses more; without one, this is where a new effect shows.
+    printf("effects each domain brings in (its functions called from outside it; build.modal can limit them)\n");
+    {
+        static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates"};
+        static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                                   EFFECT_ALLOCATES};
+        size_t listed = 0;
+        for (uint32_t d = 0; d < cx.ndomains; d++)
+        {
+            size_t at = 0;
+            SymId caller, callee;
+            int fx = 0, calls = 0;
+            while (sema_call_into(d, &at, &caller, &callee))
+            {
+                int e = cx.units[SYM(caller)->unit].is_build ? -1 : sema_effects(callee);
+                if (e >= 0)
+                {
+                    fx |= e;
+                    calls = 1;
+                }
+            }
+            if (!calls)
+            {
+                continue;
+            }
+            printf("  %s:", domain_name(d));
+            const char *sep = " ";
+            for (int k = 0; k < 6; k++)
+            {
+                if (fx & bits[k])
+                {
+                    printf("%s%s", sep, names[k]);
+                    sep = ", ";
+                }
+            }
+            if (!fx)
+            {
+                printf(" none");
+            }
+            int limit = module_domain_limit(d);
+            if (limit < 0)
+            {
+                printf("  (no limit)\n");
+                listed++;
+                continue;
+            }
+            printf("  (limit:");
+            sep = " ";
+            for (int k = 0; k < 6; k++)
+            {
+                if (limit & bits[k])
+                {
+                    printf("%s%s", sep, names[k]);
+                    sep = ", ";
+                }
+            }
+            printf("%s)\n", limit ? "" : " none");
+            listed++;
+        }
+        if (!listed)
+        {
+            printf("  none\n");
+        }
+    }
+
     // 2. Reach: from main through the calls. What is not reached is not in the program.
     SymId root = 0;
     for (size_t i = 0; i < A.nlowered; i++)

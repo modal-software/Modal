@@ -467,7 +467,8 @@ int layout_field_use(SymId field, uint64_t *value)
         gather_facts();
         if (!F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
             !sema_is_any(s) && !(sema_std_type() && SYM(s)->unit == SYM(sema_std_type())->unit) &&
-            !struct_marked(s, FN_PINNED)) // std's any, type and member: read by the compiler
+            !module_build_struct(s) &&
+            !struct_marked(s, FN_PINNED)) // std's any, type and member, build's limit: read by the compiler
         {
             NameId name = cx.sym_names[field];
             uint8_t bits = name < F.n ? F.bits[name] : 0;

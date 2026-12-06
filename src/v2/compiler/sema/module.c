@@ -1458,10 +1458,233 @@ static void unit_order(uint32_t root, uint32_t n, uint8_t *state, uint32_t *orde
     }
 }
 
+// ---- build.modal: the build's configuration, in Modal (study C2) ---------------------------
+//
+// A build.modal beside the entry file is Modal code: it is checked with the program and its
+// module-level values are computed while compiling, as any file's; nothing of it is generated
+// (nothing the program runs imports it). The compiler reads what it computed: each value of
+// std's `build.limit` is the limit of a domain (study C2, C3). A call from outside the domain into
+// one of its functions whose effect card has an effect the limit does not allow is an error, at
+// the limit: the build that declared it is the one it breaks. Without a limit, --audit says what
+// each domain brings in.
+static uint32_t build_at; // 1 + the unit of build.modal; 0: none
+typedef struct
+{
+    uint32_t domain;
+    int allowed; // EFFECT_ bits
+} Limit;
+static Limit *limits;
+static uint32_t nlimits, limits_cap;
+
+static void build_load(void)
+{
+    build_at = 0;
+    nlimits = 0;
+    if (!cx.nunits)
+    {
+        return;
+    }
+    const Unit *entry = &cx.units[0];
+    const char *base = base_name(entry->path);
+    if (strcmp(base, "build.modal") == 0)
+    {
+        return; // compiled on its own: an ordinary file
+    }
+    char path[PATH_MAX];
+    int n = base > entry->path ? snprintf(path, sizeof(path), "%.*s/build.modal", (int)(base - entry->path - 1),
+                                          entry->path)
+                               : snprintf(path, sizeof(path), "build.modal");
+    if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+        return;
+    }
+    Unit *b = unit_load(path);
+    if (!b)
+    {
+        return;
+    }
+    b->is_build = 1;
+    b->bound = 1;
+    build_at = b->id + 1;
+    // The limits need every card, and a file the cache skips is not checked: no cache until
+    // cards are kept in it (stage F).
+    cx.cache = 0;
+}
+
+int module_domain_limit(uint32_t domain)
+{
+    for (uint32_t i = 0; i < nlimits; i++)
+    {
+        if (limits[i].domain == domain)
+        {
+            return limits[i].allowed;
+        }
+    }
+    return -1;
+}
+
+// Is st a struct of std's build.modal? The compiler reads its values: its fields keep their bytes
+// even when no Modal code reads them.
+int module_build_struct(SymId st)
+{
+    const Unit *home = &cx.units[SYM(st)->unit];
+    size_t len = strlen(home->canon);
+    return SYM(st)->kind == SYM_STRUCT && len >= 16 && strcmp(home->canon + len - 16, "/std/build.modal") == 0;
+}
+
+// Is st std's build.limit?
+static int is_build_limit(SymId st)
+{
+    int nl;
+    const char *name = symbol_name(st, &nl);
+    return module_build_struct(st) && nl == 5 && memcmp(name, "limit", 5) == 0;
+}
+
+static void build_limits(void)
+{
+    if (!build_at || cx.units[build_at - 1].errors)
+    {
+        return;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    static const char *const fields[] = {"prints", "device", "global", "fails", "stops", "allocates"};
+    static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                               EFFECT_ALLOCATES};
+    static const char *const card[] = {"prints", "device", "global", "error", "stops", "allocates"};
+    for (SymId id = 1; id < cx.syms.size; id++)
+    {
+        const Symbol *s = SYM(id);
+        if (s->unit != b->id || s->owner || (s->kind != SYM_FIELD && s->kind != SYM_CONST))
+        {
+            continue;
+        }
+        TypeId t = sema_value_type(b, id);
+        if (type_kind(t) != T_STRUCT || !is_build_limit(type_ref(t)))
+        {
+            continue;
+        }
+        const ComptimeAggregate *agg = sema_comptime_aggregate(id);
+        if (!agg)
+        {
+            continue; // it could not be computed: that was reported
+        }
+        // Its fields, by name, at their offsets in the computed bytes.
+        SymId st = type_ref(t);
+        const uint8_t *dname = NULL;
+        uint32_t dlen = 0;
+        int allowed = 0;
+        for (SymId f = 1; f < cx.syms.size; f++)
+        {
+            if (SYM(f)->owner != st || SYM(f)->kind != SYM_FIELD)
+            {
+                continue;
+            }
+            int fl;
+            const char *fname = symbol_name(f, &fl);
+            uint32_t off = field_offset_of(f);
+            if (off / 8 >= agg->n)
+            {
+                continue;
+            }
+            if (fl == 6 && memcmp(fname, "domain", 6) == 0)
+            {
+                dname = agg->str[off / 8];
+                dlen = agg->len[off / 8];
+                continue;
+            }
+            for (int k = 0; k < 6; k++)
+            {
+                if ((size_t)fl == strlen(fields[k]) && memcmp(fname, fields[k], (size_t)fl) == 0 &&
+                    ((agg->slots[off / 8] >> (8 * (off % 8))) & 0xff))
+                {
+                    allowed |= bits[k];
+                }
+            }
+        }
+        uint32_t tok = NODE(b, s->decl)->tok;
+        uint32_t domain = UINT32_MAX;
+        for (uint32_t d = 0; dname && d < cx.ndomains; d++)
+        {
+            const char *dn = domain_name(d);
+            if (dn && strlen(dn) == dlen && memcmp(dn, dname, dlen) == 0)
+            {
+                domain = d;
+                break;
+            }
+        }
+        if (domain == UINT32_MAX)
+        {
+            diag_at(b, tok, "error", "no domain named '%.*s' is part of this build: the limit would hold nothing",
+                    (int)dlen, dname ? (const char *)dname : "");
+            continue;
+        }
+        if (nlimits == limits_cap)
+        {
+            limits_cap = limits_cap ? limits_cap * 2 : 8;
+            limits = (Limit *)realloc(limits, limits_cap * sizeof(Limit));
+        }
+        limits[nlimits++] = (Limit){domain, allowed};
+        // Each function of the domain called from outside it, once: its card against the limit.
+        SymId seen[64];
+        uint32_t nseen = 0, reported = 0;
+        size_t at = 0;
+        SymId caller, callee;
+        while (sema_call_into(domain, &at, &caller, &callee))
+        {
+            if (cx.units[SYM(caller)->unit].is_build)
+            {
+                continue;
+            }
+            int fx = sema_effects(callee);
+            int beyond = fx < 0 ? 0 : fx & ~allowed;
+            int known = 0;
+            for (uint32_t k = 0; k < nseen && !known; k++)
+            {
+                known = seen[k] == callee;
+            }
+            if (!beyond || known)
+            {
+                continue;
+            }
+            if (nseen < 64)
+            {
+                seen[nseen++] = callee;
+            }
+            if (++reported > 8)
+            {
+                continue; // (the first few say enough)
+            }
+            for (int k = 0; k < 6; k++)
+            {
+                if (!(beyond & bits[k]))
+                {
+                    continue;
+                }
+                char why[400];
+                sema_effect_reason(callee, bits[k], why, sizeof(why));
+                int cl, gl;
+                const char *cn = symbol_name(caller, &cl);
+                const char *gn = symbol_name(callee, &gl);
+                diag_at(b, tok, "error",
+                        "the limit of '%s' does not allow %s: '%.*s', called by '%.*s' (%s), has it (%s)",
+                        domain_name(domain), card[k], gl, gn, cl, cn, base_name(cx.units[SYM(caller)->unit].path),
+                        why);
+                break; // one effect a function: the first the limit refuses
+            }
+        }
+        if (reported > 8)
+        {
+            diag_at(b, tok, "error", "... and %u more functions of '%s' the limit refuses", reported - 8,
+                    domain_name(domain));
+        }
+    }
+}
+
 void modules_link(void)
 {
     sema_kinds_reset();
     comptime_reset();
+    build_load();
     link_new_units();
 
     // Every file's declarations first (load order), the entry's module values and the backend's
@@ -1570,6 +1793,7 @@ void modules_link(void)
             clock_ns() - t - (cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT] - inside);
     }
     sema_errors_finish(); // the errors each function can give are known now
+    build_limits();       // and every function's card: the build's limits are held to them
 }
 
 // ---- what the program can reach, from its text (development.md §9.4.2) ------------------------
@@ -2006,3 +2230,4 @@ void module_reachable_prepare(void) // before any body is checked: the units hol
         reach_compute();
     }
 }
+

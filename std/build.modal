@@ -1,0 +1,39 @@
+-- build: what a project's build.modal says about its build (study C2), in Modal. The compiler
+-- runs build.modal while compiling and reads the values it computes; it needs nothing else from
+-- here.
+--
+--   build := import("std").build
+--   net := build.domain("net").allow("prints").allow("global")
+--
+-- A limit says which effects the functions of a domain may have, seen from outside it: a call
+-- into the domain whose function does more is an error, at the limit. The effects are those of a
+-- function's card, as `--sig` writes them: prints, device, global, error, stops, allocates.
+limit: struct {
+    []u8 domain,
+    bool prints,
+    bool device,
+    bool global,
+    bool fails,     -- the card's `error`
+    bool stops,
+    bool allocates,
+}
+
+-- The limit of the domain of that folder (its name, as the contract writes it): nothing allowed.
+domain(name: []u8): limit {
+    return limit{ domain: name, prints: false, device: false, global: false, fails: false,
+                  stops: false, allocates: false }
+}
+
+-- The same limit, with this effect allowed too.
+allow(self: limit, effect: []u8, site: site): limit {
+    if effect {
+        "prints": self.prints = true
+        "device": self.device = true
+        "global": self.global = true
+        "error": self.fails = true
+        "stops": self.stops = true
+        "allocates": self.allocates = true
+        _: trap(site, ": '", effect, "' is not an effect (prints, device, global, error, stops, allocates)\n")
+    }
+    return self
+}

@@ -915,6 +915,87 @@ def _(c):
     c.eq("execuções em que main faz algo fora da ficha", "", ", ".join(wrong))
 
 
+
+def limit_project(name, wire, build=None, extra=None):
+    """A project: main.modal calling into domain net (net/wire.modal), and its build.modal."""
+    root = os.path.join(WORK, name)
+    if os.path.isdir(root):
+        shutil.rmtree(root)
+    write(name + "/net/mod.modal", "version := \"0.1.0\"\n")
+    write(name + "/net/wire.modal", "print := import(\"std\").io.print\n" + wire)
+    for f, text in (extra or {}).items():
+        write(name + "/net/" + f, text)
+    write(name + "/main.modal", "print := import(\"std\").io.print\nwire := import(\"./net/wire\")\n"
+          "main(): u8 {\n    print(wire.send(3), wire.half(4))\n    return 0\n}\n")
+    if build is not None:
+        write(name + "/build.modal", "build := import(\"std\").build\n" + build)
+    return os.path.join(root, "main.modal")
+
+
+def compiles(src, *flags):
+    """(status, first error or warning line) of checking src, from its folder."""
+    st, log = sh([BIN] + list(flags) + ["main.modal"], cwd=os.path.dirname(src))
+    lines = [l for l in log.splitlines() if l.startswith(("error", "warning"))]
+    return st, re.sub(r"^(error|warning) \[([^\]]*)\]: ", r"\2: ", lines[0]) if lines else "ok"
+
+
+LIMIT_WIRE = ("u64 send(u64 n) {\n    print(\"send\", n)\n    return n\n}\n"
+              "u64 half(u64 n): 100 / n\n")
+
+
+@proof("effect-limit", "§2.1, §6 (etapa C: C2, C3)",
+       "Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio "
+       "(`build.domain(\"net\").allow(\"prints\")`). Uma chamada de fora do domínio a uma função cuja "
+       "ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, "
+       "nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário.")
+def _(c):
+    allow = "net := build.domain(\"net\").allow(\"prints\").allow(\"stops\")\n"
+    src = limit_project("lim_ok", LIMIT_WIRE, allow)
+    c.eq("o limite cobre o que net faz", (0, "ok"), compiles(src))
+    plain = limit_project("lim_plain", LIMIT_WIRE)
+    expected = flat(run_c(plain, CCS[0])) if CCS else ""
+    c.outputs("com build.modal, o programa", expected, src)
+    if CCS:
+        cfile = stem(src) + ".c"
+        sh([BIN, "-o", cfile, "main.modal"], cwd=os.path.dirname(src))
+        with open(cfile) as f:
+            c.eq("o C emitido não tem nada do build.modal", "não", "sim" if "allow" in f.read() else "não")
+    # A new effect in the dependency: send now prints through another file, and half writes a
+    # module variable. The build with a limit breaks, at the limit; the one without does not.
+    edited = ("log := import(\"./log\")\nu64 calls\nu64 send(u64 n) {\n    log.say(n)\n    return n\n}\n"
+              "u64 half(u64 n) {\n    calls = calls + 1\n    return 100 / n\n}\n")
+    logf = {"log.modal": "print := import(\"std\").io.print\nnil say(u64 n) {\n    print(\"send\", n)\n}\n"}
+    src = limit_project("lim_new", edited, allow, logf)
+    st, err = compiles(src)
+    c.eq("efeito novo na dependência: o build com limite quebra", 1, st)
+    c.eq("o erro, no limite", "build.modal:2:1: the limit of 'net' does not allow global: 'half', called by "
+         "'main' (main.modal), has it (a mutable module variable, wire.modal:9)", err)
+    st, err = compiles(src, "--cache")
+    st2, err2 = compiles(src, "--cache")
+    c.eq("com --cache, a segunda vez também", (1, err), (st2, err2))
+    src = limit_project("lim_new_none", edited, None, logf)
+    c.eq("o mesmo efeito sem limite: nada quebra", (0, "ok"), compiles(src))
+    st, log = sh([BIN, "--audit", "main.modal"], cwd=os.path.dirname(src))
+    line = [l.strip() for l in log.splitlines() if l.strip().startswith("net:")]
+    c.eq("sem limite, o --audit mostra o que net traz", "net: prints, global, stops  (no limit)",
+         line[0] if line else "")
+    # The reason follows the chain to the effect, inside the domain.
+    src = limit_project("lim_chain", edited, "net := build.domain(\"net\").allow(\"global\").allow(\"stops\")\n", logf)
+    c.eq("a cadeia até o efeito", "build.modal:2:1: the limit of 'net' does not allow prints: 'send', called by "
+         "'main' (main.modal), has it (prints, through 'say', log.modal:3)", compiles(src)[1])
+    # Each effect of the card can be limited: stops here.
+    src = limit_project("lim_stops", LIMIT_WIRE, "net := build.domain(\"net\").allow(\"prints\")\n")
+    c.eq("stops fora do limite", "build.modal:2:1: the limit of 'net' does not allow stops: 'half', called by "
+         "'main' (main.modal), has it (a panic can stop the program, wire.modal:6)", compiles(src)[1])
+    # What build.modal says wrong, the compiler says where.
+    src = limit_project("lim_typo", LIMIT_WIRE, "net := build.domain(\"net\").allow(\"print\")\n")
+    c.has("um efeito que não existe", "'print' is not an effect (prints, device, global, error, stops, allocates)",
+          compiles(src)[1])
+    src = limit_project("lim_domain", LIMIT_WIRE, "net := build.domain(\"nett\").allow(\"prints\")\n")
+    c.eq("um domínio que não está no build", (1, "build.modal:2:1: no domain named 'nett' is part of this build: "
+         "the limit would hold nothing"), compiles(src))
+
+
 # --- the report ------------------------------------------------------------------------------
 
 def main(argv):

@@ -427,6 +427,17 @@ for b in c native; do
         fail=1
     fi
 done
+LM=$EX/run/limits/main.modal
+for b in c native; do
+    if $BIN --backend $b --run $LM 2>&1 | cmp -s - $EX/run/limits/main.expected; then
+        echo "ok    a domain under build.modal's limit runs ($b)"
+    else
+        echo "FAIL  a domain under build.modal's limit runs ($b)"
+        fail=1
+    fi
+done
+expect_output "audit: what a domain brings in, and its limit" "net: prints, stops  (limit: prints, stops)" $LM --audit
+expect_output "a limit refuses an effect, at the limit" "limit/build.modal:4:1.*the limit of 'net' does not allow stops: 'half', called by 'main'" $EX/errors/limit/main.modal
 expect_output "visibility: what another domain uses is public" "^    lo: i32" $DM --sig
 expect_output "visibility: a writable public field says so" "^    x: i32  (writable)" $DM --sig
 expect_output "visibility: a used method is public" "method  span.width *public" $DM --syms

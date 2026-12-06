@@ -105,6 +105,7 @@ struct Unit
     uint8_t is_manifest; // this file is a mod.modal
     uint8_t provided;    // made by the compiler, not read from disk: import("target")
     uint8_t bound;       // the domain's mod.modal binds this module: it is part of the face
+    uint8_t is_build;    // the build.modal beside the entry: run while compiling, never generated
     uint8_t broken;      // did not scan, parse or declare cleanly: later phases skip it
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
@@ -540,6 +541,13 @@ enum
     EFFECT_STOPS = 32,    // a panic can end the program from it (division, index, assert, ...)
 };
 int sema_effects(SymId fn);
+// Why fn has effect fx (one EFFECT_ bit): "prints, util.modal:8", "..., through 'log', ...".
+int sema_effect_reason(SymId fn, int fx, char *buf, size_t size);
+// The calls from outside `domain` into its functions, one at a time from *at (0 to start).
+int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee);
+// build.modal (study C2): the effects a domain's limit allows (EFFECT_ bits), or -1: no limit.
+int module_domain_limit(uint32_t domain);
+int module_build_struct(SymId st); // a struct of std/build.modal: the compiler reads its values
 void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
 // The place a guard names (`path:line:col`, or a call as written): with trap_codes, "trap N" goes

@@ -45,7 +45,19 @@ not from a local of the caller. No new syntax is needed.
 std/
   mod.modal      -- the domain, and its face: assert := import("./debug").assert
   debug.modal    -- assert
+  build.modal    -- build.domain(...).allow(...): a domain's effect limit, for a build.modal
 ```
+
+- **`std.build`** (study C2, `docs/study.md`): what a project's own `build.modal` uses. That file
+  sits beside the entry file and is Modal: the compiler checks it with the program, computes its
+  module-level values and reads each `build.limit` among them; nothing of it is generated.
+  `net := build.domain("net").allow("prints").allow("stops")` says that the functions of domain
+  `net` called from outside it may print and stop the program, and nothing else (the effects are
+  those of a function's card in `--sig`: prints, device, global, error, stops, allocates). A call
+  into net whose function does more is an error at the limit, with the chain of calls to the
+  effect (`examples/errors/limit`). The fields of `limit` keep their bytes though no Modal code
+  reads them: the compiler does, as with std's `type`. While a build.modal is present the cache
+  is off: it skips checking files, and a limit needs every card (stage F keeps the cards).
 
 - **Where std is found:** `$MODAL_STD`, else `std/` next to the compiler's executable (`find_std`
   in `main.c`).
@@ -447,8 +459,9 @@ functions, with no cost to speed and nothing that helps reverse engineering.
 ## 12. `--audit` (built, context.md §39)
 
 `modal --audit file`: the domains each one uses and what of them; the functions main does not
-reach, and those only the compiler runs; every guard left at run time with its place and reason;
-recursion that is not a tail call; the writes to the system. It is made of what the compiler
+reach, and those only the compiler runs; the effects each domain brings in to the functions
+calling it, and its limit in build.modal if it has one; every guard left at run time with its
+place and reason; recursion that is not a tail call; the writes to the system. It is made of what the compiler
 knows anyway, and a normal compile does none of it.
 
 ## 13. A call bound to a name (built, context.md §51)

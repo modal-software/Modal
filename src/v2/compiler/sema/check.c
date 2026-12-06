@@ -8596,6 +8596,106 @@ static int line_of(const Unit *u, uint32_t at)
     return (int)lo;
 }
 
+// The function nearest fn (breadth first over the calls that carry it) that has effect fx itself,
+// and the callee of fn the chain goes through (0: fn has it itself). A panic follows the calls
+// whose panics come up, an error those whose errors do; the other effects every call.
+static SymId effect_source(SymId fn, int fx, SymId *through)
+{
+    int mask = fx == EFFECT_STOPS ? EE_PANICS : fx == EFFECT_ERROR ? EE_ERRORS : EE_CALLS | EE_ERRORS | EE_PANICS;
+#define OWN(h)                                                                                     \
+    (fx == EFFECT_STOPS   ? ef_panics[h] != 0                                                     \
+     : fx == EFFECT_ERROR ? (cl_ids[(h) + 1] > cl_ids[h] || (ef_flags[h] & EF_ANY))                 \
+                          : (ef_fx[h] & fx) != 0)
+    *through = 0;
+    if (OWN(fn))
+    {
+        return fn;
+    }
+    static SymId *queue, *first;
+    static uint32_t *stamp, gen;
+    static size_t cap;
+    if (cl_n > cap)
+    {
+        size_t c1 = cap, c2 = cap, c3 = cap;
+        queue = (SymId *)grow(queue, &c1, cl_n, sizeof(SymId));
+        first = (SymId *)grow(first, &c2, cl_n, sizeof(SymId));
+        stamp = (uint32_t *)grow(stamp, &c3, cl_n, sizeof(uint32_t));
+        memset(stamp + cap, 0, (c3 - cap) * sizeof(uint32_t));
+        cap = c1;
+    }
+    if (++gen == 0) // (a seen mark per search, without clearing the table each time)
+    {
+        memset(stamp, 0, cap * sizeof(uint32_t));
+        gen = 1;
+    }
+    size_t head = 0, tail = 0;
+    stamp[fn] = gen;
+    queue[tail++] = fn;
+    first[fn] = 0;
+    while (head < tail)
+    {
+        SymId g = queue[head++];
+        for (uint32_t e = cl_adj[g]; e < cl_adj[g + 1]; e++)
+        {
+            SymId h = cl_to[e];
+            if (h >= cl_n || stamp[h] == gen || !(cl_fl[e] & mask))
+            {
+                continue;
+            }
+            stamp[h] = gen;
+            first[h] = g == fn ? h : first[g];
+            if (OWN(h))
+            {
+                *through = first[h];
+                return h;
+            }
+            queue[tail++] = h;
+        }
+    }
+#undef OWN
+    return fn;
+}
+
+// Why fn has effect fx, as --sig and a limit say it: "prints, util.modal:8", or "a mutable module
+// variable, through 'count', util.modal:19". The place is the effect's own (the function's, for
+// an error or a panic).
+int sema_effect_reason(SymId fn, int fx, char *buf, size_t size)
+{
+    effects_close();
+    if (fn >= cl_n)
+    {
+        return snprintf(buf, size, "?");
+    }
+    SymId through;
+    SymId at = effect_source(fn, fx, &through);
+    const FxWhere *w = fx & (FX_KIND | FX_ALLOC) ? where_of(at, fx) : NULL;
+    const char *what = fx == EFFECT_PRINTS     ? "prints"
+                       : fx == EFFECT_DEVICE   ? "a device register"
+                       : fx == EFFECT_GLOBAL   ? "a mutable module variable"
+                       : fx == EFFECT_ERROR    ? "an error can come back"
+                       : fx == EFFECT_STOPS    ? "a panic can stop the program"
+                                               : "takes the arena";
+    const Unit *u = &cx.units[w ? w->unit : SYM(at)->unit];
+    uint32_t off = 0;
+    if (w)
+    {
+        off = w->at;
+    }
+    else if (SYM(at)->decl)
+    {
+        off = (uint32_t)(TSTART(TOK(u, NODE(u, SYM(at)->decl)->tok)) - u->src);
+    }
+    int line = line_of(u, off);
+    const char *base = strrchr(u->path, '/');
+    int len;
+    const char *name = symbol_name(through, &len);
+    if (!through)
+    {
+        return snprintf(buf, size, "%s, %s:%d", what, base ? base + 1 : u->path, line);
+    }
+    return snprintf(buf, size, "%s, through '%.*s', %s:%d", what, len, name, base ? base + 1 : u->path, line);
+}
+
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",
 // "compile time  (declared in mod.modal)", or "" when its body was not checked here.
 const char *sema_fn_kind(SymId fn, char *buf, size_t size)
@@ -8619,73 +8719,32 @@ const char *sema_fn_kind(SymId fn, char *buf, size_t size)
     {
         return "both";
     }
-    // The reason given: output first, then a device, then a variable; found in the function
-    // itself, or along the chain of callees through which it has it: the nearest function with
-    // the effect itself (breadth first over the calls), and the callee of `fn` that leads to it.
+    // The reason given: output first, then a device, then a variable.
     int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : FX_MUTABLE;
-    SymId at = fn, through = 0;
-    if (!(ef_fx[fn] & fx))
-    {
-        static SymId *queue, *first;
-        static uint32_t *stamp, gen;
-        static size_t cap;
-        if (cl_n > cap)
-        {
-            size_t c1 = cap, c2 = cap, c3 = cap;
-            queue = (SymId *)grow(queue, &c1, cl_n, sizeof(SymId));
-            first = (SymId *)grow(first, &c2, cl_n, sizeof(SymId));
-            stamp = (uint32_t *)grow(stamp, &c3, cl_n, sizeof(uint32_t));
-            memset(stamp + cap, 0, (c3 - cap) * sizeof(uint32_t));
-            cap = c1;
-        }
-        if (++gen == 0) // (a seen mark per search, without clearing the table each time)
-        {
-            memset(stamp, 0, cap * sizeof(uint32_t));
-            gen = 1;
-        }
-        size_t head = 0, tail = 0;
-        stamp[fn] = gen;
-        queue[tail++] = fn;
-        first[fn] = 0;
-        while (head < tail && at == fn)
-        {
-            SymId g = queue[head++];
-            for (uint32_t e = cl_adj[g]; e < cl_adj[g + 1]; e++)
-            {
-                SymId h = cl_to[e];
-                if (h >= cl_n || stamp[h] == gen)
-                {
-                    continue;
-                }
-                stamp[h] = gen;
-                first[h] = g == fn ? h : first[g];
-                if (ef_fx[h] & fx)
-                {
-                    at = h;
-                    through = first[h];
-                    break;
-                }
-                queue[tail++] = h;
-            }
-        }
-    }
-    const FxWhere *w = where_of(at, fx);
-    const char *what = fx == FX_OUTPUT ? "prints" : fx == FX_DEVICE ? "a device register" : "a mutable module variable";
-    const Unit *u = &cx.units[w ? w->unit : SYM(at)->unit];
-    int line = w ? line_of(u, w->at) : 1;
-    const char *base = strrchr(u->path, '/');
-    int len;
-    const char *name = symbol_name(through ? through : at, &len);
-    if (at == fn)
-    {
-        snprintf(buf, size, "run time  (%s, %s:%d)", what, base ? base + 1 : u->path, line);
-    }
-    else
-    {
-        snprintf(buf, size, "run time  (%s, through '%.*s', %s:%d)", what, len, name, base ? base + 1 : u->path,
-                 line);
-    }
+    char why[300];
+    sema_effect_reason(fn, fx, why, sizeof(why));
+    snprintf(buf, size, "run time  (%s)", why);
     return buf;
+}
+
+// The calls from a function outside `domain` into one of its functions, from position *at in the
+// calls on: 1 with the next one, 0 when there are no more. (The same call can come more than
+// once: a body checked again for the compiler notes its calls again.)
+int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee)
+{
+    for (; *at < ef_nedges; (*at)++)
+    {
+        SymId f = ef_edges[*at].from, g = ef_edges[*at].to;
+        if (cx.units[SYM(g)->unit].domain == domain && cx.units[SYM(f)->unit].domain != domain &&
+            SYM(g)->kind == SYM_METHOD)
+        {
+            *caller = f;
+            *callee = g;
+            (*at)++;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // What print shows for a function value (std.md §13): its name and its signature as made,

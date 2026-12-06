@@ -3770,7 +3770,7 @@ static void backend_c_begin(const BackendJob *job)
     for (uint32_t i = 1; i < cx.nunits; i++)
     {
         Unit *m = &cx.units[i];
-        if (m->is_manifest || m->broken || m->provided) // (target's values are compile time only)
+        if (m->is_manifest || m->broken || m->provided || m->is_build) // (compile time only)
         {
             continue;
         }
