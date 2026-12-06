@@ -463,6 +463,14 @@ def _(c):
     c.eq("ELF arm64 é gerado", "sim", "sim" if exe else first_error(log))
 
 
+@proof("method-receiver", "§5.11 (consolidação)",
+       "Um método altera a struct que o chama mesmo quando ela é global ou campo de uma struct "
+       "local, e um argumento que altera a global antes da chamada é visto pelo método. Antes da "
+       "correção, o backend nativo passava ao método uma cópia, e as escritas se perdiam.")
+def _(c):
+    c.outputs("receiver.modal", "17 17 7 1 7 237", fixed("receiver.modal"), stencils=True)
+
+
 @proof("native-sizes", "§5.7",
        "Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três "
        "executáveis concordam; só `loops` diverge da fixture.")

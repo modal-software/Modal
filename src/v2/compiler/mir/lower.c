@@ -3056,8 +3056,10 @@ static void lower_struct_into(NodeId id, MirSlot dst)
     unsupported(n->tok, "this struct value");
 }
 
-// The address of a struct value: self, a local's block, or a fresh block in the constructor
-// area (a method may keep the reference it is given, as `new` does, so it outlives the
+static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
+
+// The address of a struct value: self, a local's block, a struct field of one, or a fresh block
+// in the constructor area (a method may keep the reference it is given, as `new` does, so it outlives the
 // statement).
 static MirSlot lower_struct_addr(NodeId id)
 {
@@ -3082,6 +3084,22 @@ static MirSlot lower_struct_addr(NodeId id)
         MirSlot moved = temp();
         bini(MB_ADD, MV_U64, moved, at, off);
         return moved;
+    }
+    SymId field = n->kind == AST_SELECTOR ? u->refs[id] : 0;
+    SymId gvar;
+    uint32_t gleaf;
+    if (field && SYM(field)->kind == SYM_FIELD && is_struct(field_type(field)) && !global_path(id, &gvar, &gleaf))
+    {
+        // `p.right`: the field where it is, inside p (a method's write through it reaches p)
+        int ok;
+        MirSlot outer = lower_field_base(n->a, n->tok, &ok);
+        if (!ok)
+        {
+            return outer;
+        }
+        MirSlot at = temp();
+        bini(MB_ADD, MV_U64, at, outer, field_offset(field));
+        return at;
     }
     uint32_t k = slots_of(u->types[id]);
     MirSlot base;
@@ -3541,6 +3559,10 @@ static MirSlot lower_call(NodeId id)
     uint32_t win = 0;
     int nargs = 0;
     NodeId later_args = arglist;
+    SymId gvar = 0; // a receiver that is a module-level struct: its variable, first leaf, block
+    uint32_t gleaf = 0;
+    TypeId gtype = T_NONE;
+    MirSlot gblock = 0, gaddr = 0;
     if (SYM(fn)->owner) // a method: the receiver comes first
     {
         MirSlot r;
@@ -3559,6 +3581,22 @@ static MirSlot lower_call(NodeId id)
                 a->a = SLOT_PERM | k;
                 a->imm = struct_slots(type_ref(base));
                 r = a->d;
+            }
+            else if (global_path(callee->a, &gvar, &gleaf))
+            {
+                // A module-level struct (or a struct in one) has no address: its fields are global
+                // slots. The method gets a block that holds them during the call (loaded after the
+                // arguments, which may change them, and stored back after it).
+                gtype = base;
+                uint32_t k = slots_of(base);
+                MirInst *a = inst(MIR_ADDR);
+                a->d = temp();
+                a->a = SLOT_PERM | L.perm;
+                a->imm = k;
+                gblock = SLOT_PERM | L.perm;
+                L.perm += k;
+                r = a->d;
+                gaddr = r;
             }
             else
             {
@@ -3651,7 +3689,17 @@ static MirSlot lower_call(NodeId id)
             nargs++;
         }
     }
-    return finish_call(id, fn, inline_body, args, argk, argw, nargs);
+    if (gtype == T_NONE)
+    {
+        return finish_call(id, fn, inline_body, args, argk, argw, nargs);
+    }
+    MirInst *z = inst(MIR_ZERO);
+    z->a = gblock;
+    z->imm = slots_of(gtype);
+    global_load_fields(global_index(gvar) + gleaf, gaddr, 0, gtype);
+    MirSlot result = finish_call(id, fn, inline_body, args, argk, argw, nargs);
+    global_store_fields(global_index(gvar) + gleaf, gaddr, 0, gtype);
+    return result;
 }
 
 static void guard_divisor(MirSlot b, uint32_t tok);
