@@ -1,4 +1,4 @@
--- The value of a match arm is followed (R71, after R69): a view a function gives back through
+-- The value of a match arm is followed (R72, after R69): a view a function gives back through
 -- arms is an error exactly when one arm's value would be. A second file: a file shows 20 errors.
 []u8 arm_slice(u64 k) {
     [3]u8 a = {}

@@ -1,5 +1,5 @@
 -- A view given to a call that keeps it where a reference held in a local, or in what a parameter
--- refers to, points (R71): what that is is not known here, so a view of a local array is refused.
+-- refers to, points (R72): what that is is not known here, so a view of a local array is refused.
 holder: struct { []u8 b, u8 k }
 wrap: struct {
     *holder next

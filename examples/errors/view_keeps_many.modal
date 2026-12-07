@@ -1,4 +1,4 @@
--- A call with more arguments than any limit is held to the same: nothing is left out (R71).
+-- A call with more arguments than any limit is held to the same: nothing is left out (R72).
 []u8 kept = "x"
 stash(p0: u8, p1: u8, p2: u8, p3: u8, p4: u8, p5: u8, p6: u8, p7: u8, p8: u8, p9: u8, p10: u8, p11: u8, p12: u8, p13: u8, p14: u8, p15: u8, p16: u8, p17: u8, p18: u8, p19: u8, p20: u8, p21: u8, p22: u8, p23: u8, p24: u8, p25: u8, p26: u8, p27: u8, p28: u8, p29: u8, p30: u8, p31: u8, p32: u8, p33: u8, p34: u8, p35: u8, p36: u8, p37: u8, p38: u8, p39: u8, p40: u8, s: []u8) {
     kept = s

@@ -1,4 +1,4 @@
--- A view given to a call that keeps it (R71): `keep` stores its parameter `s` in what `v` points to,
+-- A view given to a call that keeps it (R72): `keep` stores its parameter `s` in what `v` points to,
 -- so what `s` is given must not end before what `v` refers to does. Legal ones: examples/run/view_calls.modal.
 vec := import("std").vec
 holder: struct {

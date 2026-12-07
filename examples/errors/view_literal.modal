@@ -1,5 +1,5 @@
 -- A function literal with a one-line body gives back what it views like any function: a view of
--- its parameter is the caller's, so a view of a local array is not kept in the result (R71).
+-- its parameter is the caller's, so a view of a local array is not kept in the result (R72).
 []u8 greeting = "modal"
 []u8 literal_result() {
     [3]u8 a = {}
