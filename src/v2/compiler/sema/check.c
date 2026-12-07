@@ -6451,7 +6451,7 @@ static TypeId to_body(Check *c, NodeId *child, TypeId type)
     }
     NodeId base = *child;
     NodeId sel = node_append(u, (AstNode){.kind = AST_SELECTOR, .tok = NODE(u, base)->tok, .a = base,
-                                          .aux = SELECTOR_BODY});
+                                          .aux = SELECTOR_BODY, .flags = AST_F_LAST}); // (no sibling)
     side_tables(u, sel);
     TypeId bt = sema_value_type(&cx.units[SYM(body)->unit], body);
     u->refs[sel] = body;
