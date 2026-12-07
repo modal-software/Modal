@@ -85,6 +85,12 @@ u64 armed(u64 k, u64 acc) {
         _: return step(k).(error: acc, _: armed(k - 1, acc + 2))
     }
 }
+-- the stage as an arm of a one-line body of arms, and in an arm of one
+u64 lined(u64 k, u64 acc): if k { 7: acc, _: step(k).(error: acc, _: lined(k - 1, acc + 3)) }
+u64 nested(u64 k, u64 acc): if k {
+    7: acc
+    _: if acc { 0: step(k).(error: acc, _: nested(k - 1, acc + 1)), _: step(k).(error: acc, _: nested(k - 1, acc + 2)) }
+}
 
 main(): u8 {
     u64 n = 1000000
@@ -102,5 +108,6 @@ main(): u8 {
     p := pairs(n, 0)
     print("pairs", p[0], p[1])
     print("stage", stage(n, 0), staged(n, 0), armed(n, 0))
+    print("lined", lined(n, 0), nested(n, 0))
     return 0
 }

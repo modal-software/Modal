@@ -8497,12 +8497,32 @@ int sema_error_arm(const Unit *u, NodeId pat, TypeId value_type, uint64_t *id)
     return EARM_VALUE;
 }
 
+// A match or stage that is an arm's whole result was parsed as a statement (MATCH_STATEMENT: it may
+// give nothing); in a match that is a value, it is the arm's value (`_: step(k).(error: acc, _:
+// f(k))`, `_: if acc { 0: ..., _: ... }`), and so are its own arms.
+static void arm_stages_are_values(Unit *u, NodeId id)
+{
+    if (NODE(u, id)->aux & MATCH_STATEMENT)
+    {
+        return;
+    }
+    for (NodeId arm = NODE(u, id)->b; arm; arm = NEXT(u, arm))
+    {
+        AstNode *r = NODE(u, NODE(u, arm)->b);
+        if (r->kind == AST_MATCH)
+        {
+            r->aux &= (uint16_t)~MATCH_STATEMENT;
+        }
+    }
+}
+
 // A stage on a call that can fail: its value and its error, each arm on one side. What no arm
 // takes goes on: a value passes (it must fit the arms), an error goes up (or to `n, e :=`).
 static TypeId check_error_match(Check *c, NodeId id)
 {
     Unit *u = c->u;
     AstNode *m = NODE(u, id);
+    arm_stages_are_values(u, id);
     NodeId subject = m->a;
     NodeId saved = c->handled;
     c->handled = subject; // the stage takes the call's error
@@ -8652,6 +8672,7 @@ static TypeId check_match(Check *c, NodeId id)
 {
     Unit *u = c->u;
     AstNode *m = NODE(u, id);
+    arm_stages_are_values(u, id);
     TypeId types[16];
     NodeId params[16];
     int ns = match_subjects(c, id, types, params, 16);
