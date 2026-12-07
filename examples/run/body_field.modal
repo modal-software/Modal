@@ -6,7 +6,7 @@ bag: struct {
     *[..]u32
     u64 cap
 }
-u64 total(b: bag) {
+u64 total(b: *bag) { -- by reference: a bag owns what it views (moves, R54)
     u64 t
     for x: b { t = t + u64(x) }
     return t
@@ -18,7 +18,7 @@ main(): u8 {
     print(e.len, e.cap)
     bag b = bag{ &a[1..], cap: 4 }
     b[0] = 9
-    print(b.len, b[0], b[1], a[1], total(b), b[1..].len)
+    print(b.len, b[0], b[1], a[1], total(&b), b[1..].len)
     b = bag{ &a[..1], cap: 2 }
     print(b.len, b[1], b.cap)
     return 0

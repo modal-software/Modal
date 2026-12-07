@@ -1,0 +1,78 @@
+-- Moves (R54): a vec owns its memory, so it has one owner. `ys := xs`, `T ys = xs`, `ys = xs`, an
+-- argument by value, a literal's field and a result move it: the name it came from is not read again until
+-- it is given a new value. A reference (`&xs`) and a stage (`xs.push(v)`) move nothing.
+-- `xs.copy()` makes a second vec with the same elements, in memory of its own.
+print := import("std").io.print
+vec := import("std").vec
+point: struct { u32 x, u32 y }
+
+-- By value: the vec moves here, and this function gives its memory back.
+u64 sum_and_free(xs: vec(u32)) {
+    u64 s = 0
+    for x: xs {
+        s = s + u64(x)
+    }
+    vec(u32) mine = xs   -- a parameter is immutable: moved to a local that frees it
+    mine.free()
+    return s
+}
+
+-- By reference: nothing moves.
+u64 count(xs: *vec(u32)) {
+    return xs.len
+}
+
+-- The result moves out to the caller.
+made(n: u32): vec(u32) {
+    vec(u32) xs = {}
+    for i: 1..n {
+        xs.push(i)
+    }
+    return xs
+}
+
+-- A vec moved in one arm is moved after the arms; an arm that returns takes its move with it.
+u64 maybe(u64 k) {
+    vec(u32) xs = made(3)
+    if k {
+        0: return sum_and_free(xs)
+        _: xs.push(10)
+    }
+    return sum_and_free(xs)
+}
+
+main(): u8 {
+    vec(u32) xs = {}
+    xs.push(1)
+    xs.(push: 2)
+    print(count(&xs), xs.len, xs[1])
+    vec(u32) ys = xs.copy()  -- a second vec: both stay usable
+    ys.push(3)
+    xs[0] = 7
+    print(xs.len, ys.len, xs[0], ys[0])
+    vec(u32) zs = xs         -- xs moves to zs
+    print(zs.len, zs[0])
+    xs = made(4)             -- given a new value, xs is read again
+    print(xs.len, xs[3])
+    vec(u32) ws = ys.(copy)
+    print(sum_and_free(ys), ws.len)  -- ys moves to the parameter, which frees it
+    vec(u32) vs = {}
+    vs = ws                  -- ws moves to vs (vs was empty: nothing to give back)
+    vs.push(4)
+    print(vs.len, vs[3])
+    vec(point) ps = {}
+    ps.push(point{ x: 1, y: 2 })
+    vec(point) qs = ps.copy()
+    qs[0].y = 9
+    print(ps[0].y, qs[0].y, maybe(0), maybe(1))
+    vec(u8) empty = {}
+    e := empty.copy()
+    print(e.len, e.cap)
+    zs.free()
+    vec(u32) mine = xs   -- a parameter is immutable: moved to a local that frees it
+    mine.free()
+    vs.free()
+    ps.free()
+    qs.free()
+    return 0
+}

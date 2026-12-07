@@ -264,7 +264,20 @@ typedef struct
     SymId err_of;    // `n, e := f()`: e is f's error (its arms are checked against f's set)
     uint32_t key;    // study G1: what it may reach (pw_roots), 0 outside a body
     uint8_t heap;    // `[n]T buf` (R58): its elements are written, it is never assigned
+    uint8_t moved_how; // MV_*: where its value went (an owner, R54)
+    uint32_t moved;    // 1 + the token of the move (0: not moved): read again, it is an error
+    uint32_t moved_to; // the token it went to (a local, a field), or the function it was passed to
 } Local;
+
+// Where a moved local's value went (Local.moved_how; moves, R54).
+enum
+{
+    MV_LOCAL = 1, // into a local, by its name's token
+    MV_FIELD,     // into a field, by the field's token
+    MV_ELEM,      // into an element
+    MV_ARG,       // to a parameter: moved_to is the function
+    MV_RETURN,    // the result: nothing of the body runs after it
+};
 
 typedef struct
 {
@@ -307,6 +320,9 @@ typedef struct
     uint32_t pw_self, pw_global, pw_any, pw_all;
     int pw_fork; // checking a branch of a fork: its calls are held to reading what they share
     TypeId expect; // the type of the place the next expression goes (`summary s = bytes.{ ... }`)
+    // moves (R54): an owner's locals, the first local of the innermost for's body (one before it
+    // moved there is used again the next turn), checking an assignment's target (it revives)
+    int mv_on, loop_base, mv_target, mv_for;
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -2903,6 +2919,7 @@ __attribute__((always_inline)) static inline int local_find(Check *c, NameId nam
     return local_find_map(c, name);
 }
 
+static int mv_owner(TypeId t);
 static void push_local(Check *c, uint32_t tok, TypeId type, int mut)
 {
     const Token *t = TOK(c->u, tok);
@@ -2934,6 +2951,10 @@ static void push_local(Check *c, uint32_t tok, TypeId type, int mut)
     }
     c->locals[c->nlocals++] = (Local){tok, type, name, (uint8_t)mut, 0, 0, 0, 0, 0, 0, 0, 0,
                                       pw_may_carry(type) ? pw_key(c->pw_all) : 0};
+    if (!c->mv_on && type >= T__PRIM_COUNT && (type_kind(type) == T_STRUCT || type_kind(type) == T_ARRAY))
+    {
+        c->mv_on = mv_owner(type); // an owner: its moves are followed from here on
+    }
     if (c->lmap)
     {
         *local_entry(c, name, 1) = (uint32_t)c->nlocals;
@@ -3584,6 +3605,7 @@ static SymId select_overload(Check *c, uint32_t at, SymId first, int argc)
 
 // Types the arguments and, when the definition is known, checks each against its parameter.
 static int is_zero_literal(const Unit *u, NodeId e);
+static void mv_take(Check *c, NodeId e, uint32_t to, int how);
 static void check_args(Check *c, NodeId args, SymId fn)
 {
     Unit *u = c->u;
@@ -3621,6 +3643,10 @@ static void check_args(Check *c, NodeId args, SymId fn)
             set_type(c, a, pt);
             param = NEXT(home, param);
             continue;
+        }
+        if (fits(at, pt) && (type_kind(pt) == T_STRUCT || type_kind(pt) == T_ARRAY))
+        {
+            mv_take(c, a, fn, MV_ARG); // by value: an owner moves to the parameter
         }
         if (fits(at, pt) && !check_bounds(c, a, pt))
         {
@@ -6520,14 +6546,19 @@ static TypeId check_for(Check *c, NodeId id)
                 side_tables(u, ix);
                 NODE(u, head)->b = ix + 2;
             }
+            c->mv_for = 1;
             check_expr(c, NODE(u, head)->b);
+            c->mv_for = 0;
         }
     }
     for (int k = saved_count; k < c->nlocals; k++)
     {
         c->locals[k].bound = 2; // the loop's names: the loop moves them on
     }
+    int saved_loop = c->loop_base;
+    c->loop_base = saved_count; // a local from before the loop moved in its body: an error
     check_expr(c, NODE(u, id)->b);
+    c->loop_base = saved_loop;
     c->nlocals = saved_count;
     c->block_base = saved_base;
     return T_VOID;
@@ -6753,6 +6784,270 @@ static Local *local_named(Check *c, NodeId id)
     }
     int at = local_find(c, token_name(TOK(c->u, n->tok)));
     return at >= 0 ? &c->locals[at] : NULL;
+}
+
+// ---- moves (R54): a value that owns memory has one owner -----------------------------------------
+//
+// A struct with a writable slice field (`*[..]T`, named or its body) owns the memory the slice
+// views, as does a struct holding one by value, and an array of them: the rule is the type's
+// shape, no word says it. Copying an owner (`ys := xs`, `T ys = xs`, `ys = xs`, an argument by
+// value, a literal's field) moves it: the local it came from is not read again, until it is
+// assigned a new value. A reference (`&xs`) or a stage (`xs.push(v)`) moves nothing. Out of a
+// place that lives on (a field, an element, a module's variable) nothing moves: two owners would
+// be left. Per body, in the order it is checked: a local moved in an arm is moved after the arms
+// (mv_fork), and one moved in a for's body from before it is an error (the next turn reads it).
+
+static uint8_t *mv_memo; // per struct symbol: 0 not known yet, 1 being decided, 2 no owner, 3 owner
+static size_t mv_memo_cap;
+
+static int mv_owner(TypeId t)
+{
+    while (type_kind(t) == T_ARRAY)
+    {
+        t = type_ref(t);
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    SymId st = type_ref(t);
+    if (st >= mv_memo_cap)
+    {
+        size_t cap = mv_memo_cap ? mv_memo_cap : 1024;
+        while (cap <= st)
+        {
+            cap *= 2;
+        }
+        mv_memo = (uint8_t *)realloc(mv_memo, cap);
+        memset(mv_memo + mv_memo_cap, 0, cap - mv_memo_cap);
+        mv_memo_cap = cap;
+    }
+    if (mv_memo[st])
+    {
+        return mv_memo[st] == 3;
+    }
+    Unit *h = &cx.units[SYM(st)->unit];
+    if (!h->nodes.data || !SYM(st)->decl)
+    {
+        return 0; // its file is gone (a run before this one, --repeat): nothing to read
+    }
+    mv_memo[st] = 1; // (a struct holding itself by value is reported elsewhere)
+    int owns = 0;
+    for (NodeId m = NODE(h, SYM(st)->decl)->a; m && !owns; m = NEXT(h, m))
+    {
+        if (NODE(h, m)->kind == AST_FIELD_DECL && !(NODE(h, m)->flags & AST_F_PLACED))
+        {
+            TypeId ft = resolve_type(h, NODE(h, m)->a, st, 0);
+            owns = type_kind(ft) == T_DYN_MUT || mv_owner(ft);
+        }
+    }
+    mv_memo[st] = owns ? 3 : 2;
+    return owns;
+}
+
+static int line_of(const Unit *u, uint32_t at);
+static int is_statement(const Unit *u, NodeId result);
+static int always_returns(const Unit *u, NodeId block);
+
+// `xs` read after it moved.
+static void mv_used(Check *c, NodeId id, Local *l)
+{
+    Unit *u = c->u;
+    const Token *name = TOK(u, NODE(u, id)->tok);
+    int line = line_of(u, (uint32_t)(TSTART(TOK(u, l->moved - 1)) - u->src));
+    char to[128];
+    if (l->moved_how == MV_ELEM)
+    {
+        snprintf(to, sizeof(to), "into an element");
+    }
+    else if (l->moved_how == MV_ARG)
+    {
+        int len;
+        const char *fname = symbol_name(l->moved_to, &len);
+        snprintf(to, sizeof(to), "to a parameter of '%.*s'", len, fname);
+    }
+    else
+    {
+        const Token *t = TOK(u, l->moved_to);
+        snprintf(to, sizeof(to), "%s '%.*s'", l->moved_how == MV_FIELD ? "into the field" : "to", (int)t->len,
+                 TSTART(t));
+    }
+    diag_at(u, NODE(u, id)->tok, "error",
+            "'%.*s' was moved %s (line %d): it has one owner. Copy it with %.*s.copy(), or pass a reference (&%.*s)",
+            (int)name->len, TSTART(name), to, line, (int)name->len, TSTART(name), (int)name->len, TSTART(name));
+    l->moved = 0; // said once
+}
+
+// A file of std's own.
+static int mv_in_std(const Unit *u)
+{
+    size_t k = cx.std_dir ? strlen(cx.std_dir) : 0;
+    return k && strncmp(u->path, cx.std_dir, k) == 0 && u->path[k] == '/';
+}
+
+// A place's text for a diagnostic: `b.items`, `vs[i]`, or "this value".
+static void mv_text(const Unit *u, NodeId e, char *buf, size_t cap)
+{
+    const AstNode *n = NODE(u, e);
+    if (n->kind == AST_SELECTOR && (n->aux & SELECTOR_BODY))
+    {
+        mv_text(u, n->a, buf, cap); // `xs` of `xs[i]`: its body
+        return;
+    }
+    char base[96], index[64];
+    if (n->kind == AST_INDEX && !(n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        mv_text(u, n->a, base, sizeof(base));
+        if (strcmp(base, "this value") && value_text(u, n->b, index, sizeof(index)) &&
+            snprintf(buf, cap, "%s[%s]", base, index) < (int)cap)
+        {
+            return;
+        }
+    }
+    else if (value_text(u, e, buf, cap))
+    {
+        return;
+    }
+    snprintf(buf, cap, "this value");
+}
+
+// The value e (checked) goes to `to`: an owner named by a local moves; out of a place, an error.
+static void mv_take(Check *c, NodeId e, uint32_t to, int how)
+{
+    Unit *u = c->u;
+    while (NODE(u, e)->kind == AST_PAREN_GROUP)
+    {
+        e = NODE(u, e)->a;
+    }
+    const AstNode *n = NODE(u, e);
+    if (n->kind != AST_IDENT && n->kind != AST_SELECTOR && n->kind != AST_INDEX && n->kind != AST_UNARY_OP &&
+        n->kind != AST_MATCH)
+    {
+        return; // made here: a call's result, a literal, a number
+    }
+    if (n->kind == AST_MATCH) // `ys := if k { 0: xs, _: zs }`: each arm's value moves
+    {
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            if (NODE(u, arm)->kind == AST_ARM && !is_statement(u, NODE(u, arm)->b))
+            {
+                mv_take(c, NODE(u, arm)->b, to, how);
+            }
+        }
+        return;
+    }
+    TypeId t = u->types[e];
+    if ((type_kind(t) != T_STRUCT && type_kind(t) != T_ARRAY) || !mv_owner(t))
+    {
+        return;
+    }
+    int at = n->kind == AST_IDENT ? local_find(c, token_name(TOK(u, n->tok))) : -1;
+    if (at < 0 && (n->kind == AST_IDENT ? !u->refs[e]
+                                        : n->kind != AST_SELECTOR && n->kind != AST_INDEX &&
+                                              !(n->kind == AST_UNARY_OP && TOK(u, n->tok)->kind == TOK_STAR)))
+    {
+        return; // made here: a call's result, a literal
+    }
+    Local *l = at >= 0 ? &c->locals[at] : NULL;
+    if (!l && n->kind == AST_INDEX && mv_in_std(u))
+    {
+        return; // std's vec takes an element out as it shrinks (pop): its own word (Rust's ptr::read)
+    }
+    char text[128];
+    mv_text(u, e, text, sizeof(text));
+    if (l && l->bound == 2)
+    {
+        diag_at(u, n->tok, "error",
+                "'%s' is a for's name, an element of what it walks, which keeps it: moving it out would leave two "
+                "owners of its memory. Copy it (%s.copy()), or reach the element by its index (`for i, %s: xs`, "
+                "then &xs[i])", text, text, text);
+        return;
+    }
+    if (!l)
+    {
+        diag_at(u, n->tok, "error",
+                "'%s' lives on (a field, an element or a module's variable): moving it out would leave two owners "
+                "of its memory. Take a reference (&%s), or copy it (%s.copy())", text, text, text);
+        return;
+    }
+    if (how == MV_RETURN)
+    {
+        return;
+    }
+    if (c->literal && at < c->fn_base)
+    {
+        diag_at(u, n->tok, "error", "'%s' is a local of the function around this literal: the literal reads it, "
+                "and cannot move it (pass it as a parameter, or a reference, &%s)", text, text);
+        return;
+    }
+    if (at < c->loop_base)
+    {
+        diag_at(u, n->tok, "error", "'%s' would move in a for's body: the next turn would read it moved. Copy it "
+                "(%s.copy()), or move it after the loop", text, text);
+        return;
+    }
+    l->moved = n->tok + 1;
+    l->moved_to = to;
+    l->moved_how = (uint8_t)how;
+}
+
+// The moves of a fork's arms: each arm starts from the state before them, and after them a local
+// is moved if an arm that goes on moved it (or none ran, with every = 0, and it was moved).
+typedef struct
+{
+    Local *was; // locals[0..n), as they were: only their moves are read
+    uint32_t *moved, *to;
+    uint8_t *how;
+    int n;
+} MvFork;
+
+static void mv_fork(Check *c, MvFork *f)
+{
+    f->n = c->mv_on ? c->nlocals : 0;
+    if (!f->n)
+    {
+        return;
+    }
+    f->was = (Local *)arena_alloc((size_t)f->n * sizeof(Local));
+    memcpy(f->was, c->locals, (size_t)f->n * sizeof(Local));
+    f->moved = (uint32_t *)arena_alloc((size_t)f->n * (2 * sizeof(uint32_t) + 1));
+    f->to = f->moved + f->n;
+    f->how = (uint8_t *)(f->to + f->n);
+    memset(f->moved, 0, (size_t)f->n * (2 * sizeof(uint32_t) + 1));
+}
+
+static void mv_arm(Check *c, MvFork *f, NodeId body)
+{
+    if (!f->n)
+    {
+        return;
+    }
+    int goes_on = !body || !always_returns(c->u, body);
+    for (int i = 0; i < f->n; i++)
+    {
+        Local *l = &c->locals[i];
+        if (goes_on && !f->moved[i] && l->moved)
+        {
+            f->moved[i] = l->moved, f->to[i] = l->moved_to, f->how[i] = l->moved_how;
+        }
+        l->moved = f->was[i].moved, l->moved_to = f->was[i].moved_to, l->moved_how = f->was[i].moved_how;
+    }
+}
+
+static void mv_join(Check *c, MvFork *f, int every)
+{
+    for (int i = 0; i < f->n; i++)
+    {
+        Local *l = &c->locals[i];
+        if (f->moved[i])
+        {
+            l->moved = f->moved[i], l->moved_to = f->to[i], l->moved_how = f->how[i];
+        }
+        else if (every)
+        {
+            l->moved = 0;
+        }
+    }
 }
 
 // ---- study G1: the names an expression reaches, a write, a call --------------------------------
@@ -7146,6 +7441,10 @@ static void check_return(Check *c, NodeId id, NodeId value)
     TypeId got = value ? check_expr(c, value) : T_VOID;
     c->handled = saved_handled;
     c->returning_ref = 0;
+    if (value)
+    {
+        mv_take(c, value, 0, MV_RETURN); // (out of a place: an error)
+    }
     if (c->gives_nil && got == T_NIL)
     {
         return; // `return nil`: the nil side
@@ -7838,6 +8137,8 @@ static TypeId check_error_match(Check *c, NodeId id)
     int gives_nil = fn && sema_fn_nil(fn); // `find(k).(u64: ..., nil: 0)`: the other side is nil
     TypeId result = T_NONE;
     char x[64], y[64];
+    MvFork fork;
+    mv_fork(c, &fork);
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
         const AstNode *a = NODE(u, arm);
@@ -7906,6 +8207,7 @@ static TypeId check_error_match(Check *c, NodeId id)
         }
         NodeId r = a->b;
         TypeId t = check_expr(c, r);
+        mv_arm(c, &fork, r);
         if (type_kind(t) == T_FUNC && NODE(u, r)->kind == AST_IDENT) // `u64: double`: given the value
         {
             SymId f = type_ref(t);
@@ -7935,6 +8237,7 @@ static TypeId check_error_match(Check *c, NodeId id)
                     type_str(t, x, sizeof(x)), type_str(result, y, sizeof(y)));
         }
     }
+    mv_join(c, &fork, 0);
     m->aux |= MATCH_ERRORS | (gives_nil ? MATCH_NIL : 0);
     if (gives_nil && !errors_taken && c->handled != id)
     {
@@ -8007,10 +8310,14 @@ static TypeId check_match(Check *c, NodeId id)
     }
     if (!ns)
     {
+        MvFork fork;
+        mv_fork(c, &fork);
         for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
         {
             check_expr(c, NODE(u, arm)->b);
+            mv_arm(c, &fork, NODE(u, arm)->b);
         }
+        mv_join(c, &fork, 0);
         return T_NONE;
     }
     // One cover per subject; an arm adds to the subject it tests when the others are names
@@ -8046,6 +8353,8 @@ static TypeId check_match(Check *c, NodeId id)
     int value_arms = 1, index = 0, all_names_last = 0;
     uint32_t takes_all = 0; // the arm with `_` in each place (or `else:`): an arm after it never runs
     NodeId last_arm = 0;
+    MvFork fork;
+    mv_fork(c, &fork);
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm), index++)
     {
         last_arm = arm;
@@ -8215,6 +8524,7 @@ static TypeId check_match(Check *c, NodeId id)
                 value_arms = 0;
             }
         }
+        mv_arm(c, &fork, on_params ? 0 : r);
         if (value_arms && !on_params)
         {
             char x[64], y[64];
@@ -8245,6 +8555,7 @@ static TypeId check_match(Check *c, NodeId id)
         c->nlocals = saved;
         c->block_base = saved_base;
     }
+    mv_join(c, &fork, 0);
     // Every value must be taken: `_` last, or literals that cover the whole type.
     int full = all_names_last;
     for (int s = 0; s < ns && !full; s++)
@@ -8644,6 +8955,9 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     SymId saved_literal = c->literal;
     SymId saved_fn = c->fn;
     int saved_fn_base = c->fn_base;
+    int saved_mv_on = c->mv_on, saved_loop = c->loop_base;
+    c->mv_on = kind == AST_FN_LIT ? c->mv_on : 0; // (a literal moves none of the locals around it)
+    c->loop_base = 0;
     c->fn = sym;
     if (sym)
     {
@@ -8768,6 +9082,8 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     }
     c->fn = saved_fn;
     c->fn_base = saved_fn_base;
+    c->mv_on = saved_mv_on;
+    c->loop_base = saved_loop;
     c->owner = saved_owner;
     c->has_self = saved_self;
     c->in_callable = saved_in;
@@ -8967,6 +9283,7 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
         }
         u->refs[f] = field;
         note_use(c, field);
+        mv_take(c, fn->a, fn->tok, MV_FIELD);
         TypeId ft = symbol_type(c, field);
         char a[64], b[64];
         if (vt != T_NONE && vt != T_EXTERN && !fits(vt, ft))
@@ -9140,6 +9457,10 @@ static TypeId check_expr(Check *c, NodeId id)
             {
                 NODE(u, id)->aux |= IDENT_PARAM; // what the caller gave, unchanged (a tail call passes it on)
             }
+            if (l && l->moved && !c->mv_target)
+            {
+                mv_used(c, id, l);
+            }
         }
         if (kind == NAME_MISSING)
         {
@@ -9285,11 +9606,17 @@ static TypeId check_expr(Check *c, NodeId id)
                     type_str(cond, got, sizeof(got)));
         }
         const AstNode *br = NODE(u, n->b);
-        check_expr(c, br->a);
-        if (br->b)
+        NodeId then = br->a, other = br->b;
+        MvFork fork;
+        mv_fork(c, &fork);
+        check_expr(c, then);
+        mv_arm(c, &fork, then);
+        if (other)
         {
-            check_expr(c, br->b);
+            check_expr(c, other);
+            mv_arm(c, &fork, other);
         }
+        mv_join(c, &fork, other != 0);
         type = T_VOID;
         break;
     }
@@ -9375,11 +9702,26 @@ static TypeId check_expr(Check *c, NodeId id)
     }
     case AST_ASSIGN:
     {
+        c->mv_target = NODE(u, n->a)->kind == AST_IDENT; // `xs = ys` revives a moved xs
         TypeId target = check_expr(c, n->a);
+        c->mv_target = 0;
         c->expect = target;
         TypeId value = check_expr(c, n->b);
         pw_assign(c, n->a, n->b, n->tok);
         const AstNode *t = NODE(u, n->a);
+        if (t->kind == AST_INDEX)
+        {
+            mv_take(c, n->b, t->tok, MV_ELEM); // `vs[i] = xs`
+        }
+        if (t->kind == AST_IDENT || t->kind == AST_SELECTOR)
+        {
+            mv_take(c, n->b, t->tok, t->kind == AST_IDENT ? MV_LOCAL : MV_FIELD);
+            Local *revived = local_named(c, n->a);
+            if (revived && revived->mut)
+            {
+                revived->moved = 0;
+            }
+        }
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
 
         const Local *local = NULL;
@@ -9682,6 +10024,10 @@ static TypeId check_expr(Check *c, NodeId id)
             type = T_INT; // an integer literal on its own is an int
         }
         check_bounds(c, n->a, type); // `x := 3000000000` does not fit the int it becomes
+        if (!c->mv_for) // (a for's `x := xs[i]`: its name is an element, which never moves)
+        {
+            mv_take(c, n->a, n->tok, MV_LOCAL);
+        }
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
         pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
@@ -9740,6 +10086,7 @@ static TypeId check_expr(Check *c, NodeId id)
             {
                 check_bounds(c, n->b, declared);
             }
+            mv_take(c, n->b, n->tok, MV_LOCAL);
         }
         push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
         pw_bind(c, n->tok, n->b);
@@ -11612,6 +11959,10 @@ size_t sema_fn_text(Unit *u, SymId fn, char *buf, size_t cap)
 
 static void check_tables_reset(void)
 {
+    if (mv_memo) // the symbols are made again: what is an owner is decided again
+    {
+        memset(mv_memo, 0, mv_memo_cap);
+    }
     for (uint32_t i = 0; i < nspecs; i++) // the blocks stay allocated; their bindings go
     {
         spec_bindings_free(SPEC_AT(i));

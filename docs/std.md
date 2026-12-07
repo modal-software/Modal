@@ -421,7 +421,23 @@ at compile time, so what the program does at run time is known before it runs:
   *[..]T, u64 cap }`: `xs[i]`, `xs.len`, `xs[1..]`, `for x: xs` are its body's. The memory is the
   system's, asked in Modal: room for 8 at the first push (mmap), twice as much when full (mremap:
   the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program
-  (its index is out of range).
+  (its index is out of range). `ys := xs.copy()` (or `xs.(copy)`) is a second vec with xs's
+  elements, in memory of its own (R54); a vec whose elements own memory is not copied this way.
+- **Moves: an owner has one owner** (R54). A struct with a writable slice field (`*[..]T`, named
+  or its body, as std's vec) owns the memory the slice views; so does a struct that holds one by
+  value, and an array of them. No word says it: the type's shape does. A `*[..]T` local or
+  parameter alone is a view, not an owner. Copying an owner moves it: `ys := xs`, `T ys = xs`,
+  `ys = xs`, an argument by value, a literal's field, `vs[i] = xs`. The local it came from is not
+  read again (`xs.len`, `xs[i]`, `&xs`, `xs.push(v)` are errors that say where it went and how to
+  copy, `xs.copy()`, or pass a reference, `&xs`), until it is assigned a new value (`xs = {}`,
+  `xs = made()`), as in Rust. A reference and a stage move nothing (`&xs`, `xs.push(v)`, passing
+  to `*vec(T)`). Nothing moves out of a place that lives on: `ys := b.items`, `ys := vs[i]`, a
+  module's variable or a for's name are errors (take a reference, or copy); std's own files take
+  an element out as a vec shrinks (pop). Per function body, as it is checked: a local moved in an
+  arm is moved after the arms (an arm that returns does not count), and a local from before a
+  `for` moved in its body is an error (the next turn would read it moved). A literal does not move
+  the locals of the function around it. No drop is made: `xs.free()` stays the program's, as
+  everything else in Modal is said.
 - **`[n]T buf`, n known when it runs** (R58, std/local.modal): a local declared type-first with no
   value, n elements zeroed. Its memory is the system's (mmap), as a vec's, given back at every
   `return`, at the end of its block and at the end of the function: `buf` is a `*[..]T` (`buf[i]`,

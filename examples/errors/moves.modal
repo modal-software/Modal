@@ -1,0 +1,80 @@
+-- Moves (R54): an owner (a struct with a `*[..]T`, as std's vec) has one owner. One error per
+-- function: the first error in a function ends its check.
+vec := import("std").vec
+box: struct {
+    items: vec(u8)
+}
+holder: struct { *[..]u8 b }
+u64 take(xs: vec(u8)) {
+    return xs.len
+}
+u64 read_after() {
+    vec(u8) xs = {}
+    ys := xs
+    return xs.len
+}
+u64 stage_after() {
+    vec(u8) xs = {}
+    vec(u8) ys = xs
+    xs.push(1)
+    return ys.len
+}
+u64 passed() {
+    vec(u8) xs = {}
+    k := take(xs)
+    return u64(xs[0])
+}
+u64 into_field() {
+    vec(u8) xs = {}
+    b := box{ items: xs }
+    p := &xs
+    return 0
+}
+u64 assigned() {
+    vec(u8) xs = {}
+    vec(u8) ys = {}
+    ys = xs
+    return xs.cap
+}
+u64 out_of_field(b: *box) {
+    ys := b.items
+    return ys.len
+}
+u64 out_of_element(u64 i) {
+    vec(vec(u8)) vs = {}
+    w := vs[i]
+    return w.len
+}
+u64 for_name() {
+    vec(vec(u8)) vs = {}
+    for v: vs {
+        w := v
+    }
+    return 0
+}
+u64 in_arm(u64 n) {
+    vec(u8) xs = {}
+    if n {
+        0: k := take(xs)
+        _: n = 1
+    }
+    return xs.len
+}
+u64 in_loop(u64 n) {
+    vec(u8) xs = {}
+    for i: 0..n {
+        k := take(xs)
+    }
+    return 0
+}
+u64 captured() {
+    vec(u8) xs = {}
+    f := (k: u64): u64 {
+        ys := xs
+        return k
+    }
+    return f(1)
+}
+main(): u8 {
+    return 0
+}
