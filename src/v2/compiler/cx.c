@@ -15,6 +15,7 @@
 
 context cx = {.ok = 1};
 Options opt;
+FILE *compile_out, *compile_err;
 
 // ---- regions ---------------------------------------------------------------------------------
 
@@ -594,9 +595,9 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     int line, col;
     source_pos(u->src, TSTART(t), &line, &col);
 
-    fprintf(stderr, "\n%s [%s:%d:%d]: ", level, u->path, line, col);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    fprintf(COMPILE_ERR, "\n%s [%s:%d:%d]: ", level, u->path, line, col);
+    vfprintf(COMPILE_ERR, fmt, ap);
+    fputc('\n', COMPILE_ERR);
 
     // Whole source line for context: the token points straight into the source buffer.
     const char *line_start = TSTART(t);
@@ -612,19 +613,19 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     // The caret line is built in memory and written once: tabs stay tabs so it lines up.
     char caret[256];
     size_t n = 0;
-    fprintf(stderr, "%4d | %.*s\n     | ", line, (int)(line_end - line_start), line_start);
+    fprintf(COMPILE_ERR, "%4d | %.*s\n     | ", line, (int)(line_end - line_start), line_start);
     for (const char *c = line_start; c < TSTART(t); c++)
     {
         if (n == sizeof(caret) - 2) // a very long line: write what is built and go on
         {
-            fwrite(caret, 1, n, stderr);
+            fwrite(caret, 1, n, COMPILE_ERR);
             n = 0;
         }
         caret[n++] = *c == '\t' ? '\t' : ' ';
     }
     caret[n++] = '^';
     caret[n++] = '\n';
-    fwrite(caret, 1, n, stderr);
+    fwrite(caret, 1, n, COMPILE_ERR);
 
     if (level[0] == 'e')
     {

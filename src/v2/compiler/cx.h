@@ -182,6 +182,13 @@ typedef struct
 
 extern Options opt;
 
+// Where a compilation writes what it prints while it runs (a print run while compiling, --mir,
+// its reports): stdout and stderr, or streams the driver holds in memory while the compilation
+// may still be done again (main.c), written out once it is the last.
+extern FILE *compile_out, *compile_err;
+#define COMPILE_OUT (compile_out ? compile_out : stdout)
+#define COMPILE_ERR (compile_err ? compile_err : stderr)
+
 typedef struct
 {
     Region regions[REGION__COUNT];

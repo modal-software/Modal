@@ -533,7 +533,7 @@ static void ct_out(const void *bytes, size_t n)
 {
     if (!ct_journal_depth)
     {
-        fwrite(bytes, 1, n, stdout);
+        fwrite(bytes, 1, n, COMPILE_OUT);
         return;
     }
     if (ct_journal_len + n > ct_journal_cap)
@@ -1032,7 +1032,7 @@ static int evaluate(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, const ch
     int ok = evaluate_value(vm, u, expr, type, s, why);
     if (--ct_journal_depth == 0) // the outermost: what its last attempt printed is published
     {
-        fwrite(ct_journal, 1, ct_journal_len, stdout);
+        fwrite(ct_journal, 1, ct_journal_len, COMPILE_OUT);
         ct_journal_len = 0;
     }
     evaluating = outer;
@@ -1050,7 +1050,7 @@ static int evaluate_value(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, co
     }
     if (opt.show_mir)
     {
-        mir_print(&f, stdout);
+        mir_print(&f, COMPILE_OUT);
     }
     CtFunc top;
     memset(&top, 0, sizeof(top));

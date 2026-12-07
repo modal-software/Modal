@@ -10,9 +10,6 @@
 #include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
-#if !defined(__APPLE__)
-#include <stdio_ext.h>
-#endif
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -223,14 +220,120 @@ static void find_std(const char *argv0)
     }
 }
 
-// Drops what f holds and has not written yet.
-static void purge(FILE *f)
+// Held output: what a compilation prints while it runs (a print run while compiling, --mir, its
+// reports), kept in memory while the compilation may still be done again (`==` read a field the
+// structs were laid out without, below), so that nothing is printed twice. The writes to the two
+// streams are kept in their order: records of one stream's bytes, [stream][length][bytes].
+static char *held;
+static size_t held_len, held_cap, held_last = SIZE_MAX; // the record the next write extends
+
+static void held_add(char to, const char *buf, size_t n)
 {
+    size_t need = held_len + 1 + sizeof(size_t) + n;
+    if (need > held_cap)
+    {
+        held_cap = need > 2 * held_cap ? need : 2 * held_cap;
+        held = realloc(held, held_cap);
+        if (!held)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(1);
+        }
+    }
+    size_t len;
+    if (held_last == SIZE_MAX || held[held_last] != to)
+    {
+        held_last = held_len;
+        held[held_len] = to;
+        len = 0;
+        memcpy(held + held_len + 1, &len, sizeof(len));
+        held_len += 1 + sizeof(size_t);
+    }
+    memcpy(&len, held + held_last + 1, sizeof(len));
+    len += n;
+    memcpy(held + held_last + 1, &len, sizeof(len));
+    memcpy(held + held_len, buf, n);
+    held_len += n;
+}
+
 #if defined(__APPLE__)
-    fpurge(f);
+static int held_write_out(void *c, const char *buf, int n)
+{
+    (void)c;
+    held_add(1, buf, (size_t)n);
+    return n;
+}
+static int held_write_err(void *c, const char *buf, int n)
+{
+    (void)c;
+    held_add(2, buf, (size_t)n);
+    return n;
+}
+static FILE *held_stream(int to)
+{
+    return funopen(NULL, NULL, to == 1 ? held_write_out : held_write_err, NULL, NULL);
+}
 #else
-    __fpurge(f);
+static ssize_t held_write_out(void *c, const char *buf, size_t n)
+{
+    (void)c;
+    held_add(1, buf, n);
+    return (ssize_t)n;
+}
+static ssize_t held_write_err(void *c, const char *buf, size_t n)
+{
+    (void)c;
+    held_add(2, buf, n);
+    return (ssize_t)n;
+}
+static FILE *held_stream(int to)
+{
+    cookie_io_functions_t io = {.write = to == 1 ? held_write_out : held_write_err};
+    return fopencookie(NULL, "w", io);
+}
 #endif
+
+static void release_output(int write);
+static void release_at_exit(void) // a fatal error ends the compilation: what it reported is kept
+{
+    release_output(1);
+}
+
+static void hold_output(void)
+{
+    atexit(release_at_exit);
+    compile_out = held_stream(1);
+    compile_err = held_stream(2);
+    if (!compile_out || !compile_err)
+    {
+        fprintf(stderr, "fatal: cannot hold the compiler's output\n");
+        exit(1);
+    }
+    setvbuf(compile_out, NULL, _IONBF, 0); // each write a record now: the two streams' order kept
+    setvbuf(compile_err, NULL, _IONBF, 0);
+}
+
+// write: what was held goes to stdout and stderr, in its order; otherwise it is dropped.
+static void release_output(int write)
+{
+    if (!compile_out)
+    {
+        return;
+    }
+    fclose(compile_out);
+    fclose(compile_err);
+    compile_out = compile_err = NULL;
+    for (size_t i = 0; write && i < held_len;)
+    {
+        size_t len;
+        memcpy(&len, held + i + 1, sizeof(len));
+        fwrite(held + i + 1 + sizeof(len), 1, len, held[i] == 1 ? stdout : stderr);
+        i += 1 + sizeof(len) + len;
+    }
+    free(held);
+    held = NULL;
+    held_len = held_cap = 0;
+    held_last = SIZE_MAX;
 }
 
 int main(int argc, char **argv)
@@ -482,8 +585,10 @@ int main(int argc, char **argv)
     opt.cache = (uint8_t)(use_cache && !out_path && !run);
     cache_open(entry);
 
+    hold_output();
     if (!unit_load(entry))
     {
+        release_output(1);
         fprintf(stderr, "%s: fatal: cannot read '%s'\n", argv[0], entry);
         if (gen)
         {
@@ -496,14 +601,12 @@ int main(int argc, char **argv)
     if (layout_recompile() && !cx.errors)
     {
         // `==` read a field the structs were laid out without (nothing else reads it: layout.c).
-        // What this compilation printed and generated is dropped, and the program is compiled
-        // again with the field kept from the start: what `==` reads is known only once the
-        // bodies are checked, and code is generated while they are.
-        purge(stdout);
-        purge(stderr);
+        // What this compilation printed (held) and generated is dropped, and the program is
+        // compiled again with the field kept from the start: what `==` reads is known only once
+        // the bodies are checked, and code is generated while they are.
+        release_output(0);
         if (gen)
         {
-            purge(gen);
             rewind(gen);
             if (ftruncate(fileno(gen), 0) != 0)
             {
@@ -520,6 +623,7 @@ int main(int argc, char **argv)
             modules_link();
         }
     }
+    release_output(1); // the last compilation: what it printed is written
 
     if (in_memory)
     {

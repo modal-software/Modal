@@ -151,7 +151,7 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread; do
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint; do
     if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
@@ -191,6 +191,25 @@ if [ -z "$repeat_bad" ]; then
     echo "ok    --repeat keeps the command line's options in every run"
 else
     echo "FAIL  --repeat keeps the command line's options in every run:$repeat_bad"
+    fail=1
+fi
+
+# A program compiled twice (`==` reads a field the structs were first laid out without) prints
+# what its compilation printed once: its 100 lines at compile time are more than stdout's buffer
+# holds through a pipe, and --mir prints each function once.
+R=$EX/run/equal_reprint.modal
+reprint_bad=
+for args in "--run $R" "--backend x86_64 --mir --run $R" "--backend c --mir --run $R"; do
+    lines=$($BIN $args 2>&1 | grep -c '^compile-time hello')
+    mains=$($BIN $args 2>&1 | grep -c '^fn main')
+    if [ "$lines" != 100 ] || [ "$mains" -gt 1 ]; then
+        reprint_bad="$reprint_bad [$args: $lines lines, $mains mains]"
+    fi
+done
+if [ -z "$reprint_bad" ]; then
+    echo "ok    a program compiled again prints nothing twice"
+else
+    echo "FAIL  a program compiled again prints nothing twice:$reprint_bad"
     fail=1
 fi
 
@@ -263,7 +282,7 @@ fi
 
 # the native backend (copy-and-patch): same output and exit status as the C backend
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint; do
         if $BIN --backend native --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
         else
@@ -293,7 +312,7 @@ if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
 fi
 # x86-64: on an x86-64 host, or on Apple Silicon through Rosetta
 if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint; do
         if $BIN --backend x86_64 --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
         else

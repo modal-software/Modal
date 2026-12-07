@@ -118,9 +118,9 @@ static void scan_error(const char *filename, const char *src, const char *at, co
     }
     source_pos(src, at, &line, &col);
     va_start(ap, fmt);
-    fprintf(stderr, "\nerror [%s:%d:%d]: ", filename, line, col);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    fprintf(COMPILE_ERR, "\nerror [%s:%d:%d]: ", filename, line, col);
+    vfprintf(COMPILE_ERR, fmt, ap);
+    fputc('\n', COMPILE_ERR);
     va_end(ap);
 }
 

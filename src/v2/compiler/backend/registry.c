@@ -127,7 +127,7 @@ static void emit_mir(MirFunc *f)
 {
     if (opt.show_mir)
     {
-        mir_print(f, stdout);
+        mir_print(f, COMPILE_OUT);
     }
     audit_function(f);
     note_trap_codes(f);
@@ -218,7 +218,7 @@ int codegen_finish(void)
         {
             if (opt.show_mir)
             {
-                mir_print(&f, stdout);
+                mir_print(&f, COMPILE_OUT);
             }
             codegen.backend->function_mir(&codegen.job, &f);
         }
