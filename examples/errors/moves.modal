@@ -79,10 +79,10 @@ holder buf_in_field(u64 n) {
     [n]u8 buf
     return holder{ b: buf }
 }
-u64 buf_view_in_field(u64 n) {
+u64 buf_view_in_field(u64 n, h: *holder) { -- a field reached through a reference
     [n]u8 buf
     v := buf[1..]
-    holder h = {}
+    holder g = holder{ b: v } -- a local of the function may hold it
     h.b = v
     return 0
 }

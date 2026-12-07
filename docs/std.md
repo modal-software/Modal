@@ -364,8 +364,21 @@ at compile time, so what the program does at run time is known before it runs:
   `s.len` and `s.at` read the two words; `s[2..]`, `s[..2]` slice it without a copy; a `[..]u8`
   parameter takes text, and a `[]u8` one takes an array's or a slice's bytes (`[]u8 v = a`). Its
   bytes are read only. Unlike other slices, a `[]u8` is a result, a field, a module variable and a
-  mutable local or parameter (`t = s[..2]` rebinds the view). A view of a local array does not
-  outlive it: nothing checks that a function does not return one.
+  mutable local or parameter (`t = s[..2]` rebinds the view). A view does not outlive what it
+  views (below).
+- **A view does not escape what it views.** An array local to the function (`[3]u8 a = {}`,
+  `c := a`), a type-first array parameter (`[3]u8 a`: the function's own copy) and `[n]T buf` end
+  when the function returns; a local of a block, when the block ends. A view of one (`[]u8 v = a`,
+  `a[1..]`, `&a[1..]`, `&a`), or a local struct that holds one (`h := holder{ b: a[..1] }`, or
+  `h.b = v` of a local `h`), is an error in the result, in a field reached through a reference
+  (`p.b = v`), in a module's variable, and in a local declared before that block (`t = inner[..0]`
+  in a `for` whose body declares `inner`). The message names what is viewed and why it ends. A
+  local of the function may hold the view (`v := a[1..]`, `bag b = bag{ &a[1..] }`). Views of a
+  string literal, a module's array, memory behind a reference parameter (`*[N]T`, `[..]T`, a
+  type-last `a: [N]T`, read in place) and a vec's body are kept anywhere. Not followed: a view
+  that a call returns (`return first(a)` where `first` returns a slice of its parameter), one
+  given to a call that keeps it (a stage pushing it into a vec), and arrays inside a local struct
+  (`return s.arr[1..]`).
 - **`==` and `!=` of two views** (a `[]u8`, a `[..]T`, a `*[..]T`, or two arrays): equal lengths
   and equal bytes (`s == "text"`, `s[2..] == t`, `a[..1] == b[..1]`). Only for elements whose
   bytes are their value, numbers and bools; a slice of structs is an error (padding), compare
@@ -460,8 +473,8 @@ at compile time, so what the program does at run time is known before it runs:
   value, n elements zeroed. Its memory is the system's (mmap), as a vec's, given back at every
   `return`, at the end of its block and at the end of the function: `buf` is a `*[..]T` (`buf[i]`,
   `buf.len`, `for x: buf`, passed where a slice goes), never assigned and not kept past its
-  function: `buf`, or a view of it (`v := buf`, `buf[1..]`), in a struct's field (a literal's or
-  an assignment's), a module's variable or the result is an error (R54). The function that
+  function: `buf`, or a view of it (`v := buf`, `buf[1..]`), in the result, a module's variable or
+  a field that outlives the function is an error (R54; the rule for every view, above). The function that
   declares one makes no tail call. Linux only.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them

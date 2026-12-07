@@ -617,6 +617,17 @@ expect_output "moves: not in a for's body" "moves.modal:66:19.*'xs' would move i
 expect_output "moves: not from a literal" "moves.modal:73:15.*'xs' is a local of the function around this literal" $MV
 expect_output "[n]T is not kept in a field" "moves.modal:80:23.*'buf' views an array whose length is known when it runs" $MV
 expect_output "[n]T: nor a view of it" "moves.modal:86:11.*'v' views an array whose length is known when it runs" $MV
+VE=$EX/errors/view_escapes.modal
+expect_output "a view of a local array is not returned" "view_escapes.modal:10:12.*'v' views 'a', an array local to this function: its memory ends when the function returns, so it is not kept in the result" $VE
+expect_output "nor a slice of it" "view_escapes.modal:14:13.*this slice views 'a', an array local to this function" $VE
+expect_output "nor kept in a field through a reference" "view_escapes.modal:18:12.*this slice views 'a'.*not kept in a field" $VE
+expect_output "nor in a module's variable" "view_escapes.modal:23:12.*'a' is an array local to this function: .*a view of it is not kept in a module's variable" $VE
+expect_output "nor a writable slice in a returned literal" "view_escapes.modal:28:31.*this writable slice views 'a'" $VE
+expect_output "nor a view of a type-first parameter" "view_escapes.modal:30:31.*this slice views 'a', a type-first parameter, the function's own copy of the caller's array" $VE
+expect_output "nor a local struct that holds one" "view_escapes.modal:34:12.*'h' views 'a', an array local to this function" $VE
+expect_output "nor a local rebound to one" "view_escapes.modal:40:12.*'t' views 'a'" $VE
+expect_output "nor a reference to a local array" "view_escapes.modal:44:12.*this reference views 'a'" $VE
+expect_output "a view does not outlive its block" "view_escapes.modal:50:18.*this slice views 'inner'.*its memory ends with its block, before 't' does, so it is not kept in 't'" $VE
 SL=$EX/errors/slices.modal
 expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
 expect_output "a slice's end past the array" "slices.modal:5:14.*the slice's end 7 is past the end" $SL

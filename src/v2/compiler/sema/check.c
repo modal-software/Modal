@@ -268,7 +268,19 @@ typedef struct
     uint8_t moved_how; // MV_*: where its value went (an owner, R54)
     uint32_t moved;    // 1 + the token of the move (0: not moved): read again, it is an error
     uint32_t moved_to; // the token it went to (a local, a field), or the function it was passed to
+    uint8_t dies;       // DIES_*: its memory is this function's, or it views such memory (0: neither)
+    uint32_t dies_tok;  // the token of the array it is or views (its own: it is that array)
+    uint32_t dies_base; // where the locals of that array's block start: it ends with that block
 } Local;
+
+// Memory that ends when the function returns, or its block ends (Local.dies): a view of it is
+// not kept past them (in the result, a field, a module's variable, a local declared before).
+enum
+{
+    DIES_LOCAL = 1, // an array local (`[3]u8 a = {}`, `c := a`)
+    DIES_COPY,      // a type-first array parameter: the function's own copy of its argument
+    DIES_GIVEN,     // `[n]T buf` (R58): given back at the return
+};
 
 // Where a moved local's value went (Local.moved_how; moves, R54).
 enum
@@ -324,7 +336,8 @@ typedef struct
     // moves (R54): an owner's locals, the first local of the innermost for's body (one before it
     // moved there is used again the next turn), checking an assignment's target (it revives)
     int mv_on, loop_base, mv_target, mv_for;
-    int heap_on; // the body has a `[n]T buf` (R58): where a view of it goes is looked at
+    int heap_on; // the body has memory of its own (Local.dies): where a view of it goes is looked at
+    int body_base; // where the locals of the function's body start (after its parameters)
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -7145,40 +7158,184 @@ static void mv_join(Check *c, MvFork *f, int every)
     }
 }
 
-// `[n]T buf` (R58), or a view of it (`v := buf`, `buf[1..]`): its memory is given back at the return.
-static int heap_view(Check *c, NodeId e)
+// A view (`[..]T`, `*[..]T`, a []u8), or a reference to an array: what keeps an array's address.
+static int view_type(TypeId t)
+{
+    return type_is_slice(t) || (type_kind(t) == T_PTR && type_kind(type_ref(t)) == T_ARRAY);
+}
+
+// e, put in a place of type want, keeps a view of memory of this function's (Local.dies): the
+// local that is that memory, or holds a view of it; *at: the expression that does. A struct
+// literal keeps what its fields keep. NULL: nothing such.
+static Local *kept_view(Check *c, NodeId e, TypeId want, NodeId *at)
 {
     if (!c->heap_on)
     {
-        return 0;
+        return NULL;
     }
-    const AstNode *n = NODE(c->u, e);
-    while (n->kind == AST_PAREN_GROUP || (n->kind == AST_UNARY_OP && TOK(c->u, n->tok)->kind == TOK_AMP) ||
-           (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO))))
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, e);
+    while (n->kind == AST_PAREN_GROUP)
     {
         e = n->a;
-        n = NODE(c->u, e);
+        n = NODE(u, e);
     }
-    Local *l = local_named(c, e);
-    return l && l->heap;
+    if (n->kind == AST_STRUCT_LIT && n->aux == 0)
+    {
+        for (NodeId f = n->a; f; f = NEXT(u, f))
+        {
+            SymId field = u->refs[f];
+            TypeId ft = field && SYM(field)->kind == SYM_FIELD ? symbol_type(c, field) : T_NONE;
+            Local *l = NODE(u, f)->a ? kept_view(c, NODE(u, f)->a, ft, at) : NULL;
+            if (l)
+            {
+                return l;
+            }
+        }
+        return NULL;
+    }
+    TypeId t = u->types[e];
+    NodeId root = e;
+    const AstNode *r = n;
+    // through `&`, a slice `x[a..]`, and a field of a struct held by value (`h.b`)
+    while ((r->kind == AST_UNARY_OP && TOK(u, r->tok)->kind == TOK_AMP) ||
+           (r->kind == AST_INDEX && (r->aux & (INDEX_FROM | INDEX_TO))) || r->kind == AST_PAREN_GROUP ||
+           (r->kind == AST_SELECTOR && type_kind(u->types[r->a]) == T_STRUCT))
+    {
+        root = r->a;
+        r = NODE(u, root);
+    }
+    Local *l = local_named(c, root);
+    if (!l || !l->dies)
+    {
+        return NULL;
+    }
+    int holder = l->dies_tok != l->tok; // it views that memory (a view, or a struct holding one)
+    if (view_type(want) || view_type(t) || (holder && type_kind(t) == T_STRUCT))
+    {
+        *at = e;
+        return l;
+    }
+    return NULL;
 }
 
-// `buf` kept where it would outlive the function: an error.
-static void heap_kept(Check *c, NodeId e, const char *where)
+// The local just declared (or l) has memory of this function's, of this kind.
+static void dies_mark(Check *c, Local *l, int kind)
 {
-    if (!heap_view(c, e))
+    l->dies = (uint8_t)kind;
+    l->dies_tok = l->tok;
+    // (the body's own block ends with the function, as its parameters do)
+    l->dies_base = (uint32_t)(c->block_base == c->body_base ? c->fn_base : c->block_base);
+    c->heap_on = 1;
+}
+
+static void view_error(Check *c, Local *l, NodeId at, const char *where, const Local *place);
+
+// l is bound or assigned e, in a place of type want: a view of memory of this function's makes it
+// hold one too. Assigned, l must not outlive that memory's block.
+static void dies_bind(Check *c, Local *l, TypeId want, NodeId e, int assigned)
+{
+    NodeId at = 0;
+    Local *r = e ? kept_view(c, e, want, &at) : NULL;
+    if (!r || r == l)
     {
         return;
     }
-    char text[128];
-    if (!value_text(c->u, e, text, sizeof(text)))
+    if (assigned && (uint32_t)(l - c->locals) < r->dies_base)
     {
-        snprintf(text, sizeof(text), "this slice");
+        view_error(c, r, at, NULL, l);
+        return;
     }
-    diag_at(c->u, NODE(c->u, e)->tok, "error",
-            "'%s' views an array whose length is known when it runs: its memory is given back when the function "
-            "returns, so it is not kept in %s. Copy its elements into memory that lives on (std's vec)",
-            text, where);
+    l->dies = r->dies;
+    l->dies_tok = r->dies_tok;
+    l->dies_base = r->dies_base;
+}
+
+// e, given to a place of type want that outlives the function (where): a view of memory of this
+// function's is an error, which says what it views and why.
+static void heap_kept(Check *c, NodeId e, TypeId want, const char *where)
+{
+    NodeId at = 0;
+    Local *l = kept_view(c, e, want, &at);
+    if (l)
+    {
+        view_error(c, l, at, where, NULL);
+    }
+}
+
+// The error: what `at` views (l's memory), and that it is not kept in `where` (or in the local
+// place, declared before that memory's block).
+static void view_error(Check *c, Local *l, NodeId at, const char *where, const Local *place)
+{
+    char text[128], head[256];
+    int named = value_text(c->u, at, text, sizeof(text));
+    const Token *r = TOK(c->u, l->dies_tok);
+    if (l->dies == DIES_GIVEN && !place)
+    {
+        diag_at(c->u, NODE(c->u, at)->tok, "error",
+                "'%s' views an array whose length is known when it runs: its memory is given back when the "
+                "function returns, so it is not kept in %s. Copy its elements into memory that lives on (std's vec)",
+                named ? text : "this slice", where);
+        return;
+    }
+    const char *what = l->dies == DIES_LOCAL   ? "an array local to this function"
+                       : l->dies == DIES_COPY ? "a type-first parameter, the function's own copy of the caller's array"
+                                              : "an array whose length is known when it runs";
+    // `a` itself (`return a` as a []u8): "'a' is ...; a view of it"; else "'v' views 'a', ..."
+    int itself = named && strlen(text) == r->len && !memcmp(text, TSTART(r), r->len);
+    if (itself)
+    {
+        snprintf(head, sizeof(head), "'%.*s' is %s", r->len, TSTART(r), what);
+    }
+    else
+    {
+        const AstNode *v = NODE(c->u, at);
+        int amp = v->kind == AST_UNARY_OP && TOK(c->u, v->tok)->kind == TOK_AMP;
+        const char *unnamed = !amp ? "this slice" : NODE(c->u, v->a)->kind == AST_INDEX ? "this writable slice"
+                                                                                       : "this reference";
+        snprintf(head, sizeof(head), "%s%s%s views '%.*s', %s", named ? "'" : "", named ? text : unnamed,
+                 named ? "'" : "", r->len, TSTART(r), what);
+    }
+    const char *it = itself ? "a view of it" : "it";
+    if (place)
+    {
+        const Token *p = TOK(c->u, place->tok);
+        diag_at(c->u, NODE(c->u, at)->tok, "error",
+                "%s: its memory ends with its block, before '%.*s' does, so %s is not kept in '%.*s'. Declare "
+                "'%.*s' before '%.*s', or keep a copy",
+                head, p->len, TSTART(p), it, p->len, TSTART(p), r->len, TSTART(r), p->len, TSTART(p));
+        return;
+    }
+    if (l->dies == DIES_LOCAL)
+    {
+        diag_at(c->u, NODE(c->u, at)->tok, "error",
+                "%s: its memory ends when the function returns, so %s is not kept in %s. Keep a copy of the "
+                "array, or view memory that outlives the call (a parameter `p: *[N]T`, a module's array, std's vec)",
+                head, it, where);
+        return;
+    }
+    diag_at(c->u, NODE(c->u, at)->tok, "error",
+            "%s: its memory ends when the function returns, so %s is not kept in %s. Take it in place "
+            "(`%.*s: [N]T`) or by reference (`%.*s: *[N]T`) to view the caller's array",
+            head, it, where, r->len, TSTART(r), r->len, TSTART(r));
+}
+
+// The local that a place (`h.b`, `h.items[i]`) is part of, held by value; NULL when the place is
+// reached through a reference or a view, or is a module's variable: it outlives the function.
+static Local *place_local(Check *c, NodeId target)
+{
+    const AstNode *n = NODE(c->u, target);
+    while (n->kind == AST_PAREN_GROUP || n->kind == AST_SELECTOR || n->kind == AST_INDEX)
+    {
+        TypeId bt = c->u->types[n->a];
+        if (n->kind != AST_PAREN_GROUP && (type_kind(bt) == T_PTR || view_type(bt)))
+        {
+            return NULL;
+        }
+        target = n->a;
+        n = NODE(c->u, target);
+    }
+    return local_named(c, target);
 }
 
 // ---- study G1: the names an expression reaches, a write, a call --------------------------------
@@ -7575,7 +7732,7 @@ static void check_return(Check *c, NodeId id, NodeId value)
     if (value)
     {
         mv_take(c, value, 0, MV_RETURN); // (out of a place: an error)
-        heap_kept(c, value, "the result");
+        heap_kept(c, value, c->ret, "the result");
     }
     if (c->gives_nil && got == T_NIL)
     {
@@ -9170,6 +9327,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
             }
             param_at++;
             c->locals[c->nlocals - 1].param = 1;
+            if ((NODE(u, p)->flags & AST_F_MUT) && type_kind(pt) == T_ARRAY) // `[3]u8 a`: its own copy
+            {
+                dies_mark(c, &c->locals[c->nlocals - 1], DIES_COPY);
+            }
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
                 c->locals[c->nlocals - 1].context = 1;
@@ -9181,6 +9342,8 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         }
     }
 
+    int saved_body_base = c->body_base;
+    c->body_base = c->nlocals;
     if ((flags & AST_F_ONELINE) && NODE(u, fn)->kind == AST_FN_LIT && !ret_node)
     {
         check_expr(c, body); // `(k: u64): k * limit`: its result's type is the expression's
@@ -9208,6 +9371,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         }
     }
 
+    c->body_base = saved_body_base;
     if (kind != AST_FN_LIT)
     {
         pw_body_end(c, &pw_body, sym);
@@ -9422,8 +9586,7 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
         u->refs[f] = field;
         note_use(c, field);
         mv_take(c, fn->a, fn->tok, MV_FIELD);
-        heap_kept(c, fn->a, "a field");
-        TypeId ft = symbol_type(c, field);
+        TypeId ft = symbol_type(c, field); // (a view in it: where the literal goes decides, kept_view)
         char a[64], b[64];
         if (vt != T_NONE && vt != T_EXTERN && !fits(vt, ft))
         {
@@ -9535,7 +9698,7 @@ static TypeId check_runtime_array(Check *c, NodeId id)
     if (c->nlocals && c->locals[c->nlocals - 1].tok == n->tok)
     {
         c->locals[c->nlocals - 1].heap = 1;
-        c->heap_on = 1;
+        dies_mark(c, &c->locals[c->nlocals - 1], DIES_GIVEN);
     }
     return t;
 }
@@ -9861,9 +10024,25 @@ static TypeId check_expr(Check *c, NodeId id)
             {
                 revived->moved = 0;
             }
-            if (t->kind == AST_SELECTOR || !revived)
+            if (t->kind == AST_IDENT && !revived)
             {
-                heap_kept(c, n->b, t->kind == AST_SELECTOR ? "a field" : "a module's variable");
+                heap_kept(c, n->b, target, "a module's variable");
+            }
+            else if (t->kind == AST_IDENT)
+            {
+                dies_bind(c, revived, target, n->b, 1); // `t = a[..1]`: t views a now
+            }
+        }
+        if (t->kind == AST_SELECTOR || t->kind == AST_INDEX)
+        {
+            Local *whole = place_local(c, n->a); // `h.b = v` of a local h: h holds the view now
+            if (whole)
+            {
+                dies_bind(c, whole, target, n->b, 1);
+            }
+            else
+            {
+                heap_kept(c, n->b, target, t->kind == AST_SELECTOR ? "a field" : "an element that outlives the function");
             }
         }
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
@@ -10172,9 +10351,19 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             mv_take(c, n->a, n->tok, MV_LOCAL);
         }
-        int view = heap_view(c, n->a);
+        NodeId at;
+        Local *viewed = kept_view(c, n->a, type, &at);
+        int view = viewed && viewed->dies == DIES_GIVEN;
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
         c->locals[c->nlocals - 1].heap = (uint8_t)(view ? 2 : 0);
+        if (type_kind(type) == T_ARRAY) // `c := a`: a copy, this function's
+        {
+            dies_mark(c, &c->locals[c->nlocals - 1], DIES_LOCAL);
+        }
+        else
+        {
+            dies_bind(c, &c->locals[c->nlocals - 1], type, n->a, 0);
+        }
         pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0);
@@ -10235,6 +10424,17 @@ static TypeId check_expr(Check *c, NodeId id)
             mv_take(c, n->b, n->tok, MV_LOCAL);
         }
         push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
+        if (c->nlocals && c->locals[c->nlocals - 1].tok == n->tok && c->fn)
+        {
+            if (type_kind(declared) == T_ARRAY) // `[3]u8 a = {}`: this function's memory
+            {
+                dies_mark(c, &c->locals[c->nlocals - 1], DIES_LOCAL);
+            }
+            else
+            {
+                dies_bind(c, &c->locals[c->nlocals - 1], declared, n->b, 0); // `[]u8 v = a`
+            }
+        }
         pw_bind(c, n->tok, n->b);
         // an *any made here (`a: *any = &p`) is a pair in this frame, as a literal's reference is
         int made_any = n->b && sema_is_any_ref(declared) && !sema_is_any_ref(u->types[n->b]);

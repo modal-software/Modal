@@ -1,0 +1,56 @@
+-- A view does not outlive what it views: an array local to the function, or a type-first
+-- parameter (the function's own copy), ends when the function returns, and a local of a block
+-- when the block ends. Views of literals, module arrays, references and a vec's body are kept.
+holder: struct { []u8 b, *[..]u8 w }
+[]u8 kept = "x"
+
+[]u8 bound_then_returned() {
+    [3]u8 a = {}
+    []u8 v = a
+    return v
+}
+[]u8 slice_returned() {
+    [3]u8 a = {}
+    return a[1..]
+}
+u64 slice_in_field(h: *holder) {
+    [3]u8 a = {}
+    h.b = a[1..]
+    return 0
+}
+u64 array_in_module() {
+    [3]u8 a = {}
+    kept = a
+    return 0
+}
+holder writer_in_literal() {
+    [3]u8 a = {}
+    return holder{ b: "x", w: &a[1..] }
+}
+[]u8 copy_returned([3]u8 a): a[..1]
+holder local_holder_returned() {
+    [3]u8 a = {}
+    holder h = holder{ b: a[..1], w: &a[1..] }
+    return h
+}
+[]u8 rebound_returned() {
+    [3]u8 a = {}
+    []u8 t = "x"
+    t = a[..1]
+    return t
+}
+*[3]u8 reference_returned() {
+    [3]u8 a = {}
+    return &a
+}
+u64 outlives_block(u64 n) {
+    []u8 t = "x"
+    for i: 0..n {
+        [2]u8 inner = {}
+        t = inner[..0]
+    }
+    return t.len
+}
+main(): u8 {
+    return 0
+}
