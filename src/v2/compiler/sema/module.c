@@ -375,6 +375,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     const char *base = base_name(u->canon);
     size_t dir_len = base > u->canon + 1 ? (size_t)(base - u->canon) - 1 : 1;
     u->domain = domain_intern(u->canon, dir_len);
+    u->in_std = u->id && cx.std_dir && strcmp(cx.domains[u->domain], cx.std_dir) == 0;
     u->is_manifest = strcmp(base, "mod.modal") == 0;
     if (u->is_manifest && !cx.manifest_unit[u->domain]) // (one per folder: paths and inodes dedupe)
     {
@@ -1683,6 +1684,7 @@ static SymId each_expand(Unit *u, NodeId d, uint32_t depth)
     }
     g->generated = 1;
     g->domain = u->domain;
+    g->in_std = u->in_std;
     g->bound = u->bound;
     SymId made = scope_find_token(g->scope, name);
     if (!made || SYM(made)->kind != SYM_STRUCT)
@@ -1826,6 +1828,7 @@ SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint
     }
     g->generated = 1;
     g->domain = h->domain;
+    g->in_std = h->in_std;
     g->bound = h->bound;
     SymId made = scope_find_token(g->scope, name);
     row->made = made && SYM(made)->kind == SYM_STRUCT ? made : 0;
@@ -2734,6 +2737,18 @@ void modules_link(void)
         }
         codegen_begin(entry);
     }
+    // Files of std check only the bodies main can reach (check.c), found from the text before any
+    // body is checked. Finding it costs ~10 us a process: worth it past a few KB of std's text
+    // (type.modal and debug.modal alone, which most programs load, have little main does not reach).
+    size_t std_text = 0;
+    for (uint32_t i = 0; i < first; i++)
+    {
+        std_text += cx.units[i].in_std && !cx.units[i].is_manifest ? cx.units[i].len : 0;
+    }
+    if (std_text >= 4096)
+    {
+        module_reachable_prepare();
+    }
     uint32_t norder = 0;
     for (uint32_t i = 0; i < first; i++)
     {
@@ -2904,8 +2919,8 @@ static void decl_ranges(DeclRanges *r, uint32_t i)
 }
 
 // A cheap filter in front of name_find for a body's names: most (`return`, a parameter) name no
-// declaration. Two bits per declared name, from its length and three of its bytes.
-#define REACH_FILTER_BITS (1u << 18)
+// declaration. Two bits per declared name, from its length and three of its bytes, in 32 bits or
+// more a symbol (a power of two, from 4096: a small program does not clear 32 KB to read a few).
 static uint32_t reach_filter_hash(const char *p, uint32_t n)
 {
     uint32_t h = n * 0x9e3779b1u;
@@ -2987,7 +3002,12 @@ static void reach_compute(void)
     SymId *imports_of = calloc(cx.nunits, sizeof(SymId)); // per unit: its bindings
     SymId *next_import = calloc(n, sizeof(SymId));
 
-    uint64_t *filter = calloc(REACH_FILTER_BITS / 64, sizeof(uint64_t));
+    uint32_t fbits = 4096;
+    while (fbits < 32 * n && fbits < (1u << 24))
+    {
+        fbits *= 2;
+    }
+    uint64_t *filter = calloc(fbits / 64, sizeof(uint64_t));
     uint64_t *declared = calloc(cx.nnames / 64 + 1, sizeof(uint64_t)); // per NameId: a declaration has it
 
     for (SymId s = 1; s < n; s++)
@@ -3015,9 +3035,9 @@ static void reach_compute(void)
                 if (name->len)
                 {
                     uint32_t h = reach_filter_hash(name->start, (uint32_t)name->len);
-                    filter[(h % REACH_FILTER_BITS) / 64] |= 1ull << (h % 64);
+                    filter[(h & (fbits - 1)) / 64] |= 1ull << (h % 64);
                     h = h * 0x2545f491u;
-                    filter[(h % REACH_FILTER_BITS) / 64] |= 1ull << (h % 64);
+                    filter[(h & (fbits - 1)) / 64] |= 1ull << (h % 64);
                 }
             }
             next_name[s] = by_name[nm];
@@ -3077,6 +3097,13 @@ static void reach_compute(void)
         }                                                                                              \
     } while (0)
     WHOLE(0);
+    for (uint32_t i = 1; i < cx.nunits; i++)
+    {
+        if (cx.units[i].is_build)
+        {
+            WHOLE(i); // build.modal runs while compiling: what it calls in std is checked too
+        }
+    }
     int partial = 0; // a file that is not whole has a function: something may be dropped
     for (SymId f = 1; f < n && !partial; f++)
     {
@@ -3187,8 +3214,8 @@ static void reach_compute(void)
                 }
                 uint32_t h = reach_filter_hash(text + b, len);
                 uint32_t h2 = h * 0x2545f491u;
-                if (!(filter[(h % REACH_FILTER_BITS) / 64] >> (h % 64) & 1) ||
-                    !(filter[(h2 % REACH_FILTER_BITS) / 64] >> (h2 % 64) & 1))
+                if (!(filter[(h & (fbits - 1)) / 64] >> (h % 64) & 1) ||
+                    !(filter[(h2 & (fbits - 1)) / 64] >> (h2 % 64) & 1))
                 {
                     continue; // names no declaration
                 }
@@ -3247,6 +3274,14 @@ int module_reachable(SymId fn)
         return 1; // a `[n]T` local calls them, and no text names them (R58)
     }
     return reach[fn] || (SYM(fn)->unit < reach_units && reach_whole[SYM(fn)->unit]);
+}
+
+// Was it found before any body was checked (with a main to start from, and no import in a body),
+// and no file came in since? A file checking brings in (std/array.modal for an array's stage) is
+// reached by what the checker meets, which the text does not say.
+int module_reachable_known(void)
+{
+    return reach_state == 1 && cx.nunits == reach_units;
 }
 
 void module_reachable_reset(void)

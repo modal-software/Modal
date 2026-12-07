@@ -111,6 +111,7 @@ struct Unit
     uint8_t broken;      // did not scan, parse or declare cleanly: later phases skip it
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
+    uint8_t in_std;      // a file of std's folder that is not the entry (its bodies: only those main reaches)
     uint64_t src_hash;   // --cache: the whole file
     uint64_t path_hash;  // --cache: its canonical path (the entry it has in the cache)
     uint64_t inputs_hash; // --cache: the files its module-level embed(...) read (0: none)
@@ -497,6 +498,7 @@ int sema_spec_index(SymId fn);   // a specialization's number (1 on), or 0
 SymId sema_spec_generic(SymId fn); // the generic a specialization was made of, or 0
 int module_reachable(SymId fn);    // can the entry reach fn, from the program's text (module.c)
 void module_reachable_reset(void); // a new program: found again
+int module_reachable_known(void);   // found, and good for every file loaded (module.c)
 void module_tables_reset(void);    // a new compilation: what type functions and type.each made
 void module_reachable_prepare(void); // found now (codegen_begin)
 TypeId sema_bound_type(SymId fn, NameId name); // in specialization fn, the type `name: type` is bound to (or T_NONE)

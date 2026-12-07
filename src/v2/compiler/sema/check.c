@@ -341,6 +341,7 @@ typedef struct
     int heap_on; // the body has memory of its own (Local.dies): where a view of it goes is looked at
     int vw_on;   // a parameter, or self, may be viewed by the result (vw_result looks)
     int body_base; // where the locals of the function's body start (after its parameters)
+    int prune; // a std file: a body main cannot reach is not checked (sema_check_bodies)
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -6247,7 +6248,7 @@ static TypeId check_call(Check *c, NodeId id)
     NodeId args = n->b;
     const AstNode *cn = NODE(u, callee);
 
-    cx.calls_resolved++;
+    cx.calls_resolved += !u->in_std; // (the ok line counts the program's files: see sema_check_bodies)
 
     if (cn->kind == AST_IDENT)
     {
@@ -10439,7 +10440,7 @@ static TypeId check_expr(Check *c, NodeId id)
         SymId sym;
         c->found_nonzero = 0;
         NameKind kind = find_name(c, TOK(u, n->tok), &sym, &type);
-        cx.names_resolved++;
+        cx.names_resolved += !u->in_std;
         if (kind == NAME_LOCAL && c->found_nonzero)
         {
             NODE(u, id)->aux |= IDENT_NONZERO; // the arm's test proved it: no divisor guard
@@ -11507,7 +11508,11 @@ static void check_decl(Check *c, NodeId decl, Scope *scope, SymId enclosing, int
         if (functions)
         {
             SymId owner = enclosing ? enclosing : attached_owner(u, a);
-            check_callable(c, decl, owner, decl_symbol(u, owner, decl, tok));
+            SymId sym = decl_symbol(u, owner, decl, tok);
+            if (!c->prune || !sym || module_reachable(sym))
+            {
+                check_callable(c, decl, owner, sym);
+            }
         }
         break;
     case AST_DEFINE:
@@ -11516,7 +11521,11 @@ static void check_decl(Check *c, NodeId decl, Scope *scope, SymId enclosing, int
             if (functions)
             {
                 SymId owner = enclosing ? enclosing : attached_owner(u, NODE(u, a)->a);
-                check_callable(c, a, owner, decl_symbol(u, owner, decl, tok));
+                SymId sym = decl_symbol(u, owner, decl, tok);
+                if (!c->prune || !sym || module_reachable(sym))
+                {
+                    check_callable(c, a, owner, sym);
+                }
             }
         }
         else if (!functions)
@@ -12333,6 +12342,17 @@ void sema_check_bodies(Unit *u)
         }
     }
     codegen_begin(u); // everything a signature can mention is checked by now
+    // A file of std checks only the bodies main can reach (module_reachable, from the program's
+    // text, found before any body was checked): a program reaches a few of std's functions, and
+    // checking the others was most of the check of a program that loads std whole. What a reached
+    // body can call is reached too, so the facts of every function a checked body calls (its
+    // errors, effects, writes) are still found. A file of the program is checked whole: its errors
+    // are reported wherever they are. --sig and --audit print every function's facts: they check
+    // all, and so does --cache, which keeps a file as checked for every program that loads it. The
+    // ok line counts the calls and names resolved in the program's own files, the same whatever
+    // part of std was checked, or skipped by the cache.
+    c.prune = u->in_std && !u->is_manifest && !cx.kinds && !cx.audit && !cx.cache && !cx.eager &&
+              module_reachable_known();
     NodeId *order;
     uint32_t n = check_order(u, &order); // the bodies: callees first
     for (uint32_t i = 0; i < n; i++)
