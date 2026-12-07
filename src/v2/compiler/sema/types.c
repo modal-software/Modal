@@ -47,7 +47,7 @@ void types_init(void)
 {
     for (uint8_t k = 0; k < T__PRIM_COUNT; k++)
     {
-        type_push(k, 0, 0); // a primitive's id is its kind
+        type_push(k, k == T_STR ? T_U8 : 0, 0); // a primitive's id is its kind; []u8's elements are u8
     }
     type_map_cap = 64;
     type_map = (uint32_t *)arena_alloc(type_map_cap * sizeof(uint32_t));

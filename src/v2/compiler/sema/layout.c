@@ -636,11 +636,11 @@ Layout type_layout(TypeId t)
     case T_I64:
     case T_ERROR:
         return (Layout){8, tg->align_i64};
-    case T_STR: // the native string: one pointer to its length and bytes
     case T_PTR:
         return (Layout){tg->ptr_size, tg->ptr_size};
     case T_STRUCT:
         return struct_layout(type_ref(t));
+    case T_STR: // `[]u8`: the address of its bytes, then how many (as a slice)
     case T_DYN: // `[..]T`: the elements' address, then how many
     case T_DYN_MUT:
         return (Layout){16, 8};

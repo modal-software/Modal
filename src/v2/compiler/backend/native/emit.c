@@ -343,9 +343,9 @@ static void a64_imm(int d, uint64_t v);
 
 // A string: its length and bytes are placed in the code, right after the instructions that
 // store their address in slot d; the code jumps over them. No absolute address is written.
-static void emit_string(uint32_t d, const MirString *str)
+static void emit_string(uint32_t d, const MirString *str, int bytes)
 {
-    size_t data = 8 + str->len;
+    size_t data = (bytes ? 0 : 8) + str->len; // (MIR_STR_BYTES: a []u8's, no length word)
     size_t padded = (data + 3) & ~(size_t)3;
     if (nat.arch->cpu == CPU_ARM64)
     {
@@ -374,7 +374,7 @@ static void emit_string(uint32_t d, const MirString *str)
         put32((uint32_t)padded);
     }
     uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
+    put_bytes(&len, bytes ? 0 : 8);
     put_bytes(str->bytes, str->len);
     static const uint8_t zero[4] = {0};
     put_bytes(zero, padded - data);
@@ -1986,7 +1986,8 @@ static void regs_restore(void)
 // A string: its length and bytes in the code, after the instruction that takes its address.
 static void regs_string(const MirInst *in, const MirString *str)
 {
-    size_t data = 8 + str->len;
+    int bytes = in->sub == MIR_STR_BYTES; // a []u8's: no length word
+    size_t data = (bytes ? 0 : 8) + str->len;
     size_t padded = (data + 3) & ~(size_t)3;
     int r = R(in->d);
     if (nat.arch->cpu == CPU_ARM64)
@@ -2011,7 +2012,7 @@ static void regs_string(const MirInst *in, const MirString *str)
         set32(disp_at, (uint32_t)(nat.len - (disp_at + 4)));
     }
     uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
+    put_bytes(&len, bytes ? 0 : 8);
     put_bytes(str->bytes, str->len);
     static const uint8_t zero[4] = {0};
     put_bytes(zero, padded - data);
@@ -2664,7 +2665,7 @@ static void emit_stencils(const MirFunc *f)
             emit(ST_ret, 0, 0, 0, 0, 0);
             break;
         case MIR_STR:
-            emit_string(in->d, &f->strings[in->imm]);
+            emit_string(in->d, &f->strings[in->imm], in->sub == MIR_STR_BYTES);
             break;
         case MIR_WRITE:
             emit(st_write[in->sub] + (in_acc && acc_operand(in) ? 1 : 0), in->a, 0, 0, 0, 0);

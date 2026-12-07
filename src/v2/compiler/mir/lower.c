@@ -115,6 +115,7 @@ static int is_global(SymId s, NodeId *init)
 // per scalar field, with no address: a method got a copy, and a method that also used the
 // variable by name lost a write; study §5.11.)
 static uint32_t slots_of(TypeId t);
+static int is_dyn(TypeId t);
 static uint64_t field_offset(SymId field);
 static uint32_t global_index(SymId s);
 
@@ -163,7 +164,7 @@ static uint32_t global_index(SymId s)
     {
         TypeId t = sema_value_type(&cx.units[SYM(s)->unit], s);
         global_of[s] = nglobals + 1;
-        nglobals += type_kind(t) == T_STRUCT ? slots_of(t) : 1; // a struct: its block
+        nglobals += type_kind(t) == T_STRUCT || is_dyn(t) ? slots_of(t) : 1; // a struct: its block; a []u8: two
     }
     return global_of[s] - 1;
 }
@@ -1024,9 +1025,16 @@ static int is_array(TypeId t)
 }
 
 // `[..]T`: two slots, the elements' address and then how many (a length only the run knows).
+// A `[]u8` is one too: the address of its bytes and their count.
 static int is_dyn(TypeId t)
 {
-    return type_is_slice(t); // `[..]T`, `*[..]T`
+    return type_is_slice(t) || t == T_STR; // `[..]T`, `*[..]T`, `[]u8`
+}
+
+// A value of several slots: a struct's, or a slice's two.
+static int is_multi(TypeId t)
+{
+    return is_struct(t) || is_dyn(t);
 }
 
 // The frame slots a value of type t takes (an array local: its elements, packed).
@@ -1048,6 +1056,20 @@ static uint32_t slots_of(TypeId t)
 static uint32_t param_slots(TypeId t)
 {
     return is_array(t) ? 1 : slots_of(t);
+}
+
+// Is parameter p (of its file home) the `site` context, a []u8 the compiler fills?
+static int is_site_param(const Unit *home, NodeId p, TypeId pt)
+{
+    const AstNode *n = NODE(home, p);
+    const Token *t = TOK(home, n->tok);
+    return pt == T_STR && (n->flags & AST_F_CONTEXT) && t->len == 4 && !memcmp(TSTART(t), "site", 4);
+}
+
+// The slots parameter p takes: a site's is one word (LOCAL_SITE).
+static uint32_t param_slots_of(const Unit *home, NodeId p, TypeId pt)
+{
+    return is_site_param(home, p, pt) ? 1 : param_slots(pt);
 }
 
 // How a value of type t is read from and written to memory.
@@ -1131,6 +1153,10 @@ static void place_label(uint32_t label)
 // register allocator leaves addressed slots alone), and a write through the reference stores
 // only its width, so every later read loads it in its width.
 #define LOCAL_BOXED 3
+// A `site` context parameter: one slot, the address of a length word and the bytes after it, as
+// the compiler makes the text (a trap writes it as it is; site_word). Read as a []u8 it is the
+// two slots of one (dyn_into).
+#define LOCAL_SITE 4
 
 static void push_local_n(NameId name, MirSlot slot, uint32_t k);
 static void push_local(NameId name, MirSlot slot)
@@ -1730,6 +1756,13 @@ static MirSlot string_slot(const uint8_t *bytes, size_t n);
 static MirInst *bini(uint8_t op, int var, MirSlot d, MirSlot a, uint64_t imm);
 static void dyn_into(NodeId id, MirSlot b);
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
+static void dyn_value_into(NodeId id, MirSlot b);
+static MirSlot site_word(NodeId a);
+static MirSlot text_pair(MirSlot str, size_t len);
+static MirSlot lower_string(const Token *t);
+static void lower_string_into(const Token *t, MirSlot b);
+static MirSlot computed_string(const ComptimeAggregate *c);
+static MirSlot lower_match(NodeId id, TypeId want);
 
 // Goes on when `a op b` (unsigned), else traps with `what` at tok: a bounds check.
 static void index_trap(int op, MirSlot a, MirSlot b, uint32_t tok, const char *what)
@@ -1857,9 +1890,29 @@ static void dyn_into(NodeId id, MirSlot b)
         }
         return;
     }
-    if (is_dyn(at) && n->kind == AST_IDENT)
+    MirSlot local;
+    int ref;
+    if (is_dyn(at) && n->kind == AST_IDENT && !u->refs[id] &&
+        find_local_ref(token_name(TOK(u, n->tok)), &local, &ref) && (!ref || ref == LOCAL_SITE))
     {
-        copy_slots(b, dyn_slots(id), 2);
+        if (ref == LOCAL_SITE) // a site's word: the bytes after the length word, and that length
+        {
+            if (b != local) // (the word is read before the slot it is in is written)
+            {
+                bini(MB_ADD, MV_U64, b, local, 8);
+            }
+            MirInst *ld = inst(MIR_LOAD);
+            ld->var = MV_U64;
+            ld->d = b + 1;
+            ld->a = local;
+            ld->imm = 0;
+            if (b == local)
+            {
+                bini(MB_ADD, MV_U64, b, local, 8);
+            }
+            return;
+        }
+        copy_slots(b, local, 2);
         return;
     }
     if (type_kind(at) == T_ARRAY || (type_kind(at) == T_PTR && type_kind(type_ref(at)) == T_ARRAY))
@@ -1867,6 +1920,111 @@ static void dyn_into(NodeId id, MirSlot b)
         TypeId arr = type_kind(at) == T_PTR ? type_ref(at) : at;
         into(type_kind(at) == T_PTR ? lower_expr(id) : array_addr(id, n->tok), b);
         into(emit_const(type_len(arr)), b + 1);
+        return;
+    }
+    if (is_dyn(at))
+    {
+        dyn_value_into(id, b);
+        return;
+    }
+    unsupported(n->tok, "this slice ([..]T)");
+}
+
+// The two words at the address in slot p, + off, into b and b + 1.
+static void load_pair(MirSlot p, uint64_t off, MirSlot b)
+{
+    for (uint32_t j = 0; j < 2; j++)
+    {
+        MirInst *ld = inst(MIR_LOAD);
+        ld->var = MV_U64;
+        ld->d = b + j;
+        ld->a = p;
+        ld->imm = off + 8 * j;
+    }
+}
+
+// A slice (a []u8 mostly) that is not a local's: text, a constant, a module variable, a field
+// of self, an element, a call's or a match's value.
+static void dyn_value_into(NodeId id, MirSlot b)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, id);
+    TypeId at = u->types[id];
+    const Token *t = TOK(u, n->tok);
+    if (n->kind == AST_STRING_LIT)
+    {
+        lower_string_into(t, b);
+        return;
+    }
+    if (n->kind == AST_SITE)
+    {
+        char text[600], shown[600];
+        int k = sema_site_text(u, id, text, sizeof(text));
+        size_t len = trap_place(text, (size_t)k, shown, sizeof(shown)); // `trap N` in a binary
+        copy_slots(b, text_pair(string_slot((const uint8_t *)shown, len), len), 2);
+        return;
+    }
+    if (n->kind == AST_CALL)
+    {
+        copy_slots(b, lower_call(id), 2); // the result is in the window: taken at once
+        return;
+    }
+    if (n->kind == AST_MATCH)
+    {
+        copy_slots(b, lower_match(id, at), 2);
+        return;
+    }
+    if (n->kind == AST_UNARY_OP && t->kind == TOK_STAR) // `*p`: the two words p points to
+    {
+        load_pair(lower_expr(n->a), 0, b);
+        return;
+    }
+    if (n->kind == AST_INDEX) // an element of an array of them
+    {
+        uint32_t off;
+        MirSlot p = element_addr(id, &off);
+        load_pair(p, off, b);
+        return;
+    }
+    SymId s = u->refs[id];
+    if (s && SYM(s)->kind == SYM_FIELD && n->kind == AST_IDENT) // a bare member name, through implicit self
+    {
+        load_pair(0, field_offset(s), b);
+        return;
+    }
+    NodeId vinit;
+    if (is_global(s, &vinit)) // a module-level variable: its two slots
+    {
+        if (vinit && !sema_comptime_aggregate(s) && NODE(&cx.units[SYM(s)->unit], vinit)->kind != AST_STRING_LIT)
+        {
+            unsupported(n->tok, "a module-level variable whose initializer is not a literal");
+            return;
+        }
+        for (uint32_t j = 0; j < 2; j++)
+        {
+            MirInst *i = inst(MIR_GLOAD);
+            i->d = b + j;
+            i->imm = global_index(s) + j;
+        }
+        return;
+    }
+    if (s && SYM(s)->kind == SYM_CONST) // a module-level constant: its text, or what the compiler computed
+    {
+        const Unit *home = &cx.units[SYM(s)->unit];
+        const AstNode *decl = NODE(home, SYM(s)->decl);
+        NodeId init = decl->kind == AST_FIELD_DECL ? decl->b : decl->a;
+        const ComptimeAggregate *computed = sema_comptime_aggregate(s);
+        if (computed)
+        {
+            copy_slots(b, computed_string(computed), 2);
+            return;
+        }
+        if (init && NODE(home, init)->kind == AST_STRING_LIT)
+        {
+            copy_slots(b, lower_string(TOK(home, NODE(home, init)->tok)), 2);
+            return;
+        }
+        unsupported(n->tok, "a module-level constant that is not a literal");
         return;
     }
     unsupported(n->tok, "this slice ([..]T)");
@@ -2155,7 +2313,38 @@ static size_t decode_string(const Token *t, uint8_t *out, size_t cap)
     return n;
 }
 
+// A []u8 of text the program holds (str: what MIR_STR made just before, the address of its
+// length word): the address of its bytes, then how many, in two new slots. The MIR_STR becomes
+// one of the bytes alone (MIR_STR_BYTES): the text needs no length word.
+static MirSlot text_pair(MirSlot str, size_t len)
+{
+    MirSlot b = temp_n(2);
+    MirInst *last = L.f->n ? &L.f->code[L.f->n - 1] : NULL;
+    if (last && last->op == MIR_STR && last->d == str && !last->sub)
+    {
+        last->sub = MIR_STR_BYTES;
+        into(str, b);
+    }
+    else
+    {
+        bini(MB_ADD, MV_U64, b, str, 8);
+    }
+    MirInst *c = inst(MIR_CONST);
+    c->d = b + 1;
+    c->imm = len;
+    return b;
+}
+
+static void lower_string_into(const Token *t, MirSlot b);
 static MirSlot lower_string(const Token *t)
+{
+    MirSlot b = temp_n(2);
+    lower_string_into(t, b);
+    return b;
+}
+
+// A string literal as a []u8, into b and b + 1.
+static void lower_string_into(const Token *t, MirSlot b)
 {
     MirFunc *f = L.f;
     // rounded to 8 bytes: the arrays that follow in this region stay aligned
@@ -2178,9 +2367,12 @@ static MirSlot lower_string(const Token *t)
     }
     f->strings[f->nstrings] = (MirString){bytes, n, 0};
     MirInst *i = inst(MIR_STR);
-    i->d = temp();
+    i->sub = MIR_STR_BYTES;
+    i->d = b;
     i->imm = f->nstrings++;
-    return i->d;
+    MirInst *c = inst(MIR_CONST);
+    c->d = b + 1;
+    c->imm = n;
 }
 
 // Output text known at compile time (literal strings, constant numbers and booleans, the
@@ -2210,6 +2402,13 @@ static MirInst *bini(uint8_t op, int var, MirSlot d, MirSlot a, uint64_t imm)
 
 static void sink_byte(MirSlot b)
 {
+    if (!sink_put) // the system's output: a byte written in place
+    {
+        MirInst *w = inst(MIR_WRITE);
+        w->sub = MW_BYTE;
+        w->a = b;
+        return;
+    }
     MirInst *c = inst(MIR_COPY);
     c->d = SLOT_WIN | 0;
     c->a = sink_slot;
@@ -2241,14 +2440,12 @@ static void sink_bytes(MirSlot p, MirSlot n)
     place_label(end);
 }
 
+// A []u8 (its address and length in s and s + 1: copied, sink_bytes uses its own up).
 static void sink_string(MirSlot s)
 {
-    MirSlot n = temp(), p = temp();
-    MirInst *ld = inst(MIR_LOAD);
-    ld->var = MV_U64;
-    ld->d = n;
-    ld->a = s;
-    bini(MB_ADD, MV_U64, p, s, 8);
+    MirSlot p = temp(), n = temp();
+    into(s, p);
+    into(s + 1, n);
     sink_bytes(p, n);
 }
 
@@ -2324,15 +2521,13 @@ static MirSlot string_slot(const uint8_t *bytes, size_t len);
 
 static void sink_bool(MirSlot v)
 {
-    MirSlot s = string_slot((const uint8_t *)"false", 5);
+    MirSlot s = text_pair(string_slot((const uint8_t *)"false", 5), 5);
     uint32_t done = new_label();
     MirInst *j = inst(MIR_JZ);
     j->a = v;
     j->imm = done;
-    MirSlot t = string_slot((const uint8_t *)"true", 4);
-    MirInst *c = inst(MIR_COPY);
-    c->d = s;
-    c->a = t;
+    MirSlot t = text_pair(string_slot((const uint8_t *)"true", 4), 4);
+    copy_slots(s, t, 2);
     place_label(done);
     sink_string(s);
 }
@@ -2392,8 +2587,8 @@ static SymId sink_helper(int kind)
     {
         return 0; // written inline instead
     }
-    Unit *home = &cx.units[SYM(sink_put)->unit];
-    SymId h = symbol_new(home, SYM_METHOD, 0, SYM(sink_put)->tok, 0, 0);
+    Unit *home = &cx.units[sink_put ? SYM(sink_put)->unit : 0]; // (0: the system's output, a []u8's bytes)
+    SymId h = symbol_new(home, SYM_METHOD, 0, sink_put ? SYM(sink_put)->tok : 0, 0, 0);
     sink_helpers[nsink_helpers++] = (SinkHelper){sink_put, h, (uint8_t)kind, 0};
     return h;
 }
@@ -2406,18 +2601,20 @@ static void sink_bool(MirSlot v);
 static void miss_if(uint8_t op, int v, MirSlot slot, uint64_t k, uint32_t miss);
 static void sink_value(int kind, MirSlot v)
 {
-    SymId h = sink_helper(kind);
+    // (the compiler's own runs write in place: the interpreter has no routines)
+    SymId h = sink_put || (!L.for_compiler && !sema_capturing()) ? sink_helper(kind) : 0;
     if (!h)
     {
         kind == SINK_STR ? sink_string(v) : kind == SINK_BOOL ? sink_bool(v) : sink_number(v, kind == SINK_INT);
         return;
     }
-    MirInst *c = inst(MIR_COPY);
-    c->d = SLOT_WIN | 0;
-    c->a = sink_slot;
-    c = inst(MIR_COPY);
-    c->d = SLOT_WIN | 1;
-    c->a = v;
+    if (sink_put)
+    {
+        MirInst *c = inst(MIR_COPY);
+        c->d = SLOT_WIN | 0;
+        c->a = sink_slot;
+    }
+    copy_slots(SLOT_WIN | (sink_put || kind != SINK_STR ? 1 : 0), v, kind == SINK_STR ? 2 : 1);
     inst(MIR_CALL)->imm = h;
 }
 
@@ -2482,27 +2679,29 @@ int mir_next_helper(MirFunc *out)
         region_end(REGION_MIR);
         region_set_end(REGION_MIR, cx.regions[REGION_MIR].base);
         SymId put = sink_helpers[i].put;
-        L.u = &cx.units[SYM(put)->unit];
+        int kind = sink_helpers[i].kind;
+        // slot 0: the `out`; then the value (a []u8: two; to the system, no `out`: from slot 0)
+        uint32_t params = put || kind != SINK_STR ? 2 + (kind == SINK_STR) : 2;
+        L.u = &cx.units[put ? SYM(put)->unit : 0];
         L.f = out;
         L.errors = 0;
-        L.top = L.max_top = 2; // slot 0: the `out`, slot 1: the value
+        L.top = L.max_top = params;
         L.perm = 0;
         L.nlocals = 0;
         L.ret = T_VOID;
         L.has_self = 0;
         L.struct_abi = 1; // never inlined: it is the point of having it once
-        *out = (MirFunc){.u = L.u, .sym = sink_helpers[i].helper, .label = sink_labels[sink_helpers[i].kind],
-                         .param_slots = 2};
+        *out = (MirFunc){.u = L.u, .sym = sink_helpers[i].helper,
+                         .label = put || kind != SINK_STR ? sink_labels[kind] : "out.bytes", .param_slots = params};
         sink_slot = 0;
         sink_put = put;
-        int kind = sink_helpers[i].kind;
         if (kind == SINK_ERROR)
         {
             write_error_names(1);
         }
         else
         {
-            kind == SINK_STR ? sink_string(1) : kind == SINK_BOOL ? sink_bool(1) : sink_number(1, kind == SINK_INT);
+            kind == SINK_STR ? sink_string(put ? 1 : 0) : kind == SINK_BOOL ? sink_bool(1) : sink_number(1, kind == SINK_INT);
         }
         sink_put = 0;
         inst(MIR_RET);
@@ -2570,7 +2769,7 @@ static void flush_pending(void)
     if (sink_put)
     {
         uint32_t top = L.top;
-        sink_value(SINK_STR, string_slot(pending, npending));
+        sink_value(SINK_STR, text_pair(string_slot(pending, npending), npending));
         L.top = top;
         npending = 0;
         return;
@@ -2623,6 +2822,33 @@ static int constant_text(NodeId a)
         size_t len = sema_fn_text(u, type_ref(type), text, sizeof(text));
         add_pending(text, len);
         return 1;
+    }
+    SymId c = (n->kind == AST_IDENT || n->kind == AST_SELECTOR) && type == T_STR ? u->refs[a] : 0;
+    NodeId vinit;
+    if (c && SYM(c)->kind == SYM_CONST && !SYM(c)->owner && !is_global(c, &vinit)) // a module-level []u8 constant
+    {
+        const ComptimeAggregate *computed = sema_comptime_aggregate(c);
+        const Unit *home = &cx.units[SYM(c)->unit];
+        const AstNode *decl = NODE(home, SYM(c)->decl);
+        NodeId init = decl->kind == AST_FIELD_DECL ? decl->b : decl->a;
+        if (computed && computed->n == 2)
+        {
+            if (computed->str[0])
+            {
+                add_pending((const char *)computed->str[0], computed->len[0]);
+            }
+            return 1;
+        }
+        if (!computed && init && NODE(home, init)->kind == AST_STRING_LIT)
+        {
+            uint8_t text[4096];
+            const Token *lt = TOK(home, NODE(home, init)->tok);
+            if (lt->len < sizeof(text))
+            {
+                add_pending((const char *)text, decode_string(lt, text, sizeof(text)));
+                return 1;
+            }
+        }
     }
     if (n->kind == AST_STRING_LIT)
     {
@@ -2677,7 +2903,7 @@ static void write_text(const char *text)
     MirSlot str = string_slot((const uint8_t *)text, strlen(text));
     if (sink_put)
     {
-        sink_value(SINK_STR, str);
+        sink_value(SINK_STR, text_pair(str, strlen(text)));
         return;
     }
     MirInst *w = inst(MIR_WRITE);
@@ -2779,7 +3005,12 @@ static MirSlot lower_output(NodeId args, int newline, SymId put)
         {
             flush_pending(); // the call may write too: the text before it goes out first
         }
-        MirSlot s = lower_expr(a);
+        // a call's []u8 to the system's output: left in the window, where the routine takes it
+        MirSlot s = t == T_STR && !sink_put && NODE(u, a)->kind == AST_CALL && u->refs[a] &&
+                            SYM(u->refs[a])->kind == SYM_METHOD && !sema_fn_two(u->refs[a]) &&
+                            sema_primitive(u, a) == PRIM_NONE
+                        ? lower_call(a)
+                        : lower_expr(a);
         if (t == T_ERROR) // print(e): its name (nil, bad_input, panic.division), or `error N`
         {
             flush_pending();
@@ -2811,6 +3042,12 @@ static MirSlot lower_output(NodeId args, int newline, SymId put)
             continue;
         }
         flush_pending();
+        if (sub == MW_STR) // a []u8: its bytes, to the `out` or to the system's output
+        {
+            sink_value(SINK_STR, s);
+            L.top = top;
+            continue;
+        }
         if (sink_put)
         {
             sink_value(sub == MW_STR    ? SINK_STR
@@ -3036,14 +3273,20 @@ static void copy_slots(MirSlot dst, MirSlot src, uint32_t k)
 // its strings as the program's own strings.
 static MirSlot computed_string(const ComptimeAggregate *c)
 {
-    return string_slot(c->str[0], c->len[0]);
+    return text_pair(string_slot(c->str[0], c->len[0]), c->len[0]);
 }
 
+// (a []u8's address slot is marked; its length is the next slot's number)
 static void computed_struct_into(const ComptimeAggregate *c, MirSlot dst)
 {
     for (uint32_t j = 0; j < c->n; j++)
     {
-        into(c->str[j] ? string_slot(c->str[j], c->len[j]) : emit_const(c->slots[j]), dst + j);
+        if (c->str[j])
+        {
+            bini(MB_ADD, MV_U64, dst + j, string_slot(c->str[j], c->len[j]), 8);
+            continue;
+        }
+        into(emit_const(c->slots[j]), dst + j);
     }
 }
 
@@ -3169,6 +3412,23 @@ static int typeof_into(NodeId id, MirSlot dst, uint32_t k)
 
 static void lower_struct_into(NodeId id, MirSlot dst)
 {
+    if (is_dyn(L.u->types[id])) // a slice, a []u8: made in slots of its own (they may read dst's)
+    {
+        const AstNode *v = NODE(L.u, id);
+        while (v->kind == AST_PAREN_GROUP)
+        {
+            v = NODE(L.u, v->a);
+        }
+        if (v->kind == AST_STRING_LIT || v->kind == AST_CALL || (v->kind == AST_IDENT && !L.u->refs[v - L.u->nodes.data]))
+        {
+            dyn_into(id, dst); // text, a call's result, a local's: nothing read after the first word is written
+            return;
+        }
+        MirSlot b = temp_n(2);
+        dyn_into(id, b);
+        copy_slots(dst, b, 2);
+        return;
+    }
     // The result's slots (dst 0) hold the parameters (and self) until the value is made: a struct
     // copied out of memory a parameter leads to (an element, a field, a load) is made in a block
     // of its own, then moved there. Copied straight in, its first field overwrote the address
@@ -3412,6 +3672,17 @@ static MirSlot lower_struct_addr(NodeId id)
 }
 
 
+// A value of type t into its slots at dst: a struct's and a slice's are several.
+static void value_into(NodeId id, TypeId t, MirSlot dst)
+{
+    if (is_multi(t))
+    {
+        lower_struct_into(id, dst);
+        return;
+    }
+    into(lower_as(id, t), dst);
+}
+
 // The end of a call whose arguments are computed: inlined, or copied into the window and called.
 static void error_up(MirSlot err);
 static int raises_nothing(SymId fn);
@@ -3437,9 +3708,7 @@ static MirSlot lower_sys_call(NodeId id)
         TypeId t = u->types[a];
         if (t == T_STR)
         {
-            MirSlot sp = lower_expr(a);
-            vals[n] = temp();
-            bini(MB_ADD, MV_U64, vals[n], sp, 8);
+            vals[n] = dyn_slots(a); // the address of its bytes (its first slot)
         }
         else if (type_is_int(t))
         {
@@ -3469,7 +3738,26 @@ static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, Mi
     Unit *u = L.u;
     if (inline_body)
     {
-        MirSlot result = splice(inline_body, args, nargs);
+        // the body reads slot by slot: an argument of two slots (a slice) gives two
+        uint32_t nslots = 0;
+        for (int i = 0; i < nargs; i++)
+        {
+            nslots = argw[i] + argk[i] > nslots ? argw[i] + argk[i] : nslots;
+        }
+        MirSlot few[64];
+        MirSlot *slots = nslots <= 64 ? few : (MirSlot *)malloc(nslots * sizeof(MirSlot));
+        for (int i = 0; i < nargs; i++)
+        {
+            for (uint32_t j = 0; j < argk[i]; j++)
+            {
+                slots[argw[i] + j] = args[i] + j;
+            }
+        }
+        MirSlot result = splice(inline_body, slots, (int)nslots);
+        if (slots != few)
+        {
+            free(slots);
+        }
         if (sema_fn_ret(u, fn) == T_VOID)
         {
             return temp();
@@ -3547,9 +3835,9 @@ static MirSlot finish_call(NodeId id, SymId fn, const Inlinable *inline_body, Mi
     {
         return temp();
     }
-    if (is_struct(sema_fn_ret(u, fn)) || is_array(sema_fn_ret(u, fn)))
+    if (is_multi(sema_fn_ret(u, fn)) || is_array(sema_fn_ret(u, fn)))
     {
-        return SLOT_WIN | 0; // a struct or an array result: the caller copies its slots before any call
+        return SLOT_WIN | 0; // a struct, slice or array result: the caller copies its slots before any call
     }
     // The result is in the callee's slot 0. It is copied out at once: the next call reuses the
     // window. When this copy is the last instruction, its user can take the value straight.
@@ -3613,7 +3901,7 @@ static uint32_t bound_args(SymId fn, uint32_t *argk, uint32_t *argw, int *nargs)
     for (NodeId p = sema_fn_params(u, fn); p; p = NEXT(home, p))
     {
         TypeId pt = sema_param_type(u, fn, p);
-        uint32_t k = is_struct(pt) || is_dyn(pt) ? slots_of(pt) : 1;
+        uint32_t k = is_site_param(home, p, pt) ? 1 : is_struct(pt) || is_dyn(pt) ? slots_of(pt) : 1;
         argk[n] = k;
         argw[n++] = win;
         win += k;
@@ -3649,14 +3937,12 @@ static void lower_bound_args(NodeId define, uint32_t top)
     for (NodeId a = call->b; a && param && i < na; a = NEXT(u, a), param = NEXT(home, param), i++)
     {
         TypeId pt = sema_param_type(u, fn, param);
-        if (is_struct(pt))
+        if (is_site_param(home, param, pt))
         {
-            lower_struct_into(a, block + argw[i]);
+            into(site_word(a), block + argw[i]);
+            continue;
         }
-        else
-        {
-            into(lower_as(a, pt), block + argw[i]);
-        }
+        value_into(a, pt, block + argw[i]);
     }
     call_args_free(&ca);
     push_local_n(token_name(TOK(u, n->tok)), block, k ? k : 1);
@@ -3758,6 +4044,84 @@ static uint32_t captures_passed(SymId fn, CaptureFrom **out)
         free(caps);
     }
     return n;
+}
+
+// A []u8 part of a trap's message (a `site`), as a trap reads one: a length word and the bytes
+// after it, copied into a block of the frame (at most TRAP_PART_MAX of them).
+#define TRAP_PART_MAX 600
+static MirSlot trap_text(MirSlot s)
+{
+    uint32_t words = 1 + (TRAP_PART_MAX + 7) / 8;
+    MirSlot block = SLOT_PERM | L.perm;
+    L.perm += words;
+    MirSlot at = temp(), n = temp(), p = temp(), q = temp(), b = temp();
+    MirInst *a = inst(MIR_ADDR);
+    a->d = at;
+    a->a = block;
+    a->imm = words;
+    MirInst *c = inst(MIR_COPY);
+    c->d = n;
+    c->a = s + 1;
+    uint32_t fits = new_label(), top = new_label(), end = new_label();
+    bini(MB_GT, MV_U64, b, n, TRAP_PART_MAX);
+    MirInst *j = inst(MIR_JZ);
+    j->a = b;
+    j->imm = fits;
+    MirInst *k = inst(MIR_CONST);
+    k->d = n;
+    k->imm = TRAP_PART_MAX;
+    place_label(fits);
+    MirInst *st = inst(MIR_STORE);
+    st->var = MV_U64;
+    st->a = at;
+    st->b = n;
+    c = inst(MIR_COPY);
+    c->d = p;
+    c->a = s;
+    bini(MB_ADD, MV_U64, q, at, 8);
+    j = inst(MIR_JZ);
+    j->a = n;
+    j->imm = end;
+    place_label(top);
+    MirInst *ld = inst(MIR_LOAD);
+    ld->var = MV_U8;
+    ld->d = b;
+    ld->a = p;
+    st = inst(MIR_STORE);
+    st->var = MV_U8;
+    st->a = q;
+    st->b = b;
+    bini(MB_ADD, MV_U64, p, p, 1);
+    bini(MB_ADD, MV_U64, q, q, 1);
+    bini(MB_SUB, MV_U64, n, n, 1);
+    j = inst(MIR_JNZ);
+    j->a = n;
+    j->imm = top;
+    place_label(end);
+    return at;
+}
+
+// A []u8 as a site's word (a trap's part, a site argument): the text of an AST_SITE, a site
+// parameter's own word, or any other []u8 copied after a length word (trap_text).
+static MirSlot site_word(NodeId a)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, a);
+    MirSlot local;
+    int ref;
+    if (n->kind == AST_SITE)
+    {
+        char text[600], shown[600];
+        int k = sema_site_text(u, a, text, sizeof(text));
+        size_t len = trap_place(text, (size_t)k, shown, sizeof(shown)); // `trap N` in a binary
+        return string_slot((const uint8_t *)shown, len);
+    }
+    if (n->kind == AST_IDENT && !u->refs[a] && find_local_ref(token_name(TOK(u, n->tok)), &local, &ref) &&
+        ref == LOCAL_SITE)
+    {
+        return local;
+    }
+    return trap_text(lower_expr(a));
 }
 
 static MirSlot lower_call(NodeId id)
@@ -3895,7 +4259,7 @@ static MirSlot lower_call(NodeId id)
                 p->a = joined;
                 len = 0;
             }
-            MirSlot part = lower_expr(a);
+            MirSlot part = site_word(a);
             MirInst *p = inst(MIR_TRAP);
             p->sub = MIR_TRAP_PART;
             p->a = part;
@@ -4012,6 +4376,15 @@ static MirSlot lower_call(NodeId id)
             calls_after |= contains_call(b);
         }
         argw[nargs] = win;
+        if (is_site_param(home, param, pt)) // `site`: one word (LOCAL_SITE)
+        {
+            MirSlot r = site_word(a);
+            args[nargs] = calls_after || inline_body ? r : into(r, SLOT_WIN | win);
+            argk[nargs] = 1;
+            win++;
+            nargs++;
+            continue;
+        }
         if (is_dyn(pt)) // `[..]T`: the address and length of the array given, or the `[..]T` passed on
         {
             MirSlot b = calls_after || inline_body ? temp_n(2) : (SLOT_WIN | win);
@@ -4362,55 +4735,12 @@ static MirSlot element_addr(NodeId id, uint32_t *off)
     const AstNode *n = NODE(u, id);
     TypeId at = u->types[n->a];
     *off = 0;
-    if (at == T_STR) // a []u8: its length, then its bytes
-    {
-        MirSlot s = lower_expr(n->a);
-        MirSlot i = lower_as(n->b, T_U64);
-        MirSlot len = temp();
-        MirInst *ld = inst(MIR_LOAD);
-        ld->var = MV_U64;
-        ld->d = len;
-        ld->a = s;
-        uint32_t ok = new_label();
-        MirSlot t = temp();
-        MirInst *c = inst(MIR_BIN);
-        c->sub = MB_LT;
-        c->var = MV_U64;
-        c->d = t;
-        c->a = i;
-        c->b = len;
-        MirInst *j = inst(MIR_JNZ);
-        j->a = t;
-        j->imm = ok;
-        int line, col;
-        source_pos(u->src, TSTART(TOK(u, n->tok)), &line, &col);
-        char text[600], place[540], shown[540];
-        int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
-        trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown,
-                   sizeof(shown));
-        int k = snprintf(text, sizeof(text), "%s: index out of range (past the string's end)\n", shown);
-        k = k < 0 ? 0 : k >= (int)sizeof(text) ? (int)sizeof(text) - 1 : k;
-        MirSlot msg = string_slot((const uint8_t *)text, (size_t)k);
-        MirInst *tr = inst(MIR_TRAP);
-        tr->a = msg;
-        tr->imm = PANIC_INDEX;
-        L.f->strings[L.f->nstrings - 1].panic = (uint8_t)tr->imm; // (its message: made just before)
-        place_label(ok);
-        MirSlot addr = temp();
-        MirInst *add = inst(MIR_BIN);
-        add->sub = MB_ADD;
-        add->var = MV_U64;
-        add->d = addr;
-        add->a = s;
-        add->b = i;
-        *off = 8;
-        return addr;
-    }
     if (is_dyn(at)) // `xs[i]` of a `[..]T`: checked against the length slot, then address + i * size
     {
         MirSlot v = dyn_slots(n->a);
         MirSlot i = lower_as(n->b, T_U64);
-        index_trap(MB_LT, i, v + 1, n->tok, "index out of range (past the array's length)");
+        index_trap(MB_LT, i, v + 1, n->tok,
+                   at == T_STR ? "index out of range (past the string's end)" : "index out of range (past the array's length)");
         uint32_t size = type_layout(type_ref(at)).size;
         MirSlot o = i;
         if (size != 1)
@@ -4475,7 +4805,7 @@ static int fields_only_node(NodeId id, NameId name)
         if (NODE(u, n->a)->kind == AST_IDENT && token_name(TOK(u, NODE(u, n->a)->tok)) == name)
         {
             SymId m = u->refs[id];
-            return m && SYM(m)->kind == SYM_FIELD && !is_struct(field_type(m));
+            return m && SYM(m)->kind == SYM_FIELD && !is_multi(field_type(m));
         }
         return fields_only_node(n->a, name);
     case AST_NUMBER_LIT:
@@ -4671,6 +5001,10 @@ static MirSlot lower_expr(NodeId id)
     TypeId type = u->types[id];
     uint64_t k;
 
+    if (is_dyn(type) && n->kind != AST_ASSIGN) // a slice, a []u8: its two slots (the address, then the length)
+    {
+        return dyn_slots(id);
+    }
     if (const_value(id, &k))
     {
         return emit_const(k);
@@ -4712,7 +5046,7 @@ static MirSlot lower_expr(NodeId id)
         char text[600], shown[600];
         int k = sema_site_text(u, id, text, sizeof(text));
         size_t n = trap_place(text, (size_t)k, shown, sizeof(shown)); // `trap N` in a binary
-        return string_slot((const uint8_t *)shown, n);
+        return text_pair(string_slot((const uint8_t *)shown, n), n);
     }
     case AST_IDENT:
     {
@@ -4928,16 +5262,6 @@ static MirSlot lower_expr(NodeId id)
         {
             return dyn_slots(n->a); // `xs.at`: its first slot, the address
         }
-        if (u->types[n->a] == T_STR && text_is_len(TOK(u, n->tok))) // `s.len`: its length word
-        {
-            MirSlot sp = lower_expr(n->a);
-            MirInst *ld = inst(MIR_LOAD);
-            ld->var = MV_U64;
-            ld->d = temp();
-            ld->a = sp;
-            ld->imm = 0;
-            return ld->d;
-        }
         SymId member = u->refs[id];
         int ok;
         NodeId sinit;
@@ -5064,7 +5388,7 @@ static MirSlot lower_expr(NodeId id)
         }
         if (target->kind == AST_IDENT && !s && find_local(token_name(TOK(u, target->tok)), &slot))
         {
-            if (is_struct(u->types[n->a]))
+            if (is_multi(u->types[n->a]))
             {
                 lower_struct_into(n->b, slot);
                 return temp();
@@ -5083,6 +5407,12 @@ static MirSlot lower_expr(NodeId id)
                 global_store_fields(gvar, leaf, from, 0, tt);
                 return temp();
             }
+            if (is_dyn(tt)) // a []u8 in it: its two words
+            {
+                MirSlot from = dyn_slots(n->b);
+                store_words(global_addr(gvar, 0), leaf, from, 2);
+                return temp();
+            }
             MirSlot value = lower_as(n->b, tt);
             if (s && SYM(s)->kind == SYM_FIELD && !field_stored(s))
             {
@@ -5095,6 +5425,18 @@ static MirSlot lower_expr(NodeId id)
             g->b = value;
             g->imm = leaf;
             return value;
+        }
+        if ((target->kind == AST_IDENT || target->kind == AST_SELECTOR) && is_global(s, &tinit) &&
+            is_dyn(u->types[n->a])) // a module-level []u8: its two slots
+        {
+            MirSlot from = dyn_slots(n->b);
+            for (uint32_t j = 0; j < 2; j++)
+            {
+                MirInst *i = inst(MIR_GSTORE);
+                i->a = from + j;
+                i->imm = global_index(s) + j;
+            }
+            return temp();
         }
         if ((target->kind == AST_IDENT || target->kind == AST_SELECTOR) && is_global(s, &tinit))
         {
@@ -5135,7 +5477,7 @@ static MirSlot lower_expr(NodeId id)
             {
                 base = lower_field_base(target->a, target->tok, &ok);
             }
-            if (s && SYM(s)->kind == SYM_FIELD && is_dyn(field_type(s)) && ok && target->kind == AST_SELECTOR)
+            if (s && SYM(s)->kind == SYM_FIELD && is_dyn(field_type(s)) && ok)
             {
                 MirSlot from = dyn_slots(n->b); // `h.items = &a[1..]`: the slice's two words
                 store_words(base, (uint32_t)field_offset(s), from, 2);
@@ -5269,13 +5611,9 @@ static void lower_return(NodeId value)
         }
         else
         {
-            if (value && is_struct(L.ret))
+            if (value)
             {
-                lower_struct_into(value, 0);
-            }
-            else if (value)
-            {
-                into(lower_as(value, L.ret), 0);
+                value_into(value, L.ret, 0);
             }
             into(emit_const(0), k);
         }
@@ -5299,20 +5637,16 @@ static void lower_return(NodeId value)
         }
         else
         {
-            if (value && is_struct(L.ret))
+            if (value)
             {
-                lower_struct_into(value, 0); // a struct value: its slots, then no error
-            }
-            else if (value)
-            {
-                into(lower_as(value, L.ret), 0);
+                value_into(value, L.ret, 0); // a struct value: its slots, then no error
             }
             into(emit_const(0), k);
         }
         inst(MIR_RET);
         return;
     }
-    if (v && v->kind == AST_MATCH && v->a && L.ret != T_VOID && !is_struct(L.ret))
+    if (v && v->kind == AST_MATCH && v->a && L.ret != T_VOID && !is_multi(L.ret))
     {
         // `return if n { 0: acc, _: s(n - 1, acc + n) }`: each arm returns its own value, so a call
         // there is a tail call (a jump), as in a body of arms.
@@ -5361,7 +5695,7 @@ static void lower_return(NodeId value)
         inst(MIR_RET);
         return;
     }
-    if (value && is_struct(L.ret))
+    if (value && is_multi(L.ret))
     {
         lower_struct_into(value, 0);
     }
@@ -5422,15 +5756,6 @@ static void lower_for(NodeId id)
         if (is_dyn(at))
         {
             into(dyn_slots(h->a) + 1, last);
-        }
-        else if (at == T_STR)
-        {
-            MirSlot s = lower_expr(h->a);
-            MirInst *ld = inst(MIR_LOAD);
-            ld->var = MV_U64;
-            ld->d = last;
-            ld->a = s;
-            ld->imm = 0;
         }
         else
         {
@@ -5537,7 +5862,7 @@ static void lower_stmt(NodeId id)
                 unsupported(n->tok, "an array value with its error");
                 return;
             }
-            uint32_t vk = is_struct(vt) ? slots_of(vt) : 1;
+            uint32_t vk = is_multi(vt) ? slots_of(vt) : 1;
             MirSlot vs = vk > 1 ? temp_n(vk) : temp(), es = temp();
             NodeId saved = L.handled_call, saved_guard = L.guard_call;
             L.handled_call = n->a;
@@ -5831,21 +6156,32 @@ static void global_init_struct(MirSlot base, const ComptimeAggregate *c, uint32_
             global_init_struct(base, c, at, et);
             continue;
         }
-        MirSlot k;
-        if (et == T_STR && c && at / 8 < c->n && c->str[at / 8])
+        if (is_dyn(et)) // a []u8: the address of its bytes, then how many
         {
-            k = string_slot(c->str[at / 8], c->len[at / 8]);
-        }
-        else
-        {
-            uint64_t v = 0;
-            if (c && at + w <= c->n * 8)
+            for (uint32_t j = 0; j < 2; j++)
             {
-                memcpy(&v, (const uint8_t *)c->slots + at, w > 8 ? 8 : w);
+                uint64_t v = c && (at / 8 + j) < c->n ? c->slots[at / 8 + j] : 0;
+                MirSlot word = emit_const(v);
+                if (!j && c && at / 8 < c->n && c->str[at / 8])
+                {
+                    bini(MB_ADD, MV_U64, word, string_slot(c->str[at / 8], c->len[at / 8]), 8);
+                }
+                MirInst *st = inst(MIR_STORE);
+                st->var = MV_U64;
+                st->a = base;
+                st->b = word;
+                st->imm = at + 8 * j;
             }
-            int var = int_variant(et);
-            k = emit_const(var >= 0 ? mir_normalize(v, var) : v);
+            L.top = mark;
+            continue;
         }
+        uint64_t v = 0;
+        if (c && at + w <= c->n * 8)
+        {
+            memcpy(&v, (const uint8_t *)c->slots + at, w > 8 ? 8 : w);
+        }
+        int var = int_variant(et);
+        MirSlot k = emit_const(var >= 0 ? mir_normalize(v, var) : v);
         MirInst *st = inst(MIR_STORE);
         st->var = (uint8_t)mem_variant(et);
         st->a = base;
@@ -5878,13 +6214,38 @@ static void init_globals(void)
             L.top = mark;
             continue;
         }
-        if (text && text->n == 1 && text->str[0]) // a string the compiler computed
+        if (is_dyn(gt)) // a []u8: the text the compiler computed, a literal, or empty
         {
-            MirSlot k = string_slot(text->str[0], text->len[0]);
-            MirInst *st = inst(MIR_GSTORE);
-            st->a = k;
-            st->imm = global_index(s);
-            L.top = k;
+            MirSlot mark = L.top, k;
+            const AstNode *n = init ? NODE(home, init) : NULL;
+            if (text && text->str[0])
+            {
+                k = computed_string(text);
+            }
+            else if (n && n->kind == AST_STRING_LIT)
+            {
+                Unit *saved = L.u;
+                L.u = (Unit *)home; // (the text is read from its file's tokens)
+                k = lower_string(TOK(home, n->tok));
+                L.u = saved;
+            }
+            else if (!init)
+            {
+                k = temp_n(2);
+                into(emit_const(0), k);
+                into(emit_const(0), k + 1);
+            }
+            else
+            {
+                continue; // not a literal: not given a place, so a use of it is reported
+            }
+            for (uint32_t j = 0; j < 2; j++)
+            {
+                MirInst *st = inst(MIR_GSTORE);
+                st->a = k + j;
+                st->imm = global_index(s) + j;
+            }
+            L.top = mark;
             continue;
         }
         if (init && sema_comptime_value(s, &computed))
@@ -5935,8 +6296,9 @@ static void miss_if(uint8_t op, int v, MirSlot slot, uint64_t k, uint32_t miss)
     L.top = t; // the test's temporary is free again
 }
 
-// A string pattern: the length, then the bytes, eight at a time while eight are left (a string
-// is its length, then its bytes; every target is little-endian), then one at a time.
+// A string pattern: the length, then the bytes, eight at a time while eight are left (a []u8
+// is the address of its bytes in s, their count in s + 1; every target is little-endian), then
+// one at a time.
 static void miss_unless_text(MirSlot s, uint32_t tok, uint32_t miss)
 {
     uint8_t text[4096];
@@ -5948,12 +6310,8 @@ static void miss_unless_text(MirSlot s, uint32_t tok, uint32_t miss)
     }
     uint32_t top = L.top;
     MirSlot w = temp();
-    MirInst *ld = inst(MIR_LOAD);
-    ld->var = MV_U64;
-    ld->d = w;
-    ld->a = s;
-    ld->imm = 0;
-    miss_if(MB_NE, MV_U64, w, len, miss);
+    miss_if(MB_NE, MV_U64, s + 1, len, miss);
+    MirInst *ld;
     for (size_t at = 0; at < len;)
     {
         int wide = len - at >= 8;
@@ -5966,7 +6324,7 @@ static void miss_unless_text(MirSlot s, uint32_t tok, uint32_t miss)
         ld->var = wide ? MV_U64 : MV_U8;
         ld->d = w;
         ld->a = s;
-        ld->imm = 8 + at;
+        ld->imm = at;
         miss_if(MB_NE, wide ? MV_U64 : MV_U8, w, k, miss);
         at += wide ? 8 : 1;
     }
@@ -6346,13 +6704,9 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
                 into(SLOT_WIN | 0, r);
             }
         }
-        else if (value && rk > 1)
-        {
-            lower_struct_into(res, r);
-        }
         else if (value)
         {
-            into(lower_as(res, want), r);
+            value_into(res, want, r);
         }
         else
         {
@@ -6398,6 +6752,12 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
         for (NodeId e = m->a; e && ns < 16; e = NEXT(u, e), ns++)
         {
             types[ns] = u->types[e] == T_INT_LIT ? T_I64 : u->types[e]; // (as the checker matched it)
+            if (is_multi(types[ns])) // a []u8: its two slots
+            {
+                subj[ns] = temp_n(slots_of(types[ns]));
+                lower_struct_into(e, subj[ns]);
+                continue;
+            }
             MirSlot v = lower_as(e, types[ns]);
             subj[ns] = temp();
             into(v, subj[ns]);
@@ -6417,16 +6777,17 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
                 types[ns] = pt;
                 subj[ns++] = slot;
             }
-            slot += param_slots(pt);
+            slot += param_slots_of(u, p, pt);
         }
     }
     int value = m->a && !returned && want != T_VOID && want != T_NONE;
-    if (value && slots_of(want) != 1)
+    if (value && slots_of(want) != 1 && !is_dyn(want))
     {
         unsupported(m->tok, "a match whose value is a struct");
         return temp();
     }
-    MirSlot r = value ? temp() : 0;
+    uint32_t rk = value ? slots_of(want) : 1;
+    MirSlot r = value ? temp_n(rk) : 0;
     uint32_t end = new_label(), top = L.top;
     uint32_t entry[TREE_MAX];
     static TreePlan plan;
@@ -6501,7 +6862,7 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
         {
             if (value)
             {
-                into(lower_as(res, want), r);
+                value_into(res, want, r);
             }
             else
             {
@@ -6527,7 +6888,7 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
     {
         inst(MIR_JUMP)->imm = end;
         place_label(miss);
-        into(subj[0], r);
+        copy_slots(r, subj[0], rk);
     }
     place_label(end);
     if (returned)
@@ -6555,7 +6916,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
     L.fails = sema_fn_fails(fn);
     L.gives_nil = sema_fn_nil(fn);
     L.two = L.fails || L.gives_nil;
-    L.struct_abi = is_struct(L.ret) || is_array(L.ret) || L.two; // (a result with its error: never inlined, for now)
+    L.struct_abi = is_multi(L.ret) || is_array(L.ret) || L.two; // (a result with its error: never inlined, for now)
     L.loops = (SYM(fn)->flags & SYM_F_LOOPS) != 0; // it calls itself (the checker saw it)
     L.for_compiler = 0;
     L.handled_call = 0;
@@ -6595,14 +6956,14 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
         {
             continue; // `f: function(...)`: known while compiling, no slot (its calls name the function)
         }
-        uint32_t k = param_slots(pt);
-        L.struct_abi |= is_struct(pt) || is_dyn(pt); // (several slots for one argument: never inlined)
+        uint32_t k = param_slots_of(u, p, pt);
+        L.struct_abi |= is_struct(pt); // (a struct argument: never inlined)
         MirSlot slot = temp_n(k);
         uint64_t value;
         if (!sema_pattern(u, p, SYM(fn)->owner, &value, 0))
         {
             push_local_n(token_name(TOK(u, NODE(u, p)->tok)), slot, k);
-            L.locals[L.nlocals - 1].ref = (uint8_t)is_array(pt); // an array parameter: its address
+            L.locals[L.nlocals - 1].ref = is_site_param(u, p, pt) ? LOCAL_SITE : (uint8_t)is_array(pt); // an array parameter: its address
         }
     }
     {
@@ -6638,7 +6999,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
         {
             continue;
         }
-        next_slot += param_slots(sema_param_type(u, fn, p));
+        next_slot += param_slots_of(u, p, sema_param_type(u, fn, p));
         Pattern pat;
         if (!sema_pattern_of(u, p, SYM(fn)->owner, &pat, 0))
         {
@@ -6829,7 +7190,7 @@ uint32_t mir_param_slots(SymId fn)
     for (NodeId p = sema_fn_params(u, fn); p; p = NEXT(u, p))
     {
         TypeId pt = sema_param_type(u, fn, p);
-        k += type_kind(pt) == T_FUNC ? 0 : param_slots(pt); // a function given while compiling: no slot; an array: its address
+        k += type_kind(pt) == T_FUNC ? 0 : param_slots_of(u, p, pt); // a function given while compiling: no slot; an array: its address
     }
     return k;
 }
@@ -6879,7 +7240,7 @@ int mir_lower_expr(Unit *u, NodeId expr, TypeId type, SymId fn, MirFunc *out)
         return L.errors == 0;
     }
     L.top = out->ret_slots; // from slot 0: the result
-    if (is_struct(type))
+    if (is_multi(type))
     {
         lower_struct_into(expr, 0);
     }

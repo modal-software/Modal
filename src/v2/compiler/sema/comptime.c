@@ -201,7 +201,8 @@ const ComptimeAggregate *sema_comptime_aggregate(SymId s)
 
 // Can a value of type t leave the compiler for the program? Numbers, bools, strings, and
 // structs of these can: their bytes are the same in both. A reference cannot (it would point
-// into the compiler), nor can a device's registers. The slots holding a string are marked.
+// into the compiler), nor can a device's registers. The slot holding a string's address is
+// marked (its length is the next one's number).
 static const char *portable(TypeId t, uint32_t off, uint8_t *is_str, uint32_t k)
 {
     if (type_is_int(t) || t == T_BOOL || t == T_ERROR)
@@ -210,7 +211,7 @@ static const char *portable(TypeId t, uint32_t off, uint8_t *is_str, uint32_t k)
     }
     if (t == T_STR)
     {
-        if (target_get()->ptr_size != 8 || off % 8 || off / 8 >= k)
+        if (target_get()->ptr_size != 8 || off % 8 || off / 8 + 1 >= k)
         {
             return "a string on a target whose pointers are not 8 bytes";
         }
@@ -839,9 +840,10 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             {
                 again = vm->blocks[b].from == (const void *)str ? b : -1;
             }
+            uint64_t skip = in->sub == MIR_STR_BYTES ? 8 : 0; // a []u8's: the address of its bytes
             if (again >= 0)
             {
-                s[in->d] = (uint64_t)(uintptr_t)vm->blocks[again].at;
+                s[in->d] = (uint64_t)(uintptr_t)vm->blocks[again].at + skip;
                 break;
             }
             if (vm->nblocks == 64)
@@ -855,7 +857,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             vm->blocks[vm->nblocks].at = b;
             vm->blocks[vm->nblocks].from = str;
             vm->blocks[vm->nblocks++].n = str->len;
-            s[in->d] = (uint64_t)(uintptr_t)b;
+            s[in->d] = (uint64_t)(uintptr_t)b + skip;
             break;
         }
         case MIR_DESC:
@@ -889,6 +891,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         {
             // The text the program would print: its parts gather until the final trap. A
             // division by zero says so; any other (a failed assert) is given as it is.
+            int seen = 0;
             for (int b = 0; b < vm->nblocks; b++)
             {
                 if ((uint64_t)(uintptr_t)vm->blocks[b].at == s[in->a])
@@ -897,8 +900,18 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
                     int n = (int)vm->blocks[b].n < room ? (int)vm->blocks[b].n : room;
                     memcpy(vm->trap_text + vm->trap_len, vm->blocks[b].at + 8, (size_t)n);
                     vm->trap_len += n;
+                    seen = 1;
                     break;
                 }
+            }
+            uint64_t part;
+            if (!seen && reachable(vm, s[in->a], 8) && (memcpy(&part, (const void *)(uintptr_t)s[in->a], 8), 1) &&
+                reachable(vm, s[in->a] + 8, part)) // a []u8 part, copied after its length (lower.c, trap_text)
+            {
+                int room = (int)sizeof(vm->trap_text) - 1 - vm->trap_len;
+                int n = (int)part < room ? (int)part : room;
+                memcpy(vm->trap_text + vm->trap_len, (const void *)(uintptr_t)(s[in->a] + 8), (size_t)n);
+                vm->trap_len += n;
             }
             int caught = -1; // the nearest boundary: the panic goes back to it (guards.md §5)
             for (int d = (int)depth - 1; d >= 0 && caught < 0; d--)
@@ -1246,7 +1259,7 @@ void comptime_unit(Unit *u)
             continue; // unsized: its exact value is the checker's (sema_unsized_value)
         }
         uint32_t k = 1;
-        if (type_kind(type) == T_STRUCT)
+        if (type_kind(type) == T_STRUCT || type == T_STR)
         {
             uint32_t size = type_layout(type).size;
             if (!size)
@@ -1299,8 +1312,14 @@ void comptime_unit(Unit *u)
                 {
                     continue;
                 }
-                int b = 0;
-                while (b < vm.nblocks && (uint64_t)(uintptr_t)vm.blocks[b].at != slots[j])
+                uint64_t at = slots[j], n = vm.stack[j + 1];
+                if (!at && !n)
+                {
+                    continue; // empty, at no address
+                }
+                int b = 0; // the text it is in (all of it, or a slice)
+                while (b < vm.nblocks && !(at >= (uint64_t)(uintptr_t)vm.blocks[b].at + 8 &&
+                                           at + n <= (uint64_t)(uintptr_t)vm.blocks[b].at + 8 + vm.blocks[b].n))
                 {
                     b++;
                 }
@@ -1309,8 +1328,8 @@ void comptime_unit(Unit *u)
                     lost = 1;
                     break;
                 }
-                str[j] = vm.blocks[b].at + 8;
-                len[j] = (uint32_t)vm.blocks[b].n;
+                str[j] = (const uint8_t *)(uintptr_t)at;
+                len[j] = (uint32_t)n;
                 slots[j] = 0; // the program has its own address for it
             }
             if (lost)
