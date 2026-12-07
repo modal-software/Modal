@@ -7279,6 +7279,20 @@ static Local *kept_view(Check *c, NodeId e, TypeId want, NodeId *at)
         }
         return NULL;
     }
+    if (n->kind == AST_MATCH) // `if k { 0: "x", _: a[1..] }`: it is what any arm's value is
+    {
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            Local *l = NODE(u, arm)->kind == AST_ARM && !is_statement(u, NODE(u, arm)->b)
+                           ? kept_view(c, NODE(u, arm)->b, want, at)
+                           : NULL;
+            if (l)
+            {
+                return l;
+            }
+        }
+        return NULL;
+    }
     TypeId t = u->types[e];
     NodeId root = e;
     const AstNode *r = n;
@@ -8086,6 +8100,17 @@ static void vw_expr(Check *c, NodeId e, int force, size_t from)
             if (NODE(u, f)->a)
             {
                 vw_expr(c, NODE(u, f)->a, vw_carries(ft), from);
+            }
+        }
+        return;
+    }
+    if (n->kind == AST_MATCH) // the value of any arm
+    {
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            if (NODE(u, arm)->kind == AST_ARM && !is_statement(u, NODE(u, arm)->b))
+            {
+                vw_expr(c, NODE(u, arm)->b, force, from);
             }
         }
         return;

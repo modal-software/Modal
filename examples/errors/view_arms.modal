@@ -1,0 +1,32 @@
+-- The value of a match arm is followed (R71, after R69): a view a function gives back through
+-- arms is an error exactly when one arm's value would be. A second file: a file shows 20 errors.
+[]u8 arm_slice(u64 k) {
+    [3]u8 a = {}
+    return if k { 0: "x", _: a[1..] }
+}
+[]u8 arm_call(u64 k) {
+    [3]u8 a = {}
+    return if k { 0: "x", _: first(a) }
+}
+[]u8 arm_bound(u64 k) {
+    [3]u8 a = {}
+    v := if k { 0: "x", _: first(a) }
+    return v
+}
+[]u8 arm_body([3]u8 a, u64 k) {
+    (_, 0): "x"
+    (_, _): first(a)
+}
+-- an arm that yields a parameter's view, or a module's string, is legal
+[]u8 greeting = "modal"
+[]u8 arm_passed(u64 k, p: []u8) {
+    return if k { 0: greeting, _: first(p) }
+}
+[]u8 arm_bound_passed(u64 k, p: []u8) {
+    v := if k { 0: greeting, _: p[1..] }
+    return v
+}
+[]u8 first(xs: []u8): xs[..1]
+main(): u8 {
+    return 0
+}

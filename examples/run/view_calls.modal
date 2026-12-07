@@ -27,6 +27,9 @@ holder: struct { []u8 b, u8 k }
     [2]u8 s = {}
     return skip(p, s)                           -- a local given where the result does not view
 }
+[]u8 chosen(u64 k, p: []u8) {                  -- a match's value: each arm's view is followed
+    return if k { 0: greeting, _: first(rest(p, 1)) }
+}
 u64 kept_in(h: *holder, p: []u8) {
     h.b = rest(p, 1)                            -- a parameter's memory, in a field through a reference
     return h.b.len
@@ -45,5 +48,6 @@ main(): u8 {
     print(scratch_local(a).len, scratch_local(a)[0])
     holder h = {}
     print(kept_in(&h, a), h.b[0])
+    print(chosen(0, a).len, chosen(1, a)[0])
     return 0
 }

@@ -705,6 +705,12 @@ expect_output "a call nested in itself 7 deep counts once" "view_calls.modal:115
 expect_output "and 40 deep" "view_calls.modal:119:12.*the result of 'first' views 'a'" $VC
 expect_output "7 calls deep: the 7th is taken as giving back a view" "view_calls.modal:130:12.*the result of 'v7' views 'a'.*'v1' returns a view" $VC
 expect_output "more than 32 sources: merged, not let go" "view_calls.modal:167:12.*the result of 'last_of' views 'a1'.*the calls here may give back a view of it" $VC
+VA=$EX/errors/view_arms.modal
+expect_output "a view through a match arm: a slice of a local" "view_arms.modal:5:31.*this slice views 'a', an array local to this function.*not kept in the result" $VA
+expect_output "nor a call's view in an arm" "view_arms.modal:9:30.*the result of 'first' views 'a'.*'first' returns a view of its parameter 'xs'" $VA
+expect_output "nor a local bound to a match" "view_arms.modal:14:12.*'v' views 'a'.*'first' returns a view" $VA
+expect_output "nor in the arms of a body" "view_arms.modal:18:13.*the result of 'first' views 'a'" $VA
+expect_no_output "arms that give a parameter's view or a module's string are kept" "view_arms.modal:\(2[0-9]\|3[0-9]\):" $VA
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:13:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:15:13.*'items' is own, an owner of its memory" $SE
