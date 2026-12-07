@@ -743,6 +743,16 @@ VKL=$EX/errors/view_keeps_lent.modal
 expect_output "a view kept in a buffer a struct borrows, through a call" "view_keeps_lent.modal:12:15.*'keep' keeps its parameter 's' in" $VKL
 expect_output "nor stored directly in it" "view_keeps_lent.modal:18:21.*views 'a', an array local" $VKL
 expect_no_output "a vec of its own is legal" "view_keeps_lent.modal:\(2[0-9]\|3[0-9]\):" $VKL
+IF=$EX/errors/immutable_fields.modal
+expect_output "a field of a bound local is immutable" "immutable_fields.modal:7:.*'v' is immutable (bound with \`v := ...\`)" $IF
+expect_output "nor a field of a field" "immutable_fields.modal:9:.*'w' is immutable (bound with \`w := ...\`)" $IF
+expect_output "nor a field of an element of a bound array" "immutable_fields.modal:12:.*'c' is immutable (bound with \`c := ...\`)" $IF
+expect_output "nor a field of a name-first parameter" "immutable_fields.modal:16:.*'h' is immutable (a parameter declared \`h: T\`)" $IF
+expect_output "nor a field of an element of a parameter" "immutable_fields.modal:20:.*'hs' is immutable (a parameter declared \`hs: T\`)" $IF
+expect_output "nor a field of a field of a parameter" "immutable_fields.modal:24:.*'w' is immutable (a parameter declared \`w: T\`)" $IF
+expect_output "nor a field of a bound module variable" "immutable_fields.modal:29:.*'g' is immutable (a module variable bound" $IF
+expect_output "nor at the end of a 70-field chain" "immutable_fields.modal:105:.*'d' is immutable (a parameter declared \`d: T\`)" $IF
+expect_no_output "type-first variables, and a write through a reference, are legal" "immutable_fields.modal:\(10[89]\|1[1-2][0-9]\):" $IF
 VL=$EX/errors/view_literal.modal
 expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
 expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL

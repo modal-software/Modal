@@ -10097,7 +10097,7 @@ static int immutable_root(Check *c, NodeId id, NodeId *ident)
 {
     Unit *u = c->u;
     const AstNode *n = NODE(u, id);
-    for (int depth = 0; depth < 64; depth++)
+    for (;;) // (each step goes down the tree: it ends, however long the chain)
     {
         int field = n->kind == AST_SELECTOR &&
                     ((n->aux & SELECTOR_BODY) || (u->refs[id] && SYM(u->refs[id])->kind == SYM_FIELD));
@@ -11138,7 +11138,26 @@ static TypeId check_expr(Check *c, NodeId id)
         // `g.x[i] = v`: an element of an array field, written as the field itself would be (`g.n = v`)
         SymId afield = t->kind == AST_INDEX && named->kind == AST_SELECTOR ? u->refs[t->a] : 0;
         afield = afield && SYM(afield)->kind == SYM_FIELD && type_kind(through) == T_ARRAY ? afield : 0;
-        if (afield)
+        // `v.k = 7`, `w.h.k = 7`, `c[0].k = 7`: a field or element of a variable that is immutable
+        // (bound, type-last, or a parameter) is as immutable as the variable (R73)
+        NodeId root = 0;
+        int root_how = t->kind == AST_SELECTOR || (t->kind == AST_INDEX && named->kind != AST_IDENT)
+                           ? immutable_root(c, n->a, &root)
+                           : 0;
+        if (root_how)
+        {
+            const Token *rn = TOK(u, NODE(u, root)->tok);
+            const char *what = root_how == 1   ? "bound with `%.*s := ...`"
+                               : root_how == 3 ? "a parameter declared `%.*s: T`"
+                               : root_how == 4 ? "a module variable bound with `%.*s := ...`"
+                                               : "declared `%.*s: T`";
+            char how[128];
+            snprintf(how, sizeof(how), what, (int)rn->len, TSTART(rn));
+            diag_at(u, n->tok, "error",
+                    "'%.*s' is immutable (%s). Declare it type-first, `T %.*s`, to assign to its fields and elements",
+                    (int)rn->len, TSTART(rn), how, (int)rn->len, TSTART(rn));
+        }
+        else if (afield)
         {
             const Token *name = TOK(u, named->tok);
             if (!(SYM(afield)->flags & SYM_F_MUT))
