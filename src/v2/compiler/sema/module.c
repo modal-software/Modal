@@ -543,6 +543,23 @@ static void std_face_reset(void)
 
 static uint32_t discover_imports(Unit *u, NodeId from, NodeId to);
 
+// m is std's mod.modal, reached by an import or as the manifest of a file of std's folder, and not
+// linked yet: its bindings are linked as they are wanted.
+static void std_face_note(const Unit *m)
+{
+    if (std_face || !m || !m->is_manifest || m->id < cx.linked || !cx.std_dir)
+    {
+        return;
+    }
+    char path[PATH_MAX], canon[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/mod.modal", cx.std_dir);
+    if (n > 0 && (size_t)n < sizeof(path) && path_normalize(path, canon, sizeof(canon)) &&
+        strcmp(canon, m->canon) == 0)
+    {
+        std_face = m->id + 1;
+    }
+}
+
 // Links the bindings of std's mod.modal wanted since the last call. Returns whether it found any.
 static int std_face_link(void)
 {
@@ -634,10 +651,7 @@ static Unit *import_target(Unit *u, NodeId import)
         char std_path[PATH_MAX];
         int n = cx.std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", cx.std_dir) : -1;
         Unit *m = n > 0 && (size_t)n < sizeof(std_path) ? unit_load(std_path) : NULL;
-        if (m && !std_face)
-        {
-            std_face = m->id + 1;
-        }
+        std_face_note(m);
         if (m && m->id + 1 == std_face)
         {
             std_want_import(u, import);
@@ -2169,7 +2183,7 @@ again:
                              slash ? (int)(slash - u->path) : 1, slash ? u->path : ".");
             if (n > 0 && (size_t)n < sizeof(manifest))
             {
-                unit_load(manifest);
+                std_face_note(unit_load(manifest)); // std/array.modal, loaded for a method: std's
             }
         }
         if (u->id + 1 != std_face) // std's mod.modal: its bindings as they are wanted, below
