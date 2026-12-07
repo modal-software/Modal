@@ -505,7 +505,9 @@ static NodeId stage_continue(Parser *p, NodeId value, NodeId e)
     if (NODE(u, e)->kind == AST_IDENT)
     {
         NODE(u, value)->flags |= AST_F_LAST; // the one argument
-        return node_new(u, AST_CALL, NODE(u, e)->tok, e, value);
+        NodeId call = node_new(u, AST_CALL, NODE(u, e)->tok, e, value);
+        NODE(u, call)->flags |= AST_F_STAGED;
+        return call;
     }
     NodeId any = node_new(u, AST_PATTERN, NODE(u, e)->tok, 0, 0);
     NODE(u, any)->aux = PAT_ANY;

@@ -5693,8 +5693,13 @@ static void constant_assert(Check *c, NodeId call, SymId fn)
 }
 
 static void error_goes_up(Check *c, uint32_t at, SymId fn);
+static void stage_by_address(Check *c, NodeId arg, SymId fn);
 static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
 {
+    if (NODE(c->u, id)->flags & AST_F_STAGED)
+    {
+        stage_by_address(c, NODE(c->u, id)->b, first);
+    }
     if (fill_defaults(c, id, at, first, count_list(c->u, NODE(c->u, id)->b)))
     {
         check_args(c, NODE(c->u, id)->b, 0);
@@ -5882,9 +5887,22 @@ static SymId std_bytes_function(const Token *name)
 
 // The function a stage of a value of type t names (`s.(each(f))`): array.modal's for an array,
 // bytes.modal's for a []u8; 0 when there is none.
+// For a struct a type function made (`vec(u8)`, or a reference to one): the function `name` of the
+// file that declares the type function (std/vec.modal's push), as array.modal's are an array's.
+static SymId type_fn_function(TypeId t, const Token *name)
+{
+    t = type_kind(t) == T_PTR ? type_ref(t) : t;
+    const TypeId *made;
+    uint32_t n;
+    SymId fn = type_kind(t) == T_STRUCT ? module_type_fn_of(type_ref(t), &made, &n) : 0;
+    SymId s = fn ? scope_find_token(cx.units[SYM(fn)->unit].scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
 static SymId stage_function(TypeId t, const Token *name)
 {
-    return t == T_STR ? std_bytes_function(name) : array_receiver(t) ? std_array_function(name) : 0;
+    return t == T_STR ? std_bytes_function(name) : array_receiver(t) ? std_array_function(name)
+                                                                     : type_fn_function(t, name);
 }
 
 // The call's arguments laid out again as consecutive nodes, `receiver` first (the old ones are
@@ -5997,7 +6015,10 @@ static int stage_call_arm(Check *c, NodeId id)
     // std's, by its name alone: the value is not checked here, since an arm after it may be what
     // takes its error (`parse(s).(error: 5)`); `error` and `nil` are the patterns of those arms
     if (!function && !(k == NAME_MISSING && !text_is(name, "error") && !text_is(name, "nil") &&
-                       (std_array_function(name) || std_bytes_function(name))))
+                       (std_array_function(name) || std_bytes_function(name) ||
+                        // `xs.(push: v)` of a `vec(u8)`: a name (or a field) is checked first, for its type
+                        ((NODE(u, value)->kind == AST_IDENT || NODE(u, value)->kind == AST_SELECTOR) &&
+                         type_fn_function(check_expr(c, value), name)))))
     {
         return 0;
     }
@@ -6012,7 +6033,8 @@ static int stage_call_arm(Check *c, NodeId id)
     side_tables(u, callee);
     u->types[args] = u->types[value]; // checked already
     u->refs[args] = u->refs[value];
-    AstNode call = {.kind = AST_CALL, .flags = AST_F_LAST, .tok = NODE(u, pn->a)->tok, .a = callee, .b = args};
+    AstNode call = {.kind = AST_CALL, .flags = AST_F_LAST | AST_F_STAGED, .tok = NODE(u, pn->a)->tok, .a = callee,
+                    .b = args};
     NodeId rest = NEXT(u, n->b);
     if (rest) // `xs.(find: f).(nil: 0)`: the chain's other arms take the call's value
     {
@@ -6023,9 +6045,41 @@ static int stage_call_arm(Check *c, NodeId id)
         return 2;
     }
     AstNode *g = NODE(u, id); // the call, in the match's place
-    call.flags = g->flags & AST_F_LAST;
+    call.flags = (uint8_t)((g->flags & AST_F_LAST) | AST_F_STAGED);
     *g = call;
     return 1;
+}
+
+// `xs.(push: v)`, `xs.(pop)`: when the function takes a reference first (`push(xs: *vec(T), v:
+// T)`), the stage gives it the value's place, `push(&xs, v)`, as a method call would (the owner:
+// the stage is how std's functions are reached, R50). Only a place (a name, a field, an element)
+// of a struct or an array; a reference is given as it is.
+static void stage_by_address(Check *c, NodeId arg, SymId fn)
+{
+    Unit *u = c->u;
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(u, fn);
+    AstNodeKind k = arg ? NODE(u, arg)->kind : AST_NONE;
+    if (!p || !NODE(home, p)->a || NODE(home, NODE(home, p)->a)->kind != AST_TYPE_PTR ||
+        (k != AST_IDENT && k != AST_SELECTOR && k != AST_INDEX))
+    {
+        return;
+    }
+    TypeId at = check_expr(c, arg);
+    if (type_kind(at) != T_STRUCT && type_kind(at) != T_ARRAY)
+    {
+        return;
+    }
+    AstNode copy = *NODE(u, arg);
+    copy.flags |= AST_F_LAST;
+    NodeId inner = node_append(u, copy);
+    side_tables(u, inner);
+    u->types[inner] = u->types[arg];
+    u->refs[inner] = u->refs[arg];
+    AstNode *w = NODE(u, arg);
+    *w = (AstNode){.kind = AST_UNARY_OP, .tok = u->amp_tok, .a = inner, .flags = (uint8_t)(w->flags & AST_F_LAST)};
+    u->refs[arg] = 0;
+    u->types[arg] = type_make(T_PTR, at);
 }
 
 static TypeId check_call(Check *c, NodeId id)
@@ -6545,7 +6599,8 @@ static TypeId check_selector(Check *c, NodeId id)
     }
     TypeId base = (is_self_node(u, n->a) && c->has_self) ? set_type(c, n->a, self_type(c))
                                                          : check_expr(c, n->a);
-    if (text_is(name, "len") && sema_body_field(base))
+    if ((text_is(name, "len") || text_is(name, "at")) && sema_body_field(base) && struct_of(base) &&
+        !scope_find_token(scope_at(SYM(struct_of(base))->scope_ref), name))
     {
         base = to_body(c, &NODE(u, id)->a, base);
         n = NODE(u, id);
@@ -6555,6 +6610,10 @@ static TypeId check_selector(Check *c, NodeId id)
                                  (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)))
     {
         return T_U64; // every collection's length (an array's: a constant)
+    }
+    if (text_is(name, "at") && type_is_slice(base))
+    {
+        return T_U64; // a slice's address (R50): where its first element is
     }
 
     if (s)
@@ -9133,6 +9192,32 @@ static TypeId check_expr(Check *c, NodeId id)
             else
             {
                 check_bounds(c, n->b, target);
+            }
+        }
+        else if (t->kind == AST_SELECTOR && type_is_slice(u->types[t->a]) &&
+                 (text_is(TOK(u, t->tok), "len") || text_is(TOK(u, t->tok), "at")))
+        {
+            // `xs.len = n`, `xs.at = a` (R50): the words of a slice a field holds, as std's vec
+            // grows and shrinks its body. Nothing checks them: the struct keeps its own bounds.
+            const AstNode *sl = NODE(u, t->a);
+            SymId sf = sl->kind == AST_SELECTOR ? u->refs[t->a] : 0;
+            if (!sf || SYM(sf)->kind != SYM_FIELD)
+            {
+                diag_at(u, n->tok, "error",
+                        "only a slice a field holds has its `.len` and `.at` assigned (std's vec: `xs.len = n`); "
+                        "slice it instead, `xs[..n]`");
+            }
+            else if (!(SYM(sf)->flags & SYM_F_MUT))
+            {
+                const Token *fname = TOK(&cx.units[SYM(sf)->unit], SYM(sf)->tok);
+                diag_at(u, n->tok, "error", "'%.*s' is immutable (declared `%.*s: T`). Declare it type-first, to "
+                        "assign to its `.len` and `.at`", (int)fname->len, TSTART(fname), (int)fname->len, TSTART(fname));
+            }
+            else if (!fits(value, T_U64))
+            {
+                char a[64];
+                diag_at(u, n->tok, "error", "cannot assign %s to a slice's %.*s (a u64)", type_str(value, a, sizeof(a)),
+                        (int)TOK(u, t->tok)->len, TSTART(TOK(u, t->tok)));
             }
         }
         else if (by_pointer)

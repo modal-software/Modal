@@ -4860,6 +4860,10 @@ static MirSlot lower_expr(NodeId id)
         {
             return dyn_slots(n->a) + 1;
         }
+        if (is_dyn(u->types[n->a]) && TOK(u, n->tok)->len == 2 && !memcmp(TSTART(TOK(u, n->tok)), "at", 2))
+        {
+            return dyn_slots(n->a); // `xs.at`: its first slot, the address
+        }
         if (u->types[n->a] == T_STR && text_is_len(TOK(u, n->tok))) // `s.len`: its length word
         {
             MirSlot sp = lower_expr(n->a);
@@ -5034,6 +5038,24 @@ static MirSlot lower_expr(NodeId id)
             MirInst *i = inst(MIR_GSTORE);
             i->a = value;
             i->imm = global_index(s);
+            return value;
+        }
+        if (target->kind == AST_SELECTOR && is_dyn(u->types[target->a]) && NODE(u, target->a)->kind == AST_SELECTOR &&
+            u->refs[target->a] && SYM(u->refs[target->a])->kind == SYM_FIELD)
+        {
+            // `xs.len = n`, `xs.at = a`: a word of the slice the field holds (R50)
+            SymId f = u->refs[target->a];
+            MirSlot value = lower_as(n->b, T_U64);
+            int ok = 1;
+            MirSlot base = lower_field_base(NODE(u, target->a)->a, NODE(u, target->a)->tok, &ok);
+            if (ok)
+            {
+                MirInst *st = inst(MIR_STORE);
+                st->var = MV_U64;
+                st->a = base;
+                st->b = value;
+                st->imm = (uint32_t)field_offset(f) + (text_is_len(TOK(u, target->tok)) ? 8 : 0);
+            }
             return value;
         }
         MirSlot own = target->kind == AST_SELECTOR ? fields_local_slot(n->a) : (MirSlot)-1;

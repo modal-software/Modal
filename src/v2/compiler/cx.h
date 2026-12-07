@@ -100,6 +100,7 @@ struct Unit
     uint32_t id;
     uint32_t domain;
     size_t max_body;     // bytes of the largest deferred body: a bound on its tokens and nodes
+    uint32_t amp_tok;    // a `&` after the EOF, for an `&xs` the checker makes (`xs.(push: v)`)
     uint32_t nimports;   // import(...) expressions in this file
     uint32_t module_imports; // of them, those outside bodies (counted before any body is parsed)
     uint8_t is_manifest; // this file is a mod.modal

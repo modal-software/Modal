@@ -1,0 +1,52 @@
+-- What std's vec needs (R50), here in a program of its own: a slice a field holds has its
+-- `.len` and `.at` (its address) assigned, and a stage gives its value by reference to a
+-- function that takes one first, `xs.(push: v)` as `push(&xs, v)`. Linux only (sys.call).
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+call := import("std").sys.call
+
+vec(T: type): struct {
+    *[..]T
+    u64 cap
+}
+
+-- room for n more: the pages are asked of the system (mmap), then moved bigger (mremap)
+nil grow(xs: *vec(T)) {
+    u64 c = if xs.cap { 0: 8, _: xs.cap * 2 }
+    i64 at = if xs.cap {
+        0: call(9, 0, c * sizeof(T), 3, 34, -1, 0)
+        _: call(25, xs.at, xs.cap * sizeof(T), c * sizeof(T), 1)
+    }
+    xs.at = u64(at)
+    xs.cap = c
+}
+
+nil push(xs: *vec(T), v: T) {
+    if xs.len == xs.cap {
+        grow(xs)
+    }
+    xs.len = xs.len + 1
+    xs[xs.len - 1] = v
+}
+
+T pop(xs: *vec(T)) {
+    T v = xs[xs.len - 1]
+    xs.len = xs.len - 1
+    return v
+}
+
+main(): u8 {
+    xs: vec(u32) = {}
+    for i: 1..20 {
+        xs.(push: u32(i) * 3)
+    }
+    print(xs.len, xs.cap, xs[0], xs[19])
+    u64 s = 0
+    for x: xs {
+        s = s + u64(x)
+    }
+    top := xs.(pop)
+    print(top, xs.len, s, xs[1..3][0])
+    return 0
+}

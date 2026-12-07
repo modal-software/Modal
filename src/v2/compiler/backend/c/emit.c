@@ -2714,7 +2714,7 @@ static void emit_expr(Emit *e, NodeId id)
             break;
         }
         put_c(e, '(');
-        put_c(e, *TSTART(t));
+        put_c(e, t->kind == TOK_AMP ? '&' : *TSTART(t)); // (a `&` the checker made has no text: amp_tok)
         emit_expr(e, n->a);
         PUT(e, ")");
         break;
@@ -2814,6 +2814,13 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, ").len)");
             break;
         }
+        if (type_is_slice(u->types[n->a]) && TOK(u, n->tok)->len == 2 && !memcmp(TSTART(TOK(u, n->tok)), "at", 2))
+        {
+            PUT(e, "((uint64_t)(uintptr_t)("); // `xs.at`: the address
+            emit_expr(e, n->a);
+            PUT(e, ").ptr)");
+            break;
+        }
         if (member && SYM(member)->kind == SYM_CONST && emit_unsized(e, id))
         {
             break; // `util.limit`, an unsized constant of another module
@@ -2898,6 +2905,25 @@ static void emit_expr(Emit *e, NodeId id)
         {
             PUT(e, "(void)("); // a field with no bytes: the value is computed, and goes nowhere
             emit_as(e, n->b, u->types[n->a]);
+            PUT(e, ")");
+            break;
+        }
+        if (NODE(u, n->a)->kind == AST_SELECTOR && type_is_slice(u->types[NODE(u, n->a)->a]))
+        {
+            // `xs.len = n`, `xs.at = a` (R50): a word of the slice a field holds
+            const AstNode *t = NODE(u, n->a);
+            int at = TOK(u, t->tok)->len == 2;
+            PUT(e, "(");
+            emit_expr(e, t->a);
+            if (at)
+            {
+                PUT(e, ").ptr = (const void *)(uintptr_t)(");
+            }
+            else
+            {
+                PUT(e, ").len = (");
+            }
+            emit_as(e, n->b, T_U64);
             PUT(e, ")");
             break;
         }

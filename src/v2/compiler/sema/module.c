@@ -409,6 +409,10 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     Parser parser;
     parser_init(&parser, u);
     u->root = parse_program(&parser);
+    // A `&` no text has, after the EOF (the parser never reads it): the checker makes `&xs` of a
+    // stage's value with it. There is room: a file of n bytes has at most n + 1 tokens, of n + 2.
+    u->amp_tok = (uint32_t)u->tokens.size;
+    u->tokens.data[u->tokens.size++] = (Token){.off = (uint32_t)(u->src - token_base), .len = 1, .kind = TOK_AMP};
 
     // Both arrays end their regions, so they are cut to the declarations plus room for the
     // largest deferred body in place: the scanner bounded that body's token count while

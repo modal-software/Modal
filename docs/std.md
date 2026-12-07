@@ -397,6 +397,15 @@ at compile time, so what the program does at run time is known before it runs:
   and other type functions' structs (a struct of the defining file is not seen by name), a literal
   `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet. A function over one is generic by a
   type variable (R49): `swap(p: *pair(T))`, `T total(p: pair(T))` read T from the struct given.
+- **A slice's words** (R50): `xs.at` is a slice's address (a u64), as `xs.len` is its length. Where
+  a field holds the slice (a mutable one), both are assigned: `xs.len = xs.len + 1`, `xs.at =
+  u64(at)`. Nothing checks them: the struct that holds the slice keeps its own bounds (std's vec,
+  with its `cap`). Elsewhere a slice is sliced instead, `xs[..n]`.
+- **A stage gives a reference** (R50): when the function a stage names takes a reference first
+  (`push(xs: *vec(T), v: T)`), `xs.(push: v)` is `push(&xs, v)` and `xs.(pop)` is `pop(&xs)`; the
+  value is a place (a name, a field, an element) of a struct or an array. A stage on a struct a
+  type function made also reaches the functions of the file that declares it, as an array's reach
+  std/array.modal's: `xs.(push: v)` with only `vec` imported.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the
