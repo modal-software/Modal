@@ -1,0 +1,99 @@
+-- A view a call gives back views what the call was given (R69): a function's result may view
+-- what some of its parameters are given, and a call of it is held to what its arguments view.
+-- A view of an array local to the function, through a call, does not outlive the function.
+holder: struct { []u8 b, u8 k }
+box: struct { [4]u8 arr, u8 k
+    []u8 tail(self): self.arr[1..]
+    []u8 again(self): self.tail()
+}
+[]u8 kept = "x"
+-- the callers come before their callees: what a call gives back is known at the end
+[]u8 returned() {
+    [3]u8 a = {}
+    return first(a)
+}
+[]u8 bound_then_returned() {
+    [3]u8 a = {}
+    v := first(a)
+    return v
+}
+[]u8 nested() {
+    [3]u8 a = {}
+    return first(middle(a))
+}
+[]u8 staged() {
+    [3]u8 a = {}
+    return a.(first)
+}
+[]u8 method_of_local() {
+    box s = {}
+    return s.again()
+}
+u64 in_field(h: *holder) {
+    [3]u8 a = {}
+    h.b = first(a)
+    return 0
+}
+holder in_literal() {
+    [3]u8 a = {}
+    h := holder{ b: middle(a), k: 1 }
+    return h
+}
+u64 in_module() {
+    [3]u8 a = {}
+    kept = first(a)
+    return 0
+}
+[]u8 recursion() {
+    [4]u8 a = {}
+    return rest(a, 2)
+}
+[]u8 mutual() {
+    [4]u8 a = {}
+    return ping(a, 3)
+}
+u64 outlives_block(u64 n) {
+    []u8 t = "x"
+    for i: 0..n {
+        [2]u8 inner = {}
+        t = first(inner)
+    }
+    return t.len
+}
+[]u8 copy_given([3]u8 a): first(a)
+[]u8 first(xs: []u8): xs[..1]
+[]u8 middle(xs: []u8): xs[1..2]
+[]u8 rest(xs: []u8, u64 n) {
+    if n == 0 {
+        return xs
+    }
+    return rest(xs[1..], n - 1)
+}
+[]u8 ping(xs: []u8, u64 n) {
+    if n == 0 {
+        return "none"
+    }
+    return pong(xs, n - 1)
+}
+[]u8 pong(xs: []u8, u64 n) {
+    if n == 0 {
+        return xs[..1]
+    }
+    return ping(xs, n - 1)
+}
+-- kept: what the result does not view, what lives on
+[]u8 label(xs: []u8): "label"
+[]u8 not_viewed() {
+    [3]u8 a = {}
+    return label(a)
+}
+[]u8 passed_on(p: []u8): first(rest(p, 1))
+[]u8 behind(b: *box): b.again()
+u64 used_here() {
+    [3]u8 a = {}
+    v := first(a)
+    return v.len
+}
+main(): u8 {
+    return 0
+}

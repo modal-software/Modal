@@ -1,0 +1,49 @@
+-- A view a call gives back views what the call was given (R69): kept where what it views lives on
+-- (the caller's own use, a parameter's memory passed through, a module's string, a struct behind
+-- a reference) it is legal; where it would outlive it, an error (examples/errors/view_calls.modal).
+print := import("std").io.print
+box: struct { [4]u8 arr, u8 k
+    []u8 tail(self): self.arr[1..]
+}
+holder: struct { []u8 b, u8 k }
+[]u8 greeting = "modal"
+[]u8 first(xs: []u8): xs[..1]
+[]u8 rest(xs: []u8, u64 n) { -- a recursion gives back a view of what it is given
+    if n == 0 {
+        return xs
+    }
+    return rest(xs[1..], n - 1)
+}
+[]u8 skip(xs: []u8, scratch: []u8) { -- the result never views scratch
+    if scratch.len == 0 {
+        return xs
+    }
+    return skip(xs[1..], scratch[1..])
+}
+[]u8 passed(p: []u8): first(rest(p, 1))       -- the caller's memory, given back to it
+[]u8 of_module(): rest(greeting, 2)             -- a module's string lives on
+[]u8 behind(b: *box): b.tail()                  -- a struct behind a reference too
+[]u8 scratch_local(p: []u8) {
+    [2]u8 s = {}
+    return skip(p, s)                           -- a local given where the result does not view
+}
+u64 kept_in(h: *holder, p: []u8) {
+    h.b = rest(p, 1)                            -- a parameter's memory, in a field through a reference
+    return h.b.len
+}
+main(): u8 {
+    [4]u8 a = {}
+    a[0] = 7
+    a[1] = 8
+    a[2] = 9
+    v := rest(a, 1)                             -- a local's view, used while it lives
+    print(v.len, v[0], first(v)[0], passed(a)[0])
+    print(of_module().len, of_module()[0])
+    box bx = {}
+    bx.arr[1] = 4
+    print(behind(&bx).len, behind(&bx)[0], bx.tail()[0])
+    print(scratch_local(a).len, scratch_local(a)[0])
+    holder h = {}
+    print(kept_in(&h, a), h.b[0])
+    return 0
+}

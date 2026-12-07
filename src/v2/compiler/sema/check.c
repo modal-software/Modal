@@ -271,6 +271,7 @@ typedef struct
     uint8_t dies;       // DIES_*: its memory is this function's, or it views such memory (0: neither)
     uint32_t dies_tok;  // the token of the array it is or views (its own: it is that array)
     uint32_t dies_base; // where the locals of that array's block start: it ends with that block
+    uint32_t vt, nvt;   // what it may view through calls, or of the parameters (vw_t[vt .. vt + nvt))
 } Local;
 
 // Memory that ends when the function returns, or its block ends (Local.dies): a view of it is
@@ -338,6 +339,7 @@ typedef struct
     // moved there is used again the next turn), checking an assignment's target (it revives)
     int mv_on, loop_base, mv_target, mv_for;
     int heap_on; // the body has memory of its own (Local.dies): where a view of it goes is looked at
+    int vw_on;   // a parameter, or self, may be viewed by the result (vw_result looks)
     int body_base; // where the locals of the function's body start (after its parameters)
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
@@ -7346,11 +7348,17 @@ static void dies_mark(Check *c, Local *l, int kind)
 }
 
 static void view_error(Check *c, Local *l, NodeId at, const char *where, const Local *place);
+static void vw_bind(Check *c, Local *l, TypeId want, NodeId e, int assigned);
+static void vw_kept(Check *c, NodeId e, TypeId want, const char *where);
 
 // l is bound or assigned e, in a place of type want: a view of memory of this function's makes it
 // hold one too. Assigned, l must not outlive that memory's block.
 static void dies_bind(Check *c, Local *l, TypeId want, NodeId e, int assigned)
 {
+    if (e)
+    {
+        vw_bind(c, l, want, e, assigned); // what it may view through a call (resolved at the end)
+    }
     NodeId at = 0;
     Local *r = e ? kept_view(c, e, want, &at) : NULL;
     if (!r || r == l)
@@ -7376,6 +7384,10 @@ static void heap_kept(Check *c, NodeId e, TypeId want, const char *where)
     if (l)
     {
         view_error(c, l, at, where, NULL);
+    }
+    else
+    {
+        vw_kept(c, e, want, where); // a view a call gives back: held to the same, at the end
     }
 }
 
@@ -7763,6 +7775,455 @@ static void pw_call(Check *c, NodeId call, SymId fn)
     }
 }
 
+// ---- a view a call gives back (R69) -------------------------------------------------------------
+//
+// `return first(a)`, with `[]u8 first(xs: [3]u8): xs[1..]` and `a` an array local: the result
+// views a. Each function's result may view what some of its parameters are given (its mask, in
+// pw_bit's places, `self` as PW_SELF); a call's result views what the arguments in those places
+// view, and is held to Local.dies's rules (the result, a field through a reference, a module's
+// variable, a local declared before the array's block). A body's order is not its callees' (a
+// recursion, a method), so what an expression may view through calls is a list of terms, each a
+// source and the calls it goes through, the innermost first; at the end the masks are closed (a
+// fixed point: a recursion's result may view what it gives itself) and a term whose calls all
+// view what they are given, in a place that outlives it, is an error.
+#define VW_MAXC 6
+#define VW_MAXT 32 // terms kept per local or expression: past them, the rest are not followed
+typedef struct
+{
+    SymId fn;
+    uint32_t param; // fn's result views what its parameter `param` is given (pw_bit, PW_SELF)
+} VwCond;
+typedef struct
+{
+    uint8_t kind;  // 0: a parameter of the function being checked (bit); DIES_*: memory of the function's
+    uint8_t ncond;
+    uint32_t bit;  // kind 0: the parameter's pw_bit
+    Token arr;     // kind != 0: the array it views (Local.dies_tok)
+    uint32_t base; // kind != 0: Local.dies_base
+    uint32_t call; // the outermost call it goes through (its token)
+    VwCond cond[VW_MAXC];
+} VwTerm;
+// fn's result views what its parameter bit is given when every call of cond views what it is given
+typedef struct
+{
+    SymId fn;
+    uint32_t bit;
+    uint8_t ncond;
+    VwCond cond[VW_MAXC];
+} VwFact;
+// A term kept where it outlives its memory: an error when its calls all view what they are given.
+typedef struct
+{
+    Unit *u;
+    Token at, arr, name, place; // a copy: the body's tokens are gone by the end
+    uint8_t kind, ncond, named, has_place;
+    const char *where;
+    VwCond cond[VW_MAXC];
+} VwEsc;
+static VwTerm *vw_t; // the terms of the bodies being checked: Local.vt, and an expression's on top
+static size_t vw_n, vw_cap;
+static VwFact *vw_facts;
+static size_t vw_nfacts, vw_facts_cap;
+static VwEsc *vw_esc;
+static size_t vw_nesc, vw_esc_cap;
+
+// Can a value of type t view memory: a view, a reference, a struct (a field may), an array of them.
+static int vw_carries(TypeId t)
+{
+    switch (type_kind(t))
+    {
+    case T_SLICE:
+    case T_PTR:
+    case T_STRUCT:
+        return 1;
+    case T_ARRAY:
+        return vw_carries(type_ref(t));
+    default:
+        return type_is_slice(t);
+    }
+}
+
+static int vw_same(const VwTerm *a, const VwTerm *b)
+{
+    if (a->kind != b->kind || a->bit != b->bit || a->ncond != b->ncond || (a->kind && a->arr.off != b->arr.off))
+    {
+        return 0;
+    }
+    for (int i = 0; i < a->ncond; i++)
+    {
+        if (a->cond[i].fn != b->cond[i].fn || a->cond[i].param != b->cond[i].param)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// t joins the list that starts at from (the arena's top): once, and VW_MAXT at most.
+static void vw_add(const VwTerm *t, size_t from)
+{
+    for (size_t i = from; i < vw_n; i++)
+    {
+        if (vw_same(&vw_t[i], t))
+        {
+            return;
+        }
+    }
+    if (vw_n - from >= VW_MAXT)
+    {
+        return;
+    }
+    VwTerm copy = *t; // (t may be in vw_t, which grows)
+    vw_t = (VwTerm *)grow(vw_t, &vw_cap, vw_n + 1, sizeof(VwTerm));
+    vw_t[vw_n++] = copy;
+}
+
+static void vw_expr(Check *c, NodeId e, int force, size_t from, int depth);
+
+// The local of this function's memory that a parameter given arg sees (Local.dies): an array given
+// in place or by reference, a struct by reference (`self`, `&s`), a view of either; a struct given
+// by value only carries the views it holds.
+static Local *vw_local(Check *c, NodeId arg, TypeId pt, int by_ref)
+{
+    if (!c->heap_on)
+    {
+        return NULL;
+    }
+    Unit *u = c->u;
+    NodeId root = arg;
+    const AstNode *r = NODE(u, root);
+    while ((r->kind == AST_UNARY_OP && TOK(u, r->tok)->kind == TOK_AMP) ||
+           (r->kind == AST_INDEX && (r->aux & (INDEX_FROM | INDEX_TO))) || r->kind == AST_PAREN_GROUP ||
+           (r->kind == AST_SELECTOR && type_kind(u->types[r->a]) == T_STRUCT))
+    {
+        root = r->a;
+        r = NODE(u, root);
+    }
+    Local *l = local_named(c, root);
+    if (!l || !l->dies)
+    {
+        return NULL;
+    }
+    int holder = l->dies_tok != l->tok; // it views that memory (a view, or a struct holding one)
+    if (by_ref || type_kind(pt) == T_PTR || type_kind(pt) == T_ARRAY || view_type(pt) || view_type(u->types[arg]) ||
+        (holder && vw_carries(pt)))
+    {
+        return l;
+    }
+    return NULL;
+}
+
+// The terms of what fn's parameter bit (its node p; 0: self) sees when given arg: the condition
+// (fn, bit) is added to each.
+static void vw_arg(Check *c, NodeId arg, SymId fn, NodeId p, uint32_t bit, int depth)
+{
+    Unit *u = c->u;
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    TypeId pt = u->types[arg]; // (it fits the parameter's: a kind of its own is what is read)
+    int by_ref = !p;
+    if (p && type_kind(pt) == T_ARRAY && (NODE(home, p)->flags & AST_F_MUT))
+    {
+        return; // `[3]u8 a`: its own copy, nothing of the caller's
+    }
+    if (!by_ref && !vw_carries(pt) && type_kind(pt) != T_ARRAY)
+    {
+        return; // a number given views nothing
+    }
+    size_t start = vw_n;
+    vw_expr(c, arg, 1, start, depth + 1);
+    Local *l = vw_local(c, arg, pt, by_ref);
+    if (l)
+    {
+        VwTerm t = {0};
+        t.kind = l->dies;
+        t.arr = *TOK(u, l->dies_tok);
+        t.base = l->dies_base;
+        vw_add(&t, start);
+    }
+    size_t keep = start;
+    for (size_t i = start; i < vw_n; i++)
+    {
+        VwTerm t = vw_t[i];
+        if (t.ncond == VW_MAXC)
+        {
+            continue; // calls nested deeper than followed: dropped
+        }
+        t.cond[t.ncond++] = (VwCond){fn, bit};
+        vw_t[keep++] = t;
+    }
+    vw_n = keep;
+}
+
+// The terms of a call's result: what the arguments in the places of fn's mask view.
+static void vw_call(Check *c, NodeId call, size_t from, int depth)
+{
+    Unit *u = c->u;
+    SymId fn = u->refs[call];
+    if (!fn || SYM(fn)->kind != SYM_METHOD || !SYM(fn)->decl || !vw_carries(u->types[call]))
+    {
+        return;
+    }
+    size_t start = vw_n;
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    if ((cn->kind == AST_SELECTOR || c->has_self) && fn_has_self(fn))
+    {
+        if (cn->kind == AST_SELECTOR && struct_of(u->types[cn->a]))
+        {
+            vw_arg(c, cn->a, fn, 0, PW_SELF, depth); // `s.view()`
+        }
+        else if (cn->kind != AST_SELECTOR && c->has_self) // a bare member name: self's
+        {
+            VwTerm t = {0};
+            t.bit = PW_SELF;
+            t.ncond = 1;
+            t.cond[0] = (VwCond){fn, PW_SELF};
+            vw_add(&t, vw_n);
+        }
+    }
+    // each argument to the parameter it fills (a call may leave every context out: the others, in order)
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(home, fn);
+    int nargs = 0, nparams = 0, contexts = 0;
+    for (NodeId q = p; q; q = NEXT(home, q))
+    {
+        nparams++;
+        contexts += (NODE(home, q)->flags & AST_F_CONTEXT) != 0;
+    }
+    for (NodeId a = NODE(u, call)->b; contexts && a; a = NEXT(u, a))
+    {
+        nargs++;
+    }
+    int skip = contexts && nargs == nparams - contexts;
+    int i = 0;
+    for (NodeId a = NODE(u, call)->b; a && p; a = NEXT(u, a), p = NEXT(home, p), i++)
+    {
+        while (skip && p && (NODE(home, p)->flags & AST_F_CONTEXT))
+        {
+            p = NEXT(home, p);
+            i++;
+        }
+        if (!p)
+        {
+            break;
+        }
+        if (!(NODE(home, p)->flags & AST_F_PATTERN))
+        {
+            vw_arg(c, a, fn, p, pw_bit(i), depth);
+        }
+    }
+    uint32_t at = pw_call_tok(u, call);
+    for (size_t k = start; k < vw_n; k++)
+    {
+        vw_t[k].call = at; // (the outermost call it goes through, so far)
+    }
+    // into the list that starts at from, once each
+    size_t end = vw_n;
+    vw_n = start;
+    for (size_t k = start; k < end; k++)
+    {
+        VwTerm t = vw_t[k];
+        size_t n = vw_n;
+        int seen = 0;
+        for (size_t j = from; j < n && !seen; j++)
+        {
+            seen = vw_same(&vw_t[j], &t);
+        }
+        if (!seen && n - from < VW_MAXT)
+        {
+            vw_t[vw_n++] = t;
+        }
+    }
+}
+
+// Appends to the list that starts at from what e may view through calls, or of the parameters of
+// the function being checked. force: the place e goes can view (else e's type says).
+static void vw_expr(Check *c, NodeId e, int force, size_t from, int depth)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, e);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        e = n->a;
+        n = NODE(u, e);
+    }
+    if (depth > 32 || (!force && !vw_carries(u->types[e])))
+    {
+        return;
+    }
+    if (n->kind == AST_STRUCT_LIT && n->aux == 0)
+    {
+        for (NodeId f = n->a; f; f = NEXT(u, f))
+        {
+            SymId field = u->refs[f];
+            TypeId ft = field && SYM(field)->kind == SYM_FIELD ? symbol_type(c, field) : T_NONE;
+            if (NODE(u, f)->a)
+            {
+                vw_expr(c, NODE(u, f)->a, vw_carries(ft), from, depth + 1);
+            }
+        }
+        return;
+    }
+    // through `&`, a slice or an element, a field: to what is named or called
+    NodeId root = e;
+    const AstNode *r = n;
+    while ((r->kind == AST_UNARY_OP && TOK(u, r->tok)->kind == TOK_AMP) || r->kind == AST_INDEX ||
+           r->kind == AST_PAREN_GROUP || r->kind == AST_SELECTOR)
+    {
+        root = r->a;
+        r = NODE(u, root);
+    }
+    if (r->kind == AST_CALL)
+    {
+        vw_call(c, root, from, depth);
+        return;
+    }
+    if (is_self_node(u, root) && c->has_self && !c->literal)
+    {
+        VwTerm t = {0};
+        t.bit = PW_SELF;
+        vw_add(&t, from);
+        return;
+    }
+    Local *l = local_named(c, root);
+    if (!l || (c->literal && l - c->locals < c->fn_base))
+    {
+        return; // (a literal's capture: the function around it's)
+    }
+    for (uint32_t k = 0; k < l->nvt; k++)
+    {
+        VwTerm t = vw_t[l->vt + k];
+        vw_add(&t, from);
+    }
+}
+
+// A term kept where it outlives the memory it views (where, or the local place): noted for the end.
+static void vw_note(Check *c, NodeId e, const VwTerm *t, const char *where, const Local *place)
+{
+    if (cx.quiet)
+    {
+        return; // (a body checked again for the compiler: reported in its own turn)
+    }
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, e);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        e = n->a;
+        n = NODE(u, e);
+    }
+    VwEsc x = {0};
+    x.u = u;
+    x.named = n->kind == AST_IDENT && local_named(c, e) != NULL;
+    x.at = *TOK(u, x.named || !t->call ? n->tok : t->call);
+    x.name = *TOK(u, n->tok);
+    x.arr = t->arr;
+    x.kind = t->kind;
+    x.ncond = t->ncond;
+    memcpy(x.cond, t->cond, sizeof(x.cond));
+    x.where = where;
+    if (place)
+    {
+        x.has_place = 1;
+        x.place = *TOK(u, place->tok);
+    }
+    vw_esc = (VwEsc *)grow(vw_esc, &vw_esc_cap, vw_nesc + 1, sizeof(VwEsc));
+    vw_esc[vw_nesc++] = x;
+}
+
+// e goes to a place that outlives the function (where): what it views through calls is noted.
+static void vw_kept(Check *c, NodeId e, TypeId want, const char *where)
+{
+    if (!c->heap_on)
+    {
+        return; // no memory of this function's: nothing it views ends
+    }
+    size_t start = vw_n;
+    vw_expr(c, e, vw_carries(want), start, 0);
+    for (size_t k = start; k < vw_n; k++)
+    {
+        if (vw_t[k].kind)
+        {
+            vw_note(c, e, &vw_t[k], where, NULL);
+        }
+    }
+    vw_n = start;
+}
+
+// l is bound or assigned e: it may view what e views through calls (assigned: that too, and l
+// must not outlive the memory's block).
+static void vw_bind(Check *c, Local *l, TypeId want, NodeId e, int assigned)
+{
+    size_t start = vw_n;
+    vw_expr(c, e, vw_carries(want), start, 0);
+    if (vw_n == start)
+    {
+        return;
+    }
+    uint32_t at = (uint32_t)(l - c->locals);
+    if (assigned)
+    {
+        for (size_t k = start; k < vw_n; k++)
+        {
+            if (vw_t[k].kind && vw_t[k].ncond && at < vw_t[k].base)
+            {
+                vw_note(c, e, &vw_t[k], NULL, l);
+            }
+        }
+        for (uint32_t k = 0; k < l->nvt; k++) // (and what it viewed: one of the two)
+        {
+            VwTerm t = vw_t[l->vt + k];
+            vw_add(&t, start);
+        }
+    }
+    l->vt = (uint32_t)start;
+    l->nvt = (uint32_t)(vw_n - start);
+}
+
+// The function being checked returns value: what it views of the parameters is the function's.
+static void vw_result(Check *c, NodeId value)
+{
+    if (!c->fn || !c->vw_on || !vw_carries(c->ret))
+    {
+        return;
+    }
+    size_t start = vw_n;
+    vw_expr(c, value, 1, start, 0);
+    for (size_t k = start; k < vw_n; k++)
+    {
+        const VwTerm *t = &vw_t[k];
+        if (!t->kind)
+        {
+            vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
+            VwFact *f = &vw_facts[vw_nfacts++];
+            f->fn = c->fn;
+            f->bit = t->bit;
+            f->ncond = t->ncond;
+            memcpy(f->cond, t->cond, sizeof(f->cond));
+        }
+    }
+    vw_n = start;
+}
+
+// fn's next clause runs when its patterns do not match: fn's result views what that one's does.
+static void vw_next_clause(SymId fn, SymId next)
+{
+    if (!next)
+    {
+        return;
+    }
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    int i = 0;
+    for (NodeId p = fn_params(home, fn);; p = NEXT(home, p), i++)
+    {
+        uint32_t bit = p ? pw_bit(i) : PW_SELF; // (each parameter, then self)
+        vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
+        vw_facts[vw_nfacts++] = (VwFact){fn, bit, 1, {{next, bit}}};
+        if (!p || i >= 30)
+        {
+            break;
+        }
+    }
+}
+
 // A reference into this function's frame: 1 for `&T{ ... }` (a literal given storage here),
 // 2 for a local that holds one (`a`, after `a: *T = &T{ ... }`), 0 otherwise.
 static int frame_reference(Check *c, NodeId id)
@@ -7859,6 +8320,7 @@ static void check_return(Check *c, NodeId id, NodeId value)
     {
         mv_take(c, value, 0, MV_RETURN); // (out of a place: an error)
         heap_kept(c, value, c->ret, "the result");
+        vw_result(c, value);
     }
     if (c->gives_nil && got == T_NIL)
     {
@@ -9418,6 +9880,8 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     SymId saved_fn = c->fn;
     int saved_fn_base = c->fn_base;
     int saved_mv_on = c->mv_on, saved_loop = c->loop_base, saved_heap_on = c->heap_on;
+    size_t vw_mark = vw_n; // (its locals' terms end with it)
+    int saved_vw_on = c->vw_on;
     c->mv_on = kind == AST_FN_LIT ? c->mv_on : 0; // (a literal moves none of the locals around it)
     c->heap_on = kind == AST_FN_LIT ? c->heap_on : 0;
     c->loop_base = 0;
@@ -9432,6 +9896,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // fail, the call does.
         spec_next_clause(c, sym);
         note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
+        vw_next_clause(sym, sema_next_clause(u, sym)); // and what its result views
     }
     c->literal = kind == AST_FN_LIT ? sym : 0;
     c->fn_base = c->nlocals;
@@ -9449,6 +9914,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 
     c->owner = owner;
     c->has_self = (flags & AST_F_SELF) ? 1 : (kind == AST_FN_LIT && saved_self);
+    c->vw_on = c->has_self;
     c->in_callable = 1;
     PwBody pw_body; // a literal's facts are its function's: it may run where that one is called
     if (kind != AST_FN_LIT)
@@ -9505,6 +9971,15 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
             {
                 dies_mark(c, &c->locals[c->nlocals - 1], DIES_STRUCT);
             }
+            if (c->locals[c->nlocals - 1].dies != DIES_COPY && (vw_carries(pt) || type_kind(pt) == T_ARRAY))
+            {
+                VwTerm t = {0}; // what it views is the caller's: a result that views it, the function's mask
+                t.bit = pw_bit(param_at - 1);
+                c->locals[c->nlocals - 1].vt = (uint32_t)vw_n;
+                vw_add(&t, vw_n);
+                c->locals[c->nlocals - 1].nvt = 1;
+                c->vw_on = 1;
+            }
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
                 c->locals[c->nlocals - 1].context = 1;
@@ -9559,6 +10034,15 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->fn_base = saved_fn_base;
     c->mv_on = saved_mv_on;
     c->heap_on = saved_heap_on;
+    vw_n = vw_mark;
+    c->vw_on = saved_vw_on;
+    for (int i = 0; i < saved_locals && i < c->nlocals; i++)
+    {
+        if (c->locals[i].vt + c->locals[i].nvt > vw_n)
+        {
+            c->locals[i].nvt = 0; // (given terms in a literal, which cannot assign them: none)
+        }
+    }
     c->loop_base = saved_loop;
     c->owner = saved_owner;
     c->has_self = saved_self;
@@ -12392,6 +12876,245 @@ static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
                  f->stage ? "the reference the call takes of it" : "the reference", pl, param, where, fix);
     }
     pw_nimms = 0;
+}
+
+// ---- a view a call gives back, at the end (R69) ---------------------------------------------------
+
+static uint32_t *vw_mask; // per function: the parameters its result may view (pw_bit, PW_SELF)
+static size_t vw_mask_cap;
+
+static int vw_holds(const VwCond *cond, int n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        if (!(vw_mask[cond[i].fn] & cond[i].param))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int vw_esc_order(const void *a, const void *b)
+{
+    const VwEsc *x = (const VwEsc *)a, *y = (const VwEsc *)b;
+    if (x->u != y->u)
+    {
+        return x->u->id < y->u->id ? -1 : 1;
+    }
+    if (x->at.off != y->at.off)
+    {
+        return x->at.off < y->at.off ? -1 : 1;
+    }
+    return (x->arr.off > y->arr.off) - (x->arr.off < y->arr.off);
+}
+
+// Once every body is checked: the masks closed over the calls, and each view kept past its memory
+// through calls that all give back a view of what they are given is an error.
+void sema_views_finish(void)
+{
+    if (!vw_nesc)
+    {
+        vw_nfacts = 0;
+        return;
+    }
+    // the functions the errors' calls reach that no check saw (a file the cache skipped): checked
+    // now, quietly, for their facts; the others give back nothing they are given
+    size_t tried_n = 0;
+    uint8_t *tried = NULL;
+    for (int round = 0; round < 16; round++)
+    {
+        size_t n = cx.syms.size + 1;
+        uint8_t *reach = (uint8_t *)calloc(n, 1);
+        tried = (uint8_t *)realloc(tried, n);
+        if (!reach || !tried)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        memset(tried + tried_n, 0, n - tried_n);
+        tried_n = n;
+        for (size_t k = 0; k < vw_nesc; k++)
+        {
+            for (int i = 0; i < vw_esc[k].ncond; i++)
+            {
+                reach[vw_esc[k].cond[i].fn] = 1;
+            }
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (size_t k = 0; k < vw_nfacts; k++)
+            {
+                for (int i = 0; reach[vw_facts[k].fn] && i < vw_facts[k].ncond; i++)
+                {
+                    if (!reach[vw_facts[k].cond[i].fn])
+                    {
+                        reach[vw_facts[k].cond[i].fn] = changed = 1;
+                    }
+                }
+            }
+        }
+        int checked = 0;
+        for (SymId f = 1; f < n; f++)
+        {
+            if (!reach[f] || tried[f] || pw_seen(f) || SYM(f)->kind != SYM_METHOD || !SYM(f)->decl ||
+                sema_is_generic(f))
+            {
+                continue;
+            }
+            tried[f] = 1;
+            sema_lower_for_comptime(f);
+            checked++;
+        }
+        free(reach);
+        if (!checked)
+        {
+            break;
+        }
+    }
+    free(tried);
+    size_t n = cx.syms.size + 1;
+    vw_mask = (uint32_t *)grow(vw_mask, &vw_mask_cap, n, sizeof(uint32_t));
+    memset(vw_mask, 0, n * sizeof(uint32_t));
+    // A worklist (a recursion's result views what it gives itself): a function whose mask grows
+    // looks again at the facts that have a call of it, found by function (counted, then placed).
+    uint32_t *first = (uint32_t *)calloc(n + 1, sizeof(uint32_t)), nrefs = 0;
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        for (int i = 0; i < vw_facts[k].ncond; i++)
+        {
+            first[vw_facts[k].cond[i].fn + 1]++;
+            nrefs++;
+        }
+    }
+    uint32_t *refs = (uint32_t *)malloc((nrefs + 1) * sizeof(uint32_t));
+    uint32_t *fill = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    SymId *queue = (SymId *)malloc((vw_nfacts + 1) * sizeof(SymId)); // (a fact sets its bit once)
+    if (!first || !refs || !fill || !queue)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t f = 0; f < n; f++)
+    {
+        first[f + 1] += first[f];
+    }
+    memcpy(fill, first, (n + 1) * sizeof(uint32_t));
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        for (int i = 0; i < vw_facts[k].ncond; i++)
+        {
+            refs[fill[vw_facts[k].cond[i].fn]++] = (uint32_t)k;
+        }
+    }
+    size_t head = 0, tail = 0;
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        const VwFact *f = &vw_facts[k];
+        if (!(vw_mask[f->fn] & f->bit) && vw_holds(f->cond, f->ncond))
+        {
+            vw_mask[f->fn] |= f->bit;
+            queue[tail++] = f->fn;
+        }
+    }
+    while (head < tail)
+    {
+        SymId g = queue[head++];
+        for (uint32_t r = first[g]; r < first[g + 1]; r++)
+        {
+            const VwFact *f = &vw_facts[refs[r]];
+            if (!(vw_mask[f->fn] & f->bit) && vw_holds(f->cond, f->ncond))
+            {
+                vw_mask[f->fn] |= f->bit;
+                queue[tail++] = f->fn;
+            }
+        }
+    }
+    free(first);
+    free(refs);
+    free(fill);
+    free(queue);
+    qsort(vw_esc, vw_nesc, sizeof(VwEsc), vw_esc_order);
+    for (size_t k = 0; k < vw_nesc; k++)
+    {
+        const VwEsc *e = &vw_esc[k];
+        if ((k && vw_esc_order(e, &vw_esc[k - 1]) == 0) || !vw_holds(e->cond, e->ncond))
+        {
+            continue; // (a body checked twice: once)
+        }
+        // what each call gives back: "'first' returns a view of its parameter 'xs'", innermost first
+        char chain[400];
+        int used = 0;
+        for (int i = 0; i < e->ncond && used < (int)sizeof(chain) - 1; i++)
+        {
+            int len, pl;
+            const char *name = symbol_name(e->cond[i].fn, &len);
+            const char *param = pw_param_name(e->cond[i].fn, e->cond[i].param, &pl);
+            char which[120];
+            snprintf(which, sizeof(which), e->cond[i].param == PW_SELF ? "'self'" : "its parameter '%.*s'", pl, param);
+            int w = snprintf(chain + used, sizeof(chain) - (size_t)used, i ? ", and '%.*s' of %s" : "'%.*s' returns a view of %s",
+                             len, name, which);
+            used += w > 0 ? w : 0;
+        }
+        int ol;
+        const char *outer = symbol_name(e->cond[e->ncond - 1].fn, &ol);
+        char head[200];
+        if (e->named)
+        {
+            snprintf(head, sizeof(head), "'%.*s'", (int)e->name.len, TSTART(&e->name));
+        }
+        else
+        {
+            snprintf(head, sizeof(head), "the result of '%.*s'", ol, outer);
+        }
+        const char *a = TSTART(&e->arr);
+        int al = (int)e->arr.len;
+        if (e->has_place)
+        {
+            const char *p = TSTART(&e->place);
+            int pl = (int)e->place.len;
+            diag_tok(e->u, &e->at, "error",
+                     "%s views '%.*s' (%s): its memory ends with its block, before '%.*s' does, so it is not "
+                     "kept in '%.*s'. Declare '%.*s' before '%.*s', or keep a copy",
+                     head, al, a, chain, pl, p, pl, p, al, a, pl, p);
+            continue;
+        }
+        if (e->kind == DIES_GIVEN)
+        {
+            diag_tok(e->u, &e->at, "error",
+                     "%s views '%.*s', an array whose length is known when it runs (%s): its memory is given back "
+                     "when the function returns, so it is not kept in %s. Copy its elements into memory that "
+                     "lives on (std's vec)",
+                     head, al, a, chain, e->where);
+            continue;
+        }
+        const char *what = e->kind == DIES_LOCAL ? "an array local to this function"
+                           : e->kind == DIES_COPY ? "a type-first parameter, the function's own copy of the caller's array"
+                                                  : "a struct of this function's (a local, or a parameter given by value) "
+                                                    "that holds the array";
+        char fix[300];
+        if (e->kind == DIES_LOCAL)
+        {
+            snprintf(fix, sizeof(fix), "Keep a copy of what '%.*s' returns, or give it memory that outlives the "
+                     "call (a parameter `p: *[N]T`, a module's array, std's vec)", ol, outer);
+        }
+        else if (e->kind == DIES_COPY)
+        {
+            snprintf(fix, sizeof(fix), "Take '%.*s' in place (`%.*s: [N]T`) or by reference (`%.*s: *[N]T`) to "
+                     "give '%.*s' the caller's array", al, a, al, a, al, a, ol, outer);
+        }
+        else
+        {
+            snprintf(fix, sizeof(fix), "Keep a copy of what '%.*s' returns, or give it a struct that outlives "
+                     "the call (a parameter `%.*s: *T`)", ol, outer, al, a);
+        }
+        diag_tok(e->u, &e->at, "error",
+                 "%s views '%.*s', %s (%s): its memory ends when the function returns, so it is not kept in %s. %s",
+                 head, al, a, what, chain, e->where, fix);
+    }
+    vw_nesc = 0;
+    vw_nfacts = 0;
 }
 
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",

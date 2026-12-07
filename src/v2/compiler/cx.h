@@ -646,6 +646,7 @@ int sema_error_name(uint64_t id, char *buf, size_t cap); // `bad_input`, `panic.
 const uint64_t *sema_errors(uint32_t *count); // every error the program can name (print(e)); no cap
 void sema_errors_finish(void); // every body is checked: `if e` on a call's error against its set
 void sema_forks_finish(void);  // and no branch of a fork writes what the branches share (study G1)
+void sema_views_finish(void);  // and no view a call gives back outlives what it views (R69)
 // A function literal's captures (context.md §60): locals of the function around it that it reads,
 // passed by every call after its declared arguments.
 typedef struct
