@@ -51,12 +51,12 @@ swap(x: rec, y: rec): rec {
 }
 
 u8 pick(u8 0, r: rec): r.a()
-u8 pick(n: u8, r: rec): pick(n - 1, r.bump(1))
+u8 pick(n: u8, rec r): pick(n - 1, r.bump(1))
 
 main(): u8 {
-    r := rec.fill(-7)
+    rec r = rec.fill(-7)
     r.show()
-    s := r.bump(10)
+    rec s = r.bump(10)
     s.show()
     r.show()
     print(mix(3, rec.fill(100), 1000))

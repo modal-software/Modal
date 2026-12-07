@@ -7753,7 +7753,30 @@ static int fn_has_self(SymId fn)
 static void pw_call(Check *c, NodeId call, SymId fn)
 {
     Unit *u = c->u;
-    if (!fn || SYM(fn)->kind != SYM_METHOD || (!pw_depth && !c->pw_fork))
+    if (!fn || SYM(fn)->kind != SYM_METHOD)
+    {
+        return;
+    }
+    {
+        // `v.set(3)` is `set(&v, 3)`: with v immutable, an error if set writes through self (R73)
+        const AstNode *rn = NODE(u, NODE(u, call)->a);
+        NodeId ident = 0;
+        int how = rn->kind == AST_SELECTOR && fn_has_self(fn) && struct_of(u->types[rn->a]) &&
+                    type_kind(u->types[rn->a]) != T_PTR
+                      ? immutable_root(c, rn->a, &ident)
+                      : 0;
+        SymId root = how == 5 ? u->refs[ident] : 0;
+        if (root && (NODE(&cx.units[SYM(root)->unit], SYM(root)->decl)->flags & AST_F_PLACED))
+        {
+            how = 0; // a device at its address (`uart0: T @ a`) is written by its methods: that is what it is for
+        }
+        if (how)
+        {
+            pw_imms = (PwImm *)grow(pw_imms, &pw_imms_cap, pw_nimms + 1, sizeof(PwImm));
+            pw_imms[pw_nimms++] = (PwImm){u, *TOK(u, NODE(u, ident)->tok), fn, PW_SELF, (uint8_t)how, 0};
+        }
+    }
+    if (!pw_depth && !c->pw_fork)
     {
         return;
     }
