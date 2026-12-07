@@ -198,7 +198,7 @@ def struct_program():
     out += ["mk(self: st, x: %s): *st {" % ta, "    return &%s" % lit(["x"]), "}", ""]
     locals_ = random.random() < 0.6
     out += ["r(x: u8): u8 {", "    return x + 1", "}", "", "main(): u8 {"]
-    out.append("    a := st.init(%d)" % random.randint(0, 100))
+    out.append("    st a = st.init(%d)" % random.randint(0, 100))
     out.append("    m := st.mk(%d)" % random.randint(0, 100))
     out.append('    print("m", %s)' % ", ".join("m.g%d()" % i for i in range(nf)))
     if locals_:
@@ -223,7 +223,7 @@ def struct_program():
             out.append("    st %s = %s" % (name, src))
             out.append("    %s = %s.mut%d(%d)" % (name, name, j, random.randint(0, 50)))
         else:
-            out.append("    %s := %s.mut%d(%d)" % (name, src, j, random.randint(0, 50)))
+            out.append("    st %s = %s.mut%d(%d)" % (name, src, j, random.randint(0, 50)))
         names.append(name)
         gets = ["%s.g%d()" % (random.choice(names), random.randrange(nf)) for _ in range(random.randint(1, 4))]
         out.append('    print("v", %s)' % ", ".join(gets))
