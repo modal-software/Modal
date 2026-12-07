@@ -369,14 +369,13 @@ static void hold_output(void)
 {
     atexit(release_at_exit);
     compile_out = held_stream(1);
-    compile_err = held_stream(2);
-    if (!compile_out || !compile_err)
+    compile_err = NULL; // errors are not held: they reach stderr when they are found
+    if (!compile_out)
     {
         fprintf(stderr, "fatal: cannot hold the compiler's output\n");
         exit(1);
     }
-    setvbuf(compile_out, NULL, _IONBF, 0); // each write a record now: the two streams' order kept
-    setvbuf(compile_err, NULL, _IONBF, 0);
+    setvbuf(compile_out, NULL, _IONBF, 0); // each write a record now
     held_signals_set(1);
 }
 
@@ -389,8 +388,7 @@ static void release_output(int write)
     }
     held_signals_set(0);
     fclose(compile_out);
-    fclose(compile_err);
-    compile_out = compile_err = NULL;
+    compile_out = NULL;
     for (size_t i = 0; write && i < held_len;)
     {
         size_t len;
