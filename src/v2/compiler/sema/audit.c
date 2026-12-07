@@ -1,6 +1,6 @@
 // audit.c (v2): `--audit`, what a program depends on and where it can stop (std.md §12).
 //
-// Nothing here runs in a normal compile: every hook returns at once unless cx.audit is set, and
+// Nothing here runs in a normal compile: every hook returns at once unless opt.audit is set, and
 // the report is made only of what the compiler knows anyway.
 //   - dependencies: each use of a member of another domain (check.c note_use, module.c may_see)
 //   - reach: the calls in each function's final MIR, followed from main
@@ -80,7 +80,7 @@ void audit_reset(void)
 
 void audit_use(SymId member, uint32_t domain)
 {
-    if (!cx.audit)
+    if (!opt.audit)
     {
         return;
     }
@@ -96,7 +96,7 @@ void audit_use(SymId member, uint32_t domain)
 
 void audit_call(SymId from, SymId to)
 {
-    if (!cx.audit || !from)
+    if (!opt.audit || !from)
     {
         return;
     }
@@ -112,7 +112,7 @@ void audit_call(SymId from, SymId to)
 
 void audit_boundary(Unit *u, uint32_t tok, const char *text)
 {
-    if (!cx.audit)
+    if (!opt.audit)
     {
         return;
     }
@@ -126,7 +126,7 @@ void audit_boundary(Unit *u, uint32_t tok, const char *text)
 
 void audit_comptime(SymId fn)
 {
-    if (!cx.audit)
+    if (!opt.audit)
     {
         return;
     }
@@ -168,7 +168,7 @@ static int same_function(SymId a, SymId b)
 
 void audit_function(const MirFunc *f)
 {
-    if (!cx.audit || !f->sym)
+    if (!opt.audit || !f->sym)
     {
         return;
     }
@@ -266,7 +266,7 @@ static int ran_by_compiler(SymId s)
 
 static int is_std(const Unit *u)
 {
-    return cx.std_dir && strcmp(cx.domains[u->domain], cx.std_dir) == 0;
+    return opt.std_dir && strcmp(cx.domains[u->domain], opt.std_dir) == 0;
 }
 
 static int by_domain_then_member(const void *a, const void *b)

@@ -4001,7 +4001,7 @@ static MirSlot lower_bound_call(NodeId id)
         unsupported(n->tok, "this bound call");
         return temp();
     }
-    if (cx.audit)
+    if (opt.audit)
     {
         audit_call(L.f->sym, fn);
     }
@@ -4340,7 +4340,7 @@ static MirSlot lower_call(NodeId id)
         unsupported(callee->tok, "calling something that is not a Modal function");
         return temp();
     }
-    if (cx.audit)
+    if (opt.audit)
     {
         audit_call(L.f->sym, fn); // inlined or not: what the caller reaches
     }

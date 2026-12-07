@@ -40,20 +40,20 @@ const MachineTarget *target_find(const char *name)
 
 void target_set(const MachineTarget *t)
 {
-    cx.target = t;
+    opt.target = t;
 }
 
 const MachineTarget *target_get(void)
 {
-    if (!cx.target)
+    if (!opt.target)
     {
 #if defined(__x86_64__)
-        cx.target = &target_x86_64_macos;
+        opt.target = &target_x86_64_macos;
 #else
-        cx.target = &target_arm64_macos;
+        opt.target = &target_arm64_macos;
 #endif
     }
-    return cx.target;
+    return opt.target;
 }
 
 // ---- per-struct cache ------------------------------------------------------------------------------
@@ -421,7 +421,7 @@ static void gather_facts(void)
             F.off |= u->broken;
             continue;
         }
-        if (cx.eager)
+        if (opt.eager)
         {
             scan_facts(u->tokens.data, u->tokens.size);
             continue;

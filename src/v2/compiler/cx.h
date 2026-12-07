@@ -161,6 +161,27 @@ typedef struct
     uint32_t align;
 } Layout;
 
+// What the command line asked for, and where std is: set once by the driver, before the first
+// compilation, and kept by context_reset (a compilation done again, --repeat). Out of `context`, so
+// a reset cannot forget one.
+typedef struct
+{
+    uint8_t eager;  // parse every body up front and keep the whole tree (--eager, --ast)
+    uint8_t timing; // --time: measure the per-function phases too
+    uint8_t cache;  // --cache: skip checking the bodies of files that have not changed
+    uint8_t show_mir; // --mir: print each function's MIR as it is generated
+    const char *std_dir; // where std's .modal files are ($MODAL_STD, or std/ next to the compiler); NULL: none
+    uint8_t kinds;    // --sig: note what each function does, for its kind (sema/check.c)
+    uint8_t stats;    // --stats: backends report what they produced (sizes, memory)
+    uint8_t warn;     // --warn: print warnings (otherwise they are only counted, in warnings)
+    uint8_t audit;    // --audit: record dependencies, reach and run-time stops (sema/audit.c)
+    uint8_t trap_codes; // a binary written with -o: guards say `trap N`, the place is in <out>.traps
+    const MachineTarget *target; // see target_get()
+    uint8_t target_given;        // --target named it
+} Options;
+
+extern Options opt;
+
 typedef struct
 {
     Region regions[REGION__COUNT];
@@ -187,19 +208,7 @@ typedef struct
     uint32_t names_resolved;         // names and invocations the body checker led to a declaration
     uint32_t calls_resolved;
     uint8_t ok;
-    uint8_t eager;  // parse every body up front and keep the whole tree (--eager, --ast)
-    uint8_t timing; // --time: measure the per-function phases too
-    uint8_t cache;  // --cache: skip checking the bodies of files that have not changed
-    uint8_t show_mir; // --mir: print each function's MIR as it is generated
-    const char *std_dir; // where std's .modal files are ($MODAL_STD, or std/ next to the compiler); NULL: none
-    uint8_t kinds;    // --sig: note what each function does, for its kind (sema/check.c)
-    uint8_t stats;    // --stats: backends report what they produced (sizes, memory)
-    uint8_t warn;     // --warn: print warnings (otherwise they are only counted, in warnings)
-    uint8_t audit;    // --audit: record dependencies, reach and run-time stops (sema/audit.c)
-    uint8_t trap_codes; // a binary written with -o: guards say `trap N`, the place is in <out>.traps
     int warnings;
-    const MachineTarget *target; // see target_get()
-    uint8_t target_given;        // --target named it
     // The tables of files and domains, MAX_UNITS and MAX_DOMAINS entries each, in space reserved
     // by context_init and kept by context_reset (which empties what a compilation used).
     Unit *units;

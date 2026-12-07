@@ -135,7 +135,7 @@ static uint64_t relative_hash(const char *canon, uint64_t seed)
     {
         ready = 1;
         cwd_len = getcwd(cwd, sizeof(cwd)) ? strlen(cwd) : 0;
-        std_len = cx.std_dir && realpath(cx.std_dir, std) ? strlen(std) : 0;
+        std_len = opt.std_dir && realpath(opt.std_dir, std) ? strlen(std) : 0;
     }
     size_t n = strlen(canon);
     if (std_len && n > std_len && memcmp(canon, std, std_len) == 0 && canon[std_len] == '/')
@@ -151,7 +151,7 @@ static uint64_t relative_hash(const char *canon, uint64_t seed)
 
 void cache_unit_loaded(Unit *u)
 {
-    if (!cx.cache)
+    if (!opt.cache)
     {
         return;
     }
@@ -412,7 +412,7 @@ static uint64_t unit_key(const Unit *u)
         return 0;
     }
     uint64_t key = hash_bytes(MODAL_VERSION, sizeof(MODAL_VERSION) - 1, u->src_hash); // its own text, all of it
-    key = hash_bytes(&(uint32_t){cx.eager}, 4, key);
+    key = hash_bytes(&(uint32_t){opt.eager}, 4, key);
     const char *target = target_get()->name; // sizes and layouts: what comptime computes
     key = hash_bytes(target, strlen(target), key);
     key = hash_bytes(&dep_key[u->id], 8, key);
@@ -435,7 +435,7 @@ static uint64_t unit_key(const Unit *u)
 
 void cache_open(const char *entry)
 {
-    if (!cx.cache)
+    if (!opt.cache)
     {
         return;
     }
@@ -701,7 +701,7 @@ void cache_note_begin(Unit *u)
 
 void cache_note_body(Unit *u, NodeId body, SymId fn)
 {
-    if (!cx.cache || !body || dep_n <= u->id)
+    if (!opt.cache || !body || dep_n <= u->id)
     {
         return;
     }
@@ -714,7 +714,7 @@ void cache_note_body(Unit *u, NodeId body, SymId fn)
 // fn calls `to` with no name in its text: a `[n]T` local's local_take and local_give (R58).
 void cache_note_call(SymId fn, SymId to)
 {
-    if (!cx.cache || !fn || !to)
+    if (!opt.cache || !fn || !to)
     {
         return;
     }
@@ -730,7 +730,7 @@ void cache_note_call(SymId fn, SymId to)
 
 void cache_note_unit(Unit *u)
 {
-    if (!cx.cache || dep_n <= u->id)
+    if (!opt.cache || dep_n <= u->id)
     {
         return;
     }
@@ -777,14 +777,14 @@ void cache_note_unit(Unit *u)
 
 int cache_lookup(Unit *u)
 {
-    if (!cx.cache)
+    if (!opt.cache)
     {
         return 0;
     }
     dep_keys(); // before any body is parsed, for every file: the notes use their declarations
     // A hit skips the bodies, and with them the facts --sig and --audit report (what a function
     // does, what it reaches): those runs check every body until the facts are kept in the cache.
-    if (cx.kinds || cx.audit)
+    if (opt.kinds || opt.audit)
     {
         return 0;
     }
@@ -828,7 +828,7 @@ int cache_lookup(Unit *u)
 
 void cache_record(Unit *u, uint32_t names, uint32_t calls)
 {
-    if (!cx.cache)
+    if (!opt.cache)
     {
         return;
     }
@@ -852,7 +852,7 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
 // was): its entry can never match, so it is checked, and its errors shown, again.
 void cache_forget(const Unit *u)
 {
-    if (!cx.cache)
+    if (!opt.cache)
     {
         return;
     }
@@ -1276,7 +1276,7 @@ static void cache_evict(void)
 
 void cache_save(void)
 {
-    if (!cx.cache || !changed || !cache_path[0])
+    if (!opt.cache || !changed || !cache_path[0])
     {
         return;
     }

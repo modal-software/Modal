@@ -1048,7 +1048,7 @@ static int evaluate_value(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, co
         *why = f.fail_what ? f.fail_what : "its expression";
         return 0;
     }
-    if (cx.show_mir)
+    if (opt.show_mir)
     {
         mir_print(&f, stdout);
     }

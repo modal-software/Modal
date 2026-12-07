@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 context cx = {.ok = 1};
+Options opt;
 
 // ---- regions ---------------------------------------------------------------------------------
 
@@ -497,7 +498,6 @@ void context_reset(void)
 {
     Region regions[REGION__COUNT];
     memcpy(regions, cx.regions, sizeof(regions));
-    const char *std_dir = cx.std_dir; // found once, by the driver
     // the tables stay; what the last compilation wrote in them is emptied
     Unit *units = cx.units;
     const char **domains = cx.domains, **domain_names = cx.domain_names;
@@ -512,13 +512,13 @@ void context_reset(void)
         memset(manifest_unit, 0, (size_t)cx.ndomains * sizeof(uint32_t));
     }
     module_tables_reset(); // (module.c's tables name the units and symbols emptied here)
-    memset(&cx, 0, sizeof(cx));
+    audit_reset();         // (--audit's records, of those symbols)
+    memset(&cx, 0, sizeof(cx)); // (the command line's options are `opt`, kept)
     cx.units = units;
     cx.domains = domains;
     cx.domain_names = domain_names;
     cx.domain_manifest = domain_manifest;
     cx.manifest_unit = manifest_unit;
-    cx.std_dir = std_dir;
     cx.ok = 1;
     for (int i = 0; i < REGION__COUNT; i++)
     {
@@ -575,7 +575,7 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
         cx.quiet_errors += level[0] == 'e';
         return;
     }
-    if (level[0] == 'w' && !cx.warn) // kept for --warn (and, later, the build's setting)
+    if (level[0] == 'w' && !opt.warn) // kept for --warn (and, later, the build's setting)
     {
         cx.warnings++;
         return;

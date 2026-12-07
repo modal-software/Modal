@@ -95,12 +95,12 @@ void codegen_begin(Unit *u)
 {
     if (codegen.backend && u->id == 0 && !codegen.begun)
     {
-        uint64_t t = cx.timing ? clock_ns() : 0;
+        uint64_t t = opt.timing ? clock_ns() : 0;
         codegen.job.entry = u;
         module_reachable_prepare(); // what main can reach, before the first body is generated
         codegen.backend->begin(&codegen.job);
         codegen.begun = 1;
-        if (cx.timing)
+        if (opt.timing)
         {
             phase_end(PHASE_EMIT, t);
         }
@@ -125,7 +125,7 @@ static void note_trap_codes(const MirFunc *f);
 
 static void emit_mir(MirFunc *f)
 {
-    if (cx.show_mir)
+    if (opt.show_mir)
     {
         mir_print(f, stdout);
     }
@@ -154,7 +154,7 @@ void codegen_function(Unit *u, SymId fn)
     {
         return; // the entry cannot reach it (module.c): it would only be shaken out at the end
     }
-    uint64_t t = cx.timing ? clock_ns() : 0;
+    uint64_t t = opt.timing ? clock_ns() : 0;
     if (codegen.backend->function_mir)
     {
         // After an error nothing is written: lowering more would only add follow-on reports.
@@ -194,7 +194,7 @@ void codegen_function(Unit *u, SymId fn)
     {
         codegen.backend->function(&codegen.job, fn);
     }
-    if (cx.timing)
+    if (opt.timing)
     {
         phase_end(PHASE_EMIT, t);
     }
@@ -216,7 +216,7 @@ int codegen_finish(void)
         }
         while (mir_next_helper(&f))
         {
-            if (cx.show_mir)
+            if (opt.show_mir)
             {
                 mir_print(&f, stdout);
             }
@@ -247,7 +247,7 @@ static uint32_t ntraps, ctraps;
 // The codes a generated function carries: those go in the map.
 static void note_trap_codes(const MirFunc *f)
 {
-    for (size_t i = 0; cx.trap_codes && i < f->nstrings; i++)
+    for (size_t i = 0; opt.trap_codes && i < f->nstrings; i++)
     {
         unsigned n = 0;
         if (f->strings[i].len > 5 && memcmp(f->strings[i].bytes, "trap ", 5) == 0 &&
@@ -264,7 +264,7 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
     {
         return 0;
     }
-    if (!cx.trap_codes)
+    if (!opt.trap_codes)
     {
         size_t n = len < cap - 1 ? len : cap - 1;
         memcpy(out, text, n);

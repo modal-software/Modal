@@ -375,7 +375,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     const char *base = base_name(u->canon);
     size_t dir_len = base > u->canon + 1 ? (size_t)(base - u->canon) - 1 : 1;
     u->domain = domain_intern(u->canon, dir_len);
-    u->in_std = u->id && cx.std_dir && strcmp(cx.domains[u->domain], cx.std_dir) == 0;
+    u->in_std = u->id && opt.std_dir && strcmp(cx.domains[u->domain], opt.std_dir) == 0;
     u->is_manifest = strcmp(base, "mod.modal") == 0;
     if (u->is_manifest && !cx.manifest_unit[u->domain]) // (one per folder: paths and inodes dedupe)
     {
@@ -398,7 +398,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     unit_index_add(u);
 
     uint64_t t = clock_ns();
-    int lex_errors = scan_all(u->path, u->src, u->len, cx.eager, &u->tokens, &u->max_body);
+    int lex_errors = scan_all(u->path, u->src, u->len, opt.eager, &u->tokens, &u->max_body);
     u->errors += lex_errors;
     cx.errors += lex_errors;
 
@@ -548,12 +548,12 @@ static uint32_t discover_imports(Unit *u, NodeId from, NodeId to);
 // linked yet: its bindings are linked as they are wanted.
 static void std_face_note(const Unit *m)
 {
-    if (std_face || !m || !m->is_manifest || m->id < cx.linked || !cx.std_dir)
+    if (std_face || !m || !m->is_manifest || m->id < cx.linked || !opt.std_dir)
     {
         return;
     }
     char path[PATH_MAX], canon[PATH_MAX];
-    int n = snprintf(path, sizeof(path), "%s/mod.modal", cx.std_dir);
+    int n = snprintf(path, sizeof(path), "%s/mod.modal", opt.std_dir);
     if (n > 0 && (size_t)n < sizeof(path) && path_normalize(path, canon, sizeof(canon)) &&
         strcmp(canon, m->canon) == 0)
     {
@@ -650,7 +650,7 @@ static Unit *import_target(Unit *u, NodeId import)
     if (!relative && len == 3 && memcmp(name, "std", 3) == 0)
     {
         char std_path[PATH_MAX];
-        int n = cx.std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", cx.std_dir) : -1;
+        int n = opt.std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", opt.std_dir) : -1;
         Unit *m = n > 0 && (size_t)n < sizeof(std_path) ? unit_load(std_path) : NULL;
         std_face_note(m);
         if (m && m->id + 1 == std_face)
@@ -747,7 +747,7 @@ static int may_import(Unit *u, uint32_t tok, const Unit *target)
     const char *udir = cx.domains[u->domain];
     const char *slash = strrchr(tdir, '/');
     size_t plen = slash ? (size_t)(slash - tdir) : 0;
-    int is_std = cx.std_dir && strcmp(tdir, cx.std_dir) == 0; // a root wherever it lives
+    int is_std = opt.std_dir && strcmp(tdir, opt.std_dir) == 0; // a root wherever it lives
 
     if (!is_std && (strncmp(udir, tdir, plen) != 0 || (udir[plen] != '/' && udir[plen] != '\0')))
     {
@@ -2245,7 +2245,7 @@ SymId module_binding_function(SymId binding)
 Unit *module_std_file(const char *name)
 {
     char path[PATH_MAX];
-    int n = cx.std_dir ? snprintf(path, sizeof(path), "%s/%s.modal", cx.std_dir, name) : -1;
+    int n = opt.std_dir ? snprintf(path, sizeof(path), "%s/%s.modal", opt.std_dir, name) : -1;
     if (n <= 0 || (size_t)n >= sizeof(path))
     {
         return NULL;
@@ -2395,12 +2395,12 @@ static void build_load(void)
     // The limits need every card, and a file the cache skips is not checked: no cache until
     // cards are kept in it (stage F). A build.modal with no limit keeps it: its text is in every
     // key (its settings bound what comptime computes). A function of it might make a limit.
-    for (size_t k = 0; k < b->tokens.size && cx.cache; k++)
+    for (size_t k = 0; k < b->tokens.size && opt.cache; k++)
     {
         const Token *t = &b->tokens.data[k];
         if (t->kind == TOK_BODY || (t->kind == TOK_IDENTIFIER && t->len == 6 && memcmp(TSTART(t), "domain", 6) == 0))
         {
-            cx.cache = 0;
+            opt.cache = 0;
         }
     }
 }
@@ -2982,7 +2982,7 @@ static void reach_compute(void)
 {
     reach_state = 2;
     SymId main_fn = cx.nunits ? scope_find(cx.units[0].scope, "main", 4) : 0;
-    if (cx.eager || !main_fn || SYM(main_fn)->kind != SYM_METHOD)
+    if (opt.eager || !main_fn || SYM(main_fn)->kind != SYM_METHOD)
     {
         return; // no entry to start from (or bodies parsed with their file): everything
     }

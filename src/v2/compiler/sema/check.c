@@ -1125,7 +1125,7 @@ void sema_errors_finish(void)
         const char *level = em->value ? "error" : "warning";
         if (!complete || any)
         {
-            diag_tok(u, &em->at, !complete && cx.cache ? "warning" : level, // (--cache: a file not checked again)
+            diag_tok(u, &em->at, !complete && opt.cache ? "warning" : level, // (--cache: a file not checked again)
                     "not every error of '%.*s' is known here (%s): end with `_: ...`", len, fname,
                     any ? "it returns an error it holds" : "it calls a function not checked yet");
         }
@@ -1271,13 +1271,13 @@ static TypeId set_type(Check *c, NodeId id, TypeId t)
 // Can a value of type `from` be used where `to` is expected?
 int sema_is_any(SymId st)
 {
-    if (!st || SYM(st)->kind != SYM_STRUCT || !cx.std_dir)
+    if (!st || SYM(st)->kind != SYM_STRUCT || !opt.std_dir)
     {
         return 0;
     }
     int len;
     const char *name = symbol_name(st, &len);
-    return len == 3 && memcmp(name, "any", 3) == 0 && strcmp(cx.domains[cx.units[SYM(st)->unit].domain], cx.std_dir) == 0;
+    return len == 3 && memcmp(name, "any", 3) == 0 && strcmp(cx.domains[cx.units[SYM(st)->unit].domain], opt.std_dir) == 0;
 }
 
 static TypeId prim_type(const Token *t);
@@ -1337,12 +1337,12 @@ SymId sema_std_type(void)
     std_type_units = cx.nunits;
     std_type_syms = cx.syms.size;
     std_type_found = 0;
-    for (SymId s = 1; s < cx.syms.size && cx.std_dir; s++)
+    for (SymId s = 1; s < cx.syms.size && opt.std_dir; s++)
     {
         int len;
         const char *name = symbol_name(s, &len);
         if (SYM(s)->kind == SYM_STRUCT && !SYM(s)->owner && len == 4 && memcmp(name, "type", 4) == 0 &&
-            strcmp(cx.domains[cx.units[SYM(s)->unit].domain], cx.std_dir) == 0)
+            strcmp(cx.domains[cx.units[SYM(s)->unit].domain], opt.std_dir) == 0)
         {
             std_type_found = s;
             return s;
@@ -3905,7 +3905,7 @@ static void check_sys_call(Check *c, NodeId id, uint32_t at)
     note_effect(c, FX_SYSTEM, at);
     NodeId args = NODE(u, id)->b;
     // (with no --target, the C backend builds for this machine: its own compiler says)
-    if (target_get()->os == TOS_NONE || (cx.target_given && target_get()->os != TOS_LINUX))
+    if (target_get()->os == TOS_NONE || (opt.target_given && target_get()->os != TOS_LINUX))
     {
         diag_at(u, at, "error", "std.sys.call makes a Linux system call, and the target is %s: %s",
                 target_get()->name,
@@ -7074,8 +7074,8 @@ static void mv_used(Check *c, NodeId id, Local *l)
 // A file of std's own.
 static int mv_in_std(const Unit *u)
 {
-    size_t k = cx.std_dir ? strlen(cx.std_dir) : 0;
-    return k && strncmp(u->path, cx.std_dir, k) == 0 && u->path[k] == '/';
+    size_t k = opt.std_dir ? strlen(opt.std_dir) : 0;
+    return k && strncmp(u->path, opt.std_dir, k) == 0 && u->path[k] == '/';
 }
 
 // A place's text for a diagnostic: `b.items`, `vs[i]`, or "this value".
@@ -9869,9 +9869,9 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 
     if (flags & AST_F_LAZY)
     {
-        uint64_t t = cx.timing ? clock_ns() : 0;
+        uint64_t t = opt.timing ? clock_ns() : 0;
         body = parse_function_body(u, deferred_tok);
-        if (cx.timing)
+        if (opt.timing)
         {
             phase_end(PHASE_PARSE, t);
         }
@@ -10096,7 +10096,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // checked now, while the literal's nodes are here: once the body is released they are gone
         sema_drain_specs();
     }
-    if (cx.cache && sym && kind != AST_FN_LIT && body)
+    if (opt.cache && sym && kind != AST_FN_LIT && body)
     {
         cache_note_body(u, body, sema_fn_origin(sym)); // the functions this body names (cache.c)
     }
@@ -12342,7 +12342,7 @@ void sema_check_bodies(Unit *u)
     // all, and so does --cache, which keeps a file as checked for every program that loads it. The
     // ok line counts the calls and names resolved in the program's own files, the same whatever
     // part of std was checked, or skipped by the cache.
-    c.prune = u->in_std && !u->is_manifest && !cx.kinds && !cx.audit && !cx.cache && !cx.eager &&
+    c.prune = u->in_std && !u->is_manifest && !opt.kinds && !opt.audit && !opt.cache && !opt.eager &&
               module_reachable_known();
     NodeId *order;
     uint32_t n = check_order(u, &order); // the bodies: callees first

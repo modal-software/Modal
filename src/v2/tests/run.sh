@@ -178,6 +178,22 @@ else
     fail=1
 fi
 
+# ... and with the command line's options in every run: the reset between compilations used to
+# drop --sig, --audit, --warn and --target (a contract without effects, no audit at all)
+repeat_bad=
+for args in "--sig $EX/kinds.modal" "--audit $EX/run/field_use.modal" "--audit $EX/run/limits/main.modal" \
+            "--warn --target arm64-linux $EX/run/target/main.modal"; do
+    if [ "$($BIN $args 2>&1)" != "$($BIN --repeat 2 $args 2>&1)" ]; then
+        repeat_bad="$repeat_bad [$args]"
+    fi
+done
+if [ -z "$repeat_bad" ]; then
+    echo "ok    --repeat keeps the command line's options in every run"
+else
+    echo "FAIL  --repeat keeps the command line's options in every run:$repeat_bad"
+    fail=1
+fi
+
 C=$EX/errors/context.modal
 expect_output "a context must be a struct" "context.modal:2:.*a context must be a struct" $C
 expect_output "a context cannot be reassigned" "context.modal:8:.*context parameter: it cannot be reassigned" $C

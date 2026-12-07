@@ -219,7 +219,7 @@ static void find_std(const char *argv0)
     snprintf(probe, sizeof(probe), "%s/mod.modal", dir);
     if (access(probe, R_OK) == 0)
     {
-        cx.std_dir = dir;
+        opt.std_dir = dir;
     }
 }
 
@@ -284,7 +284,7 @@ int main(int argc, char **argv)
                 return 2;
             }
             target_set(t);
-            cx.target_given = 1;
+            opt.target_given = 1;
         }
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
         {
@@ -308,7 +308,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--mir") == 0)
         {
-            cx.show_mir = 1;
+            opt.show_mir = 1;
         }
         else if (strcmp(argv[i], "--cache") == 0)
         {
@@ -321,20 +321,20 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--sig") == 0)
         {
             show_sig = 1;
-            cx.kinds = 1;
+            opt.kinds = 1;
         }
         else if (strcmp(argv[i], "--warn") == 0)
         {
-            cx.warn = 1;
+            opt.warn = 1;
         }
         else if (strcmp(argv[i], "--audit") == 0)
         {
-            cx.audit = 1;
+            opt.audit = 1;
         }
         else if (strcmp(argv[i], "--stats") == 0)
         {
             show_stats = 1;
-            cx.stats = 1;
+            opt.stats = 1;
         }
         else if (argv[i][0] == '-' || entry)
         {
@@ -353,9 +353,9 @@ int main(int argc, char **argv)
     find_std(argv[0]); // only a compilation needs it: not --help, --backends or a usage error
     // A target is built by the native backend for its CPU; a native backend without a target
     // builds for this system.
-    if (cx.target_given)
+    if (opt.target_given)
     {
-        const char *cpu = cx.target->cpu == TCPU_X86_64 ? "x86_64" : "arm64";
+        const char *cpu = opt.target->cpu == TCPU_X86_64 ? "x86_64" : "arm64";
         if (!backend_given || strcmp(backend->name, "native") == 0)
         {
             backend = backend_find(cpu);
@@ -363,7 +363,7 @@ int main(int argc, char **argv)
         else if (strcmp(backend->name, cpu) != 0)
         {
             fprintf(stderr, "%s: fatal: target '%s' is built by the native backend, not '%s'\n",
-                    argv[0], cx.target->name, backend->name);
+                    argv[0], opt.target->name, backend->name);
             return 2;
         }
     }
@@ -391,8 +391,8 @@ int main(int argc, char **argv)
     types_init();
 
     // Printing the tree needs all of it, so --ast implies --eager.
-    cx.eager = (uint8_t)(eager || show_ast);
-    cx.timing = (uint8_t)show_time;
+    opt.eager = (uint8_t)(eager || show_ast);
+    opt.timing = (uint8_t)show_time;
 
     // Code generation is streamed while the program is checked, so the output is opened
     // before the first file is read. `--run` with a backend that can run the program in this
@@ -400,8 +400,8 @@ int main(int argc, char **argv)
     const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     int in_memory = run && !out_path && backend->can_run && backend->can_run();
     // A binary that leaves this machine carries no source: its guards say `trap N` (std.md §11).
-    cx.trap_codes = (uint8_t)(out_path && backend->function_mir);
-    if (cx.audit && !out_path && !run) // the code is made in memory, to be read, and not run
+    opt.trap_codes = (uint8_t)(out_path && backend->function_mir);
+    if (opt.audit && !out_path && !run) // the code is made in memory, to be read, and not run
     {
         const Backend *native = backend_find("native");
         if (native && native->can_run && native->can_run())
@@ -473,14 +473,13 @@ int main(int argc, char **argv)
             memcpy(best, cx.phase_ns, sizeof(best));
         }
         context_reset();
-        cx.eager = (uint8_t)(eager || show_ast);
-        cx.timing = (uint8_t)show_time;
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
+        codegen_restart(); // (--audit makes the code in memory: made again by the next run)
     }
 
     // Generating code needs every body checked in this run, so the cache is for checking.
-    cx.cache = (uint8_t)(use_cache && !out_path && !run);
+    opt.cache = (uint8_t)(use_cache && !out_path && !run);
     cache_open(entry);
 
     if (!unit_load(entry))
@@ -512,20 +511,7 @@ int main(int argc, char **argv)
                 return 1;
             }
         }
-        context kept = cx; // what the command line set
-        audit_reset();
-        context_reset();
-        cx.target = kept.target;
-        cx.target_given = kept.target_given;
-        cx.eager = kept.eager;
-        cx.timing = kept.timing;
-        cx.cache = kept.cache;
-        cx.show_mir = kept.show_mir;
-        cx.kinds = kept.kinds;
-        cx.stats = kept.stats;
-        cx.warn = kept.warn;
-        cx.audit = kept.audit;
-        cx.trap_codes = kept.trap_codes;
+        context_reset(); // (the command line's options are kept: `opt`)
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
         codegen_restart();
@@ -549,7 +535,7 @@ int main(int argc, char **argv)
         {
             remove(gen_path); // never leave a half-translated file behind
         }
-        else if (cx.trap_codes)
+        else if (opt.trap_codes)
         {
             char map[PATH_MAX + 8];
             snprintf(map, sizeof(map), "%s.traps", out_path);
@@ -582,7 +568,7 @@ int main(int argc, char **argv)
     {
         contract_print();
     }
-    if (cx.audit && !cx.errors)
+    if (opt.audit && !cx.errors)
     {
         audit_print();
     }
@@ -598,7 +584,7 @@ int main(int argc, char **argv)
         }
         printf("files %u  source %zu B  tokens %zu  nodes kept %zu  symbols %zu\n", cx.nunits,
                source, tokens, nodes, cx.syms.size - 1);
-        if (cx.cache)
+        if (opt.cache)
         {
             uint32_t cached = 0;
             for (uint32_t i = 0; i < cx.nunits; i++)

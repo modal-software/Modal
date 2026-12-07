@@ -3245,7 +3245,7 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
     uint64_t max_ram = build_config_int("max_ram", bare ? build_config_int("ram_size", 0) : 0);
     int len = 0;
     const char *rec = sn.recursive ? symbol_name(sn.recursive, &len) : "";
-    if (cx.stats)
+    if (opt.stats)
     {
         printf("memory    code %llu B, ram %llu B: value stack %llu B (%llu slots, %s), output "
                "%llu B, %u nested calls %llu B, runtime %llu B, entry %llu B\n",
