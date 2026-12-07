@@ -124,6 +124,12 @@ static void region_reserve_own(Region *r, RegionId id)
                        -1, 0);
         if (p != MAP_FAILED)
         {
+#ifdef MADV_NOHUGEPAGE
+            // Small pages: with transparent huge pages on (`always`, the default of several
+            // systems), the first write to a reservation is a 2 MB page made zero, ~0.4 ms each,
+            // where a program uses a few KB of most regions. That was most of a small compile.
+            madvise(p, size, MADV_NOHUGEPAGE);
+#endif
             r->base = (char *)p;
             r->reserved = size;
             r->shared = 0;
