@@ -723,6 +723,12 @@ expect_output "nor kept in a holder declared before the array's block" "view_kee
 expect_no_output "what outlives, or is kept where it ends with it, is legal" "view_keeps.modal:\(6[4-9]\|[7-9][0-9]\|1[0-9][0-9]\):" $VK
 VKM=$EX/errors/view_keeps_many.modal
 expect_output "a call with 42 arguments: the last is checked too" "view_keeps_many.modal:8:135.*views .a., an array local.*.stash. keeps its parameter .p29. in a module.s variable" $VKM
+VKD=$EX/errors/view_keeps_deep.modal
+expect_output "a view kept where a reference held in a local points" "view_keeps_deep.modal:20:19.*.keep. keeps its parameter .s. in" $VKD
+expect_output "nor where what a parameter holds points" "view_keeps_deep.modal:26:20.*.keep_deep. keeps its parameter .s. in" $VKD
+expect_output "nor in a writable view of structs" "view_keeps_deep.modal:31:19.*.keep_dyn. keeps its parameter .s. in" $VKD
+expect_output "nor a method keeping it where its field points" "view_keeps_deep.modal:37:12.*.set. keeps its parameter .s. in" $VKD
+expect_no_output "a holder of its own is legal" "view_keeps_deep.modal:\(4[0-9]\|5[0-9]\):" $VKD
 VL=$EX/errors/view_literal.modal
 expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
 expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL

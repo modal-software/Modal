@@ -1,0 +1,49 @@
+-- A view given to a call that keeps it where a reference held in a local, or in what a parameter
+-- refers to, points (R71): what that is is not known here, so a view of a local array is refused.
+holder: struct { []u8 b, u8 k }
+wrap: struct {
+    *holder next
+    set(self, s: []u8) { self.next.b = s }
+}
+keep(v: *holder, s: []u8) {
+    v.b = s
+}
+keep_deep(v: *wrap, s: []u8) {
+    v.next.b = s
+}
+keep_dyn(v: *[..]holder, s: []u8) {
+    v[0].b = s
+}
+u64 via_field(h: *holder) {
+    [3]u8 a = {}
+    wrap w = wrap{ next: h }
+    keep(w.next, a[0..])
+    return 0
+}
+u64 via_deep(h: *holder) {
+    [3]u8 a = {}
+    wrap w = wrap{ next: h }
+    keep_deep(&w, a[0..])
+    return 0
+}
+u64 via_view(hs: *[..]holder) {
+    [3]u8 a = {}
+    keep_dyn(hs, a[0..])
+    return 0
+}
+u64 via_method(h: *holder) {
+    [3]u8 a = {}
+    wrap w = wrap{ next: h }
+    w.set(a[0..])
+    return 0
+}
+-- legal: the holder is declared after the array and is its own memory
+u64 own() {
+    [3]u8 a = {}
+    holder mine = holder{ b: "x", k: 0 }
+    keep(&mine, a[0..])
+    return 0
+}
+main(): u8 {
+    return 0
+}

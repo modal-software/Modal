@@ -8281,27 +8281,54 @@ typedef struct
     uint32_t bits; // VW_D_BITS: the parameters of this function it refers to
 } VwDst;
 
-// What a place (the target of an assignment, a reference given with an argument) refers to.
-static VwDst vw_dst(Check *c, NodeId target)
+// What a place (the target of an assignment, a reference given with an argument) refers to. deref:
+// target is a reference, and it is what that points to that is asked (`&w` is w's own memory; `w.next`
+// points to what a field of w holds).
+static VwDst vw_dst(Check *c, NodeId target, int deref)
 {
     Unit *u = c->u;
     NodeId root = target;
     const AstNode *r = NODE(u, root);
+    int through = deref; // the references to structs followed from the root to the place: `p.f`, `*p`
+    while (r->kind == AST_PAREN_GROUP)
+    {
+        root = r->a;
+        r = NODE(u, root);
+    }
+    if (through && r->kind == AST_UNARY_OP && TOK(u, r->tok)->kind == TOK_AMP)
+    {
+        through = 0; // (`&x`: x's own)
+    }
     while ((r->kind == AST_UNARY_OP && (TOK(u, r->tok)->kind == TOK_AMP || TOK(u, r->tok)->kind == TOK_STAR)) ||
            r->kind == AST_INDEX || r->kind == AST_PAREN_GROUP || r->kind == AST_SELECTOR)
     {
+        TypeId bt = r->kind == AST_UNARY_OP ? T_NONE : u->types[r->a];
+        if (r->kind == AST_UNARY_OP ? TOK(u, r->tok)->kind == TOK_STAR
+                                    : type_kind(bt) == T_PTR && type_kind(type_ref(bt)) == T_STRUCT)
+        {
+            through++; // (a reference to a struct: what it points to; a buffer is its owner's memory)
+        }
         root = r->a;
         r = NODE(u, root);
     }
     VwDst global = {VW_D_GLOBAL, 0, 0};
     if (is_self_node(u, root) && c->has_self && !c->literal)
     {
-        return (VwDst){VW_D_BITS, 0, PW_SELF};
+        // (a reference held in what self refers to: what that refers to is not known)
+        return through > (type_kind(u->types[root]) == T_PTR) ? global : (VwDst){VW_D_BITS, 0, PW_SELF};
     }
     Local *l = local_named(c, root);
     if (!l || (c->literal && l - c->locals < c->fn_base))
     {
         return global;
+    }
+    if (through > (type_kind(u->types[root]) == T_PTR || type_kind(u->types[root]) == T_DYN_MUT))
+    {
+        return global; // (a reference held in what a parameter refers to, or in a local: not known)
+    }
+    if (through && (type_kind(u->types[root]) == T_STRUCT || type_kind(u->types[root]) == T_ARRAY))
+    {
+        return global; // (a reference held in a local: what it refers to is not known)
     }
     if (type_kind(u->types[root]) == T_STRUCT || type_kind(u->types[root]) == T_ARRAY)
     {
@@ -8520,9 +8547,9 @@ static void vw_stores(Check *c, NodeId call, SymId fn)
             {
                 d = (VwDst){VW_D_BITS, 0, PW_SELF};
             }
-            else if (pr[j].bit == PW_SELF || type_kind(u->types[pr[j].arg]) == T_PTR)
+            else if (pr[j].bit == PW_SELF || type_kind(u->types[pr[j].arg]) == T_PTR || type_kind(u->types[pr[j].arg]) == T_DYN_MUT)
             {
-                d = vw_dst(c, pr[j].arg);
+                d = vw_dst(c, pr[j].arg, type_kind(u->types[pr[j].arg]) != T_STRUCT);
             }
             else
             {
@@ -8542,7 +8569,7 @@ static void vw_store(Check *c, NodeId target, NodeId value, TypeId want)
     {
         return;
     }
-    VwDst d = vw_dst(c, target);
+    VwDst d = vw_dst(c, target, 0);
     if (d.kind == VW_D_LOCAL)
     {
         return; // (its own memory: dies_bind)
