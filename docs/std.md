@@ -395,8 +395,8 @@ at compile time, so what the program does at run time is known before it runs:
   `p: pair(u8) = {}`, `pair(u64) q = {}`. Each is made once, from the struct's text, with T the
   type given (`pair(point)` too). For now: the struct's field types are the parameters, numbers
   and other type functions' structs (a struct of the defining file is not seen by name), a literal
-  `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet, and a function over `pair(T)` is the
-  next step.
+  `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet. A function over one is generic by a
+  type variable (R49): `swap(p: *pair(T))`, `T total(p: pair(T))` read T from the struct given.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

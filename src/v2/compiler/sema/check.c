@@ -4113,6 +4113,14 @@ static int type_vars_in(const Unit *u, NodeId t, SymId owner, Bound *b, int k, i
             t = n->b;
             continue;
         }
+        if (n->kind == AST_TYPE_APPLY) // `vec(T)`
+        {
+            for (NodeId q = n->a; q; q = NEXT(u, q))
+            {
+                k = type_vars_in(u, q, owner, b, k, depth + 1);
+            }
+            return k;
+        }
         if (n->kind == AST_TYPE_NAME)
         {
             NameId name = n->aux ? 0 : token_name(TOK(u, n->tok));
@@ -4147,6 +4155,28 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
         if (n->kind == AST_TYPE_NAME)
         {
             return !n->aux && token_name(TOK(u, n->tok)) == name ? at : T_NONE;
+        }
+        if (n->kind == AST_TYPE_APPLY) // `vec(T)` given a `vec(u8)`: T is what that struct was made with
+        {
+            const TypeId *made;
+            uint32_t nm = 0;
+            SymId fn = type_kind(at) == T_STRUCT ? module_type_fn_of(type_ref(at), &made, &nm) : 0;
+            const Token *ft = fn ? TOK(&cx.units[SYM(fn)->unit], SYM(fn)->tok) : NULL;
+            const Token *nt = TOK(u, n->tok);
+            if (!fn || ft->len != nt->len || memcmp(TSTART(ft), TSTART(nt), nt->len) != 0)
+            {
+                return T_NONE;
+            }
+            uint32_t i = 0;
+            for (NodeId q = n->a; q && i < nm; q = NEXT(u, q), i++)
+            {
+                TypeId r = infer_type_var(u, q, made[i], name);
+                if (r != T_NONE)
+                {
+                    return r;
+                }
+            }
+            return T_NONE;
         }
         if (n->kind == AST_TYPE_PTR && type_kind(at) == T_PTR)
         {

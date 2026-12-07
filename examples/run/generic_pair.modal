@@ -1,0 +1,25 @@
+-- A function over a type function's struct: `pair(T)` in a parameter reads T from the struct
+-- given (pair(u8): T is u8), as `[]T` reads it from an array. Made once per type.
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+pair(T: type): struct {
+    T a
+    T b
+}
+T total(p: pair(T)): p.a + p.b
+swap(p: *pair(T)) {
+    T t = p.a
+    p.a = p.b
+    p.b = t
+}
+main(): u8 {
+    p: pair(u8) = {}
+    p.a = 3
+    p.b = 4
+    pair(u64) q = {}
+    q.a = 1000
+    swap(&q)
+    print(total(p), q.a, q.b, total(q))
+    return 0
+}
