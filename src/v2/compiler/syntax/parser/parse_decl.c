@@ -18,6 +18,48 @@
 
 static NodeId parse_struct_body(Parser *p);
 
+// `[N + 1]T`, `[xs.len - 1]T`: a length written as an expression (the owner, after R41). From the
+// '[' at t, the token after its ']' when what is between reads as a length, on one line, with no
+// braces, no assignment and no comma (an array literal `[a, b]` has one); else NULL.
+const Token *length_bracket_end(const Token *t)
+{
+    int depth = 0;
+    for (const Token *k = t; k->kind != TOK_EOF; k++)
+    {
+        if (k != t && k->nl)
+        {
+            return NULL;
+        }
+        switch (k->kind)
+        {
+        case TOK_LBRACKET:
+        case TOK_LPAREN:
+            depth++;
+            break;
+        case TOK_RPAREN:
+            depth--;
+            break;
+        case TOK_RBRACKET:
+            if (--depth == 0)
+            {
+                return k + 1;
+            }
+            break;
+        case TOK_LBRACE:
+        case TOK_RBRACE:
+        case TOK_EQ:
+        case TOK_DEFINE:
+        case TOK_SEMICOLON:
+        case TOK_COMMA:
+        case TOK_COLON:
+            return NULL;
+        default:
+            break;
+        }
+    }
+    return NULL;
+}
+
 int type_starts_at(const Token *t)
 {
     switch (t->kind)
@@ -27,12 +69,21 @@ int type_starts_at(const Token *t)
     case TOK_STRUCT:
         return 1;
     case TOK_LBRACKET: // `[]T`, `[N]T` with N a number or a constant's name, or `[xs.len]T`
-        return t[1].kind == TOK_RBRACKET ||
-               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT ||
-                 t[1].kind == TOK_DOTDOT) &&
-                t[2].kind == TOK_RBRACKET) ||
-               (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
-                t[4].kind == TOK_RBRACKET);
+    {
+        if (t[1].kind == TOK_RBRACKET ||
+            ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT ||
+              t[1].kind == TOK_DOTDOT) &&
+             t[2].kind == TOK_RBRACKET) ||
+            (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
+             t[4].kind == TOK_RBRACKET))
+        {
+            return 1;
+        }
+        const Token *after = (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_LPAREN)
+                                 ? length_bracket_end(t)
+                                 : NULL; // `[N + 1]T`: the element's type follows on the line
+        return after && !after->nl && after > t + 2 && type_starts_at(after);
+    }
     default:
         return 0;
     }
@@ -54,7 +105,7 @@ NodeId parse_type(Parser *p)
     {
     case TOK_LBRACKET:
         parser_advance(p);
-        if (p->current->kind == TOK_NUMBER || p->current->kind == TOK_IDENTIFIER) // [N]T: an array
+        if (p->current->kind == TOK_NUMBER || p->current->kind == TOK_IDENTIFIER || p->current->kind == TOK_LPAREN) // [N]T, [N + 1]T: an array
         {
             NodeId length = parse_expression(p);
             if (length && parser_consume(p, TOK_RBRACKET, "expected ']' after the array's length"))
@@ -778,6 +829,12 @@ int local_decl_at(const Token *t)
                  k[3].kind == TOK_IDENTIFIER && k[4].kind == TOK_RBRACKET) // [xs.len]T
         {
             k += 5;
+        }
+        else if (k->kind == TOK_LBRACKET &&
+                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_LPAREN) &&
+                 length_bracket_end(k) && !length_bracket_end(k)->nl) // [N + 1]T
+        {
+            k = length_bracket_end(k);
         }
         else
         {

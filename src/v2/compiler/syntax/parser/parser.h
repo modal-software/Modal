@@ -87,6 +87,7 @@ int local_decl_at(const Token *t);            // a statement here declares a loc
 int parse_local(Parser *p, NodeList *into);   // `name: T = v`, `T name [= v]`, onto `into`
 NodeId parse_type(Parser *p);
 int type_starts_at(const Token *t);
+const Token *length_bracket_end(const Token *t); // `[N + 1]`: the token after the ']', or NULL
 NodeId parse_params(Parser *p, int *has_self);
 NodeId parse_import_items(Parser *p, const Token *open);
 

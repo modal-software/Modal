@@ -161,7 +161,7 @@ static int declaration_shape(const Token *t)
 {
     const Token *k = t + 2;
     return (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_EQ) || is_builtin_type(k) ||
-           (k->kind == TOK_LBRACKET && (k[1].kind == TOK_RBRACKET || ((k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER) && k[2].kind == TOK_RBRACKET))) ||
+           (k->kind == TOK_LBRACKET && type_starts_at(k)) ||
            k->kind == TOK_STAR || k->kind == TOK_STRUCT;
 }
 

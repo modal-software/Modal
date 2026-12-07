@@ -1775,6 +1775,63 @@ static TypeId prim_type(const Token *t)
 
 // Turns a type as written into a TypeId. `owner` gives `self` its meaning. With `loud` the
 // errors are reported; signatures are resolved loudly once and quietly afterwards.
+// An array's written length: a number, a module's immutable constant, or an expression of them,
+// `[N + 1]T`, `[N * 2 - 1]T` (the owner, after R41: `[EXPR]T`). A type is resolved before any
+// body is checked, so a name is looked up here, among the module's constants. 0 when it is not
+// known now.
+static int length_value(const Unit *u, NodeId id, Exact *out)
+{
+    const AstNode *n = NODE(u, id);
+    if (exact_value(u, id, out))
+    {
+        return 1;
+    }
+    switch (n->kind)
+    {
+    case AST_PAREN_GROUP:
+        return length_value(u, n->a, out);
+    case AST_IDENT:
+    {
+        if (!u->scope)
+        {
+            return 0;
+        }
+        SymId s = scope_find_token(u->scope, TOK(u, n->tok));
+        if (!s || SYM(s)->kind != SYM_CONST || SYM(s)->owner)
+        {
+            return 0;
+        }
+        const Unit *h = &cx.units[SYM(s)->unit];
+        const AstNode *d = NODE(h, SYM(s)->decl);
+        NodeId init = d->kind == AST_DEFINE ? d->a : d->kind == AST_FIELD_DECL && !(d->flags & AST_F_MUT) ? d->b : 0;
+        return init && length_value(h, init, out);
+    }
+    case AST_BIN_OP:
+    {
+        Exact a, b;
+        if (!length_value(u, n->a, &a) || !length_value(u, n->b, &b))
+        {
+            return 0;
+        }
+        switch (TOK(u, n->tok)->kind)
+        {
+        case TOK_PLUS:
+            return !__builtin_add_overflow(a, b, out);
+        case TOK_MINUS:
+            return !__builtin_sub_overflow(a, b, out);
+        case TOK_STAR:
+            return !__builtin_mul_overflow(a, b, out);
+        case TOK_SLASH:
+            return b != 0 && (*out = a / b, 1);
+        default:
+            return 0;
+        }
+    }
+    default:
+        return 0;
+    }
+}
+
 static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
 {
     if (!tn)
@@ -1841,20 +1898,7 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
             }
             return t;
         }
-        int known = exact_value(u, n->b, &len);
-        if (!known && NODE(u, n->b)->kind == AST_IDENT && u->scope)
-        {
-            // `[N]u8`: a type is resolved before any body is checked, so the name is looked up
-            // here, among the module's immutable constants.
-            SymId s = scope_find_token(u->scope, TOK(u, NODE(u, n->b)->tok));
-            if (s && SYM(s)->kind == SYM_CONST && !SYM(s)->owner)
-            {
-                const Unit *h = &cx.units[SYM(s)->unit];
-                const AstNode *d = NODE(h, SYM(s)->decl);
-                NodeId init = d->kind == AST_DEFINE ? d->a : d->kind == AST_FIELD_DECL && !(d->flags & AST_F_MUT) ? d->b : 0;
-                known = init && exact_value(h, init, &len);
-            }
-        }
+        int known = length_value(u, n->b, &len);
         if (!known && resolving_signature && NODE(u, n->b)->kind == AST_SELECTOR)
         {
             return T_NONE; // `[xs.len]U` in a generic signature: each call binds it
