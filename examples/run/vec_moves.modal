@@ -5,6 +5,7 @@
 print := import("std").io.print
 vec := import("std").vec
 point: struct { u32 x, u32 y }
+bag: struct { items: vec(u32), u32 tag }
 
 -- By value: the vec moves here, and this function gives its memory back.
 u64 sum_and_free(xs: vec(u32)) {
@@ -20,6 +21,15 @@ u64 sum_and_free(xs: vec(u32)) {
 -- By reference: nothing moves.
 u64 count(xs: *vec(u32)) {
     return xs.len
+}
+
+-- A vec kept in a field, read through a reference to its struct.
+u64 total(b: *bag) {
+    u64 s = 0
+    for x: b.items {
+        s = s + u64(x)
+    }
+    return s
 }
 
 -- The result moves out to the caller.
@@ -68,6 +78,10 @@ main(): u8 {
     vec(u8) empty = {}
     e := empty.copy()
     print(e.len, e.cap)
+    vec(u32) held = made(3)
+    bag b = bag{ items: held, tag: 5 }   -- held moves into the field
+    b.items[0] = 7
+    print(b.items.len, b.items[0], b.tag, total(&b))
     zs.free()
     vec(u32) mine = xs   -- a parameter is immutable: moved to a local that frees it
     mine.free()

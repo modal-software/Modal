@@ -2943,6 +2943,16 @@ static void reach_compute(void)
                 REACH(m);
             }
         }
+        if (sym->kind == SYM_TYPEFN) // `vec(u32)`: its file's functions, reached by a stage (`xs.push(v)`)
+        {
+            for (SymId m = 1; m < n; m++)
+            {
+                if (SYM(m)->unit == sym->unit && SYM(m)->kind == SYM_METHOD && !SYM(m)->owner)
+                {
+                    REACH(m);
+                }
+            }
+        }
         if (sym->kind == SYM_IMPORT)
         {
             SymId target = module_binding_target(s);
