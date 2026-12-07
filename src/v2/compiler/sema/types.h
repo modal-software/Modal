@@ -27,7 +27,7 @@ typedef enum
     T_I32,
     T_I64,
     T_INT,
-    T_STR,    // []u8
+    T_STR,    // []u8: the slice [..]u8 (kind T_DYN, ref T_U8), at a fixed id
     T_EXTERN, // comes from outside the checked program (std): anything is allowed on it
     T_MODULE, // `self` of a module-level function
     T_ERROR,  // an error (guards.md §5): one word, its number; nil (0) is ok

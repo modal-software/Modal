@@ -1,9 +1,10 @@
--- A slice's bound the compiler knows is checked now; a []u8 is not sliced yet.
+-- A slice's bound the compiler knows is checked now; a []u8 is sliced as [..]u8, and read only.
 main(): u8 {
     [5]u32 x
     a := x[6..]
     b := x[..7]
     s := "abc"
     c := s[1..]
+    c[0] = 2
     return 0
 }

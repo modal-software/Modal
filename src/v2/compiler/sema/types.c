@@ -47,11 +47,14 @@ void types_init(void)
 {
     for (uint8_t k = 0; k < T__PRIM_COUNT; k++)
     {
-        type_push(k, k == T_STR ? T_U8 : 0, 0); // a primitive's id is its kind; []u8's elements are u8
+        type_push(k, 0, 0); // a primitive's id is its kind
     }
+    // []u8 is [..]u8, the slice of bytes: a fixed id, interned as that slice
+    cx.types.data[T_STR] = (Type){T_DYN, T_U8, 0};
     type_map_cap = 64;
     type_map = (uint32_t *)arena_alloc(type_map_cap * sizeof(uint32_t));
     memset(type_map, 0, type_map_cap * sizeof(uint32_t));
+    type_map_put(T_STR);
 }
 
 static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
@@ -71,11 +74,12 @@ static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
     }
 
     TypeId id = type_push((uint8_t)kind, ref, len);
-    if ((cx.types.size - T__PRIM_COUNT) * 2 > type_map_cap) // keep the table under half full
+    if ((cx.types.size - T__PRIM_COUNT + 1) * 2 > type_map_cap) // keep the table under half full (and []u8)
     {
         type_map_cap *= 2;
         type_map = (uint32_t *)arena_alloc(type_map_cap * sizeof(uint32_t));
         memset(type_map, 0, type_map_cap * sizeof(uint32_t));
+        type_map_put(T_STR);
         for (TypeId t = T__PRIM_COUNT; t < cx.types.size; t++)
         {
             type_map_put(t);
@@ -132,7 +136,7 @@ char *type_str(TypeId t, char *buf, size_t cap)
     buf[0] = '\0';
     for (;;)
     {
-        TypeKind k = type_kind(t);
+        TypeKind k = t == T_STR ? T_STR : type_kind(t); // ([..]u8 is spelled []u8)
         if (k < T__PRIM_COUNT)
         {
             snprintf(buf + n, cap - n, "%s", prims[k]);

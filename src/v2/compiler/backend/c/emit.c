@@ -2430,7 +2430,7 @@ static void emit_index(Emit *e, NodeId id)
         PUT(e, "); ");
         if (n->aux & INDEX_FROM)
         {
-            PUT(e, "(m_dyn){(const char *)");
+            PUT(e, "(m_dyn){(const uint8_t *)");
             put(e, tmp);
             PUT(e, ".ptr + ");
             put(e, k);
@@ -4255,17 +4255,12 @@ static const char *const prelude =
     "#include <unistd.h>\n" // write: the only system interface the program uses (docs/std.md §1)
     "#include <setjmp.h>\n" // a boundary (`n, e := f()`, guards.md §5): a panic below comes back to it
     "\n"
-    "typedef struct\n"
+    "typedef struct\n" // `[..]T`: a length only the run knows; a []u8 is one, [..]u8
     "{\n"
     "    const uint8_t *ptr;\n"
-    "    size_t len;\n"
-    "} m_str;\n"
-    "\n"
-    "typedef struct\n" // `[..]T`: a length only the run knows
-    "{\n"
-    "    const void *ptr;\n"
     "    uint64_t len;\n"
     "} m_dyn;\n"
+    "typedef m_dyn m_str;\n"
     "\n"
     "#define M_STR(s) ((m_str){(const uint8_t *)(s), sizeof(s) - 1})\n"
     // std.sys.call: a Linux system call, made here (no C library function is called for it).

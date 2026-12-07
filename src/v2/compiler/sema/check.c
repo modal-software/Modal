@@ -8775,6 +8775,14 @@ static int is_zero_literal(const Unit *u, NodeId e)
 
 // `[..]T` is, for now, the type of an immutable parameter only: a view of the caller's array,
 // read in place. A local, a result or a field of it waits for the std types array and vec.
+// A slice that is, for now, a parameter's or an immutable local's only. Not a []u8 ([..]u8): a
+// result, a module variable, a mutable local or parameter of it are built (one rebinds the view;
+// its bytes stay read only).
+static int dyn_only(TypeId t)
+{
+    return type_is_slice(t) && t != T_STR;
+}
+
 static void dyn_only_param(Unit *u, uint32_t tok)
 {
     diag_at(u, tok, "error",
@@ -9034,7 +9042,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     result_of = kind == AST_FN_LIT ? 0 : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(u, ret_node, owner, 1);
     result_of = outer_result;
-    if (type_is_slice(c->ret))
+    if (dyn_only(c->ret))
     {
         dyn_only_param(u, ret_node ? NODE(u, ret_node)->tok : NODE(u, fn)->tok);
         c->ret = T_NONE;
@@ -9061,7 +9069,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         if (!is_self_token(TSTART(name), (int)name->len))
         {
             TypeId pt = param_type(u, p, owner, 1);
-            if (type_is_slice(pt) && (NODE(u, p)->flags & AST_F_MUT))
+            if (dyn_only(pt) && (NODE(u, p)->flags & AST_F_MUT))
             {
                 dyn_only_param(u, NODE(u, p)->tok); // `[..]u32 xs`: the view is read, never written
             }
@@ -10094,7 +10102,7 @@ static TypeId check_expr(Check *c, NodeId id)
             break;
         }
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
-        if (type_is_slice(declared) && (n->flags & AST_F_MUT))
+        if (dyn_only(declared) && (n->flags & AST_F_MUT))
         {
             dyn_only_param(u, n->tok); // `[..]u32 ys = xs`: a slice that writes waits (`ys: [..]u32 = xs` reads)
             declared = T_NONE;
@@ -10409,7 +10417,7 @@ static void check_field(Check *c, NodeId decl, SymId owner)
             diag_at(c->u, NODE(c->u, decl)->tok, "error", "a struct has one nameless field, its body: name the others");
         }
     }
-    if (type_is_slice(declared) && !owner) // a module variable of it: a field holds one (the std's vec)
+    if (dyn_only(declared) && !owner) // a module variable of it: a field holds one (the std's vec)
     {
         dyn_only_param(c->u, n->tok);
         return;
