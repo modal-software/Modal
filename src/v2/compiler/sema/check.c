@@ -45,6 +45,7 @@ typedef struct
     uint32_t depth;                 // specializations made inside one another down to this one
     uint32_t call_unit, call_tok;   // the call that made it: where a false constant assert is shown
     uint8_t assert_told;            // (one such report for it)
+    SymId next;                     // the next clause's specialization, made with its check
 } Spec;
 // 0 a type, 1 a value, 2 a function (its symbol in values); is_value NULL: all types.
 #define SPEC_IS_VALUE(sp, i) ((sp)->is_value ? (sp)->is_value[i] : 0)
@@ -5277,6 +5278,9 @@ static SymId function_argument_into(Check *c, SymId fn, int pi, NodeId a, const 
 
 static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, const int *index,
                               const NameId *names, int ntypes, int k, TypeId *types, uint64_t *values);
+static SymId spec_made(Check *c, SymId fn, uint32_t at, const int *index, const NameId *names, int ntypes, int k,
+                       TypeId *types, uint64_t *values, uint32_t depth);
+static void spec_next_clause(Check *c, SymId fn);
 
 // Any number of parameters known while compiling: the arguments' types and values are found in
 // arrays of their count, which the specialization made for them copies.
@@ -5443,9 +5447,58 @@ static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, cons
             return 0;
         }
     }
-    Spec *sp = spec_find(fn, k, types, values);
     const Spec *parent = c->fn ? spec_of(c->fn) : NULL; // made inside another: one deeper
-    uint32_t depth = parent ? parent->depth + 1 : 0;
+    return spec_made(c, fn, at, index, names, ntypes, k, types, values, parent ? parent->depth + 1 : 0);
+}
+
+// A specialization of a clause goes on to the next clause made for the same bindings (`xs: []T`'s
+// length, T): each is matched by its parameter, a type variable by its name.
+static void spec_next_clause(Check *c, SymId fn)
+{
+    Spec *sp = (Spec *)spec_of(fn);
+    if (!sp || sp->next)
+    {
+        return;
+    }
+    SymId next = sema_next_clause(&cx.units[SYM(sp->of)->unit], sp->of);
+    const int *index, *from;
+    const NameId *names, *from_names;
+    int ntypes, from_types;
+    int k = next ? compile_params(next, &index, &names, &ntypes) : 0;
+    if (!k)
+    {
+        sp->next = next;
+        return;
+    }
+    int n = compile_params(sp->of, &from, &from_names, &from_types);
+    TypeId *types = (TypeId *)grow_or_die(NULL, (size_t)k * sizeof(TypeId));
+    uint64_t *values = (uint64_t *)grow_or_die(NULL, (size_t)k * sizeof(uint64_t));
+    int found = 1;
+    for (int j = 0; j < k && found; j++)
+    {
+        found = 0;
+        for (int i = 0; i < n && !found; i++)
+        {
+            found = (j < ntypes) == (i < from_types) &&
+                    (index[j] < 0 ? from[i] < 0 && from_names[i] == names[j] : from[i] == index[j]);
+            if (found)
+            {
+                types[j] = sp->types[i];
+                values[j] = sp->values[i];
+            }
+        }
+    }
+    sp->next = found ? spec_made(c, next, SYM(sp->of)->tok, index, names, ntypes, k, types, values, sp->depth) : 0;
+    free(types);
+    free(values);
+}
+
+// The specialization of fn for these bindings: found, or made and queued (depth: how many
+// specializations it is made inside).
+static SymId spec_made(Check *c, SymId fn, uint32_t at, const int *index, const NameId *names, int ntypes, int k,
+                       TypeId *types, uint64_t *values, uint32_t depth)
+{
+    Spec *sp = spec_find(fn, k, types, values);
     if (!sp && depth >= SPEC_DEPTH_MAX)
     {
         int len;
@@ -9018,6 +9071,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     {
         // A pattern that does not match goes on to the next clause: what it does, raises and lets
         // fail, the call does.
+        spec_next_clause(c, sym);
         note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
     }
     c->literal = kind == AST_FN_LIT ? sym : 0;
@@ -10992,6 +11046,11 @@ static int same_group(SymId a, SymId b)
 // parameters. 0 if `fn` has no patterns (it takes every value).
 SymId sema_next_clause(Unit *u, SymId fn)
 {
+    const Spec *sp = spec_of(fn);
+    if (sp)
+    {
+        return sp->next; // (made with its check: spec_next_clause)
+    }
     int patterns = 0;
     for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p))
     {

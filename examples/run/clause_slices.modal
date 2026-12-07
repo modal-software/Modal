@@ -1,0 +1,31 @@
+-- A clause set taking `xs: []T` is made once per argument length, and each clause with it: a
+-- pattern that does not match goes on to the next clause made for the same length (a tail call).
+print := import("std").io.print
+
+-- a sum over a []u32, 100,000 deep: the first clause ends it, the next recurses
+u64 cnt(xs: []u32, u64 0, u64 acc): acc
+u64 cnt(xs: []u32, u64 k, u64 acc): cnt(xs, k - 1, acc + u64(xs[k - k / xs.len * xs.len]))
+
+-- three clauses, the middle one on a second value
+u64 pick(xs: []u32, u64 0): 0
+u64 pick(xs: []u32, u64 1): u64(xs[0]) + 100
+u64 pick(xs: []u32, u64 k): u64(xs[xs.len - 1]) + k
+
+-- no result: the last clause takes the values none before took
+nil walk(xs: []u32, u64 0): print("walked", xs.len, xs[0])
+nil walk(xs: []u32, u64 k): walk(xs, k - 1)
+
+main(): u8 {
+    [3]u32 xs
+    xs[0] = 1
+    xs[1] = 2
+    xs[2] = 3
+    [5]u32 ys
+    ys[0] = 10
+    ys[4] = 50
+    print("cnt", cnt(xs, 100000, 0), cnt(ys, 100000, 0))
+    print("pick", pick(xs, 0), pick(xs, 1), pick(xs, 7), pick(ys, 1), pick(ys, 7))
+    walk(xs, 100000)
+    walk(ys, 100000)
+    return 0
+}
