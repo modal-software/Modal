@@ -1,0 +1,45 @@
+-- []u8 is [..]u8: the address of its bytes and their count. Slicing it copies nothing;
+-- `s[a..]` starts at a, `s[..b]` ends at b, the last byte it keeps.
+print := import("std").io.print
+
+u64 sum(xs: [..]u8) {
+    u64 t = 0
+    for x: xs { t = t + u64(x) }
+    return t
+}
+
+[]u8 rest([]u8 s, u64 n): s[n..]
+[]u8 first(xs: [..]u8, u64 n): xs[..n]
+
+-- the first word: up to the first space
+[]u8 word([]u8 s, u64 i) {
+    if i >= s.len { return s }
+    if s[i] == 32 { return s[..i - 1] }
+    return word(s, i + 1)
+}
+
+[]u8 kept = "module text"
+
+main(): u8 {
+    s := "hello world"
+    print(s[6..], s[..4], s[2..4], s[11..].len)
+    print(sum(s), sum(s[6..]), rest(s, 3), first(s, 2), word(s, 0))
+    [5]u8 a = {}
+    a[0] = 72
+    a[1] = 105
+    []u8 v = a -- an array's bytes, in place
+    print(v[..1], v.len, sum(a))
+    []u8 t = a[..1]
+    print(t)
+    t = s[..2] -- a []u8 local is rebound; its bytes stay read only
+    print(t, t.at > 0)
+    p := &a[1..]
+    p[0] = 111 -- written through a slice that writes: v sees it
+    print(a[..1], v[..1])
+    kept = kept[7..]
+    print(kept)
+    print(s.(fold(u64(0), (acc, c): acc + u64(c == 111))))
+    n := s.len
+    print(s[n - 3..], s[n..].len)
+    return 0
+}

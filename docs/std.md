@@ -359,6 +359,13 @@ at compile time, so what the program does at run time is known before it runs:
   the type is inferred: `c := a` (as `c: [4]u8 = a`, `[4]u8 c = a`) copies; `r := &a` is a
   `*[4]u8`. `@` for references was proposed and rejected (counter-intuitive).
 - `s[i]` on a `[]u8` reads a byte (read only), bounded by its length.
+- **`[]u8` is `[..]u8`** (2026-12): one type, spelled `[]u8`, the address of its bytes and their
+  count (two words; in C, `m_dyn`). A literal is its bytes in the program's data and its length.
+  `s.len` and `s.at` read the two words; `s[2..]`, `s[..2]` slice it without a copy; a `[..]u8`
+  parameter takes text, and a `[]u8` one takes an array's or a slice's bytes (`[]u8 v = a`). Its
+  bytes are read only. Unlike other slices, a `[]u8` is a result, a field, a module variable and a
+  mutable local or parameter (`t = s[..2]` rebinds the view). A view of a local array does not
+  outlive it: nothing checks that a function does not return one.
 - **Later modalities** (the owner's list): `[..N]T` (a length from 0 to N, in place), and
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
@@ -374,13 +381,13 @@ at compile time, so what the program does at run time is known before it runs:
   (`T first(xs: [..]T): xs[0]`). For now it is an immutable parameter's type only, read in place:
   its elements cannot be assigned, and a local, a result, a field or a mutable parameter of it
   is an error until std's `array` and `vec` (study, "À espera do dono: o tipo array da std").
-  `[]u8` keeps its own representation (the string's: a pointer to its length and bytes).
+  `[..]u8` is `[]u8`, which has none of these limits (above).
 - **Slices** (the owner, R44, R46): `x[2..]` is the elements from 2 to the end, `x[..2]` those
   from 0 to 2, `x[1..3]` from 1 to 3 (`..` takes its end, as `for i: 0..3` does; `x[2..1]` is
   empty), each a `[..]T` over x's own elements (nothing is copied); a slice slices again
   (`parte[..2]`), goes to a `[..]T` parameter, or is bound to an immutable local (`parte :=
   x[2..]`, `ys: [..]u32 = x`). A bound the compiler knows is checked now, any other when it runs
-  ("slice out of range"). A `[]u8` is not sliced yet.
+  ("slice out of range"). A `[]u8` slices the same way, into a `[]u8`.
 - **A slice that writes, `*[..]T`** (R45), as Rust's `&mut y[1..]`: `parte_mut := &y[1..]`, then
   `parte_mut[0] = 99` writes y[1]. `&` makes one from a slice of an array declared type-first,
   of what a pointer points to, or of another slice that writes (its own slices write too); `&y`
