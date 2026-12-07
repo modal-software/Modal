@@ -939,6 +939,15 @@ printf 'print := import("std").io.print\nlib := import("./lib")\nu64 seed = 2\nm
 scale_same "a file's function bound by name runs (and what it calls)" "$SC/unreached.modal" "9"
 expect_output "a function of another file main cannot reach is not generated" "^functions 3 " "$SC/unreached.modal" --backend native -o "$SC/unreached" --stats
 expect_output "a file imported as a module is generated whole" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+awk 'BEGIN { n = 100000
+    for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1
+    printf "[]u8 f%d(xs: []u8): xs[..1]\nmain(): u8 { [3]u8 a = {}\n v := f0(a)\n return u8(v.len) }\n", n }' > "$SC/chain.modal"
+if (ulimit -s 8192; $BIN "$SC/chain.modal" 2>&1) | grep -q "^ok: .*100002 declarations"; then
+    echo "ok    a chain of 100,000 functions calling the next is ordered without the C stack (8 MB)"
+else
+    echo "FAIL  a chain of 100,000 functions calling the next is ordered without the C stack (8 MB)"
+    fail=1
+fi
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then

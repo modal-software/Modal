@@ -12104,10 +12104,9 @@ static uint32_t text_hash(const char *p, size_t n)
     return h | 1u; // never 0
 }
 
-static void order_visit(Order *o, uint32_t i);
-
-// The functions named by the text w[0..n) (overloads and clauses share a name): each is visited.
-static void order_calls_text(Order *o, const char *w, size_t n)
+// The first declaration (index + 1) of the functions named by the text w[0..n): the others follow
+// `next` from it (overloads and clauses share a name). 0: none, or a single one placed already.
+static uint32_t order_find(const Order *o, const char *w, size_t n)
 {
     uint32_t h = text_hash(w, n);
     for (uint32_t k = h & o->mask;; k = (k + 1) & o->mask)
@@ -12115,7 +12114,7 @@ static void order_calls_text(Order *o, const char *w, size_t n)
         const OrderSlot *sl = &o->slots[k];
         if (!sl->idx)
         {
-            return;
+            return 0;
         }
         if (sl->hash != h || (o->state[sl->idx - 1] && (!o->next || !o->next[sl->idx - 1])))
         {
@@ -12124,14 +12123,7 @@ static void order_calls_text(Order *o, const char *w, size_t n)
         const Token *t = TOK(o->u, NODE(o->u, o->decls[sl->idx - 1])->tok);
         if (t->len == n && memcmp(TSTART(t), w, n) == 0)
         {
-            for (uint32_t i = sl->idx; i; i = o->next ? o->next[i - 1] : 0)
-            {
-                if (!o->state[i - 1])
-                {
-                    order_visit(o, i - 1);
-                }
-            }
-            return;
+            return sl->idx;
         }
     }
 }
@@ -12141,12 +12133,12 @@ static int ident_byte(char ch)
     return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_';
 }
 
-// The names a body not tokenized yet calls: the identifier before each `(`. Each `(` is found
-// with memchr (most of a body is not calls); one in a string or a comment only adds an edge, which
-// moves a function earlier, never changes what it means.
-static void order_scan_text(Order *o, const char *p, size_t len)
+// The next name a body not tokenized yet calls, from *pp: the identifier before a `(`. Each `(` is
+// found with memchr (most of a body is not calls); one in a string or a comment only adds an edge,
+// which moves a function earlier, never changes what it means. *pp is left after that `(`.
+static int order_next_call(const char *start, const char *end, const char **pp, const char **w_out, size_t *n_out)
 {
-    const char *start = p, *end = p + len;
+    const char *p = *pp;
     while (p < end && (p = memchr(p, '(', (size_t)(end - p))) != NULL)
     {
         const char *w = p;
@@ -12159,42 +12151,98 @@ static void order_scan_text(Order *o, const char *p, size_t len)
         {
             w--;
         }
+        p++;
         if (e > w && !(*w >= '0' && *w <= '9'))
         {
-            order_calls_text(o, w, (size_t)(e - w));
+            *pp = p;
+            *w_out = w;
+            *n_out = (size_t)(e - w);
+            return 1;
         }
-        p++;
+    }
+    *pp = end;
+    return 0;
+}
+
+// One declaration being visited. The visit is a depth-first walk with its own stack (a chain of
+// functions calling each other can be as long as the file: the C stack is not used).
+typedef struct
+{
+    uint32_t i;     // the declaration
+    uint32_t t, to; // the next token to read, and where its tokens end
+    uint32_t chain; // the declarations still to visit of the name last found (index + 1, 0: none)
+    const char *p, *pend, *pstart; // the body being read (p == NULL: none)
+} OrderFrame;
+
+static void order_push(Order *o, OrderFrame *stack, uint32_t *sp, uint32_t i)
+{
+    Unit *u = o->u;
+    OrderFrame *f = &stack[(*sp)++];
+    o->state[i] = 1;
+    f->i = i;
+    f->chain = 0;
+    f->p = NULL;
+    f->t = f->to = 0;
+    if (is_function_decl(u, o->decls[i]))
+    {
+        // its tokens: up to the next declaration's first (a body not parsed yet is one token)
+        f->t = NODE(u, o->decls[i])->tok + 1;
+        f->to = i + 1 < o->n ? NODE(u, o->decls[i + 1])->tok : (uint32_t)u->tokens.size;
     }
 }
 
-static void order_visit(Order *o, uint32_t i)
+static void order_visit(Order *o, OrderFrame *stack, uint32_t root)
 {
     Unit *u = o->u;
-    o->state[i] = 1;
-    NodeId d = o->decls[i];
-    if (is_function_decl(u, d))
+    uint32_t sp = 0;
+    order_push(o, stack, &sp, root);
+    while (sp)
     {
-        // its tokens: up to the next declaration's first (a body not parsed yet is one token)
-        uint32_t from = NODE(u, d)->tok, to = i + 1 < o->n ? NODE(u, o->decls[i + 1])->tok : (uint32_t)u->tokens.size;
-        for (uint32_t t = from + 1; t < to && t < u->tokens.size; t++)
+        OrderFrame *f = &stack[sp - 1];
+        if (f->chain)
         {
+            uint32_t c = f->chain;
+            f->chain = o->next ? o->next[c - 1] : 0;
+            if (!o->state[c - 1])
+            {
+                order_push(o, stack, &sp, c - 1);
+            }
+            continue;
+        }
+        if (f->p)
+        {
+            const char *w;
+            size_t wn;
+            if (order_next_call(f->pstart, f->pend, &f->p, &w, &wn))
+            {
+                f->chain = order_find(o, w, wn);
+                continue;
+            }
+            f->p = NULL;
+        }
+        if (f->t < f->to && f->t < u->tokens.size)
+        {
+            uint32_t t = f->t++;
             const Token *k = TOK(u, t);
             if (k->kind == TOK_EOF)
             {
-                break;
+                f->t = f->to;
             }
-            if (k->kind == TOK_BODY)
+            else if (k->kind == TOK_BODY)
             {
-                order_scan_text(o, TSTART(k), k->len);
+                f->pstart = f->p = TSTART(k);
+                f->pend = f->pstart + k->len;
             }
-            else if (k->kind == TOK_IDENTIFIER && t + 1 < to && TOK(u, t + 1)->kind == TOK_LPAREN)
+            else if (k->kind == TOK_IDENTIFIER && t + 1 < f->to && TOK(u, t + 1)->kind == TOK_LPAREN)
             {
-                order_calls_text(o, TSTART(k), k->len);
+                f->chain = order_find(o, TSTART(k), k->len);
             }
+            continue;
         }
+        o->state[f->i] = 2;
+        o->out[o->nout++] = o->decls[f->i];
+        sp--;
     }
-    o->state[i] = 2;
-    o->out[o->nout++] = d;
 }
 
 // The file's declarations in checking order (out holds n): callees first.
@@ -12273,6 +12321,12 @@ static uint32_t check_order(Unit *u, NodeId **out)
         const char *env = getenv("MODAL_ORDER"); // 0: as written (for measuring)
         off = env && env[0] == '0';
     }
+    OrderFrame *stack = off ? NULL : (OrderFrame *)malloc((o.n + 1) * sizeof(OrderFrame));
+    if (!off && !stack)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
     for (i = 0; i < o.n; i++)
     {
         if (off)
@@ -12281,9 +12335,10 @@ static uint32_t check_order(Unit *u, NodeId **out)
         }
         else if (o.state[i] == 0)
         {
-            order_visit(&o, i);
+            order_visit(&o, stack, i);
         }
     }
+    free(stack);
     free(o.decls);
     free(o.state);
     free(o.slots);
