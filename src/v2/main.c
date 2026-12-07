@@ -10,6 +10,9 @@
 #include <limits.h>
 #include <spawn.h>
 #include <stdio.h>
+#if !defined(__APPLE__)
+#include <stdio_ext.h>
+#endif
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -218,6 +221,16 @@ static void find_std(const char *argv0)
     {
         cx.std_dir = dir;
     }
+}
+
+// Drops what f holds and has not written yet.
+static void purge(FILE *f)
+{
+#if defined(__APPLE__)
+    fpurge(f);
+#else
+    __fpurge(f);
+#endif
 }
 
 int main(int argc, char **argv)
@@ -481,6 +494,46 @@ int main(int argc, char **argv)
         return 1;
     }
     modules_link();
+    if (layout_recompile() && !cx.errors)
+    {
+        // `==` read a field the structs were laid out without (nothing else reads it: layout.c).
+        // What this compilation printed and generated is dropped, and the program is compiled
+        // again with the field kept from the start: what `==` reads is known only once the
+        // bodies are checked, and code is generated while they are.
+        purge(stdout);
+        purge(stderr);
+        if (gen)
+        {
+            purge(gen);
+            rewind(gen);
+            if (ftruncate(fileno(gen), 0) != 0)
+            {
+                fprintf(stderr, "fatal: cannot write '%s'\n", gen_path);
+                return 1;
+            }
+        }
+        context kept = cx; // what the command line set
+        audit_reset();
+        context_reset();
+        cx.target = kept.target;
+        cx.target_given = kept.target_given;
+        cx.eager = kept.eager;
+        cx.timing = kept.timing;
+        cx.cache = kept.cache;
+        cx.show_mir = kept.show_mir;
+        cx.kinds = kept.kinds;
+        cx.stats = kept.stats;
+        cx.warn = kept.warn;
+        cx.audit = kept.audit;
+        cx.trap_codes = kept.trap_codes;
+        symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
+        types_init();
+        codegen_restart();
+        if (unit_load(entry))
+        {
+            modules_link();
+        }
+    }
 
     if (in_memory)
     {

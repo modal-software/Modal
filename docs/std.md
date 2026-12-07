@@ -400,9 +400,12 @@ at compile time, so what the program does at run time is known before it runs:
 - **`==` and `!=` of two structs**: field by field, in declaration order, when every field is a
   number, a bool, a struct of those or an array of them (an array of numbers or bools by its
   bytes, at once; padding is never read). A view, a reference or an owner in one is an error that
-  names the field: compare those fields one by one. A field nothing else in the program reads has
-  no bytes (§10: the structs are laid out before any body is read), so `==` cannot read it
-  either: that is an error too. A field always written the same constant is that constant in both.
+  names the field: compare those fields one by one. `==` reads every field, so a field nothing
+  else in the program reads keeps its bytes when its struct is compared (§10). That is known only
+  once the bodies are checked, and the structs may have been laid out without it by then (C
+  writes them first, a callee is generated before its caller): the program is then compiled
+  again, with the field kept from the start. A field always written the same constant is that
+  constant in both.
   In C a statement expression; natively the loads in place (an array of numbers over 32 bytes
   through `bytes.equal`).
 - **Later modalities** (the owner's list): `[..N]T` (a length from 0 to N, in place), and

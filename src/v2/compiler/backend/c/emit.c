@@ -4713,6 +4713,24 @@ static void emit_computed(Emit *e, const ComptimeAggregate *c, TypeId t, uint32_
 static void backend_c_begin(const BackendJob *job)
 {
     Unit *u = job->entry;
+    // A program compiled again (main.c: a field `==` reads) starts from nothing written: what
+    // the last begin left, which end gives back otherwise, is dropped.
+    free(emit_state.mem);
+    npieces = 0;
+    piece_names_len = 0;
+    heap_used = 0;
+    if (res_emitted)
+    {
+        memset(res_emitted, 0, res_cap);
+    }
+    if (arr_emitted)
+    {
+        memset(arr_emitted, 0, arr_cap);
+    }
+    if (c_desc)
+    {
+        memset(c_desc, 0, c_desc_cap);
+    }
     emit_state = (Emit){.u = u, .out = job->out};
     Emit *e = &emit_state;
     if (clause_places)

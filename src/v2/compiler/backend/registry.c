@@ -67,6 +67,10 @@ static struct
     int begun;
 } codegen;
 
+// Functions the backend could not get, and why: reported only if the program calls them.
+static CodegenFailure *failures;
+static size_t failures_cap;
+
 void codegen_start(const struct Backend *backend, void *out_file, const char *path)
 {
     codegen.backend = backend;
@@ -74,6 +78,16 @@ void codegen_start(const struct Backend *backend, void *out_file, const char *pa
     codegen.job.path = path;
     codegen.begun = 0;
     module_reachable_reset(); // found again for this program
+    failures = NULL; // (in the arena: a program compiled again starts a new one, main.c)
+    failures_cap = 0;
+}
+
+void codegen_restart(void) // the program is compiled again (main.c): the same output, from its start
+{
+    if (codegen.backend)
+    {
+        codegen_start(codegen.backend, codegen.job.out, codegen.job.path);
+    }
 }
 
 // Code is generated for the entry file, which is always the first unit.
@@ -93,9 +107,6 @@ void codegen_begin(Unit *u)
     }
 }
 
-// Functions the backend could not get, and why: reported only if the program calls them.
-static CodegenFailure *failures;
-static size_t failures_cap;
 
 const CodegenFailure *codegen_failure(SymId fn)
 {

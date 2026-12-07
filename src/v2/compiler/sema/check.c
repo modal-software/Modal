@@ -6662,11 +6662,11 @@ static TypeId check_for(Check *c, NodeId id)
 
 
 // The first field `==` of a struct cannot compare: its type, and its path (`in.name`) in path;
-// T_NONE when every one is a number, a bool, a struct of those or an array of them. A field
-// nothing reads has no bytes (std.md §10): the structs were laid out before any body was read,
-// so `==` cannot read it either (*unread 1, and its type); an owner is not compared (*unread 2).
+// T_NONE when every one is a number, a bool, a struct of those or an array of them. An owner is
+// not compared (*owner 1). `==` reads every field: one nothing else reads keeps its bytes
+// (std.md §10, layout.c), and the program is compiled again if it was laid out without them.
 static int mv_owner(TypeId t);
-static TypeId struct_eq_refusal(TypeId t, char *path, size_t size, int *unread)
+static TypeId struct_eq_refusal(TypeId t, char *path, size_t size, int *owner)
 {
     while (type_kind(t) == T_ARRAY)
     {
@@ -6691,15 +6691,14 @@ static TypeId struct_eq_refusal(TypeId t, char *path, size_t size, int *unread)
         const Token *f = TOK(home, NODE(home, m)->tok);
         TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
         char inner[200] = "";
-        TypeId bad = mv_owner(ft) ? ft : struct_eq_refusal(ft, inner, sizeof(inner), unread);
+        TypeId bad = mv_owner(ft) ? ft : struct_eq_refusal(ft, inner, sizeof(inner), owner);
         if (bad == ft && mv_owner(ft))
         {
-            *unread = 2; // an owner (R60): its memory is its own, whatever two of them hold
+            *owner = 1; // an owner (R60): its memory is its own, whatever two of them hold
         }
-        if (bad == T_NONE && layout_member_unread(st, m))
+        if (bad == T_NONE)
         {
-            bad = ft;
-            *unread = 1;
+            layout_member_compared(st, m);
         }
         if (bad != T_NONE)
         {
@@ -6773,23 +6772,15 @@ static TypeId check_binary(Check *c, const AstNode *n)
     if (compare && type_kind(l) == T_STRUCT && type_kind(r) == T_STRUCT)
     {
         char path[200] = "", what[64], a[64];
-        int unread = 0;
-        TypeId bad = struct_eq_refusal(l, path, sizeof(path), &unread);
+        int owner = 0;
+        TypeId bad = struct_eq_refusal(l, path, sizeof(path), &owner);
         const Token *t = TOK(c->u, n->tok);
-        if (bad != T_NONE && unread == 2)
+        if (bad != T_NONE && owner)
         {
             diag_at(c->u, n->tok, "error",
                     "'%.*s' compares two %s field by field: numbers, bools, structs and arrays of those. "
                     "Its field '%s' is %s, an owner of its memory: compare the fields one by one",
                     t->len, TSTART(t), type_str(l, a, sizeof(a)), path, type_str(bad, what, sizeof(what)));
-            return T_BOOL;
-        }
-        if (bad != T_NONE && unread)
-        {
-            diag_at(c->u, n->tok, "error",
-                    "'%.*s' compares two %s field by field, and nothing else in the program reads its field "
-                    "'%s', so it has no bytes (std.md §10): compare the fields that are read one by one",
-                    t->len, TSTART(t), type_str(l, a, sizeof(a)), path);
             return T_BOOL;
         }
         if (bad != T_NONE)
@@ -13366,6 +13357,8 @@ static void check_tables_reset(void)
     std_type_found = 0;
     std_type_units = UINT32_MAX;
     std_type_syms = 0;
+    nresults = 0;        // `[.]T` results: of the symbols made again
+    local_heap_used = 0; // `[n]T`: the backend declares local_take and local_give again
     layout_reset();
 }
 

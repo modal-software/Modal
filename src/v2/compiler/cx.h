@@ -427,6 +427,7 @@ NodeId sema_callable_params(const Unit *u, NodeId decl);
 // backend/registry.c: code generation is streamed, one checked function at a time.
 struct Backend;
 void codegen_start(const struct Backend *backend, void *out_file, const char *path);
+void codegen_restart(void); // compiled again from the start (a field `==` reads: main.c)
 void codegen_begin(Unit *u);              // declarations are checked: types, prototypes
 void codegen_function(Unit *u, SymId fn); // one function is checked and still in memory
 void codegen_declare(SymId fn);            // fn will be generated later (a specialization)
@@ -584,6 +585,7 @@ int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative); /
 int module_build_struct(SymId st); // a struct of std/build.modal: the compiler reads its values
 void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
+void audit_reset(void); // a program compiled again: nothing recorded
 // The place a guard names (`path:line:col`, or a call as written): with trap_codes, "trap N" goes
 // in the program instead and the text in the map. Writes what the program carries into out.
 size_t trap_place(const char *text, size_t len, char *out, size_t cap);
@@ -719,5 +721,7 @@ enum { FIELD_KEPT, FIELD_UNREAD, FIELD_CONSTANT };
 int layout_field_use(SymId field, uint64_t *value);
 int layout_member_gone(SymId strct, NodeId member); // that field declaration has no bytes
 int layout_member_unread(SymId strct, NodeId member); // no bytes, as nothing reads it
+int layout_member_compared(SymId strct, NodeId member); // `==` reads it: 1 if laid out without it already
+int layout_recompile(void); // a field `==` reads was laid out without its bytes: compile again
 
 #endif // MODAL_V2_CX_H

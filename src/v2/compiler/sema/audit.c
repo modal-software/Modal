@@ -64,6 +64,20 @@ static struct
         (arr)[(n)++] = (value);                                                                    \
     } while (0)
 
+// A program compiled again (main.c): what the last compilation recorded is of its symbols.
+void audit_reset(void)
+{
+    for (size_t i = 0; i < A.nstops; i++)
+    {
+        free(A.stops[i].text);
+    }
+    for (size_t i = 0; i < A.nbounds; i++)
+    {
+        free(A.bounds[i]);
+    }
+    A.nuses = A.nedges = A.nstops = A.nself = A.nwriters = A.nlowered = A.nran = A.nbounds = 0;
+}
+
 void audit_use(SymId member, uint32_t domain)
 {
     if (!cx.audit)

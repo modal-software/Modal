@@ -485,6 +485,36 @@ static int struct_marked(SymId s, uint8_t bit)
     return s < binding_bits_cap && (binding_bits[s] & bit);
 }
 
+// ---- the fields `==` reads -------------------------------------------------------------------
+//
+// `==` of two structs reads every field (check.c), which the tokens cannot tell: it is known once
+// the bodies are checked. A field `==` reads is kept whatever the tokens say. Found while checking,
+// it may come after its struct was laid out without it (C writes the structs before the first
+// body, and a callee is generated before its caller): then the program is compiled again
+// (layout_recompile), with the field kept from the start. A field is named by its file and its
+// declaration's node, which a compilation of the same program makes again: the set is the
+// program's, kept from one compilation to the next.
+typedef struct
+{
+    uint32_t unit;
+    NodeId decl;
+} Compared;
+static Compared *compared;
+static uint32_t ncompared, compared_cap;
+static int compared_late; // one was laid out without its bytes before `==` read it
+
+static int field_compared(SymId field)
+{
+    for (uint32_t i = 0; i < ncompared; i++)
+    {
+        if (compared[i].unit == SYM(field)->unit && compared[i].decl == SYM(field)->decl)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int layout_field_use(SymId field, uint64_t *value)
 {
     if (field >= F.nstate)
@@ -517,7 +547,7 @@ int layout_field_use(SymId field, uint64_t *value)
             TypeKind k = type_kind(t);
             int scalar = type_is_int(t) || k == T_BOOL;
             uint64_t v = (bits & FN_WRITTEN) ? F.value[name] : 0;
-            if (!(bits & FN_READ) && k != T_STRUCT)
+            if (!(bits & FN_READ) && k != T_STRUCT && !field_compared(field))
             {
                 use = FIELD_UNREAD;
             }
@@ -715,6 +745,44 @@ int layout_member_unread(SymId strct, NodeId member)
     const Unit *home = &cx.units[SYM(strct)->unit];
     SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
     return f && layout_field_use(f, NULL) == FIELD_UNREAD;
+}
+
+// `==` reads this field declaration of strct: it keeps its bytes (a constant needs none: every
+// value of the struct holds it). 1 when the struct was laid out without it already.
+int layout_member_compared(SymId strct, NodeId member)
+{
+    const Unit *home = &cx.units[SYM(strct)->unit];
+    SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
+    if (!f || field_compared(f))
+    {
+        return 0;
+    }
+    int decided = f < F.nstate && F.state[f];
+    if (decided && F.state[f] != 1 + FIELD_UNREAD)
+    {
+        return 0;
+    }
+    if (ncompared == compared_cap)
+    {
+        compared_cap = compared_cap ? compared_cap * 2 : 16;
+        compared = realloc(compared, compared_cap * sizeof(Compared));
+        if (!compared)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+    }
+    compared[ncompared++] = (Compared){SYM(f)->unit, SYM(f)->decl};
+    compared_late |= decided;
+    return decided;
+}
+
+// Was a field `==` reads laid out without its bytes in this compilation? (Asked once, at its end.)
+int layout_recompile(void)
+{
+    int late = compared_late;
+    compared_late = 0;
+    return late;
 }
 
 int layout_member_gone(SymId strct, NodeId member)
