@@ -1,0 +1,50 @@
+-- A method that writes self is not called on an immutable variable, and a reference to one is not kept in a variable (R73).
+holder: struct {
+    u8 k
+    set(self, u8 v) { self.k = v }
+    u8 get(self): self.k
+}
+show(h: *holder): u8 { return h.k }
+main(): u8 {
+    v := holder{ k: 1 }
+    v.set(3)
+    w := holder{ k: 1 }
+    p := &w
+    p.k = 5
+    return v.k + w.k
+}
+u8 param(h: holder) {
+    h.set(2)
+    return 0
+}
+-- legal:
+u8 reads(h: holder): h.get()
+u8 legal() {
+    v := holder{ k: 1 }
+    u8 a = v.get() + show(&v)
+    holder m = holder{ k: 1 }
+    m.set(3)
+    *holder q = &m
+    q.k = 4
+    return a + reads(v)
+}
+-- refused:
+mut(self: holder, u8 v): holder {
+    self.k = v
+    return self
+}
+u8 typed_self() {
+    v := holder{ k: 1 }
+    t := v.mut(5)
+    return t.k
+}
+keeper: struct { *holder p }
+keeper lit_ref() {
+    w := holder{ k: 1 }
+    x := keeper{ p: &w }
+    return x
+}
+*holder ret_ref() {
+    w := holder{ k: 1 }
+    return &w
+}

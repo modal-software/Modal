@@ -753,6 +753,14 @@ expect_output "nor a field of a field of a parameter" "immutable_fields.modal:24
 expect_output "nor a field of a bound module variable" "immutable_fields.modal:29:.*'g' is immutable (a module variable bound" $IF
 expect_output "nor at the end of a 70-field chain" "immutable_fields.modal:105:.*'d' is immutable (a parameter declared \`d: T\`)" $IF
 expect_no_output "type-first variables, and a write through a reference, are legal" "immutable_fields.modal:\(10[89]\|1[1-2][0-9]\):" $IF
+IT=$EX/errors/immutable_through.modal
+expect_output "a method that writes self is not called on a bound local" "immutable_through.modal:10:.*'v' is immutable (bound with .*'set' writes through the reference (its parameter 'self'" $IT
+expect_output "nor on a name-first parameter" "immutable_through.modal:17:.*parameter 'h' is immutable.*'set' writes through" $IT
+expect_output "a reference to an immutable is not kept in a local" "immutable_through.modal:12:.*'w' is immutable (bound with .:=.): a reference to it kept in a variable" $IT
+expect_output "nor kept in a struct literal" "immutable_through.modal:44:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
+expect_output "nor returned" "immutable_through.modal:49:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
+expect_output "a typed self is a reference too" "immutable_through.modal:38:.*'v' is immutable (bound with .*'mut' writes through the reference (its parameter 'self'" $IT
+expect_no_output "reading methods, references given to a reader, and type-first variables are legal" "immutable_through.modal:\(2[0-9]\|30\):" $IT
 VL=$EX/errors/view_literal.modal
 expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
 expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL
