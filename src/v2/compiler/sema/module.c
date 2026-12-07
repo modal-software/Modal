@@ -77,7 +77,7 @@ static int pos_index_room(PosIndex *x, uint32_t entries, int fresh)
     {
         return 0;
     }
-    uint32_t cap = x->cap ? x->cap : 1024;
+    uint32_t cap = x->cap ? x->cap : 64; // 256 bytes: the three indexes share a page of the heap
     while (cap <= 2 * (size_t)entries)
     {
         cap *= 2;
