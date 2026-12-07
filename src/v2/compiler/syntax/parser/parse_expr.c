@@ -36,7 +36,7 @@ typedef struct
 static const ParseRule rules[TOK__COUNT];
 
 // The operators that follow a value, from `left` on, while they bind tighter than prec.
-static NodeId parse_infix(Parser *p, NodeId left, int prec)
+static NodeId parse_infix(Parser *p, NodeId left, int prec, int *chain)
 {
     const ParseRule *rule;
     while (left)
@@ -53,6 +53,11 @@ static NodeId parse_infix(Parser *p, NodeId left, int prec)
             break;
         }
         left = rule->led(p, left);
+        if (++*chain > PARSE_MAX_CHAIN)
+        {
+            parser_error_at(p, p->current, "expression nested too deeply (limit is %d levels)", PARSE_MAX_CHAIN);
+            return 0;
+        }
     }
     return left;
 }
@@ -80,7 +85,18 @@ static NodeId parse_precedence(Parser *p, int prec)
     {
         return 0;
     }
-    NodeId left = parse_infix(p, rule->nud(p), prec);
+    // The depth of the tree this makes: its chain, plus the deepest tree inside it (its operands,
+    // arguments and groups), which is an upper bound of what a walk of it will stack.
+    int outer = p->chain_max, chain = 0;
+    p->chain_max = 0;
+    NodeId left = parse_infix(p, rule->nud(p), prec, &chain);
+    chain += p->chain_max;
+    if (chain > PARSE_MAX_CHAIN && left)
+    {
+        parser_error_at(p, p->current, "expression nested too deeply (limit is %d levels)", PARSE_MAX_CHAIN);
+        left = 0;
+    }
+    p->chain_max = chain > outer ? chain : outer;
     parser_leave(p);
     return left;
 }
@@ -655,7 +671,8 @@ static NodeId led_stage(Parser *p, NodeId left)
                 match = 0;
                 lists = 0;
             }
-            NodeId e = parse_infix(p, in_arm ? NODE(u, arms.at[arms.n - 1])->b : left, PREC_NONE);
+            int stage_chain = 0;
+            NodeId e = parse_infix(p, in_arm ? NODE(u, arms.at[arms.n - 1])->b : left, PREC_NONE, &stage_chain);
             p->paren_depth--;
             if (!e || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage"))
             {

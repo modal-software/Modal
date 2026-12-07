@@ -948,6 +948,20 @@ else
     echo "FAIL  a chain of 100,000 functions calling the next is ordered without the C stack (8 MB)"
     fail=1
 fi
+awk 'BEGIN { printf "main(): u8 {\n    v := 1"; for (i = 0; i < 300000; i++) printf " + 1"; print "\n    return 0\n}" }' > "$SC/plus.modal"
+if (ulimit -s 8192; $BIN "$SC/plus.modal" 2>&1) | grep -q "expression nested too deeply (limit is 2000 levels)"; then
+    echo "ok    a chain of 300,000 terms is refused with an error, not a crash (8 MB)"
+else
+    echo "FAIL  a chain of 300,000 terms is refused with an error, not a crash (8 MB)"
+    fail=1
+fi
+awk 'BEGIN { printf "main(): u8 {\n    v := 1"; for (i = 0; i < 1500; i++) printf " + 1"; print "\n    return u8(v - 1501)\n}" }' > "$SC/plus1500.modal"
+if (ulimit -s 65536; $BIN "$SC/plus1500.modal" 2>&1) | grep -q "^ok: "; then
+    echo "ok    a chain of 1,500 terms compiles"
+else
+    echo "FAIL  a chain of 1,500 terms compiles"
+    fail=1
+fi
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then

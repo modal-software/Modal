@@ -11,6 +11,10 @@
 #include "v2/compiler/cx.h"
 
 #define PARSE_MAX_DEPTH 200
+// How deep an expression tree may be, counting each operator, call, index and member of a chain
+// (`1 + 1 + 1 ...`, `a.b.c...`) as a level: the checker and the backends walk a tree with the C
+// stack, one level per frame, and a chain of this length is well inside an 8 MB stack.
+#define PARSE_MAX_CHAIN 2000
 
 typedef struct Parser
 {
@@ -20,6 +24,7 @@ typedef struct Parser
     const Token *err_tok; // where the last error was reported
     int panic;            // set by an error, cleared by synchronisation: one report per mistake
     int depth;            // recursion guard
+    int chain_max;        // the deepest expression tree parsed so far inside the one being parsed
     int paren_depth;      // > 0 inside ( ) or [ ]: newlines do not end the expression there
     const Token *cond_open; // the `(` that starts an `if`'s value: a grouping, never a function literal
     int if_then;            // > 0 while parsing an `if`'s branch: an `else` after arms is that if's
