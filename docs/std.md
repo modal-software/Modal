@@ -366,6 +366,13 @@ at compile time, so what the program does at run time is known before it runs:
   bytes are read only. Unlike other slices, a `[]u8` is a result, a field, a module variable and a
   mutable local or parameter (`t = s[..2]` rebinds the view). A view of a local array does not
   outlive it: nothing checks that a function does not return one.
+- **`==` and `!=` of two views** (a `[]u8`, a `[..]T`, a `*[..]T`, or two arrays): equal lengths
+  and equal bytes (`s == "text"`, `s[2..] == t`, `a[..1] == b[..1]`). Only for elements whose
+  bytes are their value, numbers and bools; a slice of structs is an error (padding), compare
+  those one by one. Against a literal of 32 bytes or fewer the bytes are compared in place, a word
+  at a time; otherwise one routine per program (`bytes.equal`, 8 bytes at a time) does it; the
+  compiler's own runs loop in place. In C, `m_dyn_eq`. Two references to arrays (`&a == &b`)
+  still compare addresses. A match takes a `[]u8` by a literal (`"yes": 1`) or by a name.
 - **Later modalities** (the owner's list): `[..N]T` (a length from 0 to N, in place), and
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,

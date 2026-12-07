@@ -6678,6 +6678,22 @@ static TypeId check_binary(Check *c, const AstNode *n)
                 type_str(l, a, sizeof(a)), type_str(r, b, sizeof(b)));
         return T_NONE;
     }
+    // `==` of two views (a []u8, `[..]T`, an array): equal lengths and equal bytes, so only
+    // elements whose bytes are their value (numbers, bools; a struct has padding).
+    if (compare && (type_is_slice(l) || type_is_slice(r) || (type_kind(l) == T_ARRAY && type_kind(r) == T_ARRAY)))
+    {
+        TypeId elem = type_ref(type_is_slice(l) || type_kind(l) == T_ARRAY ? l : r);
+        if (!type_is_int(elem) && elem != T_BOOL)
+        {
+            char a[64], b[64];
+            const Token *t = TOK(c->u, n->tok);
+            diag_at(c->u, n->tok, "error",
+                    "'%.*s' cannot be applied to %s and %s: two views are equal when their bytes are, which "
+                    "holds for numbers and bools only. Compare the elements one by one (for)",
+                    t->len, TSTART(t), type_str(l, a, sizeof(a)), type_str(r, b, sizeof(b)));
+            return T_NONE;
+        }
+    }
     Exact divisor;
     if (op == TOK_SLASH && exact_value(c->u, n->b, &divisor) && divisor == 0)
     {
@@ -8009,11 +8025,6 @@ static int name_pattern(Check *c, const AstNode *pn, TypeId type, NameId subject
     }
     if (nt == T_NONE || nt == T_EXTERN)
     {
-        return 0;
-    }
-    if (type == T_STR)
-    {
-        diag_at(u, pn->tok, "error", "a name as a pattern on a []u8 is not supported yet: write the string");
         return 0;
     }
     if (!fits(nt, type) && !(type_is_int(nt) && type_is_int(type))) // integers compare by value

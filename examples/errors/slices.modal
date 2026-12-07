@@ -8,3 +8,6 @@ main(): u8 {
     c[0] = 2
     return 0
 }
+-- `==` of two views compares their bytes: numbers and bools only
+pair: struct { a: u8, b: u32 }
+bool same_pairs(xs: [..]pair, ys: [..]pair): xs == ys

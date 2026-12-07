@@ -739,7 +739,7 @@ def _(c):
         c.skip("native-sizes", "needs Linux x86-64")
         return
     table = {"generic_loop": (826, 962, True), "loops": (1510, 2110, False),
-             "map_fold": (3270, 6070, True), "matching": (5074, 8602, True)}
+             "map_fold": (3270, 6070, True), "matching": (4970, 8074, True)}
     for ex, (regs, stencils, fixture) in table.items():
         src = os.path.join(ROOT, "examples", "run", ex + ".modal")
         outs = []

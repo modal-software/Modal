@@ -1785,6 +1785,15 @@ static int c_signed(TypeId t);
 static void emit_name_equal(Emit *e, Subject s, TypeId st, NodeId name)
 {
     TypeId nt = e->u->types[name];
+    if (st == T_STR) // a []u8: its length and bytes
+    {
+        PUT(e, "m_dyn_eq(");
+        out_subject(e, s);
+        PUT(e, ", ");
+        emit_as(e, name, st);
+        PUT(e, ", 1u)");
+        return;
+    }
     if (nt == st || st < T_U8 || st > T_INT || nt < T_U8 || nt > T_INT)
     {
         out_subject(e, s);
@@ -2912,6 +2921,24 @@ static void emit_expr(Emit *e, NodeId id)
     case AST_BIN_OP:
     {
         const char *op = t->kind == TOK_AND ? "&&" : t->kind == TOK_OR ? "||" : NULL;
+        TypeId va = type_kind(u->types[n->a]) == T_PTR ? type_ref(u->types[n->a]) : u->types[n->a];
+        TypeId vb = type_kind(u->types[n->b]) == T_PTR ? type_ref(u->types[n->b]) : u->types[n->b];
+        if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) &&
+            (type_is_slice(u->types[n->a]) || type_is_slice(u->types[n->b]) ||
+             (type_kind(va) == T_ARRAY && type_kind(vb) == T_ARRAY &&
+              !(type_kind(u->types[n->a]) == T_PTR && type_kind(u->types[n->b]) == T_PTR))))
+        {
+            // two views: equal lengths and bytes (the checker took only elements that are their bytes)
+            TypeId dyn = type_make(T_DYN, type_ref(type_is_slice(va) || type_kind(va) == T_ARRAY ? va : vb));
+            char size[40];
+            snprintf(size, sizeof(size), ", %uu))", type_layout(type_ref(dyn)).size);
+            put(e, t->kind == TOK_NEQ ? "(!m_dyn_eq(" : "(m_dyn_eq(");
+            emit_as(e, n->a, dyn);
+            PUT(e, ", ");
+            emit_as(e, n->b, dyn);
+            put(e, size);
+            break;
+        }
         if (u->types[n->a] == T_STR || u->types[n->b] == T_STR)
         {
             unsupported(e, n->tok, "an operator on strings");
@@ -4458,6 +4485,19 @@ static const char *const prelude =
     "    mrt_len += n;\n"
     "}\n"
     "M_RT void m_write_str(m_str s) { mrt_put(s.ptr, s.len); }\n"
+    // `a == b` of two views: equal lengths, then equal bytes (size: an element's)
+    "M_RT bool m_dyn_eq(m_dyn a, m_dyn b, uint64_t size) {\n"
+    "    uint64_t i = 0, n = a.len * size;\n"
+    "    if (a.len != b.len) return false;\n"
+    "#if defined(__GNUC__) || defined(__clang__)\n" // 8 bytes at a time (a load, not a call)
+    "    for (uint64_t x, y; i + 8 <= n; i += 8) {\n"
+    "        __builtin_memcpy(&x, a.ptr + i, 8); __builtin_memcpy(&y, b.ptr + i, 8);\n"
+    "        if (x != y) return false;\n"
+    "    }\n"
+    "#endif\n"
+    "    for (; i < n; i++) if (a.ptr[i] != b.ptr[i]) return false;\n"
+    "    return true;\n"
+    "}\n"
     // A trap: the output so far, then the place, then status 1 (as the native backends do).
     // A panic (k: its number) goes back to the boundary there is; else the program stops.
     "static jmp_buf *m_jb; static uint64_t m_panic;\n"

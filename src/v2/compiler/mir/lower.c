@@ -2562,8 +2562,10 @@ enum
     SINK_INT,
     SINK_BOOL,
     SINK_ERROR, // print(e): the error's name (write_error), once per program past ERRORS_INLINE
+    ROUTINE_EQUAL, // `a == b` of two views: bytes.equal(a, b, bytes), 1 when they are the same
 };
-static const char *const sink_labels[] = {"out.string", "out.unsigned", "out.signed", "out.bool", "out.error"};
+static const char *const sink_labels[] = {"out.string", "out.unsigned", "out.signed", "out.bool", "out.error",
+                                          "bytes.equal"};
 
 #define MAX_SINK_HELPERS 256
 typedef struct
@@ -2574,11 +2576,11 @@ typedef struct
 static SinkHelper sink_helpers[MAX_SINK_HELPERS];
 static int nsink_helpers;
 
-static SymId sink_helper(int kind)
+static SymId routine(SymId put, int kind)
 {
     for (int i = 0; i < nsink_helpers; i++)
     {
-        if (sink_helpers[i].put == sink_put && sink_helpers[i].kind == kind)
+        if (sink_helpers[i].put == put && sink_helpers[i].kind == kind)
         {
             return sink_helpers[i].helper;
         }
@@ -2587,10 +2589,15 @@ static SymId sink_helper(int kind)
     {
         return 0; // written inline instead
     }
-    Unit *home = &cx.units[sink_put ? SYM(sink_put)->unit : 0]; // (0: the system's output, a []u8's bytes)
-    SymId h = symbol_new(home, SYM_METHOD, 0, sink_put ? SYM(sink_put)->tok : 0, 0, 0);
-    sink_helpers[nsink_helpers++] = (SinkHelper){sink_put, h, (uint8_t)kind, 0};
+    Unit *home = &cx.units[put ? SYM(put)->unit : 0]; // (0: the system's output, a []u8's bytes)
+    SymId h = symbol_new(home, SYM_METHOD, 0, put ? SYM(put)->tok : 0, 0, 0);
+    sink_helpers[nsink_helpers++] = (SinkHelper){put, h, (uint8_t)kind, 0};
     return h;
+}
+
+static SymId sink_helper(int kind)
+{
+    return routine(sink_put, kind);
 }
 
 static void sink_string(MirSlot s);
@@ -2666,6 +2673,7 @@ static void give_heap_at_returns(void)
 
 static void finish_frame(MirFunc *out);
 static void write_error_names(MirSlot e);
+static void bytes_loop(MirSlot pa, MirSlot pb, MirSlot n, MirSlot r);
 
 int mir_next_helper(MirFunc *out)
 {
@@ -2680,22 +2688,30 @@ int mir_next_helper(MirFunc *out)
         region_set_end(REGION_MIR, cx.regions[REGION_MIR].base);
         SymId put = sink_helpers[i].put;
         int kind = sink_helpers[i].kind;
-        // slot 0: the `out`; then the value (a []u8: two; to the system, no `out`: from slot 0)
-        uint32_t params = put || kind != SINK_STR ? 2 + (kind == SINK_STR) : 2;
+        // slot 0: the `out`; then the value (a []u8: two; to the system, no `out`: from slot 0);
+        // bytes.equal: the two addresses and the count
+        uint32_t params = kind == ROUTINE_EQUAL ? 3 : put || kind != SINK_STR ? 2 + (kind == SINK_STR) : 2;
         L.u = &cx.units[put ? SYM(put)->unit : 0];
         L.f = out;
         L.errors = 0;
         L.top = L.max_top = params;
         L.perm = 0;
         L.nlocals = 0;
-        L.ret = T_VOID;
+        L.ret = kind == ROUTINE_EQUAL ? T_BOOL : T_VOID;
         L.has_self = 0;
         L.struct_abi = 1; // never inlined: it is the point of having it once
         *out = (MirFunc){.u = L.u, .sym = sink_helpers[i].helper,
-                         .label = put || kind != SINK_STR ? sink_labels[kind] : "out.bytes", .param_slots = params};
+                         .label = put || kind != SINK_STR ? sink_labels[kind] : "out.bytes", .param_slots = params,
+                         .returns = kind == ROUTINE_EQUAL, .ret_slots = kind == ROUTINE_EQUAL};
         sink_slot = 0;
         sink_put = put;
-        if (kind == SINK_ERROR)
+        if (kind == ROUTINE_EQUAL)
+        {
+            MirSlot r = temp();
+            bytes_loop(0, 1, 2, r);
+            into(r, 0);
+        }
+        else if (kind == SINK_ERROR)
         {
             write_error_names(1);
         }
@@ -4473,6 +4489,7 @@ static MirSlot lower_call(NodeId id)
 }
 
 static void guard_divisor(MirSlot b, uint32_t tok);
+static MirSlot lower_view_equal(NodeId id, int ne);
 
 static MirSlot lower_binop(NodeId id)
 {
@@ -4496,7 +4513,13 @@ static MirSlot lower_binop(NodeId id)
         place_label(end);
         return d;
     }
-    if (ta == T_STR || tb == T_STR)
+    TypeId pa = type_kind(ta) == T_PTR ? type_ref(ta) : ta, pb = type_kind(tb) == T_PTR ? type_ref(tb) : tb;
+    if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) &&
+        (is_dyn(ta) || is_dyn(tb) || (is_array(pa) && is_array(pb) && !(type_kind(ta) == T_PTR && type_kind(tb) == T_PTR))))
+    {
+        return lower_view_equal(id, t->kind == TOK_NEQ); // equal lengths and bytes
+    }
+    if (is_dyn(ta) || is_dyn(tb))
     {
         unsupported(n->tok, "an operator on strings");
         return temp();
@@ -6314,9 +6337,38 @@ static void miss_if(uint8_t op, int v, MirSlot slot, uint64_t k, uint32_t miss)
     L.top = t; // the test's temporary is free again
 }
 
-// A string pattern: the length, then the bytes, eight at a time while eight are left (a []u8
-// is the address of its bytes in s, their count in s + 1; every target is little-endian), then
-// one at a time.
+// Go to `miss` unless the len bytes at the address in s are text: a word of 8 at a time, then
+// the rest as one word ending at the end (it overlaps the last one), or as 4, 2 and 1 bytes,
+// overlapping too (every target is little-endian and loads at any address).
+static void miss_unless_bytes(MirSlot s, const uint8_t *text, size_t len, uint32_t miss)
+{
+    uint32_t top = L.top;
+    MirSlot w = temp();
+    for (size_t at = 0; at < len;)
+    {
+        size_t left = len - at;
+        // the width of this load, and where it starts (back from the end: it overlaps)
+        int width = left >= 8 || len >= 8 ? 8 : left >= 4 || len >= 4 ? 4 : left >= 2 || len >= 2 ? 2 : 1;
+        size_t from = left >= (size_t)width ? at : len - (size_t)width;
+        uint64_t k = 0;
+        for (int b = 0; b < width; b++)
+        {
+            k |= (uint64_t)text[from + (size_t)b] << (8 * b);
+        }
+        int var = width == 8 ? MV_U64 : width == 4 ? MV_U32 : width == 2 ? MV_U16 : MV_U8;
+        MirInst *ld = inst(MIR_LOAD);
+        ld->var = (uint8_t)var;
+        ld->d = w;
+        ld->a = s;
+        ld->imm = from;
+        miss_if(MB_NE, var, w, k, miss);
+        at = from + (size_t)width;
+    }
+    L.top = top;
+}
+
+// A string pattern: the length, then the bytes (a []u8 is the address of its bytes in s, their
+// count in s + 1).
 static void miss_unless_text(MirSlot s, uint32_t tok, uint32_t miss)
 {
     uint8_t text[4096];
@@ -6326,27 +6378,155 @@ static void miss_unless_text(MirSlot s, uint32_t tok, uint32_t miss)
         unsupported(tok, "a string pattern longer than 4096 bytes");
         return;
     }
-    uint32_t top = L.top;
-    MirSlot w = temp();
     miss_if(MB_NE, MV_U64, s + 1, len, miss);
-    MirInst *ld;
-    for (size_t at = 0; at < len;)
+    miss_unless_bytes(s, text, len, miss);
+}
+
+// ---- `==` of two views (a []u8, `[..]T`, an array): equal lengths, then equal bytes ----------------
+
+// r = 1 when the n bytes at pa and at pb are the same, else 0: 8 at a time, then one at a time.
+// pa, pb and n are moved on (temporaries, or the routine's own parameters).
+static void bytes_loop(MirSlot pa, MirSlot pb, MirSlot n, MirSlot r)
+{
+    uint32_t words = new_label(), tail = new_label(), no = new_label(), done = new_label();
+    into(emit_const(1), r);
+    MirSlot x = temp(), y = temp(), t = temp();
+    for (int wide = 1; wide >= 0; wide--)
     {
-        int wide = len - at >= 8;
-        uint64_t k = 0;
-        for (int b = 0; b < (wide ? 8 : 1); b++)
+        place_label(wide ? words : tail);
+        if (wide)
         {
-            k |= (uint64_t)text[at + (size_t)b] << (8 * b);
+            bini(MB_LT, MV_U64, t, n, 8);
         }
-        ld = inst(MIR_LOAD);
-        ld->var = wide ? MV_U64 : MV_U8;
-        ld->d = w;
-        ld->a = s;
-        ld->imm = at;
-        miss_if(MB_NE, wide ? MV_U64 : MV_U8, w, k, miss);
-        at += wide ? 8 : 1;
+        MirInst *j = inst(wide ? MIR_JNZ : MIR_JZ);
+        j->a = wide ? t : n;
+        j->imm = wide ? tail : done;
+        for (int side = 0; side < 2; side++)
+        {
+            MirInst *ld = inst(MIR_LOAD);
+            ld->var = wide ? MV_U64 : MV_U8;
+            ld->d = side ? y : x;
+            ld->a = side ? pb : pa;
+            ld->imm = 0;
+        }
+        MirInst *c = inst(MIR_BIN);
+        c->sub = MB_NE;
+        c->var = wide ? MV_U64 : MV_U8;
+        c->d = t;
+        c->a = x;
+        c->b = y;
+        j = inst(MIR_JNZ);
+        j->a = t;
+        j->imm = no;
+        bini(MB_ADD, MV_U64, pa, pa, wide ? 8 : 1);
+        bini(MB_ADD, MV_U64, pb, pb, wide ? 8 : 1);
+        bini(MB_SUB, MV_U64, n, n, wide ? 8 : 1);
+        inst(MIR_JUMP)->imm = wide ? words : tail;
     }
-    L.top = top;
+    place_label(no);
+    into(emit_const(0), r);
+    place_label(done);
+}
+
+// Go to miss unless the views in a and b (address, length) have the same length; then r, 1 when
+// their bytes are the same (elements of size bytes).
+static MirSlot views_same(MirSlot a, MirSlot b, uint32_t size, uint32_t miss)
+{
+    MirSlot t = temp();
+    MirInst *c = inst(MIR_BIN);
+    c->sub = MB_NE;
+    c->var = MV_U64;
+    c->d = t;
+    c->a = a + 1;
+    c->b = b + 1;
+    MirInst *j = inst(MIR_JNZ);
+    j->a = t;
+    j->imm = miss;
+    MirSlot bytes = a + 1;
+    if (size != 1)
+    {
+        bytes = temp();
+        bini(MB_MUL, MV_U64, bytes, a + 1, size);
+    }
+    SymId h = !L.for_compiler && !sema_capturing() ? routine(0, ROUTINE_EQUAL) : 0;
+    MirSlot r = temp();
+    if (h)
+    {
+        into(a, SLOT_WIN | 0);
+        into(b, SLOT_WIN | 1);
+        into(bytes, SLOT_WIN | 2);
+        inst(MIR_CALL)->imm = h;
+        into(SLOT_WIN | 0, r);
+    }
+    else // (the compiler's own runs: the interpreter has no routines)
+    {
+        MirSlot pa = into(a, temp()), pb = into(b, temp()), k = into(bytes, temp());
+        bytes_loop(pa, pb, k, r);
+    }
+    return r;
+}
+
+// A literal this long or shorter is compared in place, word by word; a longer one, and two
+// values the run makes, by the routine (bytes.equal, once per program).
+#define EQUAL_INLINE 32
+
+// `a == b` (ne: `a != b`) of two views whose elements are their bytes (the checker said so).
+static MirSlot lower_view_equal(NodeId id, int ne)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, id);
+    NodeId left = n->a, right = n->b;
+    while (NODE(u, left)->kind == AST_PAREN_GROUP)
+    {
+        left = NODE(u, left)->a;
+    }
+    while (NODE(u, right)->kind == AST_PAREN_GROUP)
+    {
+        right = NODE(u, right)->a;
+    }
+    if (NODE(u, left)->kind == AST_STRING_LIT) // the literal on the right
+    {
+        NodeId k = left;
+        left = right;
+        right = k;
+    }
+    TypeId vt = is_dyn(u->types[left]) ? u->types[left] : u->types[right];
+    vt = type_kind(vt) == T_PTR ? type_ref(vt) : vt;
+    uint32_t size = type_layout(type_ref(vt)).size;
+    MirSlot d = temp();
+    uint32_t miss = new_label();
+    uint8_t text[EQUAL_INLINE + 1];
+    size_t len = NODE(u, right)->kind == AST_STRING_LIT && size == 1
+                     ? decode_string(TOK(u, NODE(u, right)->tok), text, sizeof(text))
+                     : sizeof(text);
+    if (len <= EQUAL_INLINE)
+    {
+        MirSlot s = dyn_slots(left);
+        into(emit_const(ne), d);
+        miss_if(MB_NE, MV_U64, s + 1, len, miss);
+        miss_unless_bytes(s, text, len, miss);
+        into(emit_const(!ne), d);
+        place_label(miss);
+        return d;
+    }
+    MirSlot a = dyn_slots(left), b = dyn_slots(right);
+    into(emit_const(ne), d);
+    MirSlot r = views_same(a, b, size, miss);
+    if (ne)
+    {
+        MirInst *x = inst(MIR_BINI);
+        x->sub = MB_EQ;
+        x->var = MV_U8;
+        x->d = d;
+        x->a = r;
+        x->imm = 0;
+    }
+    else
+    {
+        into(r, d);
+    }
+    place_label(miss);
+    return d;
 }
 
 // Go to `miss` unless the value in `slot` (of type t) is one the pattern takes.
@@ -6379,9 +6559,19 @@ static void pattern_test(const Pattern *pat, TypeId t, MirSlot slot, uint32_t mi
 }
 
 // A name pattern known only at run time: on to `miss` unless the value equals it.
+static MirSlot views_same(MirSlot a, MirSlot b, uint32_t size, uint32_t miss);
 static void miss_unless_equal(MirSlot slot, NodeId value, TypeId t, uint32_t miss)
 {
     MirSlot top = L.top;
+    if (t == T_STR) // a []u8: its length, then its bytes
+    {
+        MirSlot same = views_same(slot, dyn_slots(value), 1, miss);
+        MirInst *j = inst(MIR_JZ);
+        j->a = same;
+        j->imm = miss;
+        L.top = top;
+        return;
+    }
     int mixed;
     int exact = exact_compare_variant(t, L.u->types[value], &mixed); // another width: by value
     if (mixed) // a u64 and a signed value: a negative one is never equal
