@@ -711,6 +711,16 @@ expect_output "nor a call's view in an arm" "view_arms.modal:9:30.*the result of
 expect_output "nor a local bound to a match" "view_arms.modal:14:12.*'v' views 'a'.*'first' returns a view" $VA
 expect_output "nor in the arms of a body" "view_arms.modal:18:13.*the result of 'first' views 'a'" $VA
 expect_no_output "arms that give a parameter's view or a module's string are kept" "view_arms.modal:\(2[0-9]\|3[0-9]\):" $VA
+VK=$EX/errors/view_keeps.modal
+expect_output "a view given to a call that keeps it in a parameter's reference" "view_keeps.modal:21:14.*views 'a', an array local to this function: its memory ends when the function returns, but 'keep' keeps its parameter 's' in what its parameter 'v' refers to" $VK
+expect_output "nor in a module's variable" "view_keeps.modal:26:11.*'a' is an array local.*'stash' keeps its parameter 's' in a module's variable" $VK
+expect_output "nor through a call that passes it on" "view_keeps.modal:31:15.*'relay' keeps its parameter 's' in what its parameter 'h' refers to" $VK
+expect_output "nor in a local struct that is then returned" "view_keeps.modal:38:12.*'h' views 'a'.*'keep' keeps its parameter 's' in what its parameter 'v' refers to" $VK
+expect_output "nor in the struct behind a method's self" "view_keeps.modal:42:12.*'set' keeps its parameter 's' in 'self'" $VK
+expect_output "nor a method's local struct read back" "view_keeps.modal:49:14.*'set' keeps its parameter 's' in 'self'.*not kept in the result" $VK
+expect_output "nor pushed into a vec the caller owns" "view_keeps.modal:53:16.*'push' keeps its parameter 'v' in what its parameter 'xs' refers to" $VK
+expect_output "nor kept in a holder declared before the array's block" "view_keeps.modal:60:23.*views 'inner'.*'keep' keeps its parameter 's'" $VK
+expect_no_output "what outlives, or is kept where it ends with it, is legal" "view_keeps.modal:\(6[4-9]\|[7-9][0-9]\|1[0-9][0-9]\):" $VK
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:13:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:15:13.*'items' is own, an owner of its memory" $SE

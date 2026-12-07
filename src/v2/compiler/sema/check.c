@@ -718,6 +718,8 @@ static void pw_body_end(Check *c, const PwBody *b, SymId fn)
 }
 
 static void pw_call(Check *c, NodeId call, SymId fn);
+static void vw_stores(Check *c, NodeId call, SymId fn);
+static void vw_store(Check *c, NodeId target, NodeId value, TypeId want);
 static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call);
 
 // Closes val over the calls whose flags meet mask: each function gets the OR of its own value and
@@ -5931,6 +5933,7 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
         constant_assert(c, id, fn);
     }
     pw_call(c, id, fn);
+    vw_stores(c, id, fn); // a view given to a call that keeps it (R71)
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
@@ -7801,6 +7804,7 @@ typedef struct
 {
     SymId fn;
     uint32_t param; // fn's result views what its parameter `param` is given (pw_bit, PW_SELF)
+    uint32_t to;    // not 0: fn keeps what `param` is given in what its parameter `to` refers to (or PW_GLOBAL)
 } VwCond;
 typedef struct
 {
@@ -7819,6 +7823,7 @@ typedef struct
     uint32_t bit; // (pw_bits: more than one when merged)
     uint8_t ncond;
     VwCond cond[VW_MAXC];
+    uint32_t to; // not 0: not a view of the result, a store: fn keeps what `bit` is given in what `to` refers to
 } VwFact;
 // A term kept where it outlives its memory: an error when its calls all view what they are given.
 typedef struct
@@ -7826,6 +7831,10 @@ typedef struct
     Unit *u;
     Token at, arr, name, place; // a copy: the body's tokens are gone by the end
     uint8_t kind, ncond, named, has_place;
+    uint8_t store; // given to a call that keeps it (sfn keeps its parameter sparam in what sto refers to)
+    SymId sfn;
+    uint32_t sparam, sto;
+    char text[48]; // (store) the argument, as written
     const char *where;
     VwCond cond[VW_MAXC];
 } VwEsc;
@@ -7860,7 +7869,7 @@ static int vw_same(const VwTerm *a, const VwTerm *b)
     }
     for (int i = 0; i < a->ncond; i++)
     {
-        if (a->cond[i].fn != b->cond[i].fn || a->cond[i].param != b->cond[i].param)
+        if (a->cond[i].fn != b->cond[i].fn || a->cond[i].param != b->cond[i].param || a->cond[i].to != b->cond[i].to)
         {
             return 0;
         }
@@ -7873,7 +7882,7 @@ static int vw_has_cond(const VwTerm *t, VwCond k)
 {
     for (int i = 0; i < t->ncond; i++)
     {
-        if (t->cond[i].fn == k.fn && t->cond[i].param == k.param)
+        if (t->cond[i].fn == k.fn && t->cond[i].param == k.param && t->cond[i].to == k.to)
         {
             return 1;
         }
@@ -7972,8 +7981,8 @@ static Local *vw_local(Check *c, NodeId arg, TypeId pt, int by_ref)
 }
 
 // The terms of what fn's parameter bit (its node p; 0: self) sees when given arg: the condition
-// (fn, bit) is added to each.
-static void vw_arg(Check *c, NodeId arg, SymId fn, NodeId p, uint32_t bit)
+// (fn, bit) is added to each (conds: else the terms are what arg views).
+static void vw_arg(Check *c, NodeId arg, SymId fn, NodeId p, uint32_t bit, int conds)
 {
     Unit *u = c->u;
     const Unit *home = &cx.units[SYM(fn)->unit];
@@ -7998,9 +8007,9 @@ static void vw_arg(Check *c, NodeId arg, SymId fn, NodeId p, uint32_t bit)
         t.base = l->dies_base;
         vw_add(&t, start);
     }
-    for (size_t i = start; i < vw_n; i++)
+    for (size_t i = start; conds && i < vw_n; i++)
     {
-        vw_add_cond(&vw_t[i], (VwCond){fn, bit});
+        vw_add_cond(&vw_t[i], (VwCond){fn, bit, 0});
     }
 }
 
@@ -8019,14 +8028,14 @@ static void vw_call(Check *c, NodeId call, size_t from)
     {
         if (cn->kind == AST_SELECTOR && struct_of(u->types[cn->a]))
         {
-            vw_arg(c, cn->a, fn, 0, PW_SELF); // `s.view()`
+            vw_arg(c, cn->a, fn, 0, PW_SELF, 1); // `s.view()`
         }
         else if (cn->kind != AST_SELECTOR && c->has_self) // a bare member name: self's
         {
             VwTerm t = {0};
             t.bit = PW_SELF;
             t.ncond = 1;
-            t.cond[0] = (VwCond){fn, PW_SELF};
+            t.cond[0] = (VwCond){fn, PW_SELF, 0};
             vw_add(&t, vw_n);
         }
     }
@@ -8058,7 +8067,7 @@ static void vw_call(Check *c, NodeId call, size_t from)
         }
         if (!(NODE(home, p)->flags & AST_F_PATTERN))
         {
-            vw_arg(c, a, fn, p, pw_bit(i));
+            vw_arg(c, a, fn, p, pw_bit(i), 1);
         }
     }
     uint32_t at = pw_call_tok(u, call);
@@ -8249,10 +8258,298 @@ static void vw_result(Check *c, NodeId value)
             f->fn = c->fn;
             f->bit = t->bit;
             f->ncond = t->ncond;
+            f->to = 0;
             memcpy(f->cond, t->cond, sizeof(f->cond));
         }
     }
     vw_n = start;
+}
+
+// ---- a view given to a call that keeps it (R71) ----------------------------------------------------
+//
+// `keep(v: *holder, s: []u8) { v.b = s }`: the function keeps its parameter s in what its parameter v
+// points to (a store: VwFact.to, closed at the end as the masks are). A call of it, `keep(&h, a[..])`,
+// is held to that: what the argument for s views must not end before what the argument for v refers
+// to does (a module's variable: PW_GLOBAL, any parameter of the function around it: they outlive it).
+// Where the argument for v is not known, it is taken as the module's: a view is refused, never let by.
+
+typedef enum { VW_D_GLOBAL, VW_D_BITS, VW_D_LOCAL } VwDstKind;
+typedef struct
+{
+    VwDstKind kind;
+    int local;     // VW_D_LOCAL: the local (its own memory, a struct held by value)
+    uint32_t bits; // VW_D_BITS: the parameters of this function it refers to
+} VwDst;
+
+// What a place (the target of an assignment, a reference given with an argument) refers to.
+static VwDst vw_dst(Check *c, NodeId target)
+{
+    Unit *u = c->u;
+    NodeId root = target;
+    const AstNode *r = NODE(u, root);
+    while ((r->kind == AST_UNARY_OP && (TOK(u, r->tok)->kind == TOK_AMP || TOK(u, r->tok)->kind == TOK_STAR)) ||
+           r->kind == AST_INDEX || r->kind == AST_PAREN_GROUP || r->kind == AST_SELECTOR)
+    {
+        root = r->a;
+        r = NODE(u, root);
+    }
+    VwDst global = {VW_D_GLOBAL, 0, 0};
+    if (is_self_node(u, root) && c->has_self && !c->literal)
+    {
+        return (VwDst){VW_D_BITS, 0, PW_SELF};
+    }
+    Local *l = local_named(c, root);
+    if (!l || (c->literal && l - c->locals < c->fn_base))
+    {
+        return global;
+    }
+    if (type_kind(u->types[root]) == T_STRUCT || type_kind(u->types[root]) == T_ARRAY)
+    {
+        return (VwDst){VW_D_LOCAL, (int)(l - c->locals), 0}; // the local's own memory
+    }
+    uint32_t bits = 0; // a reference: a parameter's, if it is only that
+    for (uint32_t k = 0; l->param && k < l->nvt; k++)
+    {
+        const VwTerm *t = &vw_t[l->vt + k];
+        if (t->kind || t->ncond)
+        {
+            return global;
+        }
+        bits |= t->bit;
+    }
+    return bits ? (VwDst){VW_D_BITS, 0, bits} : global;
+}
+
+typedef struct
+{
+    NodeId arg; // 0: the receiver of a bare member name (self)
+    NodeId param;
+    uint32_t bit;
+} VwPair;
+#define VW_MAXP 40
+
+// Each argument of the call, with the parameter of fn it fills (as vw_call reads them).
+static int vw_pairs(Check *c, NodeId call, SymId fn, VwPair *out)
+{
+    Unit *u = c->u;
+    int n = 0;
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    if ((cn->kind == AST_SELECTOR || c->has_self) && fn_has_self(fn))
+    {
+        if (cn->kind == AST_SELECTOR && struct_of(u->types[cn->a]))
+        {
+            out[n++] = (VwPair){cn->a, 0, PW_SELF};
+        }
+        else if (cn->kind != AST_SELECTOR && c->has_self)
+        {
+            out[n++] = (VwPair){0, 0, PW_SELF};
+        }
+    }
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(home, fn);
+    int nargs = 0, nparams = 0, contexts = 0;
+    for (NodeId q = p; q; q = NEXT(home, q))
+    {
+        nparams++;
+        contexts += (NODE(home, q)->flags & AST_F_CONTEXT) != 0;
+    }
+    for (NodeId a = NODE(u, call)->b; contexts && a; a = NEXT(u, a))
+    {
+        nargs++;
+    }
+    int skip = contexts && nargs == nparams - contexts;
+    int i = 0;
+    for (NodeId a = NODE(u, call)->b; a && p && n < VW_MAXP; a = NEXT(u, a), p = NEXT(home, p), i++)
+    {
+        while (skip && p && (NODE(home, p)->flags & AST_F_CONTEXT))
+        {
+            p = NEXT(home, p);
+            i++;
+        }
+        if (!p)
+        {
+            break;
+        }
+        if (!(NODE(home, p)->flags & AST_F_PATTERN))
+        {
+            out[n++] = (VwPair){a, p, pw_bit(i)};
+        }
+    }
+    return n;
+}
+
+// A term kept by a call that stores what `from` is given in `to`: noted for the end.
+static void vw_note_store(Check *c, NodeId arg, const VwTerm *t, SymId fn, uint32_t from, uint32_t to)
+{
+    if (cx.quiet || !arg)
+    {
+        return;
+    }
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, arg);
+    VwEsc x = {0};
+    x.u = u;
+    x.named = n->kind == AST_IDENT && local_named(c, arg) != NULL;
+    x.at = *TOK(u, x.named || !t->call ? n->tok : t->call);
+    x.name = *TOK(u, n->tok);
+    x.arr = t->arr;
+    x.kind = t->kind;
+    x.ncond = t->ncond;
+    memcpy(x.cond, t->cond, sizeof(x.cond));
+    x.store = 1;
+    x.sfn = fn;
+    x.sparam = from;
+    x.sto = to;
+    x.has_place = !x.named && t->call; // (the argument is a call's result: said so)
+    if (!value_text(u, arg, x.text, sizeof(x.text)))
+    {
+        snprintf(x.text, sizeof(x.text), "this slice");
+    }
+    vw_esc = (VwEsc *)grow(vw_esc, &vw_esc_cap, vw_nesc + 1, sizeof(VwEsc));
+    vw_esc[vw_nesc++] = x;
+}
+
+// Local l may view what the terms view too.
+static void vw_taint(Local *l, const VwTerm *t, int n)
+{
+    size_t start = vw_n;
+    for (uint32_t k = 0; k < l->nvt; k++)
+    {
+        VwTerm old = vw_t[l->vt + k];
+        vw_add(&old, start);
+    }
+    for (int k = 0; k < n; k++)
+    {
+        vw_add(&t[k], start);
+    }
+    l->vt = (uint32_t)start;
+    l->nvt = (uint32_t)(vw_n - start);
+}
+
+// What the terms view is stored, when fn (called at arg) stores its parameter `from` in what its
+// parameter `to` refers to (callee: the call; else, an assignment in this function: arg is 0 and
+// the condition is the terms' own), in dst: kept past its memory is an error; in a local, it views
+// what they do.
+static void vw_keep(Check *c, NodeId arg, const VwTerm *src, int ns, SymId fn, uint32_t from, uint32_t to,
+                    VwDst dst)
+{
+    VwTerm taint[VW_MAXT];
+    int nt = 0;
+    for (int k = 0; k < ns; k++)
+    {
+        VwTerm x = src[k];
+        if (fn)
+        {
+            vw_add_cond(&x, (VwCond){fn, from, to});
+        }
+        if (dst.kind == VW_D_LOCAL && (!x.kind || (uint32_t)dst.local >= x.base))
+        {
+            taint[nt++] = x; // (a local declared with the memory, or after: it ends with it)
+        }
+        else if (x.kind)
+        {
+            vw_note_store(c, arg, &x, fn, from, to);
+        }
+        else if (c->fn)
+        {
+            vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
+            VwFact *f = &vw_facts[vw_nfacts++];
+            *f = (VwFact){c->fn, x.bit, x.ncond, {{0}}, dst.kind == VW_D_BITS ? dst.bits : PW_GLOBAL};
+            memcpy(f->cond, x.cond, sizeof(f->cond));
+        }
+    }
+    if (nt)
+    {
+        vw_taint(&c->locals[dst.local], taint, nt);
+    }
+}
+
+// A call of fn: what each argument views is kept by fn in what its other arguments refer to, when fn
+// stores its parameter in theirs (known at the end).
+static void vw_stores(Check *c, NodeId call, SymId fn)
+{
+    Unit *u = c->u;
+    if (!fn || SYM(fn)->kind != SYM_METHOD || !SYM(fn)->decl || (!c->heap_on && !c->vw_on))
+    {
+        return;
+    }
+    VwPair pr[VW_MAXP];
+    int np = vw_pairs(c, call, fn, pr);
+    for (int i = 0; i < np; i++)
+    {
+        VwTerm src[VW_MAXT];
+        int ns = 0;
+        size_t start = vw_n;
+        if (pr[i].arg)
+        {
+            vw_arg(c, pr[i].arg, fn, pr[i].param, pr[i].bit, 0);
+        }
+        else
+        {
+            VwTerm t = {0};
+            t.bit = PW_SELF;
+            vw_add(&t, vw_n);
+        }
+        for (size_t k = start; k < vw_n && ns < VW_MAXT; k++)
+        {
+            src[ns++] = vw_t[k];
+        }
+        vw_n = start;
+        if (!ns)
+        {
+            continue;
+        }
+        vw_keep(c, pr[i].arg, src, ns, fn, pr[i].bit, PW_GLOBAL, (VwDst){VW_D_GLOBAL, 0, 0});
+        for (int j = 0; j < np; j++)
+        {
+            if (j == i)
+            {
+                continue;
+            }
+            VwDst d;
+            if (!pr[j].arg)
+            {
+                d = (VwDst){VW_D_BITS, 0, PW_SELF};
+            }
+            else if (pr[j].bit == PW_SELF || type_kind(u->types[pr[j].arg]) == T_PTR)
+            {
+                d = vw_dst(c, pr[j].arg);
+            }
+            else
+            {
+                continue; // (given by value: its own copy)
+            }
+            vw_keep(c, pr[i].arg, src, ns, fn, pr[i].bit, pr[j].bit, d);
+        }
+    }
+}
+
+// `target = value`, the target a place that outlives the function (through a reference, or a module's
+// variable): what value views of the parameters is stored in what the target refers to.
+static void vw_store(Check *c, NodeId target, NodeId value, TypeId want)
+{
+    if (!c->fn || !c->vw_on || !vw_carries(want))
+    {
+        return;
+    }
+    VwDst d = vw_dst(c, target);
+    if (d.kind == VW_D_LOCAL)
+    {
+        return; // (its own memory: dies_bind)
+    }
+    VwTerm src[VW_MAXT];
+    int ns = 0;
+    size_t start = vw_n;
+    vw_expr(c, value, 1, start);
+    for (size_t k = start; k < vw_n && ns < VW_MAXT; k++)
+    {
+        if (!vw_t[k].kind)
+        {
+            src[ns++] = vw_t[k];
+        }
+    }
+    vw_n = start;
+    vw_keep(c, 0, src, ns, 0, 0, 0, d);
 }
 
 // fn's next clause runs when its patterns do not match: fn's result views what that one's does.
@@ -8268,10 +8565,10 @@ static void vw_next_clause(SymId fn, SymId next)
     for (NodeId p = fn_params(home, fn); p && i < 30; p = NEXT(home, p), i++)
     {
         vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
-        vw_facts[vw_nfacts++] = (VwFact){fn, pw_bit(i), 1, {{next, pw_bit(i)}}};
+        vw_facts[vw_nfacts++] = (VwFact){fn, pw_bit(i), 1, {{next, pw_bit(i), 0}}, 0};
     }
     vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
-    vw_facts[vw_nfacts++] = (VwFact){fn, PW_SELF, 1, {{next, PW_SELF}}};
+    vw_facts[vw_nfacts++] = (VwFact){fn, PW_SELF, 1, {{next, PW_SELF, 0}}, 0};
 }
 
 // A reference into this function's frame: 1 for `&T{ ... }` (a literal given storage here),
@@ -10735,6 +11032,7 @@ static TypeId check_expr(Check *c, NodeId id)
             if (t->kind == AST_IDENT && !revived)
             {
                 heap_kept(c, n->b, target, "a module's variable");
+                vw_store(c, n->a, n->b, target); // (and what it views of the parameters)
             }
             else if (t->kind == AST_IDENT)
             {
@@ -10751,7 +11049,12 @@ static TypeId check_expr(Check *c, NodeId id)
             else
             {
                 heap_kept(c, n->b, target, t->kind == AST_SELECTOR ? "a field" : "an element that outlives the function");
+                vw_store(c, n->a, n->b, target);
             }
+        }
+        if (t->kind == AST_UNARY_OP && TOK(u, t->tok)->kind == TOK_STAR)
+        {
+            vw_store(c, n->a, n->b, target); // `*h = holder{ b: s }`
         }
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
 
@@ -13007,11 +13310,41 @@ static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
 static uint32_t *vw_mask; // per function: the parameters its result may view (pw_bit, PW_SELF)
 static size_t vw_mask_cap;
 
+// The stores of each function (R71), closed with the masks: its parameters (pw_bit) kept in what
+// others refer to (a pw_bit, or PW_GLOBAL). Merged bits (more than one) hold for each of them.
+typedef struct
+{
+    uint32_t from, to, next; // (next: the function's next one, plus one)
+} VwStore;
+static VwStore *vw_st;
+static size_t vw_nst, vw_st_cap;
+static uint32_t *vw_st_head; // per function: its first store, plus one
+static size_t vw_st_head_cap;
+
+// Does fn keep what its parameter `from` is given in what its `to` refers to? An unknown function
+// may keep anything anywhere.
+static int vw_stores_has(SymId fn, uint32_t from, uint32_t to)
+{
+    if (vw_mask[fn] == ~0u)
+    {
+        return 1;
+    }
+    for (uint32_t k = vw_st_head[fn]; k; k = vw_st[k - 1].next)
+    {
+        if ((vw_st[k - 1].from & from) && (vw_st[k - 1].to & to))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static int vw_holds(const VwCond *cond, int n)
 {
     for (int i = 0; i < n; i++)
     {
-        if (!(vw_mask[cond[i].fn] & cond[i].param))
+        if (cond[i].to ? !vw_stores_has(cond[i].fn, cond[i].param, cond[i].to)
+                       : !(vw_mask[cond[i].fn] & cond[i].param))
         {
             return 0;
         }
@@ -13037,6 +13370,17 @@ static int vw_esc_order(const void *a, const void *b)
 // function is queued, to look again at the facts that have a call of it.
 static void vw_apply(const VwFact *f, SymId *queue, size_t *tail)
 {
+    if (f->to)
+    {
+        if (vw_mask[f->fn] != ~0u && !vw_stores_has(f->fn, f->bit, f->to) && vw_holds(f->cond, f->ncond))
+        {
+            vw_st = (VwStore *)grow(vw_st, &vw_st_cap, vw_nst + 1, sizeof(VwStore));
+            vw_st[vw_nst] = (VwStore){f->bit, f->to, vw_st_head[f->fn]};
+            vw_st_head[f->fn] = (uint32_t)++vw_nst;
+            queue[(*tail)++] = f->fn;
+        }
+        return;
+    }
     if ((vw_mask[f->fn] & f->bit) != f->bit && vw_holds(f->cond, f->ncond))
     {
         vw_mask[f->fn] |= f->bit;
@@ -13065,27 +13409,64 @@ static uint8_t *vw_check_reached(size_t *nunknown)
         }
         memset(tried + was, 0, n - was);
         memset(reach, 0, n);
+        // the facts by function (counted, then placed), and a worklist: each function once, its facts' calls after it
+        uint32_t *first = (uint32_t *)calloc(n + 1, sizeof(uint32_t));
+        uint32_t *by = (uint32_t *)malloc((vw_nfacts + 1) * sizeof(uint32_t));
+        SymId *todo = (SymId *)malloc((n + 1) * sizeof(SymId));
+        if (!first || !by || !todo)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        for (size_t k = 0; k < vw_nfacts; k++)
+        {
+            first[vw_facts[k].fn + 1]++;
+        }
+        for (size_t f = 0; f < n; f++)
+        {
+            first[f + 1] += first[f];
+        }
+        for (size_t k = 0; k < vw_nfacts; k++)
+        {
+            by[first[vw_facts[k].fn]++] = (uint32_t)k;
+        }
+        for (size_t f = n; f > 0; f--)
+        {
+            first[f] = first[f - 1]; // (placed: each start is where the last one ended)
+        }
+        first[0] = 0;
+        size_t head = 0, tail = 0;
         for (size_t k = 0; k < vw_nesc; k++)
         {
             for (int i = 0; i < vw_esc[k].ncond; i++)
             {
-                reach[vw_esc[k].cond[i].fn] = 1;
+                SymId g = vw_esc[k].cond[i].fn;
+                if (!reach[g])
+                {
+                    reach[g] = 1;
+                    todo[tail++] = g;
+                }
             }
         }
-        for (int changed = 1; changed;)
+        while (head < tail)
         {
-            changed = 0;
-            for (size_t k = 0; k < vw_nfacts; k++)
+            SymId f = todo[head++];
+            for (uint32_t r = first[f]; r < first[f + 1]; r++)
             {
-                for (int i = 0; reach[vw_facts[k].fn] && i < vw_facts[k].ncond; i++)
+                const VwFact *k = &vw_facts[by[r]];
+                for (int i = 0; i < k->ncond; i++)
                 {
-                    if (!reach[vw_facts[k].cond[i].fn])
+                    if (!reach[k->cond[i].fn])
                     {
-                        reach[vw_facts[k].cond[i].fn] = changed = 1;
+                        reach[k->cond[i].fn] = 1;
+                        todo[tail++] = k->cond[i].fn;
                     }
                 }
             }
         }
+        free(first);
+        free(by);
+        free(todo);
         checked = 0;
         for (SymId f = 1; f < n; f++)
         {
@@ -13115,6 +13496,9 @@ static void vw_close(const uint8_t *unknown, size_t nunknown)
     size_t n = cx.syms.size + 1;
     vw_mask = (uint32_t *)grow(vw_mask, &vw_mask_cap, n, sizeof(uint32_t));
     memset(vw_mask, 0, n * sizeof(uint32_t));
+    vw_st_head = (uint32_t *)grow(vw_st_head, &vw_st_head_cap, n, sizeof(uint32_t));
+    memset(vw_st_head, 0, n * sizeof(uint32_t));
+    vw_nst = 0;
     for (size_t f = 0; f < n && f < nunknown; f++)
     {
         vw_mask[f] = unknown[f] ? ~0u : 0;
@@ -13167,22 +13551,91 @@ static void vw_close(const uint8_t *unknown, size_t nunknown)
     free(queue);
 }
 
+// The error for a view given to a call that keeps it in what outlives the view's memory.
+static void vw_report_store(const VwEsc *e, const char *chain)
+{
+    char via[460] = "", head[160], keeps[200], what[160];
+    if (chain)
+    {
+        snprintf(via, sizeof(via), " (%s)", chain);
+    }
+    int fl, pl, ql;
+    const char *callee = symbol_name(e->sfn, &fl);
+    const char *param = pw_param_name(e->sfn, e->sparam, &pl);
+    const char *place = pw_param_name(e->sfn, e->sto, &ql);
+    if (e->named)
+    {
+        snprintf(head, sizeof(head), "'%.*s'", (int)e->name.len, TSTART(&e->name));
+    }
+    else if (e->has_place)
+    {
+        snprintf(head, sizeof(head), "the result of '%.*s'", (int)e->at.len, TSTART(&e->at));
+    }
+    else
+    {
+        snprintf(head, sizeof(head), "'%s'", e->text);
+    }
+    snprintf(keeps, sizeof(keeps), e->sto == PW_GLOBAL ? "in a module's variable"
+                                   : e->sto == PW_SELF ? "in 'self'"
+                                                       : "in what its parameter '%.*s' refers to",
+             ql, place);
+    const char *a = TSTART(&e->arr);
+    int al = (int)e->arr.len;
+    snprintf(what, sizeof(what), "%s",
+             e->kind == DIES_LOCAL    ? "an array local to this function"
+             : e->kind == DIES_COPY   ? "a type-first parameter, the function's own copy of the caller's array"
+             : e->kind == DIES_GIVEN  ? "an array whose length is known when it runs"
+                                      : "a struct of this function's (a local, or a parameter given by value) "
+                                        "that holds the array");
+    int itself = e->named && e->name.len == e->arr.len && !memcmp(TSTART(&e->name), a, e->arr.len);
+    char verb[40];
+    snprintf(verb, sizeof(verb), itself ? "is" : "views '%.*s',", al, a);
+    diag_tok(e->u, &e->at, "error",
+             "%s %s %s%s: its memory ends when the function returns, but '%.*s' keeps its parameter "
+             "'%.*s' %s, which outlives it. Give '%.*s' something declared after '%.*s' (it ends with it), or "
+             "memory that lives on (a copy, std's vec)",
+             head, verb, what, via, fl, callee, pl, param, keeps, fl, callee, al, a);
+}
+
 // The error for a view kept past its memory through the calls of e.
 static void vw_report(const VwEsc *e)
 {
     // what each call gives back: "'first' returns a view of its parameter 'xs'", innermost first
     char chain[400] = "the calls here may give back a view of it";
-    int used = 0;
+    int used = 0, shown = 0;
     for (int i = 0; i < e->ncond && used < (int)sizeof(chain) - 1; i++)
     {
-        int len, pl;
+        if (e->cond[i].to && e->store)
+        {
+            continue; // (the call that keeps it: said apart)
+        }
+        int len, pl, ql;
         const char *name = symbol_name(e->cond[i].fn, &len);
         const char *param = pw_param_name(e->cond[i].fn, e->cond[i].param, &pl);
         char which[120];
+        if (e->cond[i].to) // a call that keeps what it is given in what another refers to
+        {
+            const char *place = pw_param_name(e->cond[i].fn, e->cond[i].to, &ql);
+            snprintf(which, sizeof(which), e->cond[i].to == PW_GLOBAL ? "a module's variable"
+                                           : e->cond[i].to == PW_SELF ? "'self'"
+                                                                      : "what its parameter '%.*s' refers to",
+                     ql, place);
+            int w = snprintf(chain + used, sizeof(chain) - (size_t)used,
+                             shown++ ? ", and '%.*s' keeps its parameter '%.*s' in %s"
+                                     : "'%.*s' keeps its parameter '%.*s' in %s",
+                             len, name, pl, param, which);
+            used += w > 0 ? w : 0;
+            continue;
+        }
         snprintf(which, sizeof(which), e->cond[i].param == PW_SELF ? "'self'" : "its parameter '%.*s'", pl, param);
         int w = snprintf(chain + used, sizeof(chain) - (size_t)used,
-                         i ? ", and '%.*s' of %s" : "'%.*s' returns a view of %s", len, name, which);
+                         shown++ ? ", and '%.*s' of %s" : "'%.*s' returns a view of %s", len, name, which);
         used += w > 0 ? w : 0;
+    }
+    if (e->store)
+    {
+        vw_report_store(e, shown ? chain : NULL);
+        return;
     }
     // the outermost call: named where the view is (its function's name), else the last one followed
     int ol = 8;
@@ -13190,9 +13643,14 @@ static void vw_report(const VwEsc *e)
     ol = !e->named ? (int)e->at.len : ol;
     char head[200], callee[160];
     snprintf(callee, sizeof(callee), !e->named || e->ncond ? "'%.*s'" : "%.*s", ol, outer);
+    int stored = e->ncond && e->cond[e->ncond - 1].to; // it is in what a call kept it in
     if (e->named)
     {
         snprintf(head, sizeof(head), "'%.*s'", (int)e->name.len, TSTART(&e->name));
+    }
+    else if (stored)
+    {
+        snprintf(head, sizeof(head), "this value");
     }
     else
     {
@@ -13224,7 +13682,12 @@ static void vw_report(const VwEsc *e)
                                               : "a struct of this function's (a local, or a parameter given by value) "
                                                 "that holds the array";
     char fix[300];
-    if (e->kind == DIES_LOCAL)
+    if (stored)
+    {
+        snprintf(fix, sizeof(fix), "Keep a copy of the array, or give the call something that ends with '%.*s' "
+                 "(declared after it) to keep it in", al, a);
+    }
+    else if (e->kind == DIES_LOCAL)
     {
         snprintf(fix, sizeof(fix), "Keep a copy of what %s returns, or give it memory that outlives the "
                  "call (a parameter `p: *[N]T`, a module's array, std's vec)", callee);
@@ -13269,6 +13732,7 @@ void sema_views_finish(void)
     }
     vw_nesc = 0;
     vw_nfacts = 0;
+    vw_nst = 0;
 }
 
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",

@@ -1,0 +1,88 @@
+-- A view given to a call that keeps it (R71): `keep` stores its parameter `s` in what `v` points to,
+-- so what `s` is given must not end before what `v` refers to does. Legal ones: examples/run/view_calls.modal.
+vec := import("std").vec
+holder: struct {
+    []u8 b
+    u8 k
+    set(self, s: []u8) { self.b = s }
+}
+[]u8 kept = "x"
+keep(v: *holder, s: []u8) {
+    v.b = s
+}
+stash(s: []u8) {
+    kept = s
+}
+relay(h: *holder, s: []u8) {
+    keep(h, s)
+}
+u64 to_param(h: *holder) {
+    [3]u8 a = {}
+    keep(h, a[0..])
+    return 0
+}
+u64 to_module() {
+    [3]u8 a = {}
+    stash(a)
+    return 0
+}
+u64 through_relay(h: *holder) {
+    [3]u8 a = {}
+    relay(h, a[0..])
+    return 0
+}
+holder returned() {
+    [3]u8 a = {}
+    holder h = {}
+    keep(&h, a[0..])
+    return h
+}
+u64 method_on_param(h: *holder) {
+    [3]u8 a = {}
+    h.set(a[0..])
+    return 0
+}
+[]u8 method_on_local() {
+    [3]u8 a = {}
+    holder h = {}
+    h.set(a[0..])
+    return h.b
+}
+u64 pushed(xs: *vec([]u8)) {
+    [3]u8 a = {}
+    xs.(push: a[0..])
+    return 0
+}
+u64 outer_holder() {
+    holder h = {}
+    for i: 0..2 {
+        [2]u8 inner = {}
+        keep(&h, inner[0..])
+    }
+    return 0
+}
+-- legal: what is given outlives, or is kept where it ends with it
+u64 parameter_view(h: *holder, q: []u8) {
+    [3]u8 a = {}
+    keep(h, q)
+    return a.len
+}
+u64 later_holder() {
+    [3]u8 a = {}
+    holder h = {}
+    keep(&h, a[0..])
+    return h.b.len
+}
+u64 module_string(h: *holder) {
+    keep(h, kept)
+    stash("literal")
+    return 0
+}
+u64 pushed_own(q: []u8) {
+    vec([]u8) xs = {}
+    xs.(push: q)
+    return xs.len
+}
+main(): u8 {
+    return 0
+}

@@ -30,6 +30,22 @@ holder: struct { []u8 b, u8 k }
 []u8 chosen(u64 k, p: []u8) {                  -- a match's value: each arm's view is followed
     return if k { 0: greeting, _: first(rest(p, 1)) }
 }
+keep(v: *holder, s: []u8) {                    -- stores its parameter in what v points to
+    v.b = s
+}
+u64 keeps_param(h: *holder, p: []u8) {
+    [3]u8 mine = {}
+    keep(h, p)                                  -- the caller's memory, given on to a holder of the caller's
+    keep(h, greeting)                           -- a module's string
+    return h.b.len + mine.len
+}
+u8 keeps_local() {
+    [3]u8 a = {}
+    holder h = {}                               -- declared after the array: ends with it
+    a[1] = 5
+    keep(&h, a[0..])
+    return h.b[1]
+}
 u64 kept_in(h: *holder, p: []u8) {
     h.b = rest(p, 1)                            -- a parameter's memory, in a field through a reference
     return h.b.len
@@ -49,5 +65,6 @@ main(): u8 {
     holder h = {}
     print(kept_in(&h, a), h.b[0])
     print(chosen(0, a).len, chosen(1, a)[0])
+    print(keeps_param(&h, a), keeps_local(), h.b.len)
     return 0
 }
