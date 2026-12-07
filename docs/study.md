@@ -286,6 +286,7 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R40 | Tipo array da std | `[..]T`, o **slice** (decisão do dono: tamanho só ao rodar), está feito como **tipo de parâmetro imutável**: dois slots, endereço e tamanho, montados na chamada a partir de `[N]T` ou `*[N]T` (ou passados adiante). `xs[i]` checa o limite ao rodar, `xs.len` lê o segundo slot, `for` percorre, e variável de tipo funciona (`T first(xs: [..]T)`). É só leitura, como o `[]u8`: escrever um elemento é erro. Local, resultado, campo, variável de módulo e parâmetro mutável de `[..]T` são erro por enquanto, porque pedem decidir de quem é a memória, que é o papel de `array` e `vec`. `[..]u8` é um `[..]T` como os outros; o `[]u8` continua com a representação de string (ponteiro para tamanho e bytes), e unificar os dois fica para depois. No nativo, uma função com parâmetro `[..]T` não é inlinada (um argumento de dois slots, como uma struct). As funções da std (`each`, `fold`, ...) ainda não chegam a um `[..]T` por estágio. | `4092c7a` |
 | R41 | Tipo array da std | A forma de estágio que o dono escreveu, `xs.(push: v)` e `xs.(pop)`: um braço cujo padrão é o nome de uma função (livre, ou da std para o tipo do valor) é a chamada dela com o valor do estágio primeiro, `push(xs, v)`. O nome de um valor continua sendo padrão (`n.(limit: 0)`), e `error`/`nil` também. Numa cadeia, um braço de chamada que vem primeiro é separado dos outros: `xs.(find: f).(nil: 0)` chama `find` e o `nil` toma o resultado. Para decidir, olha-se só o nome, sem checar o valor (um braço depois pode ser o que toma o erro dele). Um argumento só por braço; mais de um ainda não tem forma. | `a805648` |
 | R42 | Tipo array da std | `[EXPR]T`, a resposta do dono: o tamanho de um array é uma expressão calculada ao compilar, `[N + 1]u8`, `[(M - 1) / 2]u32`, de números e constantes do módulo com `+ - * /` e parênteses. O parser reconhece a declaração olhando até o `]` na mesma linha (sem chaves, vírgula, `=` ou `:` dentro, o que separa de um literal de array). `xs.len - xs.head` (campos de um valor) e `N += 1` (mudar o tamanho de um array já declarado) ainda não. | `188d2bc` |
+| R43 | Valor zero | `{}`, a resposta do dono ("muito importante"): o valor zero do tipo declarado, `p: point = {}`, `point q = {}`, `c: [3]u16 = {}`, `n: u32 = {}`, e no módulo `count: u64 = {}`, `u64 total = {}`. Num local ou variável de módulo, o `{}` vira "sem valor", que já começa em zero; numa constante de módulo de número ou bool, é a constante 0 (o avaliador e o MIR sabem dela). O scanner não toma mais `= {}` no módulo pelo corpo de uma função. Fora de uma declaração (`n = {}`, argumento, resultado) é erro por enquanto. | — |
 
 ### À espera do dono: o tipo array da std
 
@@ -334,24 +335,18 @@ xs.push('h')
 xs[0]
 ```
 
+Respostas do dono (2026-12-06, terceira rodada):
+
+1. *A forma `vec(T: type): struct { ... }` serve*, e é a convenção padrão da linguagem para tagged union também.
+2. *Sem métodos:* `xs[0]` num `vec` não passa por um método como `at`.
+3. *Slices como em Rust:* `&x[2..]` é a vista `[30, 40, 50]`; uma vista mutável de um `vec` escreve nele (`parte_mut[0] = 99` muda `y`). Fica de achar um açúcar melhor para o vec que cresce e o que encolhe.
+4. *`{}` como valor zero é muito importante.* Feito para declarações em R43.
+
 Ainda em aberto, com a proposta de Claude:
 
-1. *A forma de uma função que devolve um tipo.* O esboço do dono tem `self: vec` como parâmetro de `vec`, o que é circular (o tipo existe só depois da chamada). Proposta: o corpo da função é a struct, e os métodos são escritos dentro dela, como já se faz numa struct:
-
-   ```modal
-   vec(T: type): struct {
-       [..]T items      -- (um [..]T como campo: hoje só é parâmetro, R40)
-       u64 len
-       push(self, v: T) { ... }
-       T pop(self): ...
-   }
-   xs: vec(u8) = {}
-   ```
-
-   `vec(u8)` é avaliado ao compilar (como `sizeof`), e duas chamadas com o mesmo tipo dão o mesmo tipo.
-2. *`xs[0]` num `vec`.* Pede que uma struct diga como é indexada (um método `at`, chamado por `xs[i]`). Proposta: um método de nome fixo, sem sintaxe nova.
-3. *`= {}`.* Hoje `c: [3]u16 = {}` não compila ("expected an expression"): a struct vazia como valor zero precisa entrar.
-4. *`xs[..n]` encolhe e `xs[n..]` cresce* (resposta anterior): a pergunta sobre a leitura de `xs[n..]` (em Rust, Go e Python é "de n até o fim") segue sem resposta.
+1. *`xs[i]` num `vec` sem métodos.* Proposta: o compilador indexa uma struct que tem um único campo `[..]T` (o "corpo" dela), com o limite no tamanho dele. Nenhum método e nenhuma palavra nova; uma struct com dois campos `[..]T` não se indexa.
+2. *`xs[a..b]` fechado.* Os `..` de Modal incluem o fim (`for i: 0..3` passa por 3), os de Rust não. As formas abertas `xs[a..]` e `xs[..n]` não têm esse conflito (`xs[..n]` são os n primeiros, como em Rust); a fechada fica para o dono.
+3. *`{}` fora de declarações* (atribuição, argumento, resultado) ainda não: é erro claro.
 
 ### À espera do dono: U2
 

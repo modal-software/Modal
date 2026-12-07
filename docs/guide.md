@@ -35,6 +35,7 @@ limit: u8 = 7        -- type last: immutable
 u8 hits              -- type first: mutable (starts at zero)
 u64 total = 1000     -- type first, with a value
 n := 5               -- bound to a value: immutable, its type taken from the value
+origin: point = {}   -- `{}`: the type's zero value (0, every field 0, every element 0)
 ```
 
 The same rule applies to fields, parameters (`a: u8` cannot be assigned, `u8 a` can), locals

@@ -1605,6 +1605,13 @@ static int exact_value(const Unit *u, NodeId id, Exact *out)
     }
     case AST_PAREN_GROUP:
         return exact_value(u, n->a, out);
+    case AST_STRUCT_LIT: // `{}` given to a number: 0
+        if (n->aux == 1 && u->types && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
+        {
+            *out = 0;
+            return 1;
+        }
+        return 0;
     case AST_CALL:
     {
         uint64_t size;
@@ -8118,6 +8125,12 @@ static int is_arena(TypeId t)
     return len == 5 && memcmp(name, "arena", 5) == 0;
 }
 
+// `{}`: the zero value of the type it is given (the owner, after R42)
+static int is_zero_literal(const Unit *u, NodeId e)
+{
+    return NODE(u, e)->kind == AST_STRUCT_LIT && NODE(u, e)->aux == 1;
+}
+
 // `[..]T` is, for now, the type of an immutable parameter only: a view of the caller's array,
 // read in place. A local, a result or a field of it waits for the std types array and vec.
 static void dyn_only_param(Unit *u, uint32_t tok)
@@ -8693,6 +8706,13 @@ static TypeId check_expr(Check *c, NodeId id)
         type = check_expr(c, n->a);
         break;
     case AST_STRUCT_LIT:
+        if (n->aux == 1) // `{}` where no declaration takes it
+        {
+            diag_at(u, n->tok, "error", "`{}` is the zero value of a declaration's type: for now it is the value "
+                    "of a declaration only, `name: T = {}`, `T name = {}`");
+            type = T_NONE;
+            break;
+        }
         type = check_struct_lit(c, id, want);
         break;
     case AST_MATCH:
@@ -9095,6 +9115,10 @@ static TypeId check_expr(Check *c, NodeId id)
             dyn_only_param(u, n->tok);
             declared = T_NONE;
         }
+        if (n->b && is_zero_literal(u, n->b)) // `c: [3]u16 = {}`: the zero value, as `[3]u16 c` starts
+        {
+            NODE(u, id)->b = 0;
+        }
         if (declared == T_VOID || declared == T_NIL)
         {
             const Token *name = TOK(u, n->tok);
@@ -9373,8 +9397,18 @@ uint64_t sema_device_address(SymId s)
 
 static void check_field(Check *c, NodeId decl, SymId owner)
 {
+    TypeId declared = resolve_type(c->u, NODE(c->u, decl)->a, owner, 1);
+    if (NODE(c->u, decl)->b && is_zero_literal(c->u, NODE(c->u, decl)->b)) // `u64 total = {}`
+    {
+        NodeId z = NODE(c->u, decl)->b;
+        if (!(NODE(c->u, decl)->flags & AST_F_MUT) && (type_is_int(declared) || declared == T_BOOL))
+        {
+            c->u->types[z] = declared; // `count: u64 = {}`: a constant, 0 (exact_value)
+            return;
+        }
+        NODE(c->u, decl)->b = 0;
+    }
     const AstNode *n = NODE(c->u, decl);
-    TypeId declared = resolve_type(c->u, n->a, owner, 1);
     if (type_kind(declared) == T_DYN) // a field, or a module variable, of it: waits for array and vec
     {
         dyn_only_param(c->u, n->tok);

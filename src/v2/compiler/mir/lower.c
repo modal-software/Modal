@@ -1596,6 +1596,13 @@ static int const_value(NodeId id, uint64_t *out)
         *out = variant >= 0 ? mir_normalize(v, variant) : v;
         return 1;
     }
+    case AST_STRUCT_LIT: // `{}` given to a number or a bool: 0
+        if (n->aux == 1 && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
+        {
+            *out = 0;
+            return 1;
+        }
+        return 0;
     case AST_PAREN_GROUP:
         return const_value(n->a, out);
     case AST_CALL:
