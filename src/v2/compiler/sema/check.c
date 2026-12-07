@@ -280,6 +280,7 @@ enum
     DIES_LOCAL = 1, // an array local (`[3]u8 a = {}`, `c := a`)
     DIES_COPY,      // a type-first array parameter: the function's own copy of its argument
     DIES_GIVEN,     // `[n]T buf` (R58): given back at the return
+    DIES_STRUCT,    // a struct local or parameter (a copy) that holds an array by value (`s.arr`)
 };
 
 // Where a moved local's value went (Local.moved_how; moves, R54).
@@ -7309,6 +7310,31 @@ static Local *kept_view(Check *c, NodeId e, TypeId want, NodeId *at)
     return NULL;
 }
 
+// A struct that holds an array by value, itself or in a struct it holds: a view of that array is
+// of the struct's memory.
+static int holds_array(TypeId t)
+{
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    SymId st = type_ref(t);
+    Unit *home = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        {
+            continue;
+        }
+        TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
+        if (type_kind(ft) == T_ARRAY || (type_kind(ft) == T_STRUCT && type_ref(ft) != st && holds_array(ft)))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // The local just declared (or l) has memory of this function's, of this kind.
 static void dies_mark(Check *c, Local *l, int kind)
 {
@@ -7368,9 +7394,11 @@ static void view_error(Check *c, Local *l, NodeId at, const char *where, const L
                 named ? text : "this slice", where);
         return;
     }
-    const char *what = l->dies == DIES_LOCAL   ? "an array local to this function"
-                       : l->dies == DIES_COPY ? "a type-first parameter, the function's own copy of the caller's array"
-                                              : "an array whose length is known when it runs";
+    const char *what = l->dies == DIES_LOCAL    ? "an array local to this function"
+                       : l->dies == DIES_COPY   ? "a type-first parameter, the function's own copy of the caller's array"
+                       : l->dies == DIES_STRUCT ? "a struct of this function's (a local, or a parameter given by value) "
+                                                  "that holds the array"
+                                                : "an array whose length is known when it runs";
     // `a` itself (`return a` as a []u8): "'a' is ...; a view of it"; else "'v' views 'a', ..."
     int itself = named && strlen(text) == r->len && !memcmp(text, TSTART(r), r->len);
     if (itself)
@@ -7402,6 +7430,14 @@ static void view_error(Check *c, Local *l, NodeId at, const char *where, const L
                 "%s: its memory ends when the function returns, so %s is not kept in %s. Keep a copy of the "
                 "array, or view memory that outlives the call (a parameter `p: *[N]T`, a module's array, std's vec)",
                 head, it, where);
+        return;
+    }
+    if (l->dies == DIES_STRUCT)
+    {
+        diag_at(c->u, NODE(c->u, at)->tok, "error",
+                "%s: its memory ends when the function returns, so %s is not kept in %s. Keep a copy of the "
+                "array, or view a struct that outlives the call (a parameter `%.*s: *T`)",
+                head, it, where, r->len, TSTART(r));
         return;
     }
     diag_at(c->u, NODE(c->u, at)->tok, "error",
@@ -9465,6 +9501,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
             {
                 dies_mark(c, &c->locals[c->nlocals - 1], DIES_COPY);
             }
+            else if (holds_array(pt)) // a struct given by value: its arrays are the function's copy
+            {
+                dies_mark(c, &c->locals[c->nlocals - 1], DIES_STRUCT);
+            }
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
                 c->locals[c->nlocals - 1].context = 1;
@@ -10497,6 +10537,10 @@ static TypeId check_expr(Check *c, NodeId id)
         else
         {
             dies_bind(c, &c->locals[c->nlocals - 1], type, n->a, 0);
+            if (!c->locals[c->nlocals - 1].dies && holds_array(type)) // `s := box{ ... }`: s.arr is its own
+            {
+                dies_mark(c, &c->locals[c->nlocals - 1], DIES_STRUCT);
+            }
         }
         pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
@@ -10567,6 +10611,10 @@ static TypeId check_expr(Check *c, NodeId id)
             else
             {
                 dies_bind(c, &c->locals[c->nlocals - 1], declared, n->b, 0); // `[]u8 v = a`
+                if (!c->locals[c->nlocals - 1].dies && holds_array(declared)) // `box s`: s.arr is its own
+                {
+                    dies_mark(c, &c->locals[c->nlocals - 1], DIES_STRUCT);
+                }
             }
         }
         pw_bind(c, n->tok, n->b);

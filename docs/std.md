@@ -375,10 +375,11 @@ at compile time, so what the program does at run time is known before it runs:
   in a `for` whose body declares `inner`). The message names what is viewed and why it ends. A
   local of the function may hold the view (`v := a[1..]`, `bag b = bag{ &a[1..] }`). Views of a
   string literal, a module's array, memory behind a reference parameter (`*[N]T`, `[..]T`, a
-  type-last `a: [N]T`, read in place) and a vec's body are kept anywhere. Not followed: a view
-  that a call returns (`return first(a)` where `first` returns a slice of its parameter), one
-  given to a call that keeps it (a stage pushing it into a vec), and arrays inside a local struct
-  (`return s.arr[1..]`).
+  type-last `a: [N]T`, read in place) and a vec's body are kept anywhere. An array held by value
+  in a struct of the function's, a local or a parameter given by value (`box s`, `b: box`), ends
+  with that struct: `return s.arr[1..]` is an error, `return s` and a view through `b: *box` are
+  not. Not followed: a view that a call returns (`return first(a)` where `first` returns a slice
+  of its parameter), and one given to a call that keeps it (a stage pushing it into a vec).
 - **`==` and `!=` of two views** (a `[]u8`, a `[..]T`, a `*[..]T`, or two arrays): equal lengths
   and equal bytes (`s == "text"`, `s[2..] == t`, `a[..1] == b[..1]`). Only for elements whose
   bytes are their value, numbers and bools; a slice of structs is an error (padding), compare

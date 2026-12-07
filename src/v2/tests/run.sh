@@ -628,6 +628,11 @@ expect_output "nor a local struct that holds one" "view_escapes.modal:34:12.*'h'
 expect_output "nor a local rebound to one" "view_escapes.modal:40:12.*'t' views 'a'" $VE
 expect_output "nor a reference to a local array" "view_escapes.modal:44:12.*this reference views 'a'" $VE
 expect_output "a view does not outlive its block" "view_escapes.modal:50:18.*this slice views 'inner'.*its memory ends with its block, before 't' does, so it is not kept in 't'" $VE
+expect_output "nor a slice of a local struct's array" "view_escapes.modal:58:17.*this slice views 's', a struct of this function's.*not kept in the result" $VE
+expect_output "nor of a struct parameter's array" "view_escapes.modal:60:41.*this slice views 'b', a struct of this function's" $VE
+expect_output "nor a local bound to a struct's array" "view_escapes.modal:65:12.*'v' views 's', a struct of this function's" $VE
+expect_no_output "a struct behind a reference outlives the call" "view_escapes.modal:67:" $VE
+expect_no_output "a struct holding an array is returned whole" "view_escapes.modal:7[0-2]:" $VE
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:14:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:16:13.*'items' is own, an owner of its memory" $SE

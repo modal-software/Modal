@@ -51,6 +51,25 @@ u64 outlives_block(u64 n) {
     }
     return t.len
 }
+-- an array held by value in a struct of the function's: a local, or a parameter given by value
+box: struct { [4]u8 arr, u8 k }
+[]u8 field_slice_returned() {
+    box s = {}
+    return s.arr[1..]
+}
+[]u8 param_field_returned(b: box): b.arr[..1]
+[]u8 field_bound_returned() {
+    box first = {}
+    s := first
+    []u8 v = s.arr
+    return v
+}
+[]u8 referenced_field_kept(b: *box): b.arr[1..]
+box whole_returned() {
+    box s = {}
+    s.arr[0] = 4
+    return s
+}
 main(): u8 {
     return 0
 }
