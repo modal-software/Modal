@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 4092c7a, Linux x86_64, backends: gcc, clang, elf.
+Execução: 188d2bc, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -22,7 +22,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`interner-lengths`](#interner-lengths) | Apêndice: trabalho superlinear | confirmada | O hash do interner mistura `(kind, ref, len)`, os mesmos campos que a igualdade compara: arrays do mesmo elemento com comprimentos distintos se espalham pela tabela, e a checagem cresce com N. Antes da correção, `type_slot` ignorava `len`, todos caíam no mesmo bucket e a checagem crescia com N². |
 | [`cache-kinds`](#cache-kinds) | §2.1 | confirmada | `--cache --sig` mostra o motivo `run time (prints, ...)` também nas execuções quentes: enquanto os fatos de efeito não são guardados no cache, `--sig` e `--audit` checam todos os corpos. Antes da correção, o acerto pulava os corpos e o motivo sumia. |
 | [`cache-stale-comptime`](#cache-stale-comptime) | §2.1 | confirmada | A chave de cache de um arquivo inclui o fonte inteiro do que ele importa, direta ou indiretamente: editar só o corpo de uma dependência, ou de uma dependência dela, faz o build quente checar de novo e encontrar a divisão por zero em comptime. Sem edição, o cache ainda acerta. Antes da correção, a chave via só as declarações dos outros, e o build quente aceitava o erro. |
-| [`cache-unrelated-edit`](#cache-unrelated-edit) | §3.3 | confirmada | A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo. |
+| [`cache-unrelated-edit`](#cache-unrelated-edit) | §3.3 | **mudou** | A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo. |
 | [`cache-warm-linear`](#cache-warm-linear) | §2.1, §6 (etapa B) | confirmada | No build quente, a fase `check` cresce linearmente com o número de arquivos: as chaves saem de uma passada só pelo grafo de imports (componentes de Tarjan, de baixo para cima), e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache. |
 | [`par-serial`](#par-serial) | §1.6 | confirmada | A referência serial da pipe paralela roda igual nos três caminhos; duas referências alcançam a mesma célula; `par` já é um nome válido de função. |
 | [`callback-producer`](#callback-producer) | §2.4 | confirmada | Um produtor com callback que interrompe o percurso: imprime 4, 9 e a contagem 2. |
@@ -147,10 +147,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1054 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 3.5x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 3.9x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 4.0x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -245,13 +245,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-8si0sx56/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-9h1df_r5/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 11.760 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.7x | ok |
+| fase link, 4.081 arquivos | — | 10.262 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.3x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -303,11 +303,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.388 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.5x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.565 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.348 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.3x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.497 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -335,7 +335,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 51.2x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 39.7x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -345,7 +345,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 
 <a id="cache-unrelated-edit"></a>
 
-## `cache-unrelated-edit` (§3.3): confirmada
+## `cache-unrelated-edit` (§3.3): **mudou**
 
 A chave de um arquivo cobre o que ele importa, direta ou indiretamente, e o `mod.modal` do seu domínio: uma árvore de Merkle sobre o grafo de imports, com um ciclo como um nó só. Editar um arquivo de que `heavy.modal` não depende deixa `heavy` em cache. Editar um arquivo de um ciclo checa o ciclo e quem o importa, e o cache volta a acertar em seguida. Antes, a chave cobria todos os outros arquivos, e qualquer edição checava tudo de novo.
 
@@ -354,14 +354,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 6.940 ms | info |
+| check frio | — | 2.475 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.196 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 35.4x | ok |
-| light editado: o cache volta a acertar | >= 5x | 103.6x | ok |
+| check depois de editar light | — | 1.863 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 1.3x | FAIL |
+| light editado: o cache volta a acertar | >= 5x | 38.1x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 35.8x | ok |
-| y editado: o cache volta a acertar | >= 5x | 100.6x | ok |
+| y editado: check frio/depois da edição | >= 5x | 5.0x | ok |
+| y editado: o cache volta a acertar | >= 5x | 39.9x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -375,9 +375,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.341 ms | info |
-| check quente, 4401 arquivos | — | 1.618 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.7x | ok |
+| check quente, 1101 arquivos | — | 0.231 ms | info |
+| check quente, 4401 arquivos | — | 1.239 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 5.4x | ok |
 
 <a id="par-serial"></a>
 
@@ -586,7 +586,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 296.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 304.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -662,14 +662,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 57.7x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 44.8x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 10.2x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 9.1x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.8x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 0.8x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -698,15 +698,15 @@ Reproduzir: `make study P=cache-measure`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| programas medidos (checam e dizem o que o cache pulou) | 75 | 75 | ok |
-| programas que carregam a std | — | 27 | info |
-| frio: check somado | — | 18.6 ms | info |
+| programas medidos (checam e dizem o que o cache pulou) | 77 | 77 | ok |
+| programas que carregam a std | — | 28 | info |
+| frio: check somado | — | 16.1 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 2.0 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 7 de 27 (check 7.6 ms) | info |
+| quente: check somado | — | 1.5 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 28 (check 13.4 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.3 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 27 de 27 (check 10.7 ms) | info |
-| declaração nova na std: todos os que a carregam checam de novo | 27 | 27 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 28 de 28 (check 6.9 ms) | info |
+| declaração nova na std: todos os que a carregam checam de novo | 28 | 28 | ok |
 
 <a id="type-each"></a>
 
