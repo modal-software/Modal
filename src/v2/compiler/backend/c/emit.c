@@ -1922,6 +1922,7 @@ static void emit_bound_args(Emit *e, NodeId define)
 
 static void emit_stmt(Emit *e, NodeId id, TypeId ret);
 static int tail_call(Emit *e, NodeId id);
+static int scalar_type(TypeId t);
 static void emit_array_return(Emit *e, NodeId v, TypeId ret);
 static NameId result_local(Unit *u, SymId fn, NodeId body);
 static void emit_tail(Emit *e, NodeId call);
@@ -1943,6 +1944,31 @@ static int returned_match(Emit *e, NodeId id, TypeId ret)
            type_kind(ret) != T_STRUCT && !is_array_type(ret) && !(e->fn && sema_fn_two(e->fn));
 }
 
+// Can the error stage `id`, the function's result, be written with a `return` in each arm
+// (emit_error_returned)? A scalar result and value, not bound with `n, e :=`.
+static int returned_error(Emit *e, NodeId id, TypeId ret)
+{
+    const AstNode *m = NODE(e->u, id);
+    if (m->kind != AST_MATCH || !(m->aux & MATCH_ERRORS) || (m->aux & MATCH_STATEMENT) || e->handled == id ||
+        !e->fn || ret == T_VOID || !scalar_type(ret) || !scalar_type(e->u->types[id]) || sema_fn_two(e->fn))
+    {
+        return 0;
+    }
+    for (NodeId arm = m->b; arm; arm = NEXT(e->u, arm))
+    {
+        if (c_statement(e->u, NODE(e->u, arm)->b))
+        {
+            return 0; // (an arm that is a block gives a value; it is not returned)
+        }
+    }
+    return 1;
+}
+
+static int returned_any(Emit *e, NodeId id, TypeId ret)
+{
+    return returned_match(e, id, ret) || returned_error(e, id, ret);
+}
+
 // Is an arm's value of the match `id` (or of a match in an arm, returned too) a tail call? Then
 // the match, the function's result, is written returned: the call is its last act, not a value.
 static int arms_tail(Emit *e, NodeId id, TypeId ret, int depth)
@@ -1953,7 +1979,7 @@ static int arms_tail(Emit *e, NodeId id, TypeId ret, int depth)
     {
         NodeId r = NODE(u, arm)->b;
         if ((!only || arm == only) &&
-            (tail_call(e, r) || (returned_match(e, r, ret) && arms_tail(e, r, ret, depth + 1))))
+            (tail_call(e, r) || (returned_any(e, r, ret) && arms_tail(e, r, ret, depth + 1))))
         {
             return 1;
         }
@@ -1964,6 +1990,52 @@ static int arms_tail(Emit *e, NodeId id, TypeId ret, int depth)
 static void emit_match(Emit *e, NodeId id)
 {
     emit_match_as(e, id, 0);
+}
+
+// The test of an arm of an error stage, `if (...)`: on the error (se) or the value (sv).
+static void emit_error_arm_test(Emit *e, NodeId arm, TypeId vt, int gives_nil, const char *se, const char *sv)
+{
+    Unit *u = e->u;
+    const AstNode *a = NODE(u, arm);
+    uint64_t eid;
+    int cls = sema_error_arm(u, a->a, vt, &eid);
+    if (gives_nil && cls == EARM_NAME)
+    {
+        cls = EARM_ERROR; // `nil:`: the other side
+    }
+    char cond[64];
+    PUT(e, "if (");
+    if (cls == EARM_ANY)
+    {
+        PUT(e, "1");
+    }
+    else if (cls == EARM_ERROR)
+    {
+        put(e, se);
+    }
+    else if (cls == EARM_NAME)
+    {
+        snprintf(cond, sizeof(cond), "%s == %lluull", se, (unsigned long long)eid);
+        put(e, cond);
+    }
+    else
+    {
+        PUT(e, "!");
+        put(e, se);
+        Pattern pt;
+        NodeId name;
+        if (cls == EARM_VALUE && sema_arm_pattern(u, a->a, vt, &pt))
+        {
+            PUT(e, " && ");
+            emit_pattern_cond(e, &pt, vt, (Subject){0, 0, sv});
+        }
+        else if (cls == EARM_VALUE && (name = sema_arm_name(u, a->a, vt)))
+        {
+            PUT(e, " && ");
+            emit_name_equal(e, (Subject){0, 0, sv}, vt, name);
+        }
+    }
+    PUT(e, ")");
 }
 
 // returned: `return if n { ... }`, written as a statement whose arms return (a call there is a
@@ -2009,45 +2081,8 @@ static void emit_error_match(Emit *e, NodeId id)
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
         const AstNode *a = NODE(u, arm);
-        uint64_t eid;
-        int cls = sema_error_arm(u, a->a, vt, &eid);
-        if (gives_nil && cls == EARM_NAME)
-        {
-            cls = EARM_ERROR; // `nil:`: the other side
-        }
-        char cond[64];
-        PUT(e, "if (");
-        if (cls == EARM_ANY)
-        {
-            PUT(e, "1");
-        }
-        else if (cls == EARM_ERROR)
-        {
-            put(e, se);
-        }
-        else if (cls == EARM_NAME)
-        {
-            snprintf(cond, sizeof(cond), "%s == %lluull", se, (unsigned long long)eid);
-            put(e, cond);
-        }
-        else
-        {
-            PUT(e, "!");
-            put(e, se);
-            Pattern pt;
-            NodeId name;
-            if (cls == EARM_VALUE && sema_arm_pattern(u, a->a, vt, &pt))
-            {
-                PUT(e, " && ");
-                emit_pattern_cond(e, &pt, vt, (Subject){0, 0, sv});
-            }
-            else if (cls == EARM_VALUE && (name = sema_arm_name(u, a->a, vt)))
-            {
-                PUT(e, " && ");
-                emit_name_equal(e, (Subject){0, 0, sv}, vt, name);
-            }
-        }
-        PUT(e, ") { ");
+        emit_error_arm_test(e, arm, vt, gives_nil, se, sv);
+        PUT(e, " { ");
         NodeId res = a->b;
         SymId given = NODE(u, res)->kind == AST_IDENT && u->refs[res] && SYM(u->refs[res])->kind == SYM_METHOD
                           ? u->refs[res]
@@ -2136,12 +2171,112 @@ static void emit_error_match(Emit *e, NodeId id)
     }
 }
 
+// An error stage as the function's scalar result (returned_error), written as a statement whose
+// arms return: a call there is a tail call. What no arm takes: an error up, the value returned.
+static void emit_error_returned(Emit *e, NodeId id)
+{
+    Unit *u = e->u;
+    const AstNode *m = NODE(u, id);
+    NodeId subject = m->a;
+    SymId fn = u->refs[subject];
+    TypeId vt = u->types[subject], type = u->types[id];
+    TypeId ret = sema_fn_ret(&cx.units[SYM(e->fn)->unit], e->fn);
+    int gives_nil = (m->aux & MATCH_NIL) != 0;
+    char s[32], sv[40], se[40];
+    snprintf(s, sizeof(s), "m_s%u", (unsigned)id);
+    snprintf(sv, sizeof(sv), "%s.v", s);
+    snprintf(se, sizeof(se), "%s.e", s);
+    PUT(e, "{\n");
+    int saved_indent = e->indent;
+    e->indent++;
+    out_indent(e);
+    out_res_name(e, sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
+    put(e, " ");
+    put(e, s);
+    PUT(e, " = ");
+    NodeId saved = e->handled;
+    e->handled = subject;
+    emit_expr(e, subject);
+    e->handled = saved;
+    PUT(e, ";\n");
+    int every_error = 0;
+    for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
+    {
+        uint64_t eid;
+        int cls = sema_error_arm(u, NODE(u, arm)->a, vt, &eid);
+        every_error |= !gives_nil && (cls == EARM_ERROR || cls == EARM_ANY);
+        NodeId r = NODE(u, arm)->b;
+        SymId given = NODE(u, r)->kind == AST_IDENT && u->refs[r] && SYM(u->refs[r])->kind == SYM_METHOD
+                          ? u->refs[r]
+                          : 0;
+        out_indent(e);
+        emit_error_arm_test(e, arm, vt, gives_nil, se, sv);
+        PUT(e, "\n");
+        out_indent(e);
+        PUT(e, "{\n");
+        e->indent++;
+        if (given)
+        {
+            out_indent(e);
+            PUT(e, "return (");
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+            out_fn_name(e, given);
+            PUT(e, "(");
+            put(e, sv);
+            PUT(e, "));\n");
+        }
+        else if (tail_call(e, r))
+        {
+            emit_tail(e, r);
+        }
+        else if (returned_any(e, r, ret) && arms_tail(e, r, ret, 0))
+        {
+            out_indent(e);
+            emit_match_as(e, r, 1);
+            PUT(e, "\n");
+        }
+        else
+        {
+            out_indent(e);
+            PUT(e, "return (");
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+            emit_as(e, r, type);
+            PUT(e, ");\n");
+        }
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+    }
+    out_indent(e);
+    if (!gives_nil && !every_error)
+    {
+        emit_error_up(e, se);
+    }
+    PUT(e, "return (");
+    out_type(e, type, m->tok);
+    PUT(e, ")(");
+    put(e, sv);
+    PUT(e, ");\n");
+    e->indent = saved_indent;
+    out_indent(e);
+    PUT(e, "}");
+}
+
 #define FLAT_ARMS 64
 static void emit_match_as(Emit *e, NodeId id, int returned)
 {
     if (NODE(e->u, id)->aux & MATCH_ERRORS)
     {
-        emit_error_match(e, id);
+        if (returned)
+        {
+            emit_error_returned(e, id);
+        }
+        else
+        {
+            emit_error_match(e, id);
+        }
         return;
     }
     Unit *u = e->u;
@@ -2272,7 +2407,7 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             {
                 emit_tail(e, r);
             }
-            else if (returned_match(e, r, ret) && arms_tail(e, r, ret, 0))
+            else if (returned_any(e, r, ret) && arms_tail(e, r, ret, 0))
             {
                 out_indent(e); // arms in an arm: theirs return too (a call there is a tail call)
                 emit_match_as(e, r, 1);
@@ -3616,7 +3751,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
             emit_tail(e, n->a);
             return;
         }
-        if (n->a && returned_match(e, n->a, ret))
+        if (n->a && (returned_match(e, n->a, ret) || (returned_error(e, n->a, ret) && arms_tail(e, n->a, ret, 0))))
         {
             out_indent(e);
             emit_match_as(e, n->a, 1);
@@ -3883,7 +4018,7 @@ static void emit_function(Emit *e, SymId fn)
         {
             emit_tail(e, body);
         }
-        else if (returned_match(e, body, ret) && arms_tail(e, body, ret, 0))
+        else if (returned_any(e, body, ret) && arms_tail(e, body, ret, 0))
         {
             out_indent(e); // `: if k { 0: acc, _: f(k - 1, ...) }`: each arm returns, a call a tail call
             emit_match_as(e, body, 1);

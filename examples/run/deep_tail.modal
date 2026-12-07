@@ -67,6 +67,25 @@ nil walk(xs: [2]u64, u64 k): walk(xs, k - 1)
 [2]u64 pairs(u64 0, u64 acc): two(acc)
 [2]u64 pairs(u64 k, u64 acc): pairs(k - 1, acc + 2)
 
+-- the arms of an error stage that is the result: a one-line body, after `return`, in an arm
+empty: error
+step(u64 k): u64, error {
+    if k {
+        0: return empty
+        _: return k
+    }
+}
+u64 stage(u64 k, u64 acc): step(k).(error: acc, _: stage(k - 1, acc + 1))
+u64 staged(u64 k, u64 acc) {
+    return step(k).(error: acc, 3: staged(k - 1, acc + 10), _: staged(k - 1, acc + 1))
+}
+u64 armed(u64 k, u64 acc) {
+    if k {
+        7: return acc
+        _: return step(k).(error: acc, _: armed(k - 1, acc + 2))
+    }
+}
+
 main(): u8 {
     u64 n = 1000000
     print("many", many(n, 0))
@@ -82,5 +101,6 @@ main(): u8 {
     walk(xs, n)
     p := pairs(n, 0)
     print("pairs", p[0], p[1])
+    print("stage", stage(n, 0), staged(n, 0), armed(n, 0))
     return 0
 }

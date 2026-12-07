@@ -2032,7 +2032,7 @@ static void dyn_value_into(NodeId id, MirSlot b)
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
 static MirSlot array_addr(NodeId arr, uint32_t tok);
 static void lower_struct_into(NodeId id, MirSlot dst);
-static MirSlot lower_error_match(NodeId id, TypeId want);
+static MirSlot lower_error_match(NodeId id, TypeId want, int returned);
 
 static int is_self_ident(NodeId id)
 {
@@ -3576,7 +3576,7 @@ static void lower_struct_into(NodeId id, MirSlot dst)
     }
     if (n->kind == AST_MATCH && (n->aux & MATCH_ERRORS)) // `edge(k).(error: point{ ... })`
     {
-        copy_slots(dst, lower_error_match(id, t), k);
+        copy_slots(dst, lower_error_match(id, t, 0), k);
         return;
     }
     SymId gvar;
@@ -6634,8 +6634,9 @@ static int raises_nothing(SymId fn)
 
 // A stage on a call that can fail (MATCH_ERRORS): its value and its error, each arm testing one
 // side (sema_error_arm). What no arm takes goes on: an error up (or to `n, e :=`), a value as
-// the stage's value.
-static MirSlot lower_error_match(NodeId id, TypeId want)
+// the stage's value. returned: the stage is the function's one-slot result; each arm returns its
+// own value, so a call there is a tail call (mark_tail_calls), as in a body of arms.
+static MirSlot lower_error_match(NodeId id, TypeId want, int returned)
 {
     Unit *u = L.u;
     const AstNode *m = NODE(u, id);
@@ -6664,6 +6665,7 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
     int value = !(m->aux & MATCH_STATEMENT) && want != T_VOID && want != T_NONE;
     uint32_t rk = value ? slots_of(want) : 1;
     MirSlot r = value ? (rk > 1 ? temp_n(rk) : temp()) : 0;
+    returned = returned && value && rk == 1 && !handled;
     uint32_t end = new_label(), top = L.top;
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
@@ -6722,6 +6724,23 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
                 into(SLOT_WIN | 0, r);
             }
         }
+        else if (returned)
+        {
+            int kind = NODE(u, res)->kind;
+            if (kind == AST_BLOCK || kind == AST_RETURN || kind == AST_ASSIGN || kind == AST_FIELD_DECL ||
+                kind == AST_IF || kind == AST_FOR)
+            {
+                lower_stmt(res);
+            }
+            else
+            {
+                lower_return(res);
+            }
+            if (!L.f->n || L.f->code[L.f->n - 1].op != MIR_RET)
+            {
+                inst(MIR_RET);
+            }
+        }
         else if (value)
         {
             value_into(res, want, r);
@@ -6731,7 +6750,15 @@ static MirSlot lower_error_match(NodeId id, TypeId want)
             lower_stmt(res);
         }
         L.top = top;
-        inst(MIR_JUMP)->imm = end;
+        if (given && returned)
+        {
+            into(r, 0);
+            inst(MIR_RET);
+        }
+        else if (!returned)
+        {
+            inst(MIR_JUMP)->imm = end;
+        }
         place_label(next);
     }
     if (!handled && !gives_nil)
@@ -6758,7 +6785,7 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
 {
     if (NODE(L.u, id)->aux & MATCH_ERRORS)
     {
-        MirSlot r = lower_error_match(id, want);
+        MirSlot r = lower_error_match(id, want, returned);
         if (returned) // `return parse(s).(error: 1)` in a function without `, error`: its value, returned
         {
             into(r, 0);
