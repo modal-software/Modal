@@ -6656,6 +6656,63 @@ static TypeId check_for(Check *c, NodeId id)
     return T_VOID;
 }
 
+
+// The first field `==` of a struct cannot compare: its type, and its path (`in.name`) in path;
+// T_NONE when every one is a number, a bool, a struct of those or an array of them. A field
+// nothing reads has no bytes (std.md §10): the structs were laid out before any body was read,
+// so `==` cannot read it either (*unread 1, and its type); an owner is not compared (*unread 2).
+static int mv_owner(TypeId t);
+static TypeId struct_eq_refusal(TypeId t, char *path, size_t size, int *unread)
+{
+    while (type_kind(t) == T_ARRAY)
+    {
+        t = type_ref(t);
+    }
+    if (type_is_int(t) || t == T_BOOL)
+    {
+        return T_NONE;
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return t;
+    }
+    SymId st = type_ref(t);
+    Unit *home = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        {
+            continue;
+        }
+        const Token *f = TOK(home, NODE(home, m)->tok);
+        TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
+        char inner[200] = "";
+        TypeId bad = mv_owner(ft) ? ft : struct_eq_refusal(ft, inner, sizeof(inner), unread);
+        if (bad == ft && mv_owner(ft))
+        {
+            *unread = 2; // an owner (R60): its memory is its own, whatever two of them hold
+        }
+        if (bad == T_NONE && layout_member_unread(st, m))
+        {
+            bad = ft;
+            *unread = 1;
+        }
+        if (bad != T_NONE)
+        {
+            if (NODE(home, m)->aux == FIELD_BODY)
+            {
+                snprintf(path, size, "<body>%s%s", *inner ? "." : "", inner);
+            }
+            else
+            {
+                snprintf(path, size, "%.*s%s%s", (int)f->len, TSTART(f), *inner ? "." : "", inner);
+            }
+            return bad;
+        }
+    }
+    return T_NONE;
+}
+
 static TypeId check_binary(Check *c, const AstNode *n)
 {
     TypeId l = check_expr(c, n->a);
@@ -6705,6 +6762,39 @@ static TypeId check_binary(Check *c, const AstNode *n)
                     "holds for numbers and bools only. Compare the elements one by one (for)",
                     t->len, TSTART(t), type_str(l, a, sizeof(a)), type_str(r, b, sizeof(b)));
             return T_NONE;
+        }
+    }
+    // `==` of two structs: field by field, when every field is a number, a bool, a struct of
+    // those or an array of them (a view or an owner has no one meaning of equal).
+    if (compare && type_kind(l) == T_STRUCT && type_kind(r) == T_STRUCT)
+    {
+        char path[200] = "", what[64], a[64];
+        int unread = 0;
+        TypeId bad = struct_eq_refusal(l, path, sizeof(path), &unread);
+        const Token *t = TOK(c->u, n->tok);
+        if (bad != T_NONE && unread == 2)
+        {
+            diag_at(c->u, n->tok, "error",
+                    "'%.*s' compares two %s field by field: numbers, bools, structs and arrays of those. "
+                    "Its field '%s' is %s, an owner of its memory: compare the fields one by one",
+                    t->len, TSTART(t), type_str(l, a, sizeof(a)), path, type_str(bad, what, sizeof(what)));
+            return T_BOOL;
+        }
+        if (bad != T_NONE && unread)
+        {
+            diag_at(c->u, n->tok, "error",
+                    "'%.*s' compares two %s field by field, and nothing else in the program reads its field "
+                    "'%s', so it has no bytes (std.md §10): compare the fields that are read one by one",
+                    t->len, TSTART(t), type_str(l, a, sizeof(a)), path);
+            return T_BOOL;
+        }
+        if (bad != T_NONE)
+        {
+            diag_at(c->u, n->tok, "error",
+                    "'%.*s' compares two %s field by field: numbers, bools, structs and arrays of those. "
+                    "Its field '%s' is %s: compare the fields one by one",
+                    t->len, TSTART(t), type_str(l, a, sizeof(a)), path, type_str(bad, what, sizeof(what)));
+            return T_BOOL;
         }
     }
     Exact divisor;

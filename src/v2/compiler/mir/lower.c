@@ -4490,6 +4490,7 @@ static MirSlot lower_call(NodeId id)
 
 static void guard_divisor(MirSlot b, uint32_t tok);
 static MirSlot lower_view_equal(NodeId id, int ne);
+static MirSlot lower_struct_equal(NodeId id, int ne);
 
 static MirSlot lower_binop(NodeId id)
 {
@@ -4523,6 +4524,10 @@ static MirSlot lower_binop(NodeId id)
     {
         unsupported(n->tok, "an operator on strings");
         return temp();
+    }
+    if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) && is_struct(ta) && is_struct(tb))
+    {
+        return lower_struct_equal(id, t->kind == TOK_NEQ); // field by field
     }
 
     BinPlan p = plan_binop(id);
@@ -6533,6 +6538,104 @@ static MirSlot lower_view_equal(NodeId id, int ne)
     {
         into(r, d);
     }
+    place_label(miss);
+    return d;
+}
+
+
+// ---- `==` of two structs: field by field ----------------------------------------------------------
+
+static void fields_equal(MirSlot pa, MirSlot pb, uint32_t off, SymId st, uint32_t miss);
+
+// Go to miss unless the values of type t at pa + off and pb + off are equal: a struct field by
+// field, an array of numbers or bools by its bytes (in place up to EQUAL_INLINE of them, else
+// bytes.equal), an array of structs element by element.
+static void typed_equal(MirSlot pa, MirSlot pb, uint32_t off, TypeId t, uint32_t miss)
+{
+    if (is_struct(t))
+    {
+        fields_equal(pa, pb, off, type_ref(t), miss);
+        return;
+    }
+    uint32_t n = 1;
+    TypeId et = t;
+    while (is_array(et))
+    {
+        n *= type_len(et);
+        et = type_ref(et);
+    }
+    uint32_t w = type_layout(et).size;
+    if (is_struct(et))
+    {
+        for (uint32_t e = 0; e < n; e++)
+        {
+            fields_equal(pa, pb, off + e * w, type_ref(et), miss);
+        }
+        return;
+    }
+    if (n * w > EQUAL_INLINE)
+    {
+        MirSlot va = temp_n(2), vb = temp_n(2);
+        bini(MB_ADD, MV_U64, va, pa, off);
+        bini(MB_ADD, MV_U64, vb, pb, off);
+        into(emit_const(n), va + 1);
+        into(emit_const(n), vb + 1);
+        MirInst *j = inst(MIR_JZ);
+        j->a = views_same(va, vb, w, miss);
+        j->imm = miss;
+        return;
+    }
+    int var = mem_variant(et);
+    for (uint32_t e = 0; e < n; e++)
+    {
+        MirSlot x = temp(), y = temp();
+        for (int side = 0; side < 2; side++)
+        {
+            MirInst *ld = inst(MIR_LOAD);
+            ld->var = (uint8_t)var;
+            ld->d = side ? y : x;
+            ld->a = side ? pb : pa;
+            ld->imm = off + e * w;
+        }
+        MirSlot ne = temp();
+        MirInst *c = inst(MIR_BIN);
+        c->sub = MB_NE;
+        c->var = (uint8_t)var;
+        c->d = ne;
+        c->a = x;
+        c->b = y;
+        MirInst *j = inst(MIR_JNZ);
+        j->a = ne;
+        j->imm = miss;
+    }
+}
+
+// The fields of struct st with bytes (one with none is the same constant in both).
+static void fields_equal(MirSlot pa, MirSlot pb, uint32_t off, SymId st, uint32_t miss)
+{
+    Unit *home = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL || layout_member_gone(st, m))
+        {
+            continue;
+        }
+        typed_equal(pa, pb, off + layout_member_offset(st, m), sema_type_of(home, NODE(home, m)->a, st), miss);
+    }
+}
+
+// `a == b` (ne: `a != b`) of two structs whose fields are numbers, bools, structs and arrays of
+// those (the checker said so): each where it is, or a copy of a value the run makes.
+static MirSlot lower_struct_equal(NodeId id, int ne)
+{
+    const AstNode *n = NODE(L.u, id);
+    MirSlot pa = lower_struct_addr(n->a);
+    MirSlot pb = lower_struct_addr(n->b);
+    MirSlot d = temp();
+    uint32_t miss = new_label();
+    into(emit_const(ne), d);
+    fields_equal(pa, pb, 0, type_ref(L.u->types[n->a]), miss);
+    into(emit_const(!ne), d);
     place_label(miss);
     return d;
 }

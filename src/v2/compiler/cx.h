@@ -715,5 +715,6 @@ uint32_t layout_member_offset(SymId strct, NodeId member); // a field declaratio
 enum { FIELD_KEPT, FIELD_UNREAD, FIELD_CONSTANT };
 int layout_field_use(SymId field, uint64_t *value);
 int layout_member_gone(SymId strct, NodeId member); // that field declaration has no bytes
+int layout_member_unread(SymId strct, NodeId member); // no bytes, as nothing reads it
 
 #endif // MODAL_V2_CX_H

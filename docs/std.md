@@ -386,6 +386,14 @@ at compile time, so what the program does at run time is known before it runs:
   at a time; otherwise one routine per program (`bytes.equal`, 8 bytes at a time) does it; the
   compiler's own runs loop in place. In C, `m_dyn_eq`. Two references to arrays (`&a == &b`)
   still compare addresses. A match takes a `[]u8` by a literal (`"yes": 1`) or by a name.
+- **`==` and `!=` of two structs**: field by field, in declaration order, when every field is a
+  number, a bool, a struct of those or an array of them (an array of numbers or bools by its
+  bytes, at once; padding is never read). A view, a reference or an owner in one is an error that
+  names the field: compare those fields one by one. A field nothing else in the program reads has
+  no bytes (§10: the structs are laid out before any body is read), so `==` cannot read it
+  either: that is an error too. A field always written the same constant is that constant in both.
+  In C a statement expression; natively the loads in place (an array of numbers over 32 bytes
+  through `bytes.equal`).
 - **Later modalities** (the owner's list): `[..N]T` (a length from 0 to N, in place), and
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,

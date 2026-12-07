@@ -2674,6 +2674,76 @@ static void emit_index(Emit *e, NodeId id)
     PUT(e, ")]");
 }
 
+
+// `q = q && ...` for each field of the structs st at the C places l and r, as statements: a
+// struct in it field by field, an array of numbers or bools by its bytes, one of structs in a loop
+// (its index named by depth). A field with no bytes is the same constant in both.
+static void emit_struct_equal(Emit *e, SymId st, const char *l, const char *r, const char *q, int depth)
+{
+    Unit *home = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL || layout_member_gone(st, m))
+        {
+            continue;
+        }
+        const Token *f = TOK(home, NODE(home, m)->tok);
+        TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
+        char fl[200], fr[200];
+        snprintf(fl, sizeof(fl), "%s.%.*s", l, (int)f->len, TSTART(f));
+        snprintf(fr, sizeof(fr), "%s.%.*s", r, (int)f->len, TSTART(f));
+        if (type_kind(ft) == T_STRUCT)
+        {
+            emit_struct_equal(e, type_ref(ft), fl, fr, q, depth);
+            continue;
+        }
+        char line[600];
+        if (type_kind(ft) != T_ARRAY)
+        {
+            snprintf(line, sizeof(line), "%s = %s && %s == %s; ", q, q, fl, fr);
+            put(e, line);
+            continue;
+        }
+        TypeId et = ft;
+        uint64_t count = 1;
+        while (type_kind(et) == T_ARRAY)
+        {
+            count *= type_len(et);
+            et = type_ref(et);
+        }
+        if (type_kind(et) != T_STRUCT) // numbers or bools: their bytes are their values
+        {
+            snprintf(line, sizeof(line),
+                     "%s = %s && m_dyn_eq((m_dyn){ (const uint8_t *)&%s, %lluu }, (m_dyn){ (const uint8_t *)&%s, "
+                     "%lluu }, %uu); ",
+                     q, q, fl, (unsigned long long)count, fr, (unsigned long long)count, type_layout(et).size);
+            put(e, line);
+            continue;
+        }
+        // structs: the elements in a loop (an array of arrays of them, as one run of elements)
+        char il[240], ir[240];
+        snprintf(line, sizeof(line), "for (uint64_t m_i%d = 0; %s && m_i%d < %lluu; m_i%d++) { ", depth, q, depth,
+                 (unsigned long long)count, depth);
+        put(e, line);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(il, sizeof(il), " *m_pl%d = (", depth);
+        put(e, il);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(il, sizeof(il), " *)&%s + m_i%d; ", fl, depth);
+        put(e, il);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(ir, sizeof(ir), " *m_pr%d = (", depth);
+        put(e, ir);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(ir, sizeof(ir), " *)&%s + m_i%d; ", fr, depth);
+        put(e, ir);
+        snprintf(il, sizeof(il), "(*m_pl%d)", depth);
+        snprintf(ir, sizeof(ir), "(*m_pr%d)", depth);
+        emit_struct_equal(e, type_ref(et), il, ir, q, depth + 1);
+        PUT(e, "} ");
+    }
+}
+
 static void emit_expr(Emit *e, NodeId id)
 {
     Unit *u = e->u;
@@ -2937,6 +3007,34 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, ", ");
             emit_as(e, n->b, dyn);
             put(e, size);
+            break;
+        }
+        if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) && type_kind(u->types[n->a]) == T_STRUCT &&
+            type_kind(u->types[n->b]) == T_STRUCT)
+        {
+            // two structs, field by field (the checker took only numbers, bools, structs and arrays)
+            char l[48], r[48], q[48];
+            snprintf(l, sizeof(l), "m_el%u", (unsigned)id);
+            snprintf(r, sizeof(r), "m_er%u", (unsigned)id);
+            snprintf(q, sizeof(q), "m_eq%u", (unsigned)id);
+            put(e, t->kind == TOK_NEQ ? "(!({ " : "(({ ");
+            out_type(e, u->types[n->a], n->tok);
+            put_c(e, ' ');
+            put(e, l);
+            PUT(e, " = ");
+            emit_as(e, n->a, u->types[n->a]);
+            PUT(e, "; ");
+            out_type(e, u->types[n->a], n->tok);
+            put_c(e, ' ');
+            put(e, r);
+            PUT(e, " = ");
+            emit_as(e, n->b, u->types[n->a]);
+            PUT(e, "; bool ");
+            put(e, q);
+            PUT(e, " = 1; ");
+            emit_struct_equal(e, type_ref(u->types[n->a]), l, r, q, 0);
+            put(e, q);
+            PUT(e, "; }))");
             break;
         }
         if (u->types[n->a] == T_STR || u->types[n->b] == T_STR)

@@ -1,0 +1,41 @@
+-- `==` and `!=` of two structs compare them field by field: numbers, bools, structs in them and
+-- arrays of those (the bytes of an array of numbers at once; padding is never read). A struct
+-- holding a view or an owner is not compared (an error says which field).
+print := import("std").io.print
+pt: struct { u16 x, i8 y, bool on }
+seg: struct { pt a, [3]u32 w, [2]pt ends, u64 tag }
+u8 same(p: pt, q: pt): if p == q { true: 1, _: 0 }
+made(u16 x): pt { return pt{ x: x, y: -2, on: true } }
+home := pt{ x: 1, y: -2, on: true }
+differs(): bool { return pt{ x: 1, y: 2, on: false } != pt{ x: 1, y: 3, on: false } }
+seen := differs()   -- run by the compiler
+show(p: pt) {
+    print(p.x, p.y, p.on)
+}
+show_seg(s: *seg) {
+    print(s.w[0], s.ends[1].x, s.tag)
+}
+main(): u8 {
+    pt a = pt{ x: 1, y: -2, on: true }
+    pt b = pt{ x: 1, y: -2, on: true }
+    show(a)
+    print(a == home, seen)
+    print(same(a, b), a == made(1), a != made(2))
+    b.on = false
+    print(same(a, b), a != b)
+    seg s = {}
+    s.a = a
+    s.ends[1] = a
+    seg t = s
+    show_seg(&s)
+    print(s == t, s != t)
+    t.w[2] = 9
+    print(s == t)
+    t.w[2] = 0
+    t.ends[1].y = 5
+    print(s == t)
+    t.ends[1].y = -2
+    t.tag = 1
+    print(s == t, t.a == s.ends[1])
+    return 0
+}
