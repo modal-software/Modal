@@ -9083,7 +9083,8 @@ static TypeId check_slice(Check *c, NodeId id, TypeId base)
 // `&a`, `&q.inner`, `&a[2]`: the local or parameter a reference is taken of, reached by fields and
 // elements without a reference on the way (through one, the place is the pointee's). Its name's
 // node in *ident, and how it is immutable: 1 bound (`a := ...`), 2 a type-last local, 3 a type-last
-// parameter; 0 when it may be written (type-first), or is no local.
+// parameter, 4 a bound module variable (`g := ...`), 5 a type-last one (`g: T = ...`); 0 when it
+// may be written (type-first), or is no variable.
 static int immutable_root(Check *c, NodeId id, NodeId *ident)
 {
     Unit *u = c->u;
@@ -9113,7 +9114,23 @@ static int immutable_root(Check *c, NodeId id, NodeId *ident)
         return 0;
     }
     int k = local_find(c, token_name(TOK(u, n->tok)));
-    if (k < 0 || c->locals[k].mut || c->locals[k].context)
+    if (k < 0)
+    {
+        SymId s = u->refs[id];
+        if (!s || SYM(s)->kind != SYM_CONST || (SYM(s)->flags & SYM_F_MUT) || SYM(s)->owner || !SYM(s)->decl)
+        {
+            return 0;
+        }
+        const Unit *du = &cx.units[SYM(s)->unit];
+        int kind = NODE(du, SYM(s)->decl)->kind;
+        if (kind != AST_DEFINE && kind != AST_FIELD_DECL)
+        {
+            return 0;
+        }
+        *ident = id;
+        return kind == AST_DEFINE ? 4 : 5;
+    }
+    if (c->locals[k].mut || c->locals[k].context)
     {
         return 0;
     }
@@ -12197,7 +12214,7 @@ static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
         char where[300];
         pw_source(f->callee, f->param, where, sizeof(where));
         char fix[200];
-        if (f->how == 1)
+        if (f->how == 1 || f->how >= 4)
         {
             snprintf(fix, sizeof(fix), "declare it type-first, `T %.*s = ...`", nl, ns);
         }
@@ -12207,10 +12224,12 @@ static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
                      f->stage ? " (`vec(u8) xs = {}`)" : "");
         }
         char said[120];
-        snprintf(said, sizeof(said), f->how == 1 ? "bound with `%.*s := ...`" : "declared `%.*s: T`", nl, ns);
+        snprintf(said, sizeof(said), f->how == 1 || f->how == 4 ? "bound with `%.*s := ...`" : "declared `%.*s: T`",
+                 nl, ns);
         diag_tok(f->u, &f->name, "error",
                  "%s'%.*s' is immutable (%s), and '%.*s' writes through %s (its parameter '%.*s', %s): %s",
-                 f->how == 3 ? "parameter " : f->how == 2 ? "local " : "", nl, ns, said, len, name,
+                 f->how == 3 ? "parameter " : f->how == 2 ? "local " : f->how >= 4 ? "module variable " : "", nl, ns,
+                 said, len, name,
                  f->stage ? "the reference the call takes of it" : "the reference", pl, param, where, fix);
     }
     pw_nimms = 0;

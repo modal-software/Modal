@@ -7,6 +7,11 @@ point: struct { u32 x }
 nil fill(p: *[3]u32) { p[0] = 7 }
 nil setx(p: *point) { p.x = 5 }
 u32 show(p: *point): p.x
+-- a module variable too: what is bound or declared type-last at module level, its fields and elements
+pair: struct { u32 k, point at }
+g := pair{ k: 1, at: point{ x: 2 } }
+h: [2]point = {}
+pair m = pair{ k: 3, at: point{ x: 4 } }
 main(): u8 {
     a: [3]u32 = {}
     fill(&a)
@@ -15,5 +20,9 @@ main(): u8 {
     print(show(&q))
     xs: vec(u8) = {}
     xs.(push: 1)
+    setx(&g.at)
+    setx(&h[1])
+    print(show(&g.at), show(&h[0]))
+    setx(&m.at)
     return 0
 }

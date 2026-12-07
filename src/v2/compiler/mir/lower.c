@@ -5267,6 +5267,14 @@ static MirSlot lower_expr(NodeId id)
         {
             return lower_struct_addr(n->a);
         }
+        SymId cref = u->refs[n->a];
+        if (t->kind == TOK_AMP && is_struct(u->types[n->a]) && cref && SYM(cref)->kind == SYM_CONST &&
+            sema_comptime_aggregate(cref))
+            // &g of an immutable module struct: a copy in the constructor area. Nothing writes
+            // through it (the checker refuses a writer, R52), so the copy reads as g does.
+        {
+            return lower_struct_addr(n->a);
+        }
         if (t->kind == TOK_AMP && held_struct(n->a))
         {
             return lower_struct_addr(n->a); // &b.inner (&inner of self): the field where it is, inside b
