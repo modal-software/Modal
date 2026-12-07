@@ -479,7 +479,6 @@ int main(int argc, char **argv)
             fclose(gen);
             remove(gen_path);
         }
-        arena_drop();
         return 1;
     }
     modules_link();
@@ -674,6 +673,7 @@ int main(int argc, char **argv)
         }
     }
     cache_save();
-    arena_drop();
+    // The regions are not unmapped one by one (arena_drop): the exit takes the whole address
+    // space down at once, and the munmaps alone cost ~0.04 ms, a tenth of a small compile.
     return status;
 }
