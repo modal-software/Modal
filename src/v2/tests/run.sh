@@ -1031,6 +1031,17 @@ else
     echo "FAIL  a chain of 375 else-if compiles"
     fail=1
 fi
+$BIN "$EX/errors/slow_ct/main.modal" > "$SC/slow.out" 2>&1 &
+slow=$!
+sleep 1
+kill -TERM $slow 2>/dev/null
+wait $slow 2>/dev/null
+if grep -q "^compile-time hello before the loop$" "$SC/slow.out"; then
+    echo "ok    a compilation stopped by SIGTERM in a long compile-time loop writes what it printed"
+else
+    echo "FAIL  a compilation stopped by SIGTERM in a long compile-time loop writes what it printed"
+    fail=1
+fi
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then

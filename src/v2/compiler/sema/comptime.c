@@ -525,8 +525,9 @@ struct CtFrame
 // value stack must grow, evaluate_value runs the expression again from the start, and the text
 // the abandoned attempt wrote is dropped, not printed twice (study §4.2). The outermost
 // evaluation publishes the journal when it ends, with its value or with its error.
-static char *ct_journal;
-static size_t ct_journal_len, ct_journal_cap;
+char *volatile ct_journal; // (read by main.c's signal handler: a write is in it before the length counts it)
+volatile size_t ct_journal_len;
+static size_t ct_journal_cap;
 static int ct_journal_depth; // evaluations under way (one may start while another runs)
 
 static void ct_out(const void *bytes, size_t n)

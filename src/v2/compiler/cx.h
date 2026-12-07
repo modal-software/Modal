@@ -186,6 +186,10 @@ extern Options opt;
 // its reports): stdout and stderr, or streams the driver holds in memory while the compilation
 // may still be done again (main.c), written out once it is the last.
 extern FILE *compile_out, *compile_err;
+// What a compile-time evaluation under way has printed, not yet published (comptime.c): a signal
+// that stops the compiler writes it after the held output (main.c).
+extern char *volatile ct_journal;
+extern volatile size_t ct_journal_len;
 extern int diag_quiet_warnings; // 1: warnings are counted, not printed (the second compilation)
 #define COMPILE_OUT (compile_out ? compile_out : stdout)
 #define COMPILE_ERR (compile_err ? compile_err : stderr)

@@ -221,10 +221,11 @@ static void find_std(const char *argv0)
     }
 }
 
-// Held output: what a compilation prints while it runs (a print run while compiling, --mir, its
-// reports), kept in memory while the compilation may still be done again (`==` read a field the
-// structs were laid out without, below), so that nothing is printed twice. The writes to the two
-// streams are kept in their order: records of one stream's bytes, [stream][length][bytes].
+// Held output: what a compilation prints to stdout while it runs (a print run while compiling,
+// --mir), kept in memory while the compilation may still be done again (`==` read a field the
+// structs were laid out without, below), so that nothing is printed twice. Its reports are not
+// held: they go to stderr when found (a second compilation happens only after none). Records of
+// one stream's bytes, [stream][length][bytes] (the stream is stdout's, 1).
 // (held and held_len are read by held_signal: a write is complete in them before held_len counts it)
 static char *volatile held;
 static volatile size_t held_len;
@@ -269,9 +270,13 @@ static struct sigaction held_old[HELD_SIGNALS];
 static stack_t held_old_stack;
 static char held_stack[64 * 1024];
 
+static volatile sig_atomic_t held_written; // (a later, different signal does not write it again)
+
 static void held_signal(int sig)
 {
-    const char *h = held;
+    int first = !held_written;
+    held_written = 1;
+    const char *h = first ? held : NULL;
     size_t end = held_len;
     for (size_t i = 0; h && i + 1 + sizeof(size_t) <= end;)
     {
@@ -295,7 +300,17 @@ static void held_signal(int sig)
         }
         i = at + len;
     }
-    raise(sig); // (SA_RESETHAND, SA_NODEFER: the default action, now)
+    const char *j = first ? ct_journal : NULL; // (a compile-time evaluation under way: what it printed so far)
+    for (size_t off = 0, end_j = ct_journal_len; j && off < end_j;)
+    {
+        ssize_t w = write(1, j + off, end_j - off);
+        if (w <= 0)
+        {
+            break;
+        }
+        off += (size_t)w;
+    }
+    raise(sig); // (SA_RESETHAND: the default action, when the handler returns and unblocks it)
 }
 
 static void held_signals_set(int on)
@@ -307,8 +322,14 @@ static void held_signals_set(int on)
         struct sigaction sa;
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = held_signal;
-        sa.sa_flags = SA_ONSTACK | SA_RESETHAND | SA_NODEFER;
+        // No SA_NODEFER, and every held signal blocked while it runs: a second signal (`timeout`
+        // sends SIGTERM to the process and to its group) waits instead of ending the writes.
+        sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
         sigemptyset(&sa.sa_mask);
+        for (size_t i = 0; i < HELD_SIGNALS; i++)
+        {
+            sigaddset(&sa.sa_mask, held_signals[i]);
+        }
         for (size_t i = 0; i < HELD_SIGNALS; i++)
         {
             sigaction(held_signals[i], &sa, &held_old[i]);
@@ -329,15 +350,9 @@ static int held_write_out(void *c, const char *buf, int n)
     held_add(1, buf, (size_t)n);
     return n;
 }
-static int held_write_err(void *c, const char *buf, int n)
+static FILE *held_stream(void)
 {
-    (void)c;
-    held_add(2, buf, (size_t)n);
-    return n;
-}
-static FILE *held_stream(int to)
-{
-    return funopen(NULL, NULL, to == 1 ? held_write_out : held_write_err, NULL, NULL);
+    return funopen(NULL, NULL, held_write_out, NULL, NULL);
 }
 #else
 static ssize_t held_write_out(void *c, const char *buf, size_t n)
@@ -346,15 +361,9 @@ static ssize_t held_write_out(void *c, const char *buf, size_t n)
     held_add(1, buf, n);
     return (ssize_t)n;
 }
-static ssize_t held_write_err(void *c, const char *buf, size_t n)
+static FILE *held_stream(void)
 {
-    (void)c;
-    held_add(2, buf, n);
-    return (ssize_t)n;
-}
-static FILE *held_stream(int to)
-{
-    cookie_io_functions_t io = {.write = to == 1 ? held_write_out : held_write_err};
+    cookie_io_functions_t io = {.write = held_write_out};
     return fopencookie(NULL, "w", io);
 }
 #endif
@@ -368,7 +377,7 @@ static void release_at_exit(void) // a fatal error ends the compilation: what it
 static void hold_output(void)
 {
     atexit(release_at_exit);
-    compile_out = held_stream(1);
+    compile_out = held_stream();
     compile_err = NULL; // errors are not held: they reach stderr when they are found
     if (!compile_out)
     {

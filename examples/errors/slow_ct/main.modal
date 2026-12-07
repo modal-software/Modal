@@ -1,0 +1,16 @@
+-- A compilation stopped by a signal (SIGTERM, Ctrl-C's SIGINT) while it runs a long compile-time
+-- loop (R73): what the program printed at compile time, held until the evaluation ends, is
+-- written by the handler. (An error found before stops compile-time evaluation: no loop then.)
+print := import("std").io.print
+u64 spin(u64 n) {
+    print("compile-time hello before the loop")
+    u64 s = 0
+    for i: 1..n {
+        s = s + i
+    }
+    return s
+}
+x := spin(10000000000)
+main(): u8 {
+    return 0
+}
