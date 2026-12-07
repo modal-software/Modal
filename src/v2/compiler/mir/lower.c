@@ -6740,7 +6740,13 @@ static MirSlot lower_match_as(NodeId id, TypeId want, int returned)
 {
     if (NODE(L.u, id)->aux & MATCH_ERRORS)
     {
-        return lower_error_match(id, want);
+        MirSlot r = lower_error_match(id, want);
+        if (returned) // `return parse(s).(error: 1)` in a function without `, error`: its value, returned
+        {
+            into(r, 0);
+            inst(MIR_RET);
+        }
+        return r;
     }
     Unit *u = L.u;
     const AstNode *m = NODE(u, id);

@@ -2084,7 +2084,16 @@ static void emit_error_match(Emit *e, NodeId id)
         put(e, value ? "); } else " : "; } else ");
     }
     PUT(e, "{ ");
-    if (!handled && !gives_nil)
+    // an `error:` arm takes every error: none goes up, and nothing is written for one (a function
+    // without `, error` returning a struct has no place for it)
+    int every_error = 0;
+    for (NodeId arm = m->b; arm && !gives_nil; arm = NEXT(u, arm))
+    {
+        uint64_t eid;
+        int cls = sema_error_arm(u, NODE(u, arm)->a, vt, &eid);
+        every_error |= cls == EARM_ERROR || cls == EARM_ANY;
+    }
+    if (!handled && !gives_nil && !every_error)
     {
         emit_error_up(e, se);
     }
