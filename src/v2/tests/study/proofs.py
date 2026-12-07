@@ -255,7 +255,7 @@ def _(c):
         a = write("%s%d.modal" % (mode, small), chain_program(small, mode))
         b = write("%s%d.modal" % (mode, big), chain_program(big, mode))
         nodes = peak_kb(b, "nodes") / peak_kb(a, "nodes")
-        parse = best_phase(b, "parse", 4) / best_phase(a, "parse", 4)
+        parse = best_phase(b, "parse", 15) / best_phase(a, "parse", 15)  # (a 0.2 ms phase: 4 runs flake under load)
         c.info("pico de nós, %s, %d braços" % (name, big), "%.0f KB" % peak_kb(b, "nodes"))
         # linear: 4x the input, about 4x the work (N² would be 16x)
         c.at_most("pico de nós, %s, %d/%d" % (name, big, small), 5, nodes)
