@@ -15,6 +15,10 @@
 // (`1 + 1 + 1 ...`, `a.b.c...`) as a level: the checker and the backends walk a tree with the C
 // stack, one level per frame, and a chain of this length is well inside an 8 MB stack.
 #define PARSE_MAX_CHAIN 2000
+// How many `else if` may follow one another down a path of the tree: each nests the next in the
+// else of the one before, and the backends walk them with one C stack frame each (they overflow
+// an 8 MB stack a little past 2,500, 3 KB a level; the limit leaves 5 times that).
+#define PARSE_MAX_ELSE_IF 500
 
 typedef struct Parser
 {
@@ -24,6 +28,7 @@ typedef struct Parser
     const Token *err_tok; // where the last error was reported
     int panic;            // set by an error, cleared by synchronisation: one report per mistake
     int depth;            // recursion guard
+    int else_if;          // how many `else if` are open on this path: each nests in the one before
     int chain_max;        // the deepest expression tree parsed so far inside the one being parsed
     int paren_depth;      // > 0 inside ( ) or [ ]: newlines do not end the expression there
     const Token *cond_open; // the `(` that starts an `if`'s value: a grouping, never a function literal

@@ -976,6 +976,20 @@ else
     echo "FAIL  a chain of 1,500 stages compiles"
     fail=1
 fi
+awk 'BEGIN { print "main(): u8 {\n    u8 v = 1"; printf "    if v == 0 { v = 1 }"; for (i = 0; i < 20000; i++) printf " else if v == 2 { v = 1 }"; print "\n    return 0\n}" }' > "$SC/elseif.modal"
+if (ulimit -s 8192; $BIN "$SC/elseif.modal" 2>&1) | grep -q "too many else-if branches (limit is 500)"; then
+    echo "ok    a chain of 20,000 else-if is refused with an error, not a crash (8 MB)"
+else
+    echo "FAIL  a chain of 20,000 else-if is refused with an error, not a crash (8 MB)"
+    fail=1
+fi
+awk 'BEGIN { print "main(): u8 {\n    u8 v = 1"; printf "    if v == 0 { v = 1 }"; for (i = 0; i < 375; i++) printf " else if v == 2 { v = 1 }"; print "\n    return 0\n}" }' > "$SC/elseif375.modal"
+if (ulimit -s 8192; $BIN --backend native --target x86_64-linux -o "$SC/elseif375.elf" "$SC/elseif375.modal" 2>&1) | grep -q "^ok: "; then
+    echo "ok    a chain of 375 else-if compiles"
+else
+    echo "FAIL  a chain of 375 else-if compiles"
+    fail=1
+fi
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then

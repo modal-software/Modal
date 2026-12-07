@@ -710,7 +710,15 @@ NodeId parse_if(Parser *p, int value)
     if (p->current->kind == TOK_ELSE && p->current[1].kind != TOK_COLON) // (`else:` is an arm's)
     {
         parser_advance(p);
+        int chained = p->current->kind == TOK_IF;
+        if (chained && ++p->else_if > PARSE_MAX_ELSE_IF)
+        {
+            parser_error_at(p, p->current, "too many else-if branches (limit is %d)", PARSE_MAX_ELSE_IF);
+            p->else_if--;
+            return 0;
+        }
         other = parse_branch(p);
+        p->else_if -= chained;
         if (!other)
         {
             return 0;
