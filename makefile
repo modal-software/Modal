@@ -12,6 +12,15 @@ HDRS = $(wildcard ./src/v2/compiler/*.h ./src/v2/compiler/*/*.h ./src/v2/compile
 # sigaltstack, memmem, strdup); macOS shows them without it.
 CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src -D_GNU_SOURCE
 OBJS = $(SRCS:.c=.o)
+# Linux: linked static, when the C library has a static archive. No dynamic loader runs: a
+# process starts with no libc.so to find, map and relocate (`--help` 0.71 -> 0.51 ms, a small
+# compile 0.82 -> 0.72 ms, median). Not PIE: no relocations of its own either. macOS has no
+# static libc, and a system without libc.a gets the dynamic link.
+ifeq ($(shell uname -s),Linux)
+ifneq ($(shell $(CC) -print-file-name=libc.a),libc.a)
+LDFLAGS += -static
+endif
+endif
 
 OUT_DIR := ./out
 	
@@ -23,7 +32,7 @@ BINDIR = ${PREFIX}/bin
 # 	$(CC) $(CFLAGS) -c $< -o $@
 
 modal: $(SRCS) $(HDRS) $(NATIVE)/stencils_arm64.h $(NATIVE)/stencils_x86_64.h
-	$(CC) $(CFLAGS) $(SRCS) -o ./modal
+	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o ./modal
 
 # Native backend: the stencils (machine-code templates) are compiled by clang for the target CPU
 # and turned into a header by stencilgen. The header is kept in the tree, so building Modal
