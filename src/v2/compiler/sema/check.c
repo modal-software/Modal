@@ -8326,7 +8326,6 @@ typedef struct
     NodeId param;
     uint32_t bit;
 } VwPair;
-#define VW_MAXP 40
 
 // Each argument of the call, with the parameter of fn it fills (as vw_call reads them).
 static int vw_pairs(Check *c, NodeId call, SymId fn, VwPair *out)
@@ -8359,7 +8358,7 @@ static int vw_pairs(Check *c, NodeId call, SymId fn, VwPair *out)
     }
     int skip = contexts && nargs == nparams - contexts;
     int i = 0;
-    for (NodeId a = NODE(u, call)->b; a && p && n < VW_MAXP; a = NEXT(u, a), p = NEXT(home, p), i++)
+    for (NodeId a = NODE(u, call)->b; a && p; a = NEXT(u, a), p = NEXT(home, p), i++)
     {
         while (skip && p && (NODE(home, p)->flags & AST_F_CONTEXT))
         {
@@ -8473,7 +8472,17 @@ static void vw_stores(Check *c, NodeId call, SymId fn)
     {
         return;
     }
-    VwPair pr[VW_MAXP];
+    size_t room = 1; // (the receiver, and each argument: none is left out)
+    for (NodeId a = NODE(u, call)->b; a; a = NEXT(u, a))
+    {
+        room++;
+    }
+    VwPair *pr = (VwPair *)malloc(room * sizeof(VwPair));
+    if (!pr)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
     int np = vw_pairs(c, call, fn, pr);
     for (int i = 0; i < np; i++)
     {
@@ -8522,6 +8531,7 @@ static void vw_stores(Check *c, NodeId call, SymId fn)
             vw_keep(c, pr[i].arg, src, ns, fn, pr[i].bit, pr[j].bit, d);
         }
     }
+    free(pr);
 }
 
 // `target = value`, the target a place that outlives the function (through a reference, or a module's
