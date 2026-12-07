@@ -1674,6 +1674,7 @@ SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint
     memcpy(row->names, names, n * sizeof(NameId));
     memcpy(row->types, types, n * sizeof(TypeId));
     Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
+    cx.std_demand++; // brought in by a body, but no other file: what is cached of that body stays
     row = &typefn_made[typefn_nmade - 1];
     if (!g || g->broken)
     {

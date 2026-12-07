@@ -717,6 +717,13 @@ void cache_note_unit(Unit *u)
     {
         return;
     }
+    if (u->generated && !strncmp(u->canon, "/(compiler)/typefn/", sizeof("/(compiler)/typefn/") - 1))
+    {
+        // `pair(u8)`'s struct: no bodies, and its text is the declaration `pair(T: type): struct
+        // {...}`, in the key of every file that names it. Made when a body names it, so a warm
+        // run, which skips that body, has not made it: a reach into it would never match.
+        return;
+    }
     if (u->id >= unit_checked_cap)
     {
         size_t cap = unit_checked_cap ? unit_checked_cap : 256;
