@@ -1,0 +1,19 @@
+-- `p: point = {}` and `pair(u8) p` make their struct at zero: a field another value writes a
+-- constant into is still read from its place (the layout's field facts, layout.c).
+print := import("std").io.print
+type := import("std").type
+point: struct { u32 x }
+pair(T: type): struct {
+    T a
+    T b
+}
+main(): u8 {
+    p: point = {}
+    q: point = {}
+    q.x = 300
+    s: pair(u16) = {}
+    pair(u16) t
+    t.a = 7
+    print(p.x, q.x, s.a, t.a)
+    return 0
+}

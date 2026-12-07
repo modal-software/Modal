@@ -113,6 +113,7 @@ enum { FN_READ = 1, FN_WRITTEN = 2, FN_VARIES = 4, FN_PINNED = 8, FN_ZEROED = 16
 static struct
 {
     uint8_t done, off, pin_all;
+    uint8_t zero_any; // a `{}` whose type the line does not say: any struct may be made at zero
     uint8_t *bits;
     uint64_t *value;
     uint32_t n;
@@ -233,6 +234,42 @@ static void scan_facts(const Token *t, size_t n)
     for (size_t i = 0; i + 1 < n; i++)
     {
         const Token *k = &t[i];
+        if (k->kind == TOK_LBRACE && k->match == i + 1 && i > 0 &&
+            (t[i - 1].kind == TOK_EQ || t[i - 1].kind == TOK_RETURN || t[i - 1].kind == TOK_LPAREN ||
+             t[i - 1].kind == TOK_COMMA || t[i - 1].kind == TOK_COLON || t[i - 1].kind == TOK_DEFINE))
+        {
+            // `{}`, a value at zero: `p: point = {}` and `p: pair(u8) = {}` make the type after
+            // the `:`. Where the line does not say the type (`p = {}`, `return {}`, `f({})`), any
+            // struct may be made at zero.
+            size_t ls = i - 1;
+            while (ls > 0 && !t[ls].nl)
+            {
+                ls--;
+            }
+            size_t colon = 0;
+            for (size_t j = ls; t[i - 1].kind == TOK_EQ && j + 1 < i && !colon; j++)
+            {
+                colon = t[j].kind == TOK_COLON ? j : 0;
+            }
+            int typed = t[ls].kind == TOK_IDENTIFIER && ls + 1 < i - 1 &&
+                        (t[ls + 1].kind == TOK_IDENTIFIER || t[ls + 1].kind == TOK_LPAREN); // `point p`, `pair(u8) p`
+            for (size_t j = colon + 1; colon && j + 1 < i; j++)
+            {
+                if (t[j].kind == TOK_IDENTIFIER)
+                {
+                    fact_fit(t[j].match);
+                    F.bits[t[j].match] |= FN_ZEROED;
+                }
+            }
+            F.zero_any |= !colon && !(t[i - 1].kind == TOK_EQ && typed);
+        }
+        if (k->kind == TOK_IDENTIFIER && k->nl && t[i + 1].kind == TOK_LPAREN && t[i + 1].match > i + 1 &&
+            t[i + 1].match + 1 < n && t[t[i + 1].match + 1].kind == TOK_IDENTIFIER && !t[t[i + 1].match + 1].nl)
+        {
+            // `pair(u8) p`, a type function's struct first on its line: made at zero
+            fact_fit(k->match);
+            F.bits[k->match] |= FN_ZEROED;
+        }
         if (k->kind == TOK_DOT && t[i + 1].kind == TOK_IDENTIFIER)
         {
             NameId name = t[i + 1].match;
@@ -394,7 +431,7 @@ void layout_reset(void)
     structs = NULL;
     field_off = NULL;
     cache_cap = 0;
-    F.done = F.off = F.pin_all = 0;
+    F.done = F.off = F.pin_all = F.zero_any = 0;
     if (F.n)
     {
         memset(F.bits, 0, F.n);
@@ -484,7 +521,7 @@ int layout_field_use(SymId field, uint64_t *value)
             {
                 use = FIELD_UNREAD;
             }
-            else if (scalar && !(bits & FN_VARIES) && (v == 0 || !struct_marked(s, FN_ZEROED)))
+            else if (scalar && !(bits & FN_VARIES) && (v == 0 || (!F.zero_any && !struct_marked(s, FN_ZEROED))))
             {
                 use = FIELD_CONSTANT;
                 F.field_value[field] = v;
