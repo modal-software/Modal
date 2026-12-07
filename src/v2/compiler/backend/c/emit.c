@@ -565,6 +565,63 @@ static int is_name_byte(char c)
 // types, the module values, the entry point that calls main) on, then writes what is kept.
 // A function only the compiler ran (a module-level value's), or that nothing calls, is not in
 // the program: the same as the machine-code backends, which link only what main reaches.
+// Structs made after the types were written: a type function's, when a body named it
+// (`p: pair(u8) = {}`). They are written at the end, then moved to where the types end, and the
+// pieces after that place move with them.
+static size_t types_end;
+static SymId types_syms;
+static void emit_struct_after_fields(Emit *e, SymId st, uint8_t *defined);
+static int c_struct(SymId st);
+static void out_struct_name(Emit *e, SymId st);
+
+static void late_structs(Emit *e)
+{
+    if (types_syms >= cx.syms.size)
+    {
+        return;
+    }
+    Unit *saved = e->u;
+    size_t from = e->mem_len;
+    for (SymId st = types_syms; st < cx.syms.size; st++)
+    {
+        if (c_struct(st))
+        {
+            PUT(e, "typedef struct ");
+            out_struct_name(e, st);
+            put_c(e, ' ');
+            out_struct_name(e, st);
+            PUT(e, ";\n");
+        }
+    }
+    uint8_t *defined = calloc(cx.syms.size, 1);
+    for (SymId st = 1; st < types_syms; st++)
+    {
+        defined[st] = 1; // written with the others
+    }
+    for (SymId st = types_syms; st < cx.syms.size; st++)
+    {
+        emit_struct_after_fields(e, st, defined);
+    }
+    free(defined);
+    flush(e);
+    e->u = saved;
+    size_t n = e->mem_len - from;
+    if (!n)
+    {
+        return;
+    }
+    char *moved = malloc(n);
+    memcpy(moved, e->mem + from, n);
+    memmove(e->mem + types_end + n, e->mem + types_end, from - types_end);
+    memcpy(e->mem + types_end, moved, n);
+    free(moved);
+    for (size_t k = 0; k < npieces; k++)
+    {
+        pieces[k].from += pieces[k].from >= types_end ? n : 0;
+        pieces[k].to += pieces[k].to > types_end ? n : 0;
+    }
+}
+
 static void keep_reached(Emit *e)
 {
     // pieces are in output order and do not overlap; names go into a small open hash
@@ -4333,6 +4390,9 @@ static void backend_c_begin(const BackendJob *job)
         emit_struct_after_fields(e, st, defined);
     }
     free(defined);
+    flush(e);
+    types_end = e->mem_len; // a struct made later (`vec(u8)` in a body) goes here (late_structs)
+    types_syms = (SymId)cx.syms.size;
     e->u = u;
 
     // 2. Module-level values.
@@ -4558,6 +4618,7 @@ static int backend_c_end(const BackendJob *job)
     }
 
     flush(e);
+    late_structs(e);
     keep_reached(e);
     return e->errors;
 }

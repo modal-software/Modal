@@ -13,6 +13,7 @@ const uint8_t ast_child_mask[AST__COUNT] = {
     [AST_CALL] = 3,       [AST_INDEX] = 3,       [AST_SELECTOR] = 1,   [AST_PAREN_GROUP] = 1,
     [AST_IMPORT_ALL] = 1, [AST_IMPORT_PICK] = 3,  [AST_SIG] = 3,
     [AST_STRUCT_LIT] = 1, [AST_FIELD_INIT] = 1, [AST_FOR] = 2,
+    [AST_TYPEFN_DECL] = 3, [AST_TYPE_APPLY] = 1,
 };
 
 void node_array_grow(Unit *u)
@@ -66,6 +67,8 @@ static const char *ast_kind_name(AstNodeKind kind)
         [AST_STRUCT_LIT] = "struct-literal",
         [AST_FIELD_INIT] = "field-init",
         [AST_FOR] = "for",
+        [AST_TYPEFN_DECL] = "type-function-decl",
+        [AST_TYPE_APPLY] = "type-apply",
     };
     return kind < AST__COUNT && names[kind] ? names[kind] : "?";
 }

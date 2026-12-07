@@ -391,6 +391,12 @@ at compile time, so what the program does at run time is known before it runs:
   value without a name, `bag{ &a[1..], cap: 4 }`, or leaves it out (an empty slice). One per
   struct, an array or a slice. A slice may be a field now (not a module variable): std's `vec`
   will hold its elements in one.
+- **Type functions** (R48): `pair(T: type): struct { T a, T b }` gives a struct for each type,
+  `p: pair(u8) = {}`, `pair(u64) q = {}`. Each is made once, from the struct's text, with T the
+  type given (`pair(point)` too). For now: the struct's field types are the parameters, numbers
+  and other type functions' structs (a struct of the defining file is not seen by name), a literal
+  `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet, and a function over `pair(T)` is the
+  next step.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

@@ -668,6 +668,9 @@ void sema_declare(Unit *u)
         const AstNode *n = NODE(u, d);
         switch (n->kind)
         {
+        case AST_TYPEFN_DECL: // `vec(T: type): struct { ... }`
+            declare_value(u, u->scope, 0, SYM_TYPEFN, 0, n->tok, d);
+            break;
         case AST_FIELD_DECL:
             declare_value(u, u->scope, 0, SYM_CONST, (n->flags & AST_F_MUT) ? SYM_F_MUT : 0, n->tok,
                           d);

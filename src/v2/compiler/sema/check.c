@@ -1943,6 +1943,37 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         }
         return type_array(elem, (uint32_t)len);
     }
+    case AST_TYPE_APPLY: // `vec(u8)`: the struct the type function makes for these types
+    {
+        const Token *t = TOK(u, n->tok);
+        TypeId args[8];
+        uint32_t na = 0;
+        for (NodeId a = n->a; a; a = NEXT(u, a))
+        {
+            TypeId at = resolve_type(u, a, owner, loud);
+            if (at == T_NONE || na == 8)
+            {
+                return T_NONE;
+            }
+            args[na++] = at;
+        }
+        SymId fn = scope_lookup_name(u->scope, token_name(t));
+        if (fn && SYM(fn)->kind == SYM_IMPORT)
+        {
+            fn = module_binding_target(fn);
+        }
+        if (!fn || SYM(fn)->kind != SYM_TYPEFN)
+        {
+            if (loud)
+            {
+                diag_at(u, n->tok, "error", "'%.*s' is not a type function (`%.*s(T: type): struct { ... }`)",
+                        t->len, TSTART(t), t->len, TSTART(t));
+            }
+            return T_NONE;
+        }
+        SymId made = module_type_fn(u, n->tok, fn, args, na);
+        return made ? type_make(T_STRUCT, made) : T_NONE;
+    }
     case AST_TYPE_NAME:
     {
         const Token *t = TOK(u, n->tok);
@@ -1954,6 +1985,10 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         if (u->generated && module_each_type(u, tn, token_name(t), &made))
         {
             return made; // `F` in a struct type.each made: the field's type in the struct it is made from
+        }
+        if (u->generated && module_type_fn_param(u, token_name(t), &made))
+        {
+            return made; // `T` in a struct a type function made: the type given
         }
         TypeId prim = prim_type(t);
         if (prim != T_NONE)
@@ -1975,6 +2010,15 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         if (s && SYM(s)->kind == SYM_STRUCT)
         {
             return type_make(T_STRUCT, s);
+        }
+        if (s && SYM(s)->kind == SYM_TYPEFN)
+        {
+            if (loud)
+            {
+                diag_at(u, n->tok, "error", "'%.*s' is a type function: give it its types, `%.*s(u8)`", t->len,
+                        TSTART(t), t->len, TSTART(t));
+            }
+            return T_NONE;
         }
         if (s && SYM(s)->kind == SYM_IMPORT) // `gpoint := import("./geo").shapes.point`: a struct
         {

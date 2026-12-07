@@ -70,6 +70,10 @@ typedef enum
     // makes for a collection (its index: the name written, else the `for` token's, which no
     // program can write).
     AST_FOR,         // 'for'        head         body
+    // `vec(T: type): struct { ... }`: a function that gives a type (the owner, after R47). Each
+    // `vec(u8)` is a struct of its own, made from the struct's text with T the type given.
+    AST_TYPEFN_DECL, // name         params       the struct (AST_TYPE_STRUCT)
+    AST_TYPE_APPLY,  // name         arg types    `vec(u8)`: the struct a type function makes
     AST__COUNT,
 } AstNodeKind;
 

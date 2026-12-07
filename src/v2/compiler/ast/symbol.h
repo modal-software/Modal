@@ -25,6 +25,7 @@ typedef enum
     SYM_METHOD,
     SYM_CONST,
     SYM_IMPORT,
+    SYM_TYPEFN, // `vec(T: type): struct { ... }`: a function that gives a type (module_type_fn)
 } SymKind;
 
 enum

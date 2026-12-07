@@ -195,6 +195,34 @@ NodeId parse_type(Parser *p)
             type = node_new(u, AST_TYPE_FUNC, tok_idx(p, t), params, result);
             break;
         }
+        if (t[1].kind == TOK_LPAREN && t[1].match > tok_idx(p, t + 1) &&
+            TOK(u, t[1].match)[1].kind != TOK_DOT)
+        {
+            // `vec(u8)`: the struct a type function makes, its arguments types (`*point`, `[4]u8`)
+            parser_advance(p);
+            parser_advance(p); // '('
+            NodeList args = list_begin();
+            while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
+            {
+                NodeId at = parse_type(p);
+                if (!at)
+                {
+                    break;
+                }
+                node_list_push(u, &args, at);
+                if (!parser_match(p, TOK_COMMA))
+                {
+                    break;
+                }
+            }
+            if (!parser_consume(p, TOK_RPAREN, "expected ')' after a type function's types (`vec(u8)`)"))
+            {
+                list_abort(&args);
+                break;
+            }
+            type = node_new(u, AST_TYPE_APPLY, tok_idx(p, t), list_finish(u, &args), 0);
+            break;
+        }
         // `T.at(i).of`: a path with a call in it is a value known while compiling whose type is
         // std's type; it stands for the type it describes (std.md §11)
         const Token *k = t + 1;
@@ -617,6 +645,12 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
         {
             ret = parse_type(p); // keyword profile: fun name(params) T { ... }
         }
+        if (!p->panic && ret && NODE(u, ret)->kind == AST_TYPE_STRUCT && !is_body_start(p->current) && !fails &&
+            !gives_nil)
+        {
+            // `vec(T: type): struct { ... }`: no body, the struct is what it gives (a type function)
+            return node_new(u, AST_TYPEFN_DECL, tok_idx(p, name), params, ret);
+        }
 
         if (!p->panic && !is_body_start(p->current))
         {
@@ -846,6 +880,30 @@ int local_decl_at(const Token *t)
         return 0;
     }
     k++;
+    if (k->kind == TOK_LPAREN && !k->nl) // `pair(u64) q`: a type function's struct, then a name
+    {
+        int depth = 0;
+        for (; k->kind != TOK_EOF; k++)
+        {
+            if (k->nl && depth)
+            {
+                return 0;
+            }
+            depth += k->kind == TOK_LPAREN || k->kind == TOK_LBRACKET;
+            depth -= k->kind == TOK_RPAREN || k->kind == TOK_RBRACKET;
+            if (depth == 0)
+            {
+                break;
+            }
+        }
+        if (k->kind == TOK_EOF)
+        {
+            return 0;
+        }
+        k++;
+        return k->kind == TOK_IDENTIFIER && !k->nl && (k[1].kind == TOK_EQ || k[1].kind == TOK_COMMA || k[1].nl ||
+                                                       k[1].kind == TOK_RBRACE || k[1].kind == TOK_SEMICOLON);
+    }
     while (k->kind == TOK_DOT && !k->nl && k[1].kind == TOK_IDENTIFIER)
     {
         k += 2;

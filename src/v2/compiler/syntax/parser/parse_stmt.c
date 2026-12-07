@@ -160,6 +160,25 @@ static int is_builtin_type(const Token *t)
 static int declaration_shape(const Token *t)
 {
     const Token *k = t + 2;
+    if (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_LPAREN && !k[1].nl) // `p: pair(u8) = {}`: `=` after the
+    {                                                                       // call makes it a local, not an arm
+        int depth = 0;
+        const Token *x = k + 1;
+        for (; x->kind != TOK_EOF; x++)
+        {
+            if (x != k + 1 && x->nl)
+            {
+                return 0;
+            }
+            depth += x->kind == TOK_LPAREN || x->kind == TOK_LBRACKET;
+            depth -= x->kind == TOK_RPAREN || x->kind == TOK_RBRACKET;
+            if (depth == 0)
+            {
+                break;
+            }
+        }
+        return x->kind != TOK_EOF && x[1].kind == TOK_EQ && !x[1].nl;
+    }
     return (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_EQ) || is_builtin_type(k) ||
            (k->kind == TOK_LBRACKET && type_starts_at(k)) ||
            k->kind == TOK_STAR || k->kind == TOK_STRUCT;

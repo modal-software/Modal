@@ -1592,6 +1592,140 @@ static SymId each_expand(Unit *u, NodeId d, uint32_t depth)
     return made;
 }
 
+// ---- type functions: `vec(T: type): struct { ... }` (the owner, after R47) ---------------------
+//
+// `vec(u8)` is a struct of its own: its text is the type function's struct, as written, in a
+// unit the compiler makes (as type.each's), where T names the type given. The same function and
+// types give the same struct, made once.
+
+typedef struct
+{
+    SymId fn;
+    uint32_t unit; // the made unit
+    uint32_t n;
+    NameId names[8];
+    TypeId types[8];
+    SymId made;
+} TypeFnMade;
+
+static TypeFnMade *typefn_made;
+static uint32_t typefn_nmade, typefn_cap;
+
+SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint32_t n)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        const TypeFnMade *row = &typefn_made[r];
+        if (row->fn == fn && row->n == n && !memcmp(row->types, types, n * sizeof(TypeId)))
+        {
+            return row->made;
+        }
+    }
+    Unit *h = &cx.units[SYM(fn)->unit];
+    const AstNode *d = NODE(h, SYM(fn)->decl);
+    NameId names[8];
+    uint32_t np = 0;
+    for (NodeId prm = d->a; prm; prm = NEXT(h, prm))
+    {
+        const AstNode *pn = NODE(h, prm);
+        const Token *pt = pn->a ? TOK(h, NODE(h, pn->a)->tok) : NULL;
+        if (np == 8 || !pt || pt->len != 4 || memcmp(TSTART(pt), "type", 4) != 0)
+        {
+            diag_at(h, pn->tok, "error", "a type function's parameters are types, `T: type` (up to 8)");
+            return 0;
+        }
+        names[np++] = token_name(TOK(h, pn->tok));
+    }
+    const Token *name = TOK(h, d->tok);
+    if (np != n)
+    {
+        diag_at(at, tok, "error", "'%.*s' takes %u type%s, and %u %s given", (int)name->len, TSTART(name), np,
+                np == 1 ? "" : "s", n, n == 1 ? "is" : "are");
+        return 0;
+    }
+    uint32_t open = NODE(h, d->b)->tok + 1; // the struct's `{`, and its `}`
+    const Token *ot = TOK(h, open), *ct = TOK(h, ot->match);
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    char line[256];
+    int ln = snprintf(line, sizeof(line), "-- made by the compiler: %.*s(...), from %s\n%.*s: struct ",
+                      (int)name->len, TSTART(name), h->path, (int)name->len, TSTART(name));
+    text_put(&text, &len, &cap, line, (size_t)ln);
+    text_put(&text, &len, &cap, TSTART(ot), (size_t)(TSTART(ct) + 1 - TSTART(ot)));
+    text_put(&text, &len, &cap, "\n", 1);
+    char *src = (char *)arena_alloc(len + 1);
+    memcpy(src, text, len + 1);
+    free(text);
+    char path[PATH_MAX], canon[PATH_MAX];
+    snprintf(path, sizeof(path), "%s (%.*s, made #%u)", h->path, (int)name->len, TSTART(name), typefn_nmade);
+    int cn = snprintf(canon, sizeof(canon), "/(compiler)/typefn/%s.%.*s.%u", h->path, (int)name->len, TSTART(name),
+                      typefn_nmade);
+    for (int i = (int)sizeof("/(compiler)/typefn/") - 1; i < cn && canon[i]; i++)
+    {
+        canon[i] = canon[i] == '/' ? '|' : canon[i];
+    }
+    if (typefn_nmade == typefn_cap)
+    {
+        typefn_cap = typefn_cap ? typefn_cap * 2 : 8;
+        typefn_made = (TypeFnMade *)realloc(typefn_made, typefn_cap * sizeof(TypeFnMade));
+    }
+    TypeFnMade *row = &typefn_made[typefn_nmade++];
+    *row = (TypeFnMade){.fn = fn, .unit = cx.nunits, .n = n};
+    memcpy(row->names, names, n * sizeof(NameId));
+    memcpy(row->types, types, n * sizeof(TypeId));
+    Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
+    row = &typefn_made[typefn_nmade - 1];
+    if (!g || g->broken)
+    {
+        diag_at(at, tok, "error", "the struct '%.*s' gives does not parse", (int)name->len, TSTART(name));
+        return 0;
+    }
+    g->generated = 1;
+    g->domain = h->domain;
+    g->bound = h->bound;
+    SymId made = scope_find_token(g->scope, name);
+    row->made = made && SYM(made)->kind == SYM_STRUCT ? made : 0;
+    return row->made;
+}
+
+// In a unit a type function made: the type its parameter `name` was given. 0 if none.
+int module_type_fn_param(const Unit *u, NameId name, TypeId *out)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        const TypeFnMade *row = &typefn_made[r];
+        if (row->unit != u->id)
+        {
+            continue;
+        }
+        for (uint32_t i = 0; i < row->n; i++)
+        {
+            if (row->names[i] == name)
+            {
+                *out = row->types[i];
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// The struct s, if a type function made it: the function, and the types given (n of them).
+SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        if (typefn_made[r].made == s && s)
+        {
+            *types = typefn_made[r].types;
+            *n = typefn_made[r].n;
+            return typefn_made[r].fn;
+        }
+    }
+    return 0;
+}
+
 int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out)
 {
     for (uint32_t r = 0; r < each_nmade; r++)
