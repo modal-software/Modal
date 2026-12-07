@@ -511,6 +511,7 @@ void context_reset(void)
         memset(domain_manifest, 0, cx.ndomains);
         memset(manifest_unit, 0, (size_t)cx.ndomains * sizeof(uint32_t));
     }
+    module_tables_reset(); // (module.c's tables name the units and symbols emptied here)
     memset(&cx, 0, sizeof(cx));
     cx.units = units;
     cx.domains = domains;

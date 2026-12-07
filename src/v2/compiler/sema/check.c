@@ -1300,23 +1300,25 @@ TypeId sema_named_type(const Unit *u, NodeId id)
     return s && SYM(s)->kind == SYM_STRUCT ? type_make(T_STRUCT, s) : T_NONE;
 }
 
+// Looked up once per set of loaded files: it can only appear when a file of std loads (emptied by
+// check_tables_reset, as the symbols are made again).
+static SymId std_type_found;
+static uint32_t std_type_units = UINT32_MAX;
+static size_t std_type_syms;
+
 SymId sema_std_type(void)
 {
-    // Looked up once per set of loaded files: it can only appear when a file of std loads.
-    static SymId found;
-    static uint32_t looked_at_units = UINT32_MAX;
-    static size_t looked_at_syms;
-    if (found && found < cx.syms.size)
+    if (std_type_found && std_type_found < cx.syms.size)
     {
-        return found;
+        return std_type_found;
     }
-    if (looked_at_units == cx.nunits && looked_at_syms <= cx.syms.size && !found)
+    if (std_type_units == cx.nunits && std_type_syms <= cx.syms.size && !std_type_found)
     {
         return 0;
     }
-    looked_at_units = cx.nunits;
-    looked_at_syms = cx.syms.size;
-    found = 0;
+    std_type_units = cx.nunits;
+    std_type_syms = cx.syms.size;
+    std_type_found = 0;
     for (SymId s = 1; s < cx.syms.size && cx.std_dir; s++)
     {
         int len;
@@ -1324,7 +1326,7 @@ SymId sema_std_type(void)
         if (SYM(s)->kind == SYM_STRUCT && !SYM(s)->owner && len == 4 && memcmp(name, "type", 4) == 0 &&
             strcmp(cx.domains[cx.units[SYM(s)->unit].domain], cx.std_dir) == 0)
         {
-            found = s;
+            std_type_found = s;
             return s;
         }
     }
@@ -5916,15 +5918,18 @@ static int array_receiver(TypeId t)
     return type_kind(t) == T_ARRAY || type_kind(t) == T_SLICE;
 }
 
+// std/array.modal's and std/bytes.modal's units: loaded once a compilation (unit_load also knows
+// them by their path), emptied by check_tables_reset.
+static uint32_t std_array_id = UINT32_MAX, std_bytes_id = UINT32_MAX;
+
 static const Unit *std_array_unit(void)
 {
-    static uint32_t id = UINT32_MAX; // loaded once (unit_load also knows it by its path)
-    if (id == UINT32_MAX)
+    if (std_array_id == UINT32_MAX)
     {
         Unit *a = module_std_file("array");
-        id = a && !a->broken && a->scope ? a->id : UINT32_MAX - 1;
+        std_array_id = a && !a->broken && a->scope ? a->id : UINT32_MAX - 1;
     }
-    return id < cx.nunits ? &cx.units[id] : NULL;
+    return std_array_id < cx.nunits ? &cx.units[std_array_id] : NULL;
 }
 
 static SymId std_array_function(const Token *name)
@@ -5937,13 +5942,12 @@ static SymId std_array_function(const Token *name)
 // std/bytes.modal's: the same functions for a []u8, whose length only the run knows.
 static SymId std_bytes_function(const Token *name)
 {
-    static uint32_t id = UINT32_MAX;
-    if (id == UINT32_MAX)
+    if (std_bytes_id == UINT32_MAX)
     {
         Unit *b = module_std_file("bytes");
-        id = b && !b->broken && b->scope ? b->id : UINT32_MAX - 1;
+        std_bytes_id = b && !b->broken && b->scope ? b->id : UINT32_MAX - 1;
     }
-    const Unit *b = id < cx.nunits ? &cx.units[id] : NULL;
+    const Unit *b = std_bytes_id < cx.nunits ? &cx.units[std_bytes_id] : NULL;
     SymId s = b ? scope_find_token(b->scope, name) : 0;
     return s && SYM(s)->kind == SYM_METHOD ? s : 0;
 }
@@ -11799,7 +11803,10 @@ void sema_forks_finish(void)
     uint8_t *unknown = pw_check_reached(&nunknown);
     effects_close();
     pw_close(unknown, nunknown);
-    qsort(pw_forks, pw_nforks, sizeof(PwFork), pw_fork_order);
+    if (pw_nforks) // (qsort is not given NULL, even for none)
+    {
+        qsort(pw_forks, pw_nforks, sizeof(PwFork), pw_fork_order);
+    }
     for (size_t k = 0; k < pw_nforks; k++)
     {
         const PwFork *f = &pw_forks[k];
@@ -11875,7 +11882,10 @@ static int pw_imm_order(const void *a, const void *b)
 
 static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
 {
-    qsort(pw_imms, pw_nimms, sizeof(PwImm), pw_imm_order);
+    if (pw_nimms)
+    {
+        qsort(pw_imms, pw_nimms, sizeof(PwImm), pw_imm_order);
+    }
     for (size_t k = 0; k < pw_nimms; k++)
     {
         const PwImm *f = &pw_imms[k];
@@ -12071,6 +12081,10 @@ static void check_tables_reset(void)
     placed_owner = 0;
     placed_body = 0;
     decl_last_first = decl_last = 0;
+    std_array_id = std_bytes_id = UINT32_MAX; // std's files are loaded again, maybe in another order
+    std_type_found = 0;
+    std_type_units = UINT32_MAX;
+    std_type_syms = 0;
     layout_reset();
 }
 

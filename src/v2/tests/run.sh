@@ -160,6 +160,24 @@ for prog in hello counter context patterns globals literals structs output local
     fi
 done
 
+# --repeat: every compilation of the process checks the program as the first did (nothing of the
+# last one, its type functions' structs or std's units, is read again). What a compilation prints
+# (its errors, a print the compiler runs) comes once a run; the last line, once.
+repeat_bad=
+for f in $EX/run/*.modal; do
+    one=$($BIN "$f" 2>&1)
+    many=$( (printf '%s\n' "$one" | sed '$d'; printf '%s\n' "$one" | sed '$d'; printf '%s\n' "$one") | sort)
+    if [ "$many" != "$($BIN --repeat 3 "$f" 2>&1 | sort)" ]; then
+        repeat_bad="$repeat_bad $(basename "$f")"
+    fi
+done
+if [ -z "$repeat_bad" ]; then
+    echo "ok    --repeat 3 checks every run/ program as one compilation does"
+else
+    echo "FAIL  --repeat 3 checks every run/ program as one compilation does:$repeat_bad"
+    fail=1
+fi
+
 C=$EX/errors/context.modal
 expect_output "a context must be a struct" "context.modal:2:.*a context must be a struct" $C
 expect_output "a context cannot be reassigned" "context.modal:8:.*context parameter: it cannot be reassigned" $C

@@ -3102,6 +3102,17 @@ void module_reachable_reset(void)
     reach_state = 0;
 }
 
+// A new compilation (context_reset, --repeat): what the last one made names its units and
+// symbols, which are made again. The tables keep their storage.
+void module_tables_reset(void)
+{
+    typefn_nmade = 0;  // `vec(u8)`: its struct and made unit
+    each_nmade = 0;    // type.each's structs
+    each_nmethods = 0;
+    each_scanned = 0;  // the units are looked at again
+    reach_state = 0;
+}
+
 void module_reachable_prepare(void) // before any body is checked: the units hold only their own tokens
 {
     if (!reach_state)

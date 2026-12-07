@@ -497,6 +497,7 @@ int sema_spec_index(SymId fn);   // a specialization's number (1 on), or 0
 SymId sema_spec_generic(SymId fn); // the generic a specialization was made of, or 0
 int module_reachable(SymId fn);    // can the entry reach fn, from the program's text (module.c)
 void module_reachable_reset(void); // a new program: found again
+void module_tables_reset(void);    // a new compilation: what type functions and type.each made
 void module_reachable_prepare(void); // found now (codegen_begin)
 TypeId sema_bound_type(SymId fn, NameId name); // in specialization fn, the type `name: type` is bound to (or T_NONE)
 // The functions a specialization is for (given to its `function(...)` parameters), as many as it
