@@ -32,6 +32,12 @@ u64 total(b: *bag) {
     return s
 }
 
+-- A push to a vec in a field, through a reference to its struct: the field where it is.
+nil add(b: *bag, v: u32) {
+    b.items.push(v)
+    b.tag = b.tag + 1
+}
+
 -- The result moves out to the caller.
 made(n: u32): vec(u32) {
     vec(u32) xs = {}
@@ -82,6 +88,14 @@ main(): u8 {
     bag b = bag{ items: held, tag: 5 }   -- held moves into the field
     b.items[0] = 7
     print(b.items.len, b.items[0], b.tag, total(&b))
+    b.items.push(4)                      -- a stage on the field: push(&b.items, 4)
+    add(&b, 5)
+    print(b.items.len, b.items[3], b.items[4], b.tag, total(&b), count(&b.items))
+    b.items.free()                       -- the field's memory back to the system
+    print(b.items.len, b.items.cap)
+    b.items.(push: 9)
+    print(b.items.len, b.items[0])
+    b.items.free()
     zs.free()
     vec(u32) mine = xs   -- a parameter is immutable: moved to a local that frees it
     mine.free()
