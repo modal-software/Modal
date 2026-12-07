@@ -393,6 +393,7 @@ int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out);
 SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint32_t n); // `vec(u8)`: its struct
 int module_type_fn_param(const Unit *u, NameId name, TypeId *out); // T, in a struct a type function made
 SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n); // the type function s was made by, or 0
+Unit *module_type_fn_home(const Unit *u); // a made unit's: the file that declares its type function
 // A method of u whose self names `binding` (`grid := type.each(...)` in u): attached once it is made.
 void module_each_method(Unit *u, NodeId method, NodeId binding);
 void sema_declare_method(Unit *u, NodeId decl, SymId owner); // resolve.c

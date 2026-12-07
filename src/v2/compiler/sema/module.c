@@ -1716,6 +1716,20 @@ int module_type_fn_param(const Unit *u, NameId name, TypeId *out)
     return 0;
 }
 
+// The file that declares the type function a made unit's struct comes from (its names are seen
+// from the struct: `point at` in `holder(T: type): struct { T v, point at }`), or NULL.
+Unit *module_type_fn_home(const Unit *u)
+{
+    for (uint32_t r = 0; u->generated && r < typefn_nmade; r++)
+    {
+        if (typefn_made[r].unit == u->id)
+        {
+            return &cx.units[SYM(typefn_made[r].fn)->unit];
+        }
+    }
+    return NULL;
+}
+
 // The struct s, if a type function made it: the function, and the types given (n of them).
 SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n)
 {

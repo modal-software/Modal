@@ -1254,6 +1254,10 @@ TypeId sema_named_type(const Unit *u, NodeId id)
         id = n->a;
         n = NODE(u, id);
     }
+    if (n->kind == AST_CALL && u->refs && u->refs[id] && SYM(u->refs[id])->kind == SYM_STRUCT)
+    {
+        return type_make(T_STRUCT, u->refs[id]); // `pair(u8)`: the struct a type function makes
+    }
     if (n->kind != AST_IDENT)
     {
         return T_NONE;
@@ -1972,6 +1976,11 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
             args[na++] = at;
         }
         SymId fn = scope_lookup_name(u->scope, token_name(t));
+        Unit *home = !fn && u->generated ? module_type_fn_home(u) : NULL;
+        if (home)
+        {
+            fn = scope_lookup_name(home->scope, token_name(t)); // `vec(T)` in a struct another one makes
+        }
         if (fn && SYM(fn)->kind == SYM_IMPORT)
         {
             fn = module_binding_target(fn);
@@ -2021,6 +2030,11 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
             return owner ? type_make(T_PTR, type_make(T_STRUCT, owner)) : T_MODULE;
         }
         SymId s = scope_lookup_name(owner ? struct_scope(owner) : u->scope, token_name(t));
+        Unit *home = !s && u->generated ? module_type_fn_home(u) : NULL;
+        if (home)
+        {
+            s = scope_lookup_name(home->scope, token_name(t)); // the declaring file's `point`
+        }
         if (s && SYM(s)->kind == SYM_STRUCT)
         {
             return type_make(T_STRUCT, s);
@@ -6112,6 +6126,32 @@ static TypeId check_call(Check *c, NodeId id)
         TypeId type;
         const Token *t = TOK(u, cn->tok);
         NameKind kind = find_name(c, t, &sym, &type);
+        SymId tfn = kind == NAME_SYMBOL && SYM(sym)->kind == SYM_IMPORT ? module_binding_target(sym) : sym;
+        if (kind == NAME_SYMBOL && tfn && SYM(tfn)->kind == SYM_TYPEFN)
+        {
+            // `sizeof(pair(u8))`: a type function given types names the struct it makes, as `point` does
+            TypeId given[8];
+            uint32_t ng = 0;
+            for (NodeId a = args; a; a = NEXT(u, a))
+            {
+                check_expr(c, a);
+                TypeId at = sema_named_type(u, a);
+                if (at == T_NONE || ng == 8)
+                {
+                    diag_at(u, NODE(u, a)->tok, "error", "a type function is given types: `%.*s(u8)`", t->len,
+                            TSTART(t));
+                    return T_NONE;
+                }
+                given[ng++] = at;
+            }
+            SymId made = module_type_fn(u, cn->tok, tfn, given, ng);
+            if (!made)
+            {
+                return T_NONE;
+            }
+            u->refs[id] = made;
+            return symbol_type(c, made);
+        }
 
         if (kind == NAME_MISSING && args && NODE(u, args)->tok < cn->tok) // `xs.(sum)`: the stage's value first
         {
@@ -8846,6 +8886,16 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
                         "struct: write the struct, `bytes.summary{ ... }`",
                         type_str(want, w, sizeof(w)));
             }
+            return T_NONE;
+        }
+        tn = symbol_name(s, &tl);
+    }
+    else if (n->b) // `pair(u8){ ... }`: the struct the type function makes
+    {
+        TypeId t = resolve_type(u, n->b, c->owner, 1);
+        s = type_kind(t) == T_STRUCT ? type_ref(t) : 0;
+        if (!s)
+        {
             return T_NONE;
         }
         tn = symbol_name(s, &tl);

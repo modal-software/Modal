@@ -206,6 +206,41 @@ static NodeId nud_ident(Parser *p)
     {
         return parse_struct_literal(p, name);
     }
+    const Token *close = next->kind == TOK_LPAREN && next->match > tok_idx(p, next) ? TOK(p->unit, next->match) : NULL;
+    if (close && close[1].kind == TOK_LBRACE && !close[1].nl && !p->no_literal && close->off + 1 == close[1].off &&
+        name->off + name->len == next->off)
+    {
+        // `pair(u8){ a: 1, b: 2 }`: a literal of the struct a type function makes (the brace right
+        // after the `)`, as after a name); its type, `pair(u8)`, is kept in b
+        Unit *u = p->unit;
+        parser_advance(p); // '('
+        NodeList args = list_begin();
+        while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
+        {
+            NodeId at = parse_type(p);
+            if (!at)
+            {
+                break;
+            }
+            node_list_push(u, &args, at);
+            if (!parser_match(p, TOK_COMMA))
+            {
+                break;
+            }
+        }
+        if (!parser_consume(p, TOK_RPAREN, "expected ')' after a type function's types (`pair(u8){ ... }`)"))
+        {
+            list_abort(&args);
+            return 0;
+        }
+        NodeId type = node_new(u, AST_TYPE_APPLY, tok_idx(p, name), list_finish(u, &args), 0);
+        NodeId lit = parse_struct_literal(p, name);
+        if (lit)
+        {
+            NODE(u, lit)->b = type;
+        }
+        return lit;
+    }
     return node_new(p->unit, AST_IDENT, tok_idx(p, name), 0, 0);
 }
 

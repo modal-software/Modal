@@ -393,9 +393,9 @@ at compile time, so what the program does at run time is known before it runs:
   will hold its elements in one.
 - **Type functions** (R48): `pair(T: type): struct { T a, T b }` gives a struct for each type,
   `p: pair(u8) = {}`, `pair(u64) q = {}`. Each is made once, from the struct's text, with T the
-  type given (`pair(point)` too). For now: the struct's field types are the parameters, numbers
-  and other type functions' structs (a struct of the defining file is not seen by name), a literal
-  `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet. A function over one is generic by a
+  type given (`pair(point)` too). Its fields see the names of the file that declares it (`point at`);
+  a literal is `pair(u8){ a: 1, b: 2 }` (the brace right after the `)`), and `pair(u8)` in a value
+  names the struct, `sizeof(pair(u8))`, `fieldsof(pair(point))` (R56). A function over one is generic by a
   type variable (R49): `swap(p: *pair(T))`, `T total(p: pair(T))` read T from the struct given.
 - **A slice's words** (R50): `xs.at` is a slice's address (a u64), as `xs.len` is its length. Where
   a field holds the slice (a mutable one), both are assigned: `xs.len = xs.len + 1`, `xs.at =
