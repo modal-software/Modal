@@ -8,6 +8,9 @@
 --   c := xs.(pop)
 --   xs.(free)                  -- the memory goes back to the system
 --
+-- A vec owns its memory, so it has one owner: `ys := xs` moves xs (it is not read again), and
+-- `ys := xs.copy()` makes a second vec with the same elements (R54).
+--
 -- The memory: the first push asks the system for room for 8 (mmap); a full vec is moved where
 -- twice as many fit (mremap: the system moves the pages, nothing is copied here). Linux only, as
 -- std.io.file (sys.call says so elsewhere).
@@ -56,9 +59,30 @@ nil free(xs: *vec(T)) {
     xs.cap = 0
 }
 
+-- A vec of its own with xs's elements: memory the system gives, as many as xs has (R54). A vec
+-- has one owner, so `ys := xs` moves xs; `ys := xs.copy()` keeps both. Its elements are copied
+-- as they are: a T that owns memory is not copied this way (moving it out of xs is an error).
+copy(xs: *vec(T)): vec(T) {
+    vec(T) ys = {}
+    u64 n = xs.len -- (a number: ys reaches nothing of xs, so xs is only read)
+    if n {
+        0: return ys
+        _: grow_to(&ys, n)
+    }
+    ys.len = n
+    for i, x: xs {
+        ys[i] = x
+    }
+    return ys
+}
+
 -- Room for twice as many (8 the first time).
 nil grow(xs: *vec(T)) {
-    u64 c = if xs.cap { 0: 8, _: xs.cap * 2 }
+    grow_to(xs, if xs.cap { 0: 8, _: xs.cap * 2 })
+}
+
+-- Room for c elements (more than xs.cap): new memory, or xs's moved where c fit.
+nil grow_to(xs: *vec(T), u64 c) {
     i64 at = if xs.cap {
         0: call(sys_mmap, 0, c * sizeof(T), read_write, private, -1, 0)
         _: call(sys_mremap, xs.at, xs.cap * sizeof(T), c * sizeof(T), may_move)
