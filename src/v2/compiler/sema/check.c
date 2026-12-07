@@ -4739,6 +4739,16 @@ static int is_function_param(SymId fn, int i)
     return p && NODE(u, p)->a && NODE(u, NODE(u, p)->a)->kind == AST_TYPE_FUNC;
 }
 
+// The texts of those names: a name keeps its text, and the names outlive the arena's marks. Kept
+// for the process (found from here, not lost), and found again by a new compilation (--repeat).
+typedef struct LengthText
+{
+    struct LengthText *next;
+    size_t len;
+    char text[];
+} LengthText;
+static LengthText *length_texts;
+
 // The name a parameter's length is bound under, `xs.len`: no name a program can write, so it
 // never hides one.
 static NameId length_bound_name(const Token *param)
@@ -4752,9 +4762,20 @@ static NameId length_bound_name(const Token *param)
     {
         return id;
     }
-    char *kept = (char *)malloc(n + 4); // a name keeps its text: it lives as long as the names
-    memcpy(kept, text, n + 4);
-    return name_intern(kept, n + 4);
+    LengthText *kept = length_texts;
+    while (kept && (kept->len != n + 4 || memcmp(kept->text, text, n + 4) != 0))
+    {
+        kept = kept->next;
+    }
+    if (!kept)
+    {
+        kept = (LengthText *)grow_or_die(NULL, sizeof(LengthText) + n + 4);
+        kept->next = length_texts;
+        kept->len = n + 4;
+        memcpy(kept->text, text, n + 4);
+        length_texts = kept;
+    }
+    return name_intern(kept->text, n + 4);
 }
 
 // A parameter whose length its argument gives, `xs: []T` (or `out: *[]T`) with T not u8 (a

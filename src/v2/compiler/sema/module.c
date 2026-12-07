@@ -3107,6 +3107,11 @@ void module_reachable_reset(void)
 void module_tables_reset(void)
 {
     typefn_nmade = 0;  // `vec(u8)`: its struct and made unit
+    for (uint32_t i = 0; i < each_nmade; i++) // (each row's fields and types are its own)
+    {
+        free(each_made[i].fields);
+        free(each_made[i].types);
+    }
     each_nmade = 0;    // type.each's structs
     each_nmethods = 0;
     each_scanned = 0;  // the units are looked at again
