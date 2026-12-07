@@ -442,7 +442,9 @@ at compile time, so what the program does at run time is known before it runs:
   value, n elements zeroed. Its memory is the system's (mmap), as a vec's, given back at every
   `return`, at the end of its block and at the end of the function: `buf` is a `*[..]T` (`buf[i]`,
   `buf.len`, `for x: buf`, passed where a slice goes), never assigned and not kept past its
-  function. The function that declares one makes no tail call. Linux only.
+  function: `buf`, or a view of it (`v := buf`, `buf[1..]`), in a struct's field (a literal's or
+  an assignment's), a module's variable or the result is an error (R54). The function that
+  declares one makes no tail call. Linux only.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

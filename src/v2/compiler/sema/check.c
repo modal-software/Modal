@@ -263,7 +263,7 @@ typedef struct
     NodeId call;     // `a := f(x)` called later as `a()`: the call, its arguments bound (0: none)
     SymId err_of;    // `n, e := f()`: e is f's error (its arms are checked against f's set)
     uint32_t key;    // study G1: what it may reach (pw_roots), 0 outside a body
-    uint8_t heap;    // `[n]T buf` (R58): its elements are written, it is never assigned
+    uint8_t heap;    // `[n]T buf` (R58): its elements are written, it is never assigned (2: a view of one)
     uint8_t moved_how; // MV_*: where its value went (an owner, R54)
     uint32_t moved;    // 1 + the token of the move (0: not moved): read again, it is an error
     uint32_t moved_to; // the token it went to (a local, a field), or the function it was passed to
@@ -323,6 +323,7 @@ typedef struct
     // moves (R54): an owner's locals, the first local of the innermost for's body (one before it
     // moved there is used again the next turn), checking an assignment's target (it revives)
     int mv_on, loop_base, mv_target, mv_for;
+    int heap_on; // the body has a `[n]T buf` (R58): where a view of it goes is looked at
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
@@ -7050,6 +7051,42 @@ static void mv_join(Check *c, MvFork *f, int every)
     }
 }
 
+// `[n]T buf` (R58), or a view of it (`v := buf`, `buf[1..]`): its memory is given back at the return.
+static int heap_view(Check *c, NodeId e)
+{
+    if (!c->heap_on)
+    {
+        return 0;
+    }
+    const AstNode *n = NODE(c->u, e);
+    while (n->kind == AST_PAREN_GROUP || (n->kind == AST_UNARY_OP && TOK(c->u, n->tok)->kind == TOK_AMP) ||
+           (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO))))
+    {
+        e = n->a;
+        n = NODE(c->u, e);
+    }
+    Local *l = local_named(c, e);
+    return l && l->heap;
+}
+
+// `buf` kept where it would outlive the function: an error.
+static void heap_kept(Check *c, NodeId e, const char *where)
+{
+    if (!heap_view(c, e))
+    {
+        return;
+    }
+    char text[128];
+    if (!value_text(c->u, e, text, sizeof(text)))
+    {
+        snprintf(text, sizeof(text), "this slice");
+    }
+    diag_at(c->u, NODE(c->u, e)->tok, "error",
+            "'%s' views an array whose length is known when it runs: its memory is given back when the function "
+            "returns, so it is not kept in %s. Copy its elements into memory that lives on (std's vec)",
+            text, where);
+}
+
 // ---- study G1: the names an expression reaches, a write, a call --------------------------------
 
 static int pw_global_var(const Unit *u, NodeId id) // a name of a module variable (or a device)
@@ -7444,6 +7481,7 @@ static void check_return(Check *c, NodeId id, NodeId value)
     if (value)
     {
         mv_take(c, value, 0, MV_RETURN); // (out of a place: an error)
+        heap_kept(c, value, "the result");
     }
     if (c->gives_nil && got == T_NIL)
     {
@@ -8955,8 +8993,9 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     SymId saved_literal = c->literal;
     SymId saved_fn = c->fn;
     int saved_fn_base = c->fn_base;
-    int saved_mv_on = c->mv_on, saved_loop = c->loop_base;
+    int saved_mv_on = c->mv_on, saved_loop = c->loop_base, saved_heap_on = c->heap_on;
     c->mv_on = kind == AST_FN_LIT ? c->mv_on : 0; // (a literal moves none of the locals around it)
+    c->heap_on = kind == AST_FN_LIT ? c->heap_on : 0;
     c->loop_base = 0;
     c->fn = sym;
     if (sym)
@@ -9083,6 +9122,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->fn = saved_fn;
     c->fn_base = saved_fn_base;
     c->mv_on = saved_mv_on;
+    c->heap_on = saved_heap_on;
     c->loop_base = saved_loop;
     c->owner = saved_owner;
     c->has_self = saved_self;
@@ -9284,6 +9324,7 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
         u->refs[f] = field;
         note_use(c, field);
         mv_take(c, fn->a, fn->tok, MV_FIELD);
+        heap_kept(c, fn->a, "a field");
         TypeId ft = symbol_type(c, field);
         char a[64], b[64];
         if (vt != T_NONE && vt != T_EXTERN && !fits(vt, ft))
@@ -9396,6 +9437,7 @@ static TypeId check_runtime_array(Check *c, NodeId id)
     if (c->nlocals && c->locals[c->nlocals - 1].tok == n->tok)
     {
         c->locals[c->nlocals - 1].heap = 1;
+        c->heap_on = 1;
     }
     return t;
 }
@@ -9721,6 +9763,10 @@ static TypeId check_expr(Check *c, NodeId id)
             {
                 revived->moved = 0;
             }
+            if (t->kind == AST_SELECTOR || !revived)
+            {
+                heap_kept(c, n->b, t->kind == AST_SELECTOR ? "a field" : "a module's variable");
+            }
         }
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
 
@@ -10028,7 +10074,9 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             mv_take(c, n->a, n->tok, MV_LOCAL);
         }
+        int view = heap_view(c, n->a);
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
+        c->locals[c->nlocals - 1].heap = (uint8_t)(view ? 2 : 0);
         pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0);

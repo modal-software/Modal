@@ -75,6 +75,17 @@ u64 captured() {
     }
     return f(1)
 }
+holder buf_in_field(u64 n) {
+    [n]u8 buf
+    return holder{ b: buf }
+}
+u64 buf_view_in_field(u64 n) {
+    [n]u8 buf
+    v := buf[1..]
+    holder h = {}
+    h.b = v
+    return 0
+}
 main(): u8 {
     return 0
 }

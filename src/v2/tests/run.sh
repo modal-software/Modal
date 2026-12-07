@@ -597,6 +597,8 @@ expect_output "moves: not out of a for's name" "moves.modal:51:14.*'v' is a for'
 expect_output "moves: moved in an arm, moved after" "moves.modal:61:12.*'xs' was moved to a parameter of 'take' (line 58)" $MV
 expect_output "moves: not in a for's body" "moves.modal:66:19.*'xs' would move in a for's body" $MV
 expect_output "moves: not from a literal" "moves.modal:73:15.*'xs' is a local of the function around this literal" $MV
+expect_output "[n]T is not kept in a field" "moves.modal:80:23.*'buf' views an array whose length is known when it runs" $MV
+expect_output "[n]T: nor a view of it" "moves.modal:86:11.*'v' views an array whose length is known when it runs" $MV
 SL=$EX/errors/slices.modal
 expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
 expect_output "a slice's end past the array" "slices.modal:5:14.*the slice's end 7 is past the end" $SL
