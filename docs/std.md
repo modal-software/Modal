@@ -412,7 +412,8 @@ at compile time, so what the program does at run time is known before it runs:
   error that names where it writes). A stage's reference too: `xs.(push: v)` needs `vec(u8) xs`.
   Not followed yet: a reference kept in a local first (`r := &a`, then `fill(r)`).
 - **std's vec** (R51, std/vec.modal): `vec := import("std").vec`, then `vec(u8) xs = {}` (empty,
-  no memory; type-first, since push writes it), `xs.(push: 'h')`, `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
+  no memory; type-first, since push writes it), `xs.(push: 'h')` or `xs.push('h')` (R53: the same
+  call, `push(&xs, 'h')`; not a method the type holds), `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
   *[..]T, u64 cap }`: `xs[i]`, `xs.len`, `xs[1..]`, `for x: xs` are its body's. The memory is the
   system's, asked in Modal: room for 8 at the first push (mmap), twice as much when full (mremap:
   the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program

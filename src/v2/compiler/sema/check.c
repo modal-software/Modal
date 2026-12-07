@@ -6277,6 +6277,20 @@ static TypeId check_call(Check *c, NodeId id)
         SymId s = struct_of(base);
         const Token *name = TOK(u, cn->tok);
 
+        SymId tf = s && !scope_find_token(scope_at(SYM(s)->scope_ref), name) ? type_fn_function(base, name) : 0;
+        if (tf)
+        {
+            // `xs.push(v)` of a `vec(u8)`: the same call as the stage `xs.(push: v)`, push(&xs, v),
+            // with the function of the file that declares vec (the owner, after R51). Not a method
+            // the type holds: another way to write the call.
+            receiver_first(c, id, cn->a);
+            AstNode *cl = NODE(u, callee);
+            *cl = (AstNode){.kind = AST_IDENT, .tok = cl->tok, .flags = cl->flags};
+            u->refs[callee] = tf;
+            set_type(c, callee, type_make(T_FUNC, tf));
+            NODE(u, id)->flags |= AST_F_STAGED;
+            return call_function(c, id, NODE(u, callee)->tok, tf);
+        }
         if (s)
         {
             SymId member = find_member(c, s, cn->tok, 1);
@@ -11316,7 +11330,7 @@ static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
         diag_tok(f->u, &f->name, "error",
                  "%s'%.*s' is immutable (%s), and '%.*s' writes through %s (its parameter '%.*s', %s): %s",
                  f->how == 3 ? "parameter " : f->how == 2 ? "local " : "", nl, ns, said, len, name,
-                 f->stage ? "what the stage gives it" : "the reference", pl, param, where, fix);
+                 f->stage ? "the reference the call takes of it" : "the reference", pl, param, where, fix);
     }
     pw_nimms = 0;
 }

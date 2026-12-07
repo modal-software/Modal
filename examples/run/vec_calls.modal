@@ -1,0 +1,23 @@
+-- std's vec reached both ways (the owner, after R51): `xs.push(v)` is the stage `xs.(push: v)`,
+-- push(&xs, v), with std/vec.modal's push. Not a method the type holds: another way to write the call.
+print := import("std").io.print
+vec := import("std").vec
+point: struct { u32 x, u32 y }
+main(): u8 {
+    vec(u8) xs = {}
+    xs.push(104)
+    xs.push(105)
+    xs.(push: 33)
+    c := xs.pop()
+    d := xs.(pop)
+    print(xs.len, c, d, xs[0])
+    vec(point) ps = {}
+    for i: 1..10 {
+        ps.push(point{ x: u32(i), y: u32(i) * 2 })
+    }
+    print(ps.len, ps.cap, ps[9].y, ps.pop().x)
+    ps.free()
+    xs.free()
+    print(ps.len, xs.cap)
+    return 0
+}
