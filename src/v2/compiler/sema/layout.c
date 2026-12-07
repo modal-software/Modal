@@ -229,6 +229,41 @@ static int is_query(const Token *k)
     return 0;
 }
 
+// `true: {}` in a body of arms of a function with no result (std's assert): an empty block, a
+// statement, not a struct made at zero. The body is the brace around the arm, right after the
+// parameters of a function declared first on its line, or after `nil` (a result is written
+// before the name or after a `:`). Read before, every program that loaded std/debug.modal took
+// any struct as made at zero, so no field was a constant but 0.
+static int nil_body_arm(const Token *t, size_t i) // t[i] is the `{` of `{}`, after a `:`
+{
+    size_t j = i - 1;
+    while (j > 0)
+    {
+        j--;
+        TokenKind kk = (TokenKind)t[j].kind;
+        if ((kk == TOK_RBRACE || kk == TOK_RPAREN || kk == TOK_RBRACKET) && t[j].match < j)
+        {
+            j = t[j].match; // a group before it, whole
+        }
+        else if (kk == TOK_LBRACE)
+        {
+            break;
+        }
+    }
+    if (t[j].kind != TOK_LBRACE || j < 2 || t[j - 1].kind != TOK_RPAREN || t[j - 1].match >= j - 1)
+    {
+        return 0;
+    }
+    size_t p = t[j - 1].match; // the parameters' `(`
+    if (p == 0 || t[p - 1].kind != TOK_IDENTIFIER)
+    {
+        return 0;
+    }
+    const Token *before = p >= 2 ? &t[p - 2] : NULL;
+    return t[p - 1].nl || (before && before->nl && before->kind == TOK_IDENTIFIER && before->len == 3 &&
+                           memcmp(TSTART(before), "nil", 3) == 0);
+}
+
 static void scan_facts(const Token *t, size_t n)
 {
     for (size_t i = 0; i + 1 < n; i++)
@@ -236,7 +271,8 @@ static void scan_facts(const Token *t, size_t n)
         const Token *k = &t[i];
         if (k->kind == TOK_LBRACE && k->match == i + 1 && i > 0 &&
             (t[i - 1].kind == TOK_EQ || t[i - 1].kind == TOK_RETURN || t[i - 1].kind == TOK_LPAREN ||
-             t[i - 1].kind == TOK_COMMA || t[i - 1].kind == TOK_COLON || t[i - 1].kind == TOK_DEFINE))
+             t[i - 1].kind == TOK_COMMA || t[i - 1].kind == TOK_COLON || t[i - 1].kind == TOK_DEFINE) &&
+            !(t[i - 1].kind == TOK_COLON && nil_body_arm(t, i)))
         {
             // `{}`, a value at zero: `p: point = {}` and `p: pair(u8) = {}` make the type after
             // the `:`. Where the line does not say the type (`p = {}`, `return {}`, `f({})`), any

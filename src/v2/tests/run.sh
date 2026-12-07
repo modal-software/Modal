@@ -703,8 +703,9 @@ else
     echo "ok    field: a specialization whose types cannot be computed is not checked further"
 fi
 FU=$EX/run/field_use.modal
-expect_output "fields: one nothing reads has no bytes" "field_use.modal:8  item.tag  never read" $FU --audit
-expect_output "fields: one always the same constant is that constant" "field_use.modal:10  item.bias  always -4" $FU --audit
+expect_output "fields: one nothing reads has no bytes" "field_use.modal:10  item.tag  never read" $FU --audit
+expect_output "fields: one always the same constant is that constant" "field_use.modal:12  item.bias  always -4" $FU --audit
+expect_output "fields: std's assert makes no struct at zero" "field_use.modal:8  item.id  always 1" $FU --audit
 if $BIN --audit $FU 2>&1 | grep -q "made\.\|item.hits"; then
     echo "FAIL  fields: a field read and written with values, or of a struct sizeof looks at, keeps its bytes"
     fail=1
