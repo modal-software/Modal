@@ -362,11 +362,7 @@ Sugestões de Claude, à espera do dono:
    - **A. Funções da std por estágio**, que já existem como forma: `xs.(push: v)`, `xs.(pop)`. Tudo em Modal, nada no compilador. É a recomendação de Claude para começar.
    - **B. Escrever logo depois do fim cresce:** `xs[xs.len] = v` acrescenta um; encolher é refatiar, `xs = xs[..n]`. Nenhuma palavra nova, mas pede o compilador e faz uma escrita fora do limite deixar de ser erro.
    - **C. Operadores:** `xs += v` cresce, `xs -= 1` encolhe. Curto, mas dá a `+` um sentido novo.
-   **O dono aceitou (2026-12-07)** o campo sem nome e o caminho A, e pediu um açúcar para declarar que um vec cru só encolhe ou só cresce. Sugestões de Claude, à espera da escolha:
-   - **Os colchetes dizem que tamanhos o array pode ter**, com o mesmo `..` dos slices: `[4..]u8` começa com 4 e só cresce (nunca menos de 4); `[..16]u8` começa com 16 e só encolhe (nunca mais de 16); `[4..16]u8` fica entre os dois; `[..]u8`, qualquer tamanho, é o slice que já existe. Nenhum símbolo novo, e lê como os slices (`x[2..]`, `x[..2]`). É a recomendação de Claude.
-   - **Um modo nomeado no tipo da std**, como na decisão "um tipo, modo nomeado": `vec(u8, grows)`, `vec(u8, shrinks)`.
-   - **Uma palavra antes do tipo:** `grows []u8`, `shrinks []u8`.
-   O compilador recusa o que o modo não deixa: um `push` num que só encolhe, um `pop` num que só cresce.
+   **O dono aceitou (2026-12-07)** o campo sem nome e as funções da std por estágio (`xs.(push: v)`, `xs.(pop)`). Depois de discutir um açúcar para "só cresce" e "só encolhe" (faixas nos colchetes, `vec(u8, grows)`, tipos `grow`/`shrink`), **o dono decidiu que não haverá essas regras**: ficam `[N]T` (array fixo, dono dos elementos), `[..]T` (slice, a janela sobre um array) e `vec(T)` (dono dos elementos, tamanho variável, `push` e `pop` na std). "Só encolhe" sem alocar já é um array e um slice (`buf[..9]`).
 3. *`[EXPR]T` ao rodar.* Proposta em dois passos: primeiro um array local de tamanho dado ao rodar, `[n]u8 buf` com n de uma variável, na pilha e fixo depois de criado; depois o que cresce (`N++`), que já é o `vec` e usa o alocador da std.
 4. *Struct genérica* (`vec(T: type): struct`): o passo grande seguinte, que os três itens acima pedem.
 
