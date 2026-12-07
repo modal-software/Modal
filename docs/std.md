@@ -406,6 +406,12 @@ at compile time, so what the program does at run time is known before it runs:
   value is a place (a name, a field, an element) of a struct or an array. A stage on a struct a
   type function made also reaches the functions of the file that declares it, as an array's reach
   std/array.modal's: `xs.(push: v)` with only `vec` imported.
+- **std's vec** (R51, std/vec.modal): `vec := import("std").vec`, then `xs: vec(u8) = {}` (empty,
+  no memory), `xs.(push: 'h')`, `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
+  *[..]T, u64 cap }`: `xs[i]`, `xs.len`, `xs[1..]`, `for x: xs` are its body's. The memory is the
+  system's, asked in Modal: room for 8 at the first push (mmap), twice as much when full (mremap:
+  the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program
+  (its index is out of range).
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

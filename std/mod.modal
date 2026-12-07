@@ -17,5 +17,6 @@ panic := import("./panic")
 io := import("./io") -- io.file; io.print is still the compiler's
 build := import("./build")
 embed := import("./build").embed
+vec := import("./vec").vec -- a list that grows: `xs: vec(u8) = {}`, `xs.(push: v)`
 map := import(array).map
 fold := import(array).fold
