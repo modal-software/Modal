@@ -621,6 +621,7 @@ static NodeId led_stage(Parser *p, NodeId left)
     NodeId match = 0; // the chain's match, once a pattern stage made it
     int lists = 0;    // how many arm lists it has gathered
     int open = 0;     // how many arms the last pattern stage opened
+    int depth = 0;    // the levels this chain makes: a stage, and what it chains inside
     if (NODE(u, left)->kind == AST_MATCH && (NODE(u, left)->aux & MATCH_STAGE)) // more arms of it
     {
         match = left;
@@ -631,6 +632,12 @@ static NodeId led_stage(Parser *p, NodeId left)
     for (;;)
     {
         const Token *open_tok = p->current;
+        if (++depth > PARSE_MAX_CHAIN)
+        {
+            parser_error_at(p, open_tok, "expression nested too deeply (limit is %d levels)", PARSE_MAX_CHAIN);
+            free(arms.at);
+            return 0;
+        }
         parser_advance(p); // '('
         p->paren_depth++;
         if (arm_at(p->current))
@@ -673,6 +680,7 @@ static NodeId led_stage(Parser *p, NodeId left)
             }
             int stage_chain = 0;
             NodeId e = parse_infix(p, in_arm ? NODE(u, arms.at[arms.n - 1])->b : left, PREC_NONE, &stage_chain);
+            depth += stage_chain;
             p->paren_depth--;
             if (!e || !parser_consume(p, TOK_RPAREN, "expected ')' after the stage"))
             {
@@ -732,6 +740,10 @@ static NodeId led_stage(Parser *p, NodeId left)
         left = match;
     }
     free(arms.at);
+    if (depth > p->chain_max) // the enclosing chain counts these levels too
+    {
+        p->chain_max = depth;
+    }
     return left;
 }
 

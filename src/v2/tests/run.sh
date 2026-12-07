@@ -962,6 +962,20 @@ else
     echo "FAIL  a chain of 1,500 terms compiles"
     fail=1
 fi
+awk 'BEGIN { print "f(x: u8): u8 { return x }\nmain(): u8 {\n    v := 1"; for (i = 0; i < 300000; i++) printf ".(f)"; print "\n    return 0\n}" }' > "$SC/stage.modal"
+if (ulimit -s 8192; $BIN "$SC/stage.modal" 2>&1) | grep -q "expression nested too deeply (limit is 2000 levels)"; then
+    echo "ok    a chain of 300,000 stages is refused with an error, not a crash (8 MB)"
+else
+    echo "FAIL  a chain of 300,000 stages is refused with an error, not a crash (8 MB)"
+    fail=1
+fi
+awk 'BEGIN { print "f(x: u8): u8 { return x }\nmain(): u8 {\n    v := 1"; for (i = 0; i < 1500; i++) printf ".(f)"; print "\n    return 0\n}" }' > "$SC/stage1500.modal"
+if (ulimit -s 65536; $BIN "$SC/stage1500.modal" 2>&1) | grep -q "^ok: "; then
+    echo "ok    a chain of 1,500 stages compiles"
+else
+    echo "FAIL  a chain of 1,500 stages compiles"
+    fail=1
+fi
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then
