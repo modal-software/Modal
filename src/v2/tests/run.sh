@@ -213,6 +213,16 @@ else
     fail=1
 fi
 
+# A warning of a program compiled again is reported once (by the first compilation).
+W=$EX/errors/warn_reprint.modal
+warns=$($BIN --warn --run $W 2>&1 | grep -c "^warning")
+if [ "$warns" = 1 ]; then
+    echo "ok    a warning of a program compiled again is reported once"
+else
+    echo "FAIL  a warning of a program compiled again is reported once ($warns times)"
+    fail=1
+fi
+
 # While its output is held, a compiler stopped by a signal still writes what it reported first:
 # a sum of 300000 terms overflows the checker's stack (SIGSEGV) after the error on line 1. The
 # status stays the signal's.

@@ -16,6 +16,7 @@
 context cx = {.ok = 1};
 Options opt;
 FILE *compile_out, *compile_err;
+int diag_quiet_warnings; // the program is compiled again (main.c): its warnings were reported by the first
 
 // ---- regions ---------------------------------------------------------------------------------
 
@@ -576,7 +577,7 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
         cx.quiet_errors += level[0] == 'e';
         return;
     }
-    if (level[0] == 'w' && !opt.warn) // kept for --warn (and, later, the build's setting)
+    if (level[0] == 'w' && (!opt.warn || diag_quiet_warnings)) // kept for --warn (and, later, the build's setting)
     {
         cx.warnings++;
         return;

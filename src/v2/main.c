@@ -263,7 +263,7 @@ static void held_add(char to, const char *buf, size_t n)
 // is written as it would have been without holding (stderr is unbuffered), with write(2) only, and
 // the signal is raised again with its default action, so the exit status is the signal's. The
 // handler runs on its own stack, so a stack overflow writes it too.
-static const int held_signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
+static const int held_signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL, SIGINT, SIGTERM, SIGHUP};
 #define HELD_SIGNALS (sizeof(held_signals) / sizeof(held_signals[0]))
 static struct sigaction held_old[HELD_SIGNALS];
 static stack_t held_old_stack;
@@ -684,10 +684,12 @@ int main(int argc, char **argv)
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
         codegen_restart();
+        diag_quiet_warnings = 1; // the first compilation printed them
         if (unit_load(entry))
         {
             modules_link();
         }
+        diag_quiet_warnings = 0;
     }
     release_output(1); // the last compilation: what it printed is written
 
