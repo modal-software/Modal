@@ -3410,6 +3410,37 @@ static int typeof_into(NodeId id, MirSlot dst, uint32_t k)
     return 1;
 }
 
+// `b.inner`, or `inner` through implicit self: the struct field it names, or 0.
+static SymId held_struct(NodeId id)
+{
+    const AstNode *n = NODE(L.u, id);
+    SymId s = n->kind == AST_SELECTOR || n->kind == AST_IDENT ? L.u->refs[id] : 0;
+    return s && SYM(s)->kind == SYM_FIELD && is_struct(field_type(s)) ? s : 0;
+}
+
+// Its address: the holder's (self's for a bare name) plus its offset, so a write reaches the holder.
+static MirSlot held_struct_addr(NodeId id, SymId field, int *ok)
+{
+    const AstNode *n = NODE(L.u, id);
+    *ok = 1;
+    MirSlot outer = n->kind == AST_SELECTOR ? lower_field_base(n->a, n->tok, ok) : 0;
+    if (!*ok)
+    {
+        return outer;
+    }
+    MirSlot at = temp();
+    bini(MB_ADD, MV_U64, at, outer, field_offset(field));
+    return at;
+}
+
+// A struct field as a value: its slots, copied out of the holder.
+static MirSlot held_struct_value(NodeId id)
+{
+    MirSlot d = temp_n(slots_of(L.u->types[id]));
+    lower_struct_into(id, d);
+    return d;
+}
+
 static void lower_struct_into(NodeId id, MirSlot dst)
 {
     if (is_dyn(L.u->types[id])) // a slice, a []u8: made in slots of its own (they may read dst's)
@@ -3577,11 +3608,11 @@ static void lower_struct_into(NodeId id, MirSlot dst)
         }
         return;
     }
-    SymId held = n->kind == AST_SELECTOR ? u->refs[id] : 0;
-    if (held && SYM(held)->kind == SYM_FIELD) // `b.corner`: the struct held in b, copied out
+    SymId held = n->kind == AST_SELECTOR || n->kind == AST_IDENT ? u->refs[id] : 0;
+    if (held && SYM(held)->kind == SYM_FIELD) // `b.corner` (`corner` of self): the struct held in b, copied out
     {
-        int ok;
-        MirSlot outer = lower_field_base(n->a, n->tok, &ok);
+        int ok = 1;
+        MirSlot outer = n->kind == AST_SELECTOR ? lower_field_base(n->a, n->tok, &ok) : 0;
         if (!ok)
         {
             return;
@@ -3636,25 +3667,18 @@ static MirSlot lower_struct_addr(NodeId id)
         bini(MB_ADD, MV_U64, moved, at, off);
         return moved;
     }
-    SymId field = n->kind == AST_SELECTOR ? u->refs[id] : 0;
+    SymId field = held_struct(id);
     SymId gvar;
     uint32_t gleaf;
     if ((n->kind == AST_IDENT || n->kind == AST_SELECTOR) && global_path(id, &gvar, &gleaf))
     {
         return global_addr(gvar, gleaf); // a module-level struct (or one in it): where it is
     }
-    if (field && SYM(field)->kind == SYM_FIELD && is_struct(field_type(field)))
+    if (field)
     {
         // `p.right`: the field where it is, inside p (a method's write through it reaches p)
         int ok;
-        MirSlot outer = lower_field_base(n->a, n->tok, &ok);
-        if (!ok)
-        {
-            return outer;
-        }
-        MirSlot at = temp();
-        bini(MB_ADD, MV_U64, at, outer, field_offset(field));
-        return at;
+        return held_struct_addr(id, field, &ok);
     }
     uint32_t k = slots_of(u->types[id]);
     MirSlot base;
@@ -4962,18 +4986,10 @@ static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok)
     {
         return global_addr(gvar, goff); // `g.corner.x`: inside the module-level variable itself
     }
-    SymId inner = b->kind == AST_SELECTOR ? u->refs[base] : 0;
-    if (inner && SYM(inner)->kind == SYM_FIELD && is_struct(field_type(inner)))
+    SymId inner = held_struct(base);
+    if (inner) // `b.corner.x` (`corner.x` of self): corner's address is b's plus its offset, so a write reaches b itself
     {
-        // `b.corner.x`: corner's address is b's plus its offset, so a write reaches b itself
-        MirSlot outer = lower_field_base(b->a, tok, ok);
-        if (!*ok)
-        {
-            return outer;
-        }
-        MirSlot at = temp();
-        bini(MB_ADD, MV_U64, at, outer, field_offset(inner));
-        return at;
+        return held_struct_addr(base, inner, ok);
     }
     if (type_kind(u->types[base]) == T_PTR)
     {
@@ -5060,8 +5076,7 @@ static MirSlot lower_expr(NodeId id)
         {
             if (is_struct(field_type(s)))
             {
-                unsupported(n->tok, "a struct inside a struct");
-                return temp();
+                return held_struct_value(id); // a struct held in self: copied out
             }
             if (!field_stored(s))
             {
@@ -5229,6 +5244,10 @@ static MirSlot lower_expr(NodeId id)
         {
             return lower_struct_addr(n->a);
         }
+        if (t->kind == TOK_AMP && held_struct(n->a))
+        {
+            return lower_struct_addr(n->a); // &b.inner (&inner of self): the field where it is, inside b
+        }
         MirSlot a = lower_expr(n->a);
         int v = type == T_INT_LIT ? c_variant(id) : int_variant(type);
         MirInst *i;
@@ -5335,8 +5354,7 @@ static MirSlot lower_expr(NodeId id)
         }
         if (is_struct(field_type(member)))
         {
-            unsupported(n->tok, "a struct inside a struct");
-            return temp();
+            return held_struct_value(id); // a struct held in another: copied out
         }
         if (!field_stored(member))
         {

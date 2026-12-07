@@ -1,0 +1,88 @@
+-- a struct inside a struct, through references: `&b.inner` is the field where it is (a write
+-- through it reaches b), passed to a function or a method; a nested field read and written
+-- (`b.inner.x = 3`), a holder copied whole, a struct field returned, and a function whose result
+-- holds a struct. The same on every backend.
+print := import("std").io.print
+pt: struct {
+    u32 x,
+    u8 y,
+}
+box: struct {
+    u8 tag,
+    pt inner,
+    u64 n,
+}
+outer: struct {
+    u16 k,
+    box b,
+    pt last,
+}
+
+-- a method of the struct held: its self is the field, inside its holder
+nil shift(self: pt, d: u32) {
+    self.x = self.x + d
+}
+norm(self: pt): u32 {
+    return self.x + u32(self.y)
+}
+nil bump(p: *pt, d: u32) {
+    p.x = p.x + d
+}
+u32 sum(p: *pt) {
+    return p.x + u32(p.y)
+}
+u32 sumv(p: pt) {
+    return p.x + u32(p.y)
+}
+-- the field of a struct behind a reference
+get(b: *box): pt {
+    return b.inner
+}
+nil poke(b: *box) {
+    b.inner.y = b.inner.y + 100
+    bump(&b.inner, 1)
+    b.inner.shift(10)
+}
+-- a method whose self holds the struct
+u32 twice(self: box) {
+    bump(&self.inner, 2)
+    return sum(&self.inner) + sumv(self.inner) + self.inner.x
+}
+make(x: u32, tag: u8): box {
+    return box{ tag, inner: pt{ x, y: 2 }, n: 3 }
+}
+wrap(x: u32): outer {
+    box b = make(x, 7)
+    b.inner.y = 9
+    return outer{ k: 1, b, last: b.inner }
+}
+box g = box{ tag: 2, inner: pt{ x: 10, y: 20 }, n: 1 }
+
+main(): u8 {
+    outer o = outer{ k: 4, b: box{ tag: 1, inner: pt{ x: 1, y: 2 }, n: 9 }, last: pt{ x: 0, y: 0 } }
+    o.b.inner.x = 5
+    bump(&o.b.inner, 1)
+    poke(&o.b)
+    print(o.b.inner.x, o.b.inner.y, sumv(o.b.inner), get(&o.b).y, o.b.inner.norm())
+    print(o.b.twice(), o.b.inner.x, o.k, o.b.n, o.b.tag)
+    o.last = o.b.inner
+    o.last.y = 3
+    box copy = o.b
+    copy.inner.x = 0
+    print(copy.inner.x, o.b.inner.x, o.last.x, o.last.y, copy.n)
+    bump(&g.inner, 5)
+    g.inner.shift(1)
+    print(g.inner.x, sum(&g.inner))
+    pt q = get(&g)
+    q.x = 0
+    print(q.x, g.inner.x)
+    outer w = wrap(40)
+    print(w.k, w.b.tag, w.b.inner.x, w.b.inner.y, w.last.y, wrap(6).b.inner.x, make(8, 1).inner.x)
+    [2]box bs
+    bs[0] = make(1, 1)
+    bs[1] = make(2, 2)
+    bump(&bs[1].inner, 30)
+    bs[0].inner.y = 44
+    print(bs[1].inner.x, bs[0].inner.y, sum(&bs[1].inner))
+    return 0
+}
