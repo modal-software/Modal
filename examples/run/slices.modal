@@ -1,6 +1,7 @@
--- Slices, as in Rust (the owner, after R43): `x[2..]` is the elements from 2 to the end, and
--- `x[..2]` the first 2, each a [..]T over x's own elements (nothing is copied). A slice can be
--- sliced again, passed to a [..]T parameter, or bound to an immutable local.
+-- Slices (the owner, after R43 and R45): `x[2..]` is the elements from 2 to the end, `x[..2]`
+-- those from 0 to 2, and `x[1..3]` from 1 to 3: as everywhere in Modal, `..` takes its end. Each
+-- is a [..]T over x's own elements (nothing is copied). A slice can be sliced again, passed to a
+-- [..]T parameter, or bound to an immutable local.
 print := import("std").io.print
 u64 sum(xs: [..]u32) {
     u64 t
@@ -22,5 +23,7 @@ main(): u8 {
     print(ys.len, sum(ys))
     n := u64(x[0]) / 5
     print(sum(x[n..]))
+    a := x[1..3]
+    print(a.len, a[0], a[2], sum(a), sum(x[4..4]), x[2..1].len)
     return 0
 }

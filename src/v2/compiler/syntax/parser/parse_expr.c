@@ -447,22 +447,30 @@ static NodeId led_index(Parser *p, NodeId left)
         slice = INDEX_TO;
     }
     NodeId index = parse_precedence(p, PREC_NONE);
+    NodeId end = 0;
     if (index && !slice && p->current->kind == TOK_DOTDOT) // `xs[a..]`: from a to the end
     {
         parser_advance(p);
-        if (p->current->kind != TOK_RBRACKET)
-        {
-            parser_error_at(p, p->current, "a slice is `xs[a..]` (from a to the end) or `xs[..n]` (the first n): "
-                            "`xs[a..b]` is not decided yet, since Modal's `..` takes its end and Rust's does not");
-            p->paren_depth--;
-            return 0;
-        }
         slice = INDEX_FROM;
+        if (p->current->kind != TOK_RBRACKET) // `xs[a..b]`: a to b, b included, as `for i: a..b`
+        {
+            end = parse_precedence(p, PREC_NONE);
+            if (!end)
+            {
+                p->paren_depth--;
+                return 0;
+            }
+        }
     }
     p->paren_depth--;
     if (!index || !parser_consume(p, TOK_RBRACKET, "expected ']' after the index"))
     {
         return 0;
+    }
+    if (end) // `xs[a..b]` is `xs[..b][a..]`: the first b + 1, then from a on (the owner, after R45)
+    {
+        left = node_new(p->unit, AST_INDEX, tok_idx(p, open), left, end);
+        NODE(p->unit, left)->aux = INDEX_TO;
     }
     NodeId n = node_new(p->unit, AST_INDEX, tok_idx(p, open), left, index);
     NODE(p->unit, n)->aux = slice;

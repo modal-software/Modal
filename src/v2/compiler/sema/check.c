@@ -8171,12 +8171,14 @@ static TypeId check_slice(Check *c, NodeId id, TypeId base)
     }
     Exact k;
     int known = exact_value(u, n->b, &k);
-    if (known && type_kind(base) == T_ARRAY && (k < 0 || k > (Exact)type_len(base)))
+    // a start may be the length (an empty slice); an end is an element's index, taken
+    Exact past = (n->aux & INDEX_FROM) ? (Exact)type_len(base) : (Exact)type_len(base) - 1;
+    if (known && type_kind(base) == T_ARRAY && (k < 0 || k > past))
     {
         char got[64];
-        diag_at(u, NODE(u, n->b)->tok, "error", "%s %lld is past the end of %s (0 to %u)",
-                (n->aux & INDEX_FROM) ? "the slice's start" : "the slice's length", (long long)k,
-                type_str(base, got, sizeof(got)), type_len(base));
+        diag_at(u, NODE(u, n->b)->tok, "error", "%s %lld is past the end of %s (0 to %lld)",
+                (n->aux & INDEX_FROM) ? "the slice's start" : "the slice's end", (long long)k,
+                type_str(base, got, sizeof(got)), (long long)past);
     }
     if (!known || type_is_slice(base))
     {

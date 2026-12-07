@@ -119,8 +119,9 @@ enum
 #define IDENT_PARAM 2
 // An AST_INDEX whose index the checker proved in range (an arm took it): no bounds check.
 #define INDEX_SAFE 1
-// Slices, as in Rust (the owner, after R43): `xs[a..]` is the elements from a to the end, and
-// `xs[..n]` the first n, a [..]T over xs's. b is a, or n.
+// Slices (the owner, after R43 and R45): `xs[a..]` is the elements from a to the end, and
+// `xs[..b]` those from 0 to b, b included, as `..` takes its end everywhere in Modal; `xs[a..b]`
+// is parsed as `xs[..b][a..]`. A [..]T over xs's. b is a, or b.
 #define INDEX_FROM 2
 #define INDEX_TO 4
 

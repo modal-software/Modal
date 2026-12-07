@@ -2325,9 +2325,16 @@ static void emit_index(Emit *e, NodeId id)
         emit_expr(e, n->b);
         PUT(e, "), ");
         put(e, tmp);
-        PUT(e, ".len + 1, ");
+        if (n->aux & INDEX_FROM) // a start may be the length; an end is an element's index
+        {
+            PUT(e, ".len + 1, ");
+        }
+        else
+        {
+            PUT(e, ".len, ");
+        }
         out_place(e, n->tok, (n->aux & INDEX_FROM) ? "slice out of range (its start is past the end)"
-                                                   : "slice out of range (longer than what it slices)");
+                                                   : "slice out of range (its end is past the end)");
         PUT(e, "); ");
         if (n->aux & INDEX_FROM)
         {
@@ -2349,7 +2356,7 @@ static void emit_index(Emit *e, NodeId id)
             put(e, tmp);
             PUT(e, ".ptr, ");
             put(e, k);
-            PUT(e, "}; })");
+            PUT(e, " + 1}; })");
         }
         return;
     }

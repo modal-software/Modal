@@ -581,9 +581,8 @@ expect_output "[..]T: not a field yet" "dyn_arrays.modal:11:.*a slice (\[..\]T) 
 expect_output "{} only as a declaration's value" "zero_assign.modal:4:9.*is the zero value of a declaration" $EX/errors/zero_assign.modal
 SL=$EX/errors/slices.modal
 expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
-expect_output "a slice longer than the array" "slices.modal:5:14.*the slice's length 7 is past the end" $SL
+expect_output "a slice's end past the array" "slices.modal:5:14.*the slice's end 7 is past the end" $SL
 expect_output "a []u8 is not sliced yet" "slices.modal:7:11.*a \[\]u8 cannot be sliced yet" $SL
-expect_output "xs[a..b] is not decided yet" "slice_closed.modal:4:15.*is not decided yet" $EX/errors/slice_closed.modal
 SW=$EX/errors/slices_write.modal
 expect_output "a slice that reads is not written" "slices_write.modal:3:11.*is read only: .&x\[1..\]. makes one that writes" $SW
 expect_output "a slice that writes needs a mutable array" "slices_write.modal:11:11.*'a' is immutable: a slice that writes" $SW

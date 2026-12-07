@@ -1,6 +1,0 @@
--- `xs[a..b]` is not decided yet: Modal's `..` takes its end, and Rust's does not.
-main(): u8 {
-    [5]u32 x
-    d := x[1..3]
-    return 0
-}

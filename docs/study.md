@@ -289,6 +289,7 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R43 | Valor zero | `{}`, a resposta do dono ("muito importante"): o valor zero do tipo declarado, `p: point = {}`, `point q = {}`, `c: [3]u16 = {}`, `n: u32 = {}`, e no módulo `count: u64 = {}`, `u64 total = {}`. Num local ou variável de módulo, o `{}` vira "sem valor", que já começa em zero; numa constante de módulo de número ou bool, é a constante 0 (o avaliador e o MIR sabem dela). O scanner não toma mais `= {}` no módulo pelo corpo de uma função. Fora de uma declaração (`n = {}`, argumento, resultado) é erro por enquanto. | `9f780f1` |
 | R44 | Tipo array da std | Slices como em Rust (resposta do dono): `x[2..]` (de 2 até o fim) e `x[..2]` (os 2 primeiros) dão um `[..]T` sobre os elementos de `x`, sem cópia. Um slice se fatia de novo, vai a um parâmetro `[..]T`, ou fica num local imutável (`parte := x[2..]`, `ys: [..]u32 = x`). Limite conhecido ao compilar é checado ali; o resto, ao rodar ("slice out of range"). Claude decidiu deixar `x[a..b]` como erro de parser até o dono escolher, porque o `..` de Modal inclui o fim (`for i: 0..3` passa por 3) e o de Rust não. O `[]u8` ainda não se fatia (tem a representação de string). Ainda falta a vista que escreve (`parte_mut[0] = 99`), que é o passo seguinte. | `8907637` |
 | R45 | Tipo array da std | A vista que escreve, como o `&mut y[1..]` do exemplo do dono. Claude achou que em Modal um parâmetro mutável `[N]T xs` recebe uma **cópia** (escrever nele não muda o array de quem chama); quem escreve no array de outro é o ponteiro, `p: *[N]T` com `&a`. Por isso o slice que escreve é `&y[1..]`, do tipo **`*[..]T`**, e não um slice declarado tipo-primeiro. Ele só sai de um array declarado tipo-primeiro, do que um ponteiro aponta, ou de outro `*[..]T` (cujos slices também escrevem); `&ys` de um slice que lê é erro. Um `*[..]T` serve onde se pede `[..]T`; o contrário, não. Folga que já existia e ficou: `&a` de um array imutável é aceito (o `*[N]T` não checa), então `&a` também vai a um `*[..]T`. No C, o elemento de um slice é um lvalue `(*({ ...; &((T *)p)[i]; }))`. | `4ba65db` |
+| R46 | Tipo array da std | O dono escolheu que o slice inclui o fim, como o `..` do resto de Modal. Claude estendeu a regra a `x[..b]`, que no R44 eram os b primeiros e agora vai de 0 a b; assim as três formas leem igual (`x[1..3]` é 1, 2 e 3; `x[..2]`, 0, 1 e 2). O parser monta `x[a..b]` como `x[..b][a..]`. Um início pode ser o tamanho (slice vazio, `x[5..]`), e `x[2..1]` é vazio; um fim tem de ser o índice de um elemento. O custo da escolha: o slice vazio do começo não se escreve com `..b`, e "os n primeiros" é `x[..n - 1]`. | — |
 
 ### À espera do dono: o tipo array da std
 
@@ -340,15 +341,29 @@ xs[0]
 Respostas do dono (2026-12-06, terceira rodada):
 
 1. *A forma `vec(T: type): struct { ... }` serve*, e é a convenção padrão da linguagem para tagged union também.
-2. *Sem métodos:* `xs[0]` num `vec` não passa por um método como `at`.
-3. *Slices como em Rust:* `&x[2..]` é a vista `[30, 40, 50]`; uma vista mutável de um `vec` escreve nele (`parte_mut[0] = 99` muda `y`). Fica de achar um açúcar melhor para o vec que cresce e o que encolhe.
-4. *`{}` como valor zero é muito importante.* Feito para declarações em R43.
+2. *O `vec` tem `push` e `pop`*, mas o elemento é acessado direto, `xs[0]`, sem método. O dono quer isso "mais no Modal do que no compilador".
+3. *Slices como em Rust*, e com o fim incluído (feito em R44, R45 e R46).
+4. *`{}` como valor zero é muito importante* (feito para declarações em R43).
+5. *`[EXPR]T` com um tamanho que muda ao rodar:* sim (`N++`, `xs.len - xs.head`).
 
-Ainda em aberto, com a proposta de Claude:
+Sugestões de Claude, à espera do dono:
 
-1. *`xs[i]` num `vec` sem métodos.* Proposta: o compilador indexa uma struct que tem um único campo `[..]T` (o "corpo" dela), com o limite no tamanho dele. Nenhum método e nenhuma palavra nova; uma struct com dois campos `[..]T` não se indexa.
-2. *`xs[a..b]` fechado.* Os `..` de Modal incluem o fim (`for i: 0..3` passa por 3), os de Rust não. As formas abertas `xs[a..]` e `xs[..n]` não têm esse conflito (`xs[..n]` são os n primeiros, como em Rust); a fechada fica para o dono.
-3. *`{}` fora de declarações* (atribuição, argumento, resultado) ainda não: é erro claro.
+1. *Como `xs[0]` chega ao elemento de um `vec`.* A tática tem nomes em outras linguagens: em Go, **embedding** (um campo sem nome tem os seus campos e métodos "promovidos" para a struct de fora); em Odin e Jai, **`using`** num campo; em Rust, o trait **`Deref`** (um `Vec<T>` se comporta como o seu slice `[T]`). A forma de Go é a que deixa a decisão no código Modal, sem palavra nova: **um campo sem nome**. Quem escreve o tipo diz qual campo é o corpo dele:
+
+   ```modal
+   vec(T: type): struct {
+       *[..]T          -- sem nome: xs[i], xs.len, for x: xs e xs[1..] vão para ele
+       u64 cap
+   }
+   ```
+
+   O compilador só aprende uma regra geral (indexar, medir e percorrer uma struct é fazê-lo no seu campo sem nome), e `vec` é escrito na std. Uma struct com dois campos sem nome é erro.
+2. *O açúcar para crescer e encolher.* Três caminhos:
+   - **A. Funções da std por estágio**, que já existem como forma: `xs.(push: v)`, `xs.(pop)`. Tudo em Modal, nada no compilador. É a recomendação de Claude para começar.
+   - **B. Escrever logo depois do fim cresce:** `xs[xs.len] = v` acrescenta um; encolher é refatiar, `xs = xs[..n]`. Nenhuma palavra nova, mas pede o compilador e faz uma escrita fora do limite deixar de ser erro.
+   - **C. Operadores:** `xs += v` cresce, `xs -= 1` encolhe. Curto, mas dá a `+` um sentido novo.
+3. *`[EXPR]T` ao rodar.* Proposta em dois passos: primeiro um array local de tamanho dado ao rodar, `[n]u8 buf` com n de uma variável, na pilha e fixo depois de criado; depois o que cresce (`N++`), que já é o `vec` e usa o alocador da std.
+4. *Struct genérica* (`vec(T: type): struct`): o passo grande seguinte, que os três itens acima pedem.
 
 ### À espera do dono: U2
 

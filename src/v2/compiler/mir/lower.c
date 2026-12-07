@@ -1800,13 +1800,13 @@ static void dyn_into(NodeId id, MirSlot b)
     {
         MirSlot v = dyn_slots(n->a);
         MirSlot k = lower_as(n->b, T_U64);
-        index_trap(MB_LE, k, v + 1, n->tok,
+        index_trap((n->aux & INDEX_FROM) ? MB_LE : MB_LT, k, v + 1, n->tok,
                    (n->aux & INDEX_FROM) ? "slice out of range (its start is past the end)"
-                                         : "slice out of range (longer than what it slices)");
-        if (n->aux & INDEX_TO)
+                                         : "slice out of range (its end is past the end)");
+        if (n->aux & INDEX_TO) // `xs[..b]`: b + 1 long
         {
             into(v, b);
-            into(k, b + 1);
+            bini(MB_ADD, MV_U64, b + 1, k, 1);
             return;
         }
         uint32_t size = type_layout(type_ref(at)).size;
