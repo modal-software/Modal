@@ -471,6 +471,122 @@ Unit *module_target_unit(void)
 
 // ---- import resolution -----------------------------------------------------------------------
 
+// std's face is loaded by name: std/mod.modal binds a dozen files, and a program reaches a few
+// (`import("std").type` needs type.modal, not vec.modal or file.modal). An import of std names
+// what it wants with its selector; a binding of mod.modal brings its file in only once a name
+// wants it. A use not by name (`std := import("std")`, `.*`, `.(a, b)`) wants all of it. type
+// and assert are always wanted: typeof and the type functions find std's type without a name.
+#define STD_WANT_MAX 32
+static uint32_t std_face;      // 1 + std's mod.modal, once loaded
+static uint8_t std_face_all;   // every binding: a use not by name, or a mod.modal it cannot tell
+static uint64_t std_face_done; // the bindings (by declaration index) already linked
+static uint32_t std_face_imports; // the imports of its text: all of them bindings' chains
+static const char *std_want[STD_WANT_MAX];
+static uint8_t std_want_len[STD_WANT_MAX];
+static uint32_t std_nwant;
+
+static void std_want_name(const char *name, size_t len)
+{
+    for (uint32_t i = 0; i < std_nwant; i++)
+    {
+        if (std_want_len[i] == len && memcmp(std_want[i], name, len) == 0)
+        {
+            return;
+        }
+    }
+    if (std_nwant == STD_WANT_MAX || len > 255)
+    {
+        std_face_all = 1;
+        return;
+    }
+    std_want[std_nwant] = name;
+    std_want_len[std_nwant++] = (uint8_t)len;
+}
+
+static void std_want_import(const Unit *u, NodeId import)
+{
+    for (NodeId id = import + 1; id < u->nodes.size && id <= import + 4; id++)
+    {
+        const AstNode *n = NODE(u, id);
+        if (n->kind == AST_SELECTOR && n->a == import)
+        {
+            const Token *t = TOK(u, n->tok);
+            std_want_name(TSTART(t), t->len);
+            return;
+        }
+    }
+    std_face_all = 1;
+}
+
+static int std_wants(const Unit *m, NodeId decl)
+{
+    const Token *t = TOK(m, NODE(m, decl)->tok);
+    for (uint32_t i = 0; i < std_nwant; i++)
+    {
+        if (std_want_len[i] == t->len && memcmp(std_want[i], TSTART(t), t->len) == 0)
+        {
+            return 1;
+        }
+    }
+    return std_face_all;
+}
+
+static void std_face_reset(void)
+{
+    std_face = 0;
+    std_face_all = 0;
+    std_face_done = 0;
+    std_nwant = 0;
+    std_want_name("type", 4);
+    std_want_name("assert", 6);
+}
+
+static uint32_t discover_imports(Unit *u, NodeId from, NodeId to);
+
+// Links the bindings of std's mod.modal wanted since the last call. Returns whether it found any.
+static int std_face_link(void)
+{
+    Unit *m = std_face ? &cx.units[std_face - 1] : NULL;
+    if (!m || !m->root || m->broken)
+    {
+        return 0;
+    }
+    if (!std_face_done && !std_face_all) // lazy only when every import is a binding's chain
+    {
+        uint32_t imports = 0, bindings = 0, k = 0;
+        for (NodeId id = 1; id < m->nodes.size; id++)
+        {
+            imports += NODE(m, id)->kind == AST_IMPORT;
+        }
+        for (NodeId d = NODE(m, m->root)->a; d; d = NEXT(m, d), k++)
+        {
+            bindings += NODE(m, d)->kind == AST_DEFINE && ast_import_root(m, NODE(m, d)->a);
+        }
+        std_face_all = imports != bindings || k > 64;
+        std_face_imports = imports;
+    }
+    int found = 0, k = 0;
+    for (NodeId d = NODE(m, m->root)->a; d && k < 64; d = NEXT(m, d), k++)
+    {
+        NodeId imp = NODE(m, d)->kind == AST_DEFINE ? ast_import_root(m, NODE(m, d)->a) : 0;
+        if (!imp || (std_face_done >> k & 1) || !std_wants(m, d))
+        {
+            continue;
+        }
+        std_face_done |= (uint64_t)1 << k;
+        discover_imports(m, imp, imp + 1);
+        uint32_t target = NODE(m, imp)->a;
+        if (target && cx.units[target - 1].domain == m->domain)
+        {
+            cx.units[target - 1].bound = 1; // (read_manifest's, for the bindings it did not see)
+        }
+        found = 1;
+    }
+    // every import is at module level, linked or not (the cache's test for imports in bodies)
+    m->module_imports = std_face_all ? m->nimports : std_face_imports;
+    return found;
+}
+
 // Finds the file an import names, relative to the importing file:
 //   import("./a/b.modal")  that file
 //   import("./a/b")        a/b.modal, or the domain a/b/mod.modal
@@ -517,7 +633,16 @@ static Unit *import_target(Unit *u, NodeId import)
     {
         char std_path[PATH_MAX];
         int n = cx.std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", cx.std_dir) : -1;
-        return n > 0 && (size_t)n < sizeof(std_path) ? unit_load(std_path) : NULL;
+        Unit *m = n > 0 && (size_t)n < sizeof(std_path) ? unit_load(std_path) : NULL;
+        if (m && !std_face)
+        {
+            std_face = m->id + 1;
+        }
+        if (m && m->id + 1 == std_face)
+        {
+            std_want_import(u, import);
+        }
+        return m;
     }
 
     // A path (`./x`, `a/b`, `x.modal`) is looked for next to the importing file only. A bare
@@ -2022,6 +2147,11 @@ static void each_expand_new(void)
 // turns out to contain an import.
 static void link_new_units(void)
 {
+    if (!std_nwant)
+    {
+        std_face_reset();
+    }
+again:
     while (cx.linked < cx.nunits)
     {
         Unit *u = &cx.units[cx.linked++];
@@ -2042,7 +2172,10 @@ static void link_new_units(void)
                 unit_load(manifest);
             }
         }
-        discover_imports(u, 1, (NodeId)u->nodes.size);
+        if (u->id + 1 != std_face) // std's mod.modal: its bindings as they are wanted, below
+        {
+            discover_imports(u, 1, (NodeId)u->nodes.size);
+        }
         u->module_imports = u->nimports;
         if (u->is_manifest && !u->broken)
         {
@@ -2053,6 +2186,10 @@ static void link_new_units(void)
         cx.phase_ns[PHASE_LINK] += clock_ns() - t -
                                    (cx.phase_ns[PHASE_SCAN] + cx.phase_ns[PHASE_PARSE] +
                                     cx.phase_ns[PHASE_DECLARE] - loading);
+    }
+    if (std_face_link())
+    {
+        goto again;
     }    if (each_scanned < cx.nunits)
     {
         each_expand_new(); // the units it makes have no imports: nothing more to link
@@ -3116,6 +3253,7 @@ void module_tables_reset(void)
     each_nmethods = 0;
     each_scanned = 0;  // the units are looked at again
     reach_state = 0;
+    std_nwant = 0;     // std's face is wanted again
 }
 
 void module_reachable_prepare(void) // before any body is checked: the units hold only their own tokens
