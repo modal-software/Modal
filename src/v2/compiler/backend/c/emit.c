@@ -1933,6 +1933,34 @@ static int c_statement(const Unit *u, NodeId r)
            k == AST_FOR;
 }
 
+// Can the match of values `id`, the function's result, be written with a `return` in each arm
+// (emit_match_as returned)? (An error stage keeps its own form; a struct, an array or a result
+// with its error returns otherwise.)
+static int returned_match(Emit *e, NodeId id, TypeId ret)
+{
+    const AstNode *m = NODE(e->u, id);
+    return m->kind == AST_MATCH && m->a && !(m->aux & MATCH_ERRORS) && ret != T_VOID &&
+           type_kind(ret) != T_STRUCT && !is_array_type(ret) && !(e->fn && sema_fn_two(e->fn));
+}
+
+// Is an arm's value of the match `id` (or of a match in an arm, returned too) a tail call? Then
+// the match, the function's result, is written returned: the call is its last act, not a value.
+static int arms_tail(Emit *e, NodeId id, TypeId ret, int depth)
+{
+    Unit *u = e->u;
+    NodeId only = e->fn ? sema_taken_arm(e->fn, id) : 0;
+    for (NodeId arm = NODE(u, id)->b; arm && depth < 64; arm = NEXT(u, arm))
+    {
+        NodeId r = NODE(u, arm)->b;
+        if ((!only || arm == only) &&
+            (tail_call(e, r) || (returned_match(e, r, ret) && arms_tail(e, r, ret, depth + 1))))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void emit_match(Emit *e, NodeId id)
 {
     emit_match_as(e, id, 0);
@@ -2234,6 +2262,12 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             if (tail_call(e, r))
             {
                 emit_tail(e, r);
+            }
+            else if (returned_match(e, r, ret) && arms_tail(e, r, ret, 0))
+            {
+                out_indent(e); // arms in an arm: theirs return too (a call there is a tail call)
+                emit_match_as(e, r, 1);
+                PUT(e, "\n");
             }
             else if (e->fn && sema_fn_two(e->fn))
             {
@@ -3573,8 +3607,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
             emit_tail(e, n->a);
             return;
         }
-        if (n->a && NODE(u, n->a)->kind == AST_MATCH && NODE(u, n->a)->a && ret != T_VOID &&
-            type_kind(ret) != T_STRUCT)
+        if (n->a && returned_match(e, n->a, ret))
         {
             out_indent(e);
             emit_match_as(e, n->a, 1);
@@ -3760,12 +3793,16 @@ static void emit_clause_test(Emit *e, SymId fn, TypeId ret)
         PUT(e, "return;\n    }\n");
         return;
     }
-    int tail = scalar_type(ret) && !SYM(fn)->owner; // the same prototype: a tail call
+    int into = returns_array(fn); // an array result: the next clause writes it in m_ret too
+    // The same prototype: a tail call. An immutable array or reference is passed on as it came
+    // (it points below this frame); a mutable array is this frame's copy.
+    int tail = (scalar_type(ret) || into) && !SYM(fn)->owner;
     for (NodeId p = sema_fn_params(u, fn); p && tail; p = NEXT(u, p))
     {
-        tail = scalar_type(sema_param_type(u, fn, p));
+        TypeId pt = sema_param_type(u, fn, p);
+        tail = scalar_type(pt) || ((type_kind(pt) == T_ARRAY || type_kind(pt) == T_PTR) &&
+                                   !(NODE(u, p)->flags & AST_F_MUT));
     }
-    int into = returns_array(fn); // an array result: the next clause writes it in m_ret too
     put(e, tail ? "M_TAIL " : ret == T_VOID || into ? "" : "return ");
     out_fn_name(e, next);
     PUT(e, "(");
@@ -3836,6 +3873,18 @@ static void emit_function(Emit *e, SymId fn)
         else if (tail_call(e, body))
         {
             emit_tail(e, body);
+        }
+        else if (returned_match(e, body, ret) && arms_tail(e, body, ret, 0))
+        {
+            out_indent(e); // `: if k { 0: acc, _: f(k - 1, ...) }`: each arm returns, a call a tail call
+            emit_match_as(e, body, 1);
+            PUT(e, "\n");
+        }
+        else if (ret == T_VOID && NODE(u, body)->kind == AST_MATCH)
+        {
+            e->tail = 1; // arms of a void function: each arm's last act is the function's
+            emit_stmt(e, body, ret);
+            e->tail = 0;
         }
         else
         {

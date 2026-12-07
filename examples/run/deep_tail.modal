@@ -1,0 +1,86 @@
+-- A call that is a function's last act inside arms is a tail call on every backend: each loop
+-- below turns a million times in the stack of one call (C at -O0 too, where `--run` builds).
+print := import("std").io.print
+
+u64 five(u64 n): n + 70
+
+-- arms as a one-line body, the arguments computed first (a call among them)
+u64 many(u64 k, u64 acc): if k {
+    0: acc
+    _: many(k - 1, acc + five(5))
+}
+
+-- arms in an arm of a one-line body
+u64 nest(u64 k, u64 acc): if k {
+    0: acc
+    _: if acc { 0: nest(k - 1, acc + 3), _: nest(k - 1, acc + 1) }
+}
+
+-- arms in an arm of `return if`
+u64 back(u64 k, u64 acc) {
+    return if k {
+        0: acc
+        _: if acc { 0: back(k - 1, acc + 2), _: back(k - 1, acc + 1) }
+    }
+}
+
+-- arms in an arm of a body of arms on the parameters
+u64 params(u64 k, u64 acc) {
+    (0, _): acc
+    _: if acc { 0: params(k - 1, acc + 5), _: params(k - 1, acc + 1) }
+}
+
+-- two functions calling each other from their arms
+bool even(u64 k): if k {
+    0: true
+    _: odd(k - 1)
+}
+bool odd(u64 k): if k {
+    0: false
+    _: even(k - 1)
+}
+
+-- arms of a void function, the last a block ending in the call
+nil down(u64 k): if k {
+    0: print("down")
+    _: {
+        u64 next = k - 1
+        down(next)
+    }
+}
+
+-- a clause that tries the next one, an array passed on as it came
+u64 sum(xs: [2]u64, u64 0, u64 acc): acc
+u64 sum(xs: [2]u64, u64 k, u64 acc): sum(xs, k - 1, acc + xs[1])
+
+-- the same with no result
+nil walk(xs: [2]u64, u64 0): print("walked", xs[0])
+nil walk(xs: [2]u64, u64 k): walk(xs, k - 1)
+
+-- the same with an array result, written in the caller's place
+[2]u64 two(u64 a) {
+    [2]u64 r
+    r[0] = a
+    r[1] = a + 1
+    return r
+}
+[2]u64 pairs(u64 0, u64 acc): two(acc)
+[2]u64 pairs(u64 k, u64 acc): pairs(k - 1, acc + 2)
+
+main(): u8 {
+    u64 n = 1000000
+    print("many", many(n, 0))
+    print("nest", nest(n, 0))
+    print("back", back(n, 0))
+    print("params", params(n, 0))
+    print("even", even(n), even(n + 1))
+    down(n)
+    [2]u64 xs
+    xs[0] = 4
+    xs[1] = 3
+    print("sum", sum(xs, n, 0))
+    walk(xs, n)
+    p := pairs(n, 0)
+    print("pairs", p[0], p[1])
+    return 0
+}
