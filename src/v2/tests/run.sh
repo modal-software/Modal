@@ -646,7 +646,9 @@ expect_output "nor through a recursion" "view_calls.modal:49:12.*the result of '
 expect_output "nor through a mutual recursion" "view_calls.modal:53:12.*the result of 'ping' views 'a'" $VC
 expect_output "nor past the block of what it views" "view_calls.modal:59:13.*views 'inner'.*not kept in 't'" $VC
 expect_output "nor of a type-first parameter" "view_calls.modal:63:27.*a type-first parameter.*give 'first' the caller's array" $VC
-expect_no_output "what a result does not view, or lives on, is kept" "view_calls.modal:\(6[4-9]\|[7-9][0-9]\):" $VC
+expect_no_output "what a result does not view, or lives on, is kept" "view_calls.modal:\(6[4-9]\|[7-9][0-9]\|10[0-1]\):" $VC
+expect_output "a call that does not view hides none that does, in either order" "view_calls.modal:105:12.*'first' returns a view of its parameter 'xs', and 'second' of its parameter 'q'" $VC
+expect_output "nor does the same array given twice" "view_calls.modal:109:12.*the result of 'second' views 'a'" $VC
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:14:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:16:13.*'items' is own, an owner of its memory" $SE

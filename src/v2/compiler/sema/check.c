@@ -13036,13 +13036,16 @@ void sema_views_finish(void)
     free(fill);
     free(queue);
     qsort(vw_esc, vw_nesc, sizeof(VwEsc), vw_esc_order);
+    const VwEsc *last = NULL; // the last one reported: once per place and array, among those that
+                              // hold (one that does not hold hides none that does)
     for (size_t k = 0; k < vw_nesc; k++)
     {
         const VwEsc *e = &vw_esc[k];
-        if ((k && vw_esc_order(e, &vw_esc[k - 1]) == 0) || !vw_holds(e->cond, e->ncond))
+        if (!vw_holds(e->cond, e->ncond) || (last && vw_esc_order(e, last) == 0))
         {
-            continue; // (a body checked twice: once)
+            continue;
         }
+        last = e;
         // what each call gives back: "'first' returns a view of its parameter 'xs'", innermost first
         char chain[400];
         int used = 0;

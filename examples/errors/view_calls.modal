@@ -94,6 +94,20 @@ u64 used_here() {
     v := first(a)
     return v.len
 }
+[]u8 second(p: []u8, q: []u8): q
+[]u8 order_kept() {
+    [3]u8 a = {}
+    return second(first(a), label(a))
+}
+-- the same array through a call that views it and one that does not: either order
+[]u8 order_viewed() {
+    [3]u8 a = {}
+    return second(label(a), first(a))
+}
+[]u8 both_viewed() {
+    [3]u8 a = {}
+    return second(first(a), first(a))
+}
 main(): u8 {
     return 0
 }
