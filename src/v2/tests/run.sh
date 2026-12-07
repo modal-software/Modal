@@ -213,6 +213,23 @@ else
     fail=1
 fi
 
+# While its output is held, a compiler stopped by a signal still writes what it reported first:
+# a sum of 300000 terms overflows the checker's stack (SIGSEGV) after the error on line 1. The
+# status stays the signal's.
+CRASH=${TMPDIR:-/tmp}/modal-test-crash-$$.modal
+{ echo 'x: u8 = true'; printf 'main(): u8 { v := 1'; i=0; while [ $i -lt 3000 ]; do printf '%s' \
+  ' + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1'; \
+  i=$((i + 1)); done; echo '; return 0 }'; } > "$CRASH"
+crash_out=$( (ulimit -s 8192; $BIN "$CRASH") 2>&1); crash_status=$?
+rm -f "$CRASH"
+if printf '%s\n' "$crash_out" | grep -q "1:9\]: cannot initialize u8 with bool" &&
+   { [ $crash_status = 1 ] || [ $crash_status -gt 128 ]; }; then
+    echo "ok    a compiler stopped by a signal writes what it reported first (status $crash_status)"
+else
+    echo "FAIL  a compiler stopped by a signal writes what it reported first (status $crash_status)"
+    fail=1
+fi
+
 C=$EX/errors/context.modal
 expect_output "a context must be a struct" "context.modal:2:.*a context must be a struct" $C
 expect_output "a context cannot be reassigned" "context.modal:8:.*context parameter: it cannot be reassigned" $C

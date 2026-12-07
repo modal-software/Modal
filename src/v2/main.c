@@ -8,6 +8,7 @@
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/cx.h"
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -224,8 +225,10 @@ static void find_std(const char *argv0)
 // reports), kept in memory while the compilation may still be done again (`==` read a field the
 // structs were laid out without, below), so that nothing is printed twice. The writes to the two
 // streams are kept in their order: records of one stream's bytes, [stream][length][bytes].
-static char *held;
-static size_t held_len, held_cap, held_last = SIZE_MAX; // the record the next write extends
+// (held and held_len are read by held_signal: a write is complete in them before held_len counts it)
+static char *volatile held;
+static volatile size_t held_len;
+static size_t held_cap, held_last = SIZE_MAX; // the record the next write extends
 
 static void held_add(char to, const char *buf, size_t n)
 {
@@ -249,11 +252,74 @@ static void held_add(char to, const char *buf, size_t n)
         memcpy(held + held_len + 1, &len, sizeof(len));
         held_len += 1 + sizeof(size_t);
     }
+    memcpy(held + held_len, buf, n);
     memcpy(&len, held + held_last + 1, sizeof(len));
     len += n;
     memcpy(held + held_last + 1, &len, sizeof(len));
-    memcpy(held + held_len, buf, n);
     held_len += n;
+}
+
+// The compiler stopped by a signal (a fault, an assert) while its output is held: what it printed
+// is written as it would have been without holding (stderr is unbuffered), with write(2) only, and
+// the signal is raised again with its default action, so the exit status is the signal's. The
+// handler runs on its own stack, so a stack overflow writes it too.
+static const int held_signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL};
+#define HELD_SIGNALS (sizeof(held_signals) / sizeof(held_signals[0]))
+static struct sigaction held_old[HELD_SIGNALS];
+static stack_t held_old_stack;
+static char held_stack[64 * 1024];
+
+static void held_signal(int sig)
+{
+    const char *h = held;
+    size_t end = held_len;
+    for (size_t i = 0; h && i + 1 + sizeof(size_t) <= end;)
+    {
+        size_t len = 0, at = i + 1 + sizeof(size_t);
+        for (size_t k = 0; k < sizeof(size_t); k++) // (no memcpy: only what is safe in a handler)
+        {
+            ((char *)&len)[k] = h[i + 1 + k];
+        }
+        if (len > end - at)
+        {
+            len = end - at;
+        }
+        for (size_t off = 0; off < len;)
+        {
+            ssize_t w = write(h[i] == 1 ? 1 : 2, h + at + off, len - off);
+            if (w <= 0)
+            {
+                break;
+            }
+            off += (size_t)w;
+        }
+        i = at + len;
+    }
+    raise(sig); // (SA_RESETHAND, SA_NODEFER: the default action, now)
+}
+
+static void held_signals_set(int on)
+{
+    if (on)
+    {
+        stack_t st = {.ss_sp = held_stack, .ss_size = sizeof(held_stack)};
+        sigaltstack(&st, &held_old_stack);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = held_signal;
+        sa.sa_flags = SA_ONSTACK | SA_RESETHAND | SA_NODEFER;
+        sigemptyset(&sa.sa_mask);
+        for (size_t i = 0; i < HELD_SIGNALS; i++)
+        {
+            sigaction(held_signals[i], &sa, &held_old[i]);
+        }
+        return;
+    }
+    for (size_t i = 0; i < HELD_SIGNALS; i++)
+    {
+        sigaction(held_signals[i], &held_old[i], NULL);
+    }
+    sigaltstack(&held_old_stack, NULL);
 }
 
 #if defined(__APPLE__)
@@ -311,6 +377,7 @@ static void hold_output(void)
     }
     setvbuf(compile_out, NULL, _IONBF, 0); // each write a record now: the two streams' order kept
     setvbuf(compile_err, NULL, _IONBF, 0);
+    held_signals_set(1);
 }
 
 // write: what was held goes to stdout and stderr, in its order; otherwise it is dropped.
@@ -320,6 +387,7 @@ static void release_output(int write)
     {
         return;
     }
+    held_signals_set(0);
     fclose(compile_out);
     fclose(compile_err);
     compile_out = compile_err = NULL;
