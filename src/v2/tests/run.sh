@@ -723,6 +723,9 @@ expect_output "nor kept in a holder declared before the array's block" "view_kee
 expect_no_output "what outlives, or is kept where it ends with it, is legal" "view_keeps.modal:\(6[4-9]\|[7-9][0-9]\|1[0-9][0-9]\):" $VK
 VKM=$EX/errors/view_keeps_many.modal
 expect_output "a call with 42 arguments: the last is checked too" "view_keeps_many.modal:8:135.*views .a., an array local.*.stash. keeps its parameter .p29. in a module.s variable" $VKM
+VL=$EX/errors/view_literal.modal
+expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
+expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:13:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:15:13.*'items' is own, an owner of its memory" $SE

@@ -1,0 +1,21 @@
+-- A function literal with a one-line body gives back what it views like any function: a view of
+-- its parameter is the caller's, so a view of a local array is not kept in the result (R71).
+[]u8 greeting = "modal"
+[]u8 literal_result() {
+    [3]u8 a = {}
+    g := (x: []u8): x[..1]
+    return g(a[0..])
+}
+-- legal: given a module's string, or used where the array lives
+[]u8 literal_passed() {
+    g := (x: []u8): x[..1]
+    return g(greeting)
+}
+u64 literal_used() {
+    [3]u8 a = {}
+    g := (x: []u8): x[..1]
+    return g(a[0..]).len
+}
+main(): u8 {
+    return 0
+}

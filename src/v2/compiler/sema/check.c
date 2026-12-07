@@ -10352,7 +10352,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->body_base = c->nlocals;
     if ((flags & AST_F_ONELINE) && NODE(u, fn)->kind == AST_FN_LIT && !ret_node)
     {
-        check_expr(c, body); // `(k: u64): k * limit`: its result's type is the expression's
+        TypeId made = check_expr(c, body); // `(k: u64): k * limit`: its result's type is the expression's
+        TypeId declared = c->ret;
+        c->ret = made; // (what it views of its parameters is its function's, as a `return` of it would)
+        vw_result(c, body);
+        c->ret = declared;
     }
     else if (flags & AST_F_ONELINE)
     {
