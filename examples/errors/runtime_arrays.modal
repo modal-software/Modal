@@ -1,0 +1,21 @@
+-- `[n]T buf` (n known when it runs): declared type-first, starts zero, and is never assigned.
+u64 named_first(u64 n) {
+    a: [n]u8 = {}
+    return 0
+}
+u64 with_value(u64 n) {
+    [n]u8 b = {}
+    return 0
+}
+u64 bool_length(u64 n) {
+    [true]u8 c
+    return 0
+}
+u64 assigned(u64 n) {
+    [n]u8 d
+    d = d
+    return 0
+}
+main(): u8 {
+    return u8(named_first(1) + with_value(1) + bool_length(1) + assigned(1))
+}

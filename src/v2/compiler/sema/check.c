@@ -263,6 +263,7 @@ typedef struct
     NodeId call;     // `a := f(x)` called later as `a()`: the call, its arguments bound (0: none)
     SymId err_of;    // `n, e := f()`: e is f's error (its arms are checked against f's set)
     uint32_t key;    // study G1: what it may reach (pw_roots), 0 outside a body
+    uint8_t heap;    // `[n]T buf` (R58): its elements are written, it is never assigned
 } Local;
 
 typedef struct
@@ -9000,6 +9001,88 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
     return type_make(T_STRUCT, s);
 }
 
+// std/local.modal's local_take or local_give, loading the file (no import names it).
+static int local_heap_used;
+
+int sema_local_heap_used(void)
+{
+    return local_heap_used;
+}
+
+SymId sema_local_heap(int give)
+{
+    Unit *v = module_std_file("local");
+    if (!v || v->broken || !v->scope)
+    {
+        return 0;
+    }
+    SymId s = scope_find(v->scope, give ? "local_give" : "local_take", give ? 10 : 10);
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+// `[n]u8 buf`, n known when it runs (the owner, after R57: its memory is a vec's, the system's):
+// buf is a `*[..]T` over n zeroed elements, given back when the function returns or the block
+// ends. Declared type-first (its elements are written), with no value (it starts zero).
+static TypeId check_runtime_array(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    const AstNode *tn = NODE(u, n->a);
+    const Token *name = TOK(u, n->tok);
+    TypeId elem = resolve_type(u, tn->a, c->owner, 1);
+    c->expect = T_U64;
+    TypeId lt = check_expr(c, tn->b);
+    if (!type_is_int(lt) && lt != T_INT_LIT && lt != T_NONE)
+    {
+        char got[64];
+        diag_at(u, NODE(u, tn->b)->tok, "error", "an array's length is a number, not %s", type_str(lt, got, sizeof(got)));
+        elem = T_NONE;
+    }
+    if (n->b)
+    {
+        diag_at(u, NODE(u, n->b)->tok, "error", "'%.*s' starts zero, as `[N]T %.*s` does: it takes no value", name->len,
+                TSTART(name), name->len, TSTART(name));
+    }
+    if (!(n->flags & AST_F_MUT))
+    {
+        diag_at(u, n->tok, "error", "an array whose length is known when it runs is declared type-first, `[n]T %.*s`",
+                name->len, TSTART(name));
+    }
+    SymId take = sema_local_heap(0), give = sema_local_heap(1);
+    if (!take || !give)
+    {
+        diag_at(u, n->tok, "error", "'%.*s': an array whose length is known when it runs takes its memory from "
+                "std/local.modal (local_take), and std was not found", name->len, TSTART(name));
+        elem = T_NONE;
+    }
+    TypeId t = elem == T_NONE ? T_NONE : type_make(T_DYN_MUT, elem);
+    if (t != T_NONE)
+    {
+        if (!local_heap_used)
+        {
+            // the first: the prototypes were written without them (C; a second one is harmless)
+            local_heap_used = 1;
+            codegen_declare(take);
+            codegen_declare(give);
+        }
+        NODE(u, id)->aux |= FIELD_RUNTIME;
+        note_call(c, take);
+        note_call(c, give);
+        cache_note_call(c->fn, take); // (in its reach, though no name says so)
+        cache_note_call(c->fn, give);
+        if (c->fn)
+        {
+            SYM(c->fn)->flags |= SYM_F_LOCAL_HEAP;
+        }
+    }
+    push_local(c, n->tok, t, 0); // its elements are written through it; it is never assigned
+    if (c->nlocals && c->locals[c->nlocals - 1].tok == n->tok)
+    {
+        c->locals[c->nlocals - 1].heap = 1;
+    }
+    return t;
+}
+
 static TypeId check_expr(Check *c, NodeId id)
 {
     TypeId want = c->expect; // for this expression only, not for those inside it
@@ -9453,6 +9536,14 @@ static TypeId check_expr(Check *c, NodeId id)
                     "`T %.*s = ...`, to assign to it",
                     name->len, TSTART(name), name->len, TSTART(name), name->len, TSTART(name));
         }
+        else if (local && local->heap)
+        {
+            const Token *name = TOK(u, t->tok);
+            diag_at(u, n->tok, "error",
+                    "'%.*s' is an array whose length is known when it runs: its elements are written "
+                    "(`%.*s[i] = v`), and it is never assigned",
+                    name->len, TSTART(name), name->len, TSTART(name));
+        }
         else if (local && !local->mut)
         {
             const Token *name = TOK(u, t->tok);
@@ -9600,6 +9691,14 @@ static TypeId check_expr(Check *c, NodeId id)
     }
     case AST_FIELD_DECL: // a local with its type: `name: T = v`, `T name [= v]` (parse_local)
     {
+        Exact known_len;
+        const AstNode *tn = NODE(u, n->a);
+        if (tn->kind == AST_TYPE_ARRAY && tn->b && !length_value(u, tn->b, &known_len) &&
+            !(resolving_signature && NODE(u, tn->b)->kind == AST_SELECTOR))
+        {
+            type = check_runtime_array(c, id);
+            break;
+        }
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
         if (type_is_slice(declared) && (n->flags & AST_F_MUT))
         {

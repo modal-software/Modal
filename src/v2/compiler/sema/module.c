@@ -3080,6 +3080,10 @@ int module_reachable(SymId fn)
     {
         return 1; // made after (the compiler's routines), or a literal: generated in its body's turn
     }
+    if (sema_local_heap_used() && (fn == sema_local_heap(0) || fn == sema_local_heap(1)))
+    {
+        return 1; // a `[n]T` local calls them, and no text names them (R58)
+    }
     return reach[fn] || (SYM(fn)->unit < reach_units && reach_whole[SYM(fn)->unit]);
 }
 

@@ -151,7 +151,7 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd; do
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays; do
     if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
@@ -290,7 +290,7 @@ for cpu in arm64 x86_64; do
     else
         continue
     fi
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays; do
         if $BIN --target $cpu-linux -o "$ELF" $EX/run/$prog.modal >/dev/null 2>&1 &&
             $runner "$ELF" 2>&1 | untrap "$ELF.traps" | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal as a Linux $cpu ELF prints the expected output"
@@ -579,6 +579,12 @@ expect_output "[..]T: not a mutable local yet" "dyn_arrays.modal:7:.*a slice (\[
 expect_output "[..]T: not a mutable parameter" "dyn_arrays.modal:9:.*a slice (\[..\]T) is, for now" $DA
 expect_output "{} is not an array's value" "zero_assign.modal:5:9.*is the zero value of a number, a bool, a struct or a slice; here it would be .3.u8" $EX/errors/zero_assign.modal
 expect_output "{} needs a type from its place" "zero_assign.modal:6:10.*no type is known here" $EX/errors/zero_assign.modal
+RA=$EX/errors/runtime_arrays.modal
+expect_output "[n]T takes no value" "runtime_arrays.modal:3:16.*'a' starts zero" $RA
+expect_output "[n]T is type-first" "runtime_arrays.modal:3:5.*declared type-first, .\[n\]T a." $RA
+expect_output "[n]T with a value" "runtime_arrays.modal:7:15.*'b' starts zero" $RA
+expect_output "[n]T: a length that is a number" "runtime_arrays.modal:11:6.*an array's length is a number, not bool" $RA
+expect_output "[n]T is never assigned" "runtime_arrays.modal:16:7.*its elements are written" $RA
 SL=$EX/errors/slices.modal
 expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
 expect_output "a slice's end past the array" "slices.modal:5:14.*the slice's end 7 is past the end" $SL

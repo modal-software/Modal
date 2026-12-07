@@ -46,6 +46,11 @@ typedef struct
     MirFunc *f;
     int errors;
     uint32_t top, max_top, perm;
+    // `[n]T` locals (R58): each one's (address, bytes), a pair of permanent slots, given back by
+    // local_give at every return (give_heap) and when its block ends. All of the function's in
+    // heap_all; those of the blocks being lowered, the first nheap.
+    MirSlot heap_all[64];
+    uint32_t nheap_all, nheap;
     LowerLocal *locals; // local_pool[pool], or NULL until the first local
     uint32_t locals_cap;
     int pool;
@@ -2414,6 +2419,52 @@ static void sink_value(int kind, MirSlot v)
     c->d = SLOT_WIN | 1;
     c->a = v;
     inst(MIR_CALL)->imm = h;
+}
+
+// local_give(address, bytes) of the `[n]T` local whose pair is at p.
+static void give_heap(MirSlot p)
+{
+    MirInst *c = inst(MIR_COPY);
+    c->d = SLOT_WIN | 0;
+    c->a = p;
+    c = inst(MIR_COPY);
+    c->d = SLOT_WIN | 1;
+    c->a = p + 1;
+    inst(MIR_CALL)->imm = sema_local_heap(1);
+}
+
+// A function with `[n]T` locals: their pairs start zero, and every return gives back what is
+// still taken (a pair zero gives nothing). Before the tail calls are found: a call followed by
+// these is not the function's last act, so none is made (the memory must outlive the callee).
+static void give_heap_at_returns(void)
+{
+    MirFunc *f = L.f;
+    if (!L.nheap_all)
+    {
+        return;
+    }
+    size_t n = f->n;
+    MirInst *old = (MirInst *)malloc(n * sizeof(MirInst));
+    memcpy(old, f->code, n * sizeof(MirInst));
+    f->n = 0;
+    for (uint32_t k = 0; k < L.nheap_all; k++)
+    {
+        MirInst *z = inst(MIR_ZERO);
+        z->a = L.heap_all[k];
+        z->imm = 2;
+    }
+    for (size_t i = 0; i < n; i++)
+    {
+        if (old[i].op == MIR_RET)
+        {
+            for (uint32_t k = L.nheap_all; k-- > 0;)
+            {
+                give_heap(L.heap_all[k]);
+            }
+        }
+        *inst(old[i].op) = old[i];
+    }
+    free(old);
 }
 
 static void finish_frame(MirFunc *out);
@@ -5455,12 +5506,21 @@ static void lower_stmt(NodeId id)
     case AST_BLOCK:
     {
         int locals = L.nlocals;
+        uint32_t heap = L.nheap;
         NodeId rest_of = L.rest_of, rest = L.rest;
         for (NodeId s = n->a; s; s = NEXT(u, s))
         {
             L.rest_of = s;
             L.rest = NEXT(u, s);
             lower_stmt(s);
+        }
+        while (L.nheap > heap) // its `[n]T` locals end with it: their memory goes back
+        {
+            MirSlot p = L.heap_all[--L.nheap];
+            give_heap(p);
+            MirInst *z = inst(MIR_ZERO);
+            z->a = p;
+            z->imm = 1; // (a return after this gives nothing back for it)
         }
         L.rest_of = rest_of;
         L.rest = rest;
@@ -5607,6 +5667,36 @@ static void lower_stmt(NodeId id)
     case AST_FIELD_DECL: // a local with its type: its value converted to it, or zero
     {
         TypeId t = u->types[id];
+        if ((n->aux & FIELD_RUNTIME) && is_dyn(t) && L.nheap_all < 64)
+        {
+            // `[n]u8 buf` (R58): n * size zeroed bytes from local_take; buf is (address, n)
+            MirSlot slot = temp_n(2); // first: the length's temporaries come after it
+            into(lower_as(NODE(u, n->a)->b, T_U64), slot + 1);
+            MirSlot p = SLOT_PERM | L.perm;
+            L.perm += 2;
+            uint32_t size = type_layout(type_ref(t)).size;
+            if (size == 1)
+            {
+                MirInst *k = inst(MIR_COPY); // (not into: slot + 1 is a temp, and must keep the length)
+                k->d = p + 1;
+                k->a = slot + 1;
+            }
+            else
+            {
+                bini(MB_MUL, MV_U64, p + 1, slot + 1, size);
+            }
+            MirInst *c = inst(MIR_COPY);
+            c->d = SLOT_WIN | 0;
+            c->a = p + 1;
+            inst(MIR_CALL)->imm = sema_local_heap(0);
+            into(SLOT_WIN | 0, p);
+            into(p, slot);
+            L.heap_all[L.nheap_all++] = p;
+            L.nheap++;
+            push_local_n(token_name(TOK(u, n->tok)), slot, 2);
+            L.top = top + 2;
+            return;
+        }
         if (is_dyn(t)) // `ys: [..]u32 = x`: a slice of its value, or empty
         {
             MirSlot slot = temp_n(2);
@@ -6458,6 +6548,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
     L.f = out;
     L.errors = 0;
     L.top = L.max_top = L.perm = 0;
+    L.nheap_all = L.nheap = 0;
     L.nlocals = 0;
     L.ret = sema_fn_ret(u, fn);
     L.has_self = SYM(fn)->owner != 0;
@@ -6617,6 +6708,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
         inst(MIR_RET);
     }
 
+    give_heap_at_returns();
     finish_frame(out);
     if (L.errors == 0)
     {

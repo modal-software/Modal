@@ -711,6 +711,23 @@ void cache_note_body(Unit *u, NodeId body, SymId fn)
     walk_ast_iterative(u, body, note_refs, &nc);
 }
 
+// fn calls `to` with no name in its text: a `[n]T` local's local_take and local_give (R58).
+void cache_note_call(SymId fn, SymId to)
+{
+    if (!cx.cache || !fn || !to)
+    {
+        return;
+    }
+    uint32_t unit;
+    uint64_t id;
+    fn_ident(fn, &unit, &id);
+    if (dep_n <= unit)
+    {
+        return;
+    }
+    note(unit, id, to);
+}
+
 void cache_note_unit(Unit *u)
 {
     if (!cx.cache || dep_n <= u->id)
@@ -782,12 +799,13 @@ int cache_lookup(Unit *u)
         const CacheReach *row = &ld_reach[e->reach_at + r];
         uint32_t w;
         // std/array.modal and std/bytes.modal are loaded when checking meets an array's method
-        // or a []u8's stage, which a skipped file does not (study, I1): a reach into one of them
-        // loads that one here (a std file's path hash is of its path inside std: relative_hash)
+        // or a []u8's stage, and std/local.modal a `[n]T` local (R58), which a skipped file does
+        // not (study, I1): a reach into one of them loads that one here (a std file's path hash
+        // is of its path inside std: relative_hash)
         if (!unit_by_path(row->path, &w))
         {
-            static const char *const on_demand[] = {"array", "bytes"};
-            for (int k = 0; k < 2; k++)
+            static const char *const on_demand[] = {"array", "bytes", "local"};
+            for (int k = 0; k < 3; k++)
             {
                 char rel[32];
                 int n = snprintf(rel, sizeof(rel), "/%s.modal", on_demand[k]);

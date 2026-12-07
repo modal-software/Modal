@@ -394,6 +394,8 @@ SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint
 int module_type_fn_param(const Unit *u, NameId name, TypeId *out); // T, in a struct a type function made
 SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n); // the type function s was made by, or 0
 Unit *module_type_fn_home(const Unit *u); // a made unit's: the file that declares its type function
+SymId sema_local_heap(int give); // std/local.modal's local_take (0) or local_give (1), for `[n]T` locals
+int sema_local_heap_used(void);  // a `[n]T` local was checked: the program calls them
 // A method of u whose self names `binding` (`grid := type.each(...)` in u): attached once it is made.
 void module_each_method(Unit *u, NodeId method, NodeId binding);
 void sema_declare_method(Unit *u, NodeId decl, SymId owner); // resolve.c
@@ -406,6 +408,7 @@ void cache_unit_loaded(Unit *u);   // after declarations: computes the unit's ha
 void cache_open(const char *entry); // reads the cache of this program, if any
 int cache_lookup(Unit *u);          // 1: unchanged and checked clean before; counters replayed
 void cache_note_body(Unit *u, NodeId body, SymId fn); // fn's body was checked: the functions it names
+void cache_note_call(SymId fn, SymId to);             // fn calls `to`, which its text does not name
 void cache_note_unit(Unit *u);       // u was checked (clean or not): what its declarations name
 void cache_note_begin(Unit *u);      // what checking sees from now on is u's doing (NULL: no file's)
 SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)

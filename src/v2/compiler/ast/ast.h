@@ -134,6 +134,10 @@ enum
 // of it. On its AST_FIELD_DECL (tok: its type's first token); on the AST_SELECTOR the checker
 // puts in between (`xs` becomes `xs.<body>`), with the field in refs. C names it m_body.
 #define FIELD_BODY 1
+// On a local's AST_FIELD_DECL: `[n]T buf`, n known when it runs (R58). buf is a `*[..]T` over
+// n zeroed elements std/local.modal's local_take gives; local_give takes them back when the
+// function returns or the block ends. Its type node's b is n.
+#define FIELD_RUNTIME 4
 #define SELECTOR_BODY 0x40
 
 typedef struct AstNode

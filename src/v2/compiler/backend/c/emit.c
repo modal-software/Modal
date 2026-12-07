@@ -571,6 +571,7 @@ static int is_name_byte(char c)
 static size_t types_end;
 static SymId types_syms;
 static void emit_struct_after_fields(Emit *e, SymId st, uint8_t *defined);
+static int heap_used; // a `[n]T` local was written: m__heap_give is defined at the end
 static int c_struct(SymId st);
 static void out_struct_name(Emit *e, SymId st);
 
@@ -3013,7 +3014,8 @@ static int tail_call(Emit *e, NodeId id)
     Unit *u = e->u;
     const AstNode *n = NODE(u, id);
     SymId caller = e->fn;
-    if (n->kind != AST_CALL || !caller || (n->flags & AST_F_SINK) || sema_primitive(u, id))
+    if (n->kind != AST_CALL || !caller || (n->flags & AST_F_SINK) || sema_primitive(u, id) ||
+        (SYM(caller)->flags & SYM_F_LOCAL_HEAP)) // (a `[n]T` local's memory outlives the callee)
     {
         return 0;
     }
@@ -3488,6 +3490,41 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
         PUT(e, ";\n");
         return;
     case AST_FIELD_DECL: // a local with its type: its value converted to it, or zero
+        if (n->aux & FIELD_RUNTIME)
+        {
+            // `[n]u8 buf` (R58): local_take's zeroed bytes, given back by m__heap_give when the
+            // block is left by any path (C's cleanup, after a return's value is computed)
+            uint32_t size = type_layout(type_ref(u->types[id])).size;
+            heap_used = 1;
+            out_indent(e);
+            PUT(e, "void m__heap_give(uint64_t (*)[2]);\n");
+            out_indent(e);
+            PUT(e, "uint64_t m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[2] __attribute__((cleanup(m__heap_give))) = {0, (uint64_t)(");
+            emit_as(e, NODE(u, n->a)->b, T_U64);
+            char num[48];
+            snprintf(num, sizeof(num), ") * %uull};\n", size);
+            put(e, num);
+            out_indent(e);
+            PUT(e, "m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[0] = ");
+            out_fn_name(e, sema_local_heap(0));
+            PUT(e, "(m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[1]);\n");
+            out_indent(e);
+            PUT(e, "m_dyn v_");
+            out_tok(e, n->tok);
+            PUT(e, " = {(const void *)(uintptr_t)m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[0], m_heap_");
+            out_tok(e, n->tok);
+            snprintf(num, sizeof(num), "[1] / %uull};\n", size);
+            put(e, num);
+            return;
+        }
         if (type_kind(u->types[id]) == T_ARRAY) // its elements start at zero, or are init's
         {
             emit_array_local(e, id, u->types[id], n->b);
@@ -4655,6 +4692,12 @@ static int backend_c_end(const BackendJob *job)
                "    m_write_uint(e);\n}\n");
     }
 
+    if (heap_used) // the `[n]T` locals' cleanup (R58)
+    {
+        PUT(e, "void m__heap_give(uint64_t (*p)[2])\n{\n    ");
+        out_fn_name(e, sema_local_heap(1));
+        PUT(e, "((*p)[0], (*p)[1]);\n}\n");
+    }
     flush(e);
     late_structs(e);
     keep_reached(e);
