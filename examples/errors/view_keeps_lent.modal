@@ -1,0 +1,30 @@
+-- A view kept in a buffer a struct borrowed, not owns (R73): `buf` holds a `*[..]holder` its creator
+-- lent it, so what `keep` stores there is the lender's, and outlives the call. std's vec owns its buffer.
+vec := import("std").vec
+holder: struct { []u8 b, u8 k }
+buf: struct { *[..]holder items }
+keep(v: *buf, s: []u8) {
+    v.items[0].b = s
+}
+u64 lend(hs: *[..]holder) {
+    [3]u8 a = {}
+    buf w = buf{ items: hs }
+    keep(&w, a[0..])
+    return 0
+}
+u64 direct(hs: *[..]holder) {
+    [3]u8 a = {}
+    buf w = buf{ items: hs }
+    w.items[0].b = a[0..]
+    return 0
+}
+-- legal: a vec of its own ends with its function
+u64 own_vec() {
+    [3]u8 a = {}
+    vec([]u8) xs = {}
+    xs.(push: a[0..])
+    return xs.len
+}
+main(): u8 {
+    return 0
+}

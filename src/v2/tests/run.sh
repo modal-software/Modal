@@ -729,6 +729,10 @@ expect_output "nor where what a parameter holds points" "view_keeps_deep.modal:2
 expect_output "nor in a writable view of structs" "view_keeps_deep.modal:31:19.*.keep_dyn. keeps its parameter .s. in" $VKD
 expect_output "nor a method keeping it where its field points" "view_keeps_deep.modal:37:12.*.set. keeps its parameter .s. in" $VKD
 expect_no_output "a holder of its own is legal" "view_keeps_deep.modal:\(4[0-9]\|5[0-9]\):" $VKD
+VKL=$EX/errors/view_keeps_lent.modal
+expect_output "a view kept in a buffer a struct borrows, through a call" "view_keeps_lent.modal:12:15.*'keep' keeps its parameter 's' in" $VKL
+expect_output "nor stored directly in it" "view_keeps_lent.modal:18:21.*views 'a', an array local" $VKL
+expect_no_output "a vec of its own is legal" "view_keeps_lent.modal:\(2[0-9]\|3[0-9]\):" $VKL
 VL=$EX/errors/view_literal.modal
 expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
 expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL
