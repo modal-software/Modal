@@ -598,6 +598,7 @@ typedef struct
 static PwImm *pw_imms;
 static size_t pw_nimms, pw_imms_cap;
 static int immutable_root(Check *c, NodeId id, NodeId *ident);
+static void no_kept_write_ref(Check *c, NodeId value);
 
 static int pw_carries(TypeId t);
 // The same, at once for the numbers, bools and []u8 (most values): those cannot.
@@ -8736,6 +8737,10 @@ static void check_return(Check *c, NodeId id, NodeId value)
     }
     c->expect = value ? c->ret : T_NONE;
     TypeId got = value ? check_expr(c, value) : T_VOID;
+    if (value)
+    {
+        no_kept_write_ref(c, value); // `return &w`
+    }
     c->handled = saved_handled;
     c->returning_ref = 0;
     if (value)
@@ -10654,6 +10659,7 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
         c->pw_fork += fork; // a branch: it only reads what it shares
         c->expect = field ? symbol_type(c, field) : T_NONE; // `outer{ inner: v.{ ... } }`
         TypeId vt = check_expr(c, fn->a);
+        no_kept_write_ref(c, fn->a); // `h{ p: &w }`
         c->pw_fork -= fork;
         if (!field)
         {
@@ -10785,6 +10791,36 @@ static TypeId check_runtime_array(Check *c, NodeId id)
         dies_mark(c, &c->locals[c->nlocals - 1], DIES_GIVEN);
     }
     return t;
+}
+
+// `&w` with w immutable is legal only as a direct argument of a call, where R52 holds it to what the
+// callee writes. Kept in a variable (`p := &w`, `p = &w`), in a literal (`h{ p: &w }`) or in a result
+// (`return &w`), the reference would be a way to write w (`p.k = 5`): refused (R73).
+static void no_kept_write_ref(Check *c, NodeId value)
+{
+    Unit *u = c->u;
+    const AstNode *v = NODE(u, value);
+    while (v->kind == AST_PAREN_GROUP)
+    {
+        v = NODE(u, v->a);
+    }
+    NodeId ident = 0;
+    if (v->kind != AST_UNARY_OP || TOK(u, v->tok)->kind != TOK_AMP || NODE(u, v->a)->kind == AST_STRUCT_LIT ||
+        type_is_slice(u->types[v->a]))
+    {
+        return;
+    }
+    int how = immutable_root(c, v->a, &ident);
+    if (how)
+    {
+        const Token *rn = TOK(u, NODE(u, ident)->tok);
+        diag_at(u, v->tok, "error",
+                "'%.*s' is immutable (%s): a reference to it kept in a variable, a literal or a result could write it. Declare it "
+                "type-first, `T %.*s`, or give `&%.*s` to the call that uses it",
+                (int)rn->len, TSTART(rn),
+                how == 1 || how == 4 ? "bound with `:=`" : "declared name-first, `x: T`", (int)rn->len, TSTART(rn),
+                (int)rn->len, TSTART(rn));
+    }
 }
 
 static TypeId check_expr(Check *c, NodeId id)
@@ -11094,6 +11130,7 @@ static TypeId check_expr(Check *c, NodeId id)
         c->mv_target = 0;
         c->expect = target;
         TypeId value = check_expr(c, n->b);
+        no_kept_write_ref(c, n->b);
         pw_assign(c, n->a, n->b, n->tok);
         const AstNode *t = NODE(u, n->a);
         if (t->kind == AST_INDEX)
@@ -11363,6 +11400,7 @@ static TypeId check_expr(Check *c, NodeId id)
             c->guard = NODE(u, n->a)->kind == AST_CALL ? n->a : 0;
         }
         type = check_expr(c, n->a);
+        no_kept_write_ref(c, n->a);
         c->handled = saved_handled;
         c->guard = saved_guard;
         c->local_ref = 0;
@@ -11516,6 +11554,7 @@ static TypeId check_expr(Check *c, NodeId id)
             c->local_ref = frame == 1;
             c->expect = declared;
             TypeId init = check_expr(c, n->b);
+            no_kept_write_ref(c, n->b);
             c->local_ref = 0;
             if (!fits(init, declared))
             {
