@@ -7839,10 +7839,13 @@ typedef struct
     TypeId type;
     int all;     // a name took every value
     int n;
-    Exact lo[MAX_COVER], hi[MAX_COVER];
     int nstr;
-    uint32_t str[MAX_COVER]; // string literal tokens
     int overflow;
+    struct
+    {
+        Exact lo, hi;
+    } r[MAX_COVER]; // side by side: a few ranges are one page, where two arrays were two
+    uint32_t str[MAX_COVER]; // string literal tokens
 } Cover;
 
 static Exact cover_value(TypeId t, uint64_t v)
@@ -7868,9 +7871,9 @@ static int cover_has(const Cover *cv, Exact lo, Exact hi) // is [lo, hi] taken a
     }
     for (int i = 0; i < cv->n && lo <= hi; i++)
     {
-        if (cv->lo[i] <= lo && lo <= cv->hi[i])
+        if (cv->r[i].lo <= lo && lo <= cv->r[i].hi)
         {
-            lo = cv->hi[i] + 1;
+            lo = cv->r[i].hi + 1;
         }
     }
     return lo > hi;
@@ -7884,27 +7887,26 @@ static void cover_add(Cover *cv, Exact lo, Exact hi)
         return;
     }
     int at = 0;
-    while (at < cv->n && cv->lo[at] < lo)
+    while (at < cv->n && cv->r[at].lo < lo)
     {
         at++;
     }
-    memmove(&cv->lo[at + 1], &cv->lo[at], (size_t)(cv->n - at) * sizeof(Exact));
-    memmove(&cv->hi[at + 1], &cv->hi[at], (size_t)(cv->n - at) * sizeof(Exact));
-    cv->lo[at] = lo;
-    cv->hi[at] = hi;
+    memmove(&cv->r[at + 1], &cv->r[at], (size_t)(cv->n - at) * sizeof(cv->r[0]));
+    cv->r[at].lo = lo;
+    cv->r[at].hi = hi;
     cv->n++;
     int k = 0; // merge what touches
     for (int i = 1; i < cv->n; i++)
     {
-        if (cv->lo[i] <= cv->hi[k] + 1)
+        if (cv->r[i].lo <= cv->r[k].hi + 1)
         {
-            cv->hi[k] = cv->hi[i] > cv->hi[k] ? cv->hi[i] : cv->hi[k];
+            cv->r[k].hi = cv->r[i].hi > cv->r[k].hi ? cv->r[i].hi : cv->r[k].hi;
         }
         else
         {
             k++;
-            cv->lo[k] = cv->lo[i];
-            cv->hi[k] = cv->hi[i];
+            cv->r[k].lo = cv->r[i].lo;
+            cv->r[k].hi = cv->r[i].hi;
         }
     }
     cv->n = k + 1;
@@ -7921,10 +7923,10 @@ static int cover_overlap(const Cover *cv, Exact lo, Exact hi, Exact *olo, Exact 
 {
     for (int i = 0; i < cv->n; i++)
     {
-        if (cv->lo[i] <= hi && lo <= cv->hi[i])
+        if (cv->r[i].lo <= hi && lo <= cv->r[i].hi)
         {
-            *olo = cv->lo[i] > lo ? cv->lo[i] : lo;
-            *ohi = cv->hi[i] < hi ? cv->hi[i] : hi;
+            *olo = cv->r[i].lo > lo ? cv->r[i].lo : lo;
+            *ohi = cv->r[i].hi < hi ? cv->r[i].hi : hi;
             return 1;
         }
     }
@@ -8011,7 +8013,7 @@ static void cover_gaps(const Cover *cv, char *out, size_t cap)
     out[0] = 0;
     for (int i = 0; i <= cv->n && at <= end && len < cap; i++)
     {
-        Exact stop = i < cv->n ? cv->lo[i] - 1 : end;
+        Exact stop = i < cv->n ? cv->r[i].lo - 1 : end;
         if (stop >= at)
         {
             if (shown == 3)
@@ -8039,7 +8041,7 @@ static void cover_gaps(const Cover *cv, char *out, size_t cap)
         }
         if (i < cv->n)
         {
-            at = cv->hi[i] + 1;
+            at = cv->r[i].hi + 1;
         }
     }
 }
@@ -8609,7 +8611,11 @@ static TypeId check_match(Check *c, NodeId id)
     static Cover covers[16];
     for (int s = 0; s < ns; s++)
     {
-        covers[s] = (Cover){.type = types[s]};
+        // the counts only: lo, hi and str are read below n and nstr (a whole Cover is 9 KB, and
+        // zeroing it touched three pages per subject)
+        Cover *cv = &covers[s];
+        cv->type = types[s];
+        cv->all = cv->n = cv->nstr = cv->overflow = 0;
     }
     // The local each subject is (a name matched, or a parameter): its range fact in an arm.
     int subj_local[16];
