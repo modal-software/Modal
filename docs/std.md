@@ -430,6 +430,10 @@ at compile time, so what the program does at run time is known before it runs:
   the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program
   (its index is out of range). `ys := xs.copy()` (or `xs.(copy)`) is a second vec with xs's
   elements, in memory of its own (R54); a vec whose elements own memory is not copied this way.
+  A type function's struct is written type-first wherever a type is: a field `vec(u8) items`, a
+  parameter `vec(u32) xs` (mutable, as any type-first parameter), a result `vec(u32) made(u32 n)`.
+  What is between the parentheses must read as types: `get(self) u8 { }` and `f(n: u8) u8 { }`
+  stay functions.
 - **Moves: an owner has one owner** (R54). A struct with a writable slice field (`*[..]T`, named
   or its body, as std's vec) owns the memory the slice views; so does a struct that holds one by
   value, and an array of them. No word says it: the type's shape does. A `*[..]T` local or

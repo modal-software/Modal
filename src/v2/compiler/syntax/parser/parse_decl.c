@@ -60,6 +60,45 @@ const Token *length_bracket_end(const Token *t)
     return NULL;
 }
 
+// `vec(u8) items`, `vec(u32) made(u32 n)`: at t, a type function's struct written type-first (the
+// token after its ')' a name on the same line); then the name, else NULL. What is between the
+// parentheses reads as types: none empty, no `:`, `=` or name after a name at the top (those are
+// parameters: `get(self) u8 { }`, `f(n: u8) u8 { }`, the keyword profile's result).
+const Token *type_apply_end(const Token *t)
+{
+    if (t->kind != TOK_IDENTIFIER || t[1].kind != TOK_LPAREN || t[1].nl || t[2].kind == TOK_RPAREN)
+    {
+        return NULL;
+    }
+    int depth = 0;
+    const Token *k = t + 1;
+    for (; k->kind != TOK_EOF; k++)
+    {
+        if (k != t + 1 && k->nl)
+        {
+            return NULL;
+        }
+        depth += k->kind == TOK_LPAREN || k->kind == TOK_LBRACKET;
+        depth -= k->kind == TOK_RPAREN || k->kind == TOK_RBRACKET;
+        if (depth == 0)
+        {
+            break;
+        }
+        if (depth == 1 && (k->kind == TOK_COLON || k->kind == TOK_EQ || k->kind == TOK_DEFINE ||
+                           k->kind == TOK_NUMBER || k->kind == TOK_STRING || k->kind == TOK_LBRACE ||
+                           (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_IDENTIFIER) ||
+                           (k->kind == TOK_IDENTIFIER && is_self_token(TSTART(k), k->len))))
+        {
+            return NULL;
+        }
+    }
+    if (k->kind == TOK_EOF || k[1].kind != TOK_IDENTIFIER || k[1].nl)
+    {
+        return NULL;
+    }
+    return k + 1;
+}
+
 int type_starts_at(const Token *t)
 {
     switch (t->kind)
@@ -318,6 +357,7 @@ NodeId parse_params(Parser *p, int *has_self)
         const Token *t = p->current;
         // A literal after the type is a pattern (`u8 fact(u8 0): 1`).
         int type_first =
+            type_apply_end(t) != NULL || // `vec(u32) xs`
             (t->kind == TOK_IDENTIFIER && !t[1].nl &&
              (t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT || t[1].kind == TOK_NUMBER ||
               t[1].kind == TOK_STRING || (t[1].kind == TOK_MINUS && t[2].kind == TOK_NUMBER))) ||
@@ -1329,6 +1369,10 @@ static NodeId parse_declaration_one(Parser *p, DeclContext ctx)
         case TOK_COMMA:
             return 0; // handled by parse_declaration
         case TOK_LPAREN:
+            if (type_apply_end(t))
+            {
+                return parse_type_first(p); // `vec(u8) items`, `vec(u32) made(u32 n) { }`
+            }
             if (!(t[1].nl))
             {
                 parser_advance(p);

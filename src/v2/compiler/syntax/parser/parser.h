@@ -88,6 +88,7 @@ int parse_local(Parser *p, NodeList *into);   // `name: T = v`, `T name [= v]`, 
 NodeId parse_type(Parser *p);
 int type_starts_at(const Token *t);
 const Token *length_bracket_end(const Token *t); // `[N + 1]`: the token after the ']', or NULL
+const Token *type_apply_end(const Token *t);     // `vec(u8) xs`: the name after the type, or NULL
 NodeId parse_params(Parser *p, int *has_self);
 NodeId parse_import_items(Parser *p, const Token *open);
 
