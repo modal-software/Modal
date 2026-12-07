@@ -3,7 +3,7 @@
 -- body's, so a vec is read as an array is. push and pop are this file's: a stage reaches them,
 --
 --   vec := import("std").vec
---   xs: vec(u8) = {}           -- empty: no memory yet
+--   vec(u8) xs = {}            -- empty: no memory yet (type-first: push writes it)
 --   xs.(push: 'h')             -- push(&xs, 'h')
 --   c := xs.(pop)
 --   xs.(free)                  -- the memory goes back to the system

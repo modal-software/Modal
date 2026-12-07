@@ -1,0 +1,19 @@
+-- What is declared immutable is never written, a reference included (the owner, after R51): a
+-- reference to it may be given to a function that only reads (`show(&p)`), never to one that
+-- writes through it.
+print := import("std").io.print
+vec := import("std").vec
+point: struct { u32 x }
+nil fill(p: *[3]u32) { p[0] = 7 }
+nil setx(p: *point) { p.x = 5 }
+u32 show(p: *point): p.x
+main(): u8 {
+    a: [3]u32 = {}
+    fill(&a)
+    q := point{ x: 1 }
+    setx(&q)
+    print(show(&q))
+    xs: vec(u8) = {}
+    xs.(push: 1)
+    return 0
+}

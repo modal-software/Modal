@@ -406,8 +406,13 @@ at compile time, so what the program does at run time is known before it runs:
   value is a place (a name, a field, an element) of a struct or an array. A stage on a struct a
   type function made also reaches the functions of the file that declares it, as an array's reach
   std/array.modal's: `xs.(push: v)` with only `vec` imported.
-- **std's vec** (R51, std/vec.modal): `vec := import("std").vec`, then `xs: vec(u8) = {}` (empty,
-  no memory), `xs.(push: 'h')`, `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
+- **A reference to an immutable is read only** (the owner, R52): `a: [3]u32 = {}`, `q := point{...}`
+  and a type-last parameter may be given by reference to a function that reads (`show(&q)`), not to
+  one that writes through that parameter, itself or by a function it calls (`fill(&a)` is an
+  error that names where it writes). A stage's reference too: `xs.(push: v)` needs `vec(u8) xs`.
+  Not followed yet: a reference kept in a local first (`r := &a`, then `fill(r)`).
+- **std's vec** (R51, std/vec.modal): `vec := import("std").vec`, then `vec(u8) xs = {}` (empty,
+  no memory; type-first, since push writes it), `xs.(push: 'h')`, `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
   *[..]T, u64 cap }`: `xs[i]`, `xs.len`, `xs[1..]`, `for x: xs` are its body's. The memory is the
   system's, asked in Modal: room for 8 at the first push (mmap), twice as much when full (mremap:
   the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program

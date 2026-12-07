@@ -5,7 +5,7 @@ print := import("std").io.print
 vec := import("std").vec
 point: struct { u32 x, u32 y }
 main(): u8 {
-    xs: vec(u32) = {}
+    vec(u32) xs = {}
     for i: 1..20 {
         xs.(push: u32(i) * 3)
     }
@@ -16,7 +16,7 @@ main(): u8 {
     }
     top := xs.(pop)
     print(top, xs.len, s, xs[1..3][0])
-    ps: vec(point) = {}
+    vec(point) ps = {}
     ps.(push: point{ x: 1, y: 2 })
     ps.(push: point{ x: 3, y: 4 })
     ps[0].y = 9

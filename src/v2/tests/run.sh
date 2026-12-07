@@ -599,6 +599,11 @@ SW=$EX/errors/slice_words.modal
 expect_output "only a held slice has its .len assigned" "slice_words.modal:5:12.*only a slice a field holds has its" $SW
 expect_output "a held slice's .len: the field is mutable" "slice_words.modal:9:14.*'xs' is immutable" $SW
 expect_output "a held slice's .len is a u64" "slice_words.modal:13:12.*cannot assign bool to a slice's len" $SW
+IR=$EX/errors/immutable_refs.modal
+expect_output "an immutable array is not given to a writer" "immutable_refs.modal:12:11.*local 'a' is immutable.*'fill' writes through the reference" $IR
+expect_output "a bound struct is not given to a writer" "immutable_refs.modal:14:11.*'q' is immutable (bound with.*'setx' writes" $IR
+expect_output "a stage does not give an immutable vec to push" "immutable_refs.modal:17:5.*local 'xs' is immutable.*'push' writes through what the stage gives it" $IR
+expect_no_output "a reader may take a reference to an immutable" "immutable_refs.modal:15:" $IR
 BC=$EX/errors/bound.modal
 expect_output "bound: a bound call takes no arguments" "bound.modal:7:.*holds a call with its arguments already given" $BC
 expect_output "bound: a bound call is not its result" "bound.modal:8:.*cannot be applied to function inc and int" $BC

@@ -548,6 +548,20 @@ static PwEdge *pw_edges;
 static size_t pw_nedges, pw_edges_cap;
 static PwFork *pw_forks;
 static size_t pw_nforks, pw_forks_cap;
+// `fill(&a)`, `xs.(push: v)`: a reference to an immutable local given to a function (the owner,
+// after R51: what is declared immutable is never written, a reference included).
+typedef struct
+{
+    Unit *u;
+    Token name; // a copy: the body's tokens are gone by the end
+    SymId callee;
+    uint32_t param;
+    uint8_t how;   // immutable_root's
+    uint8_t stage; // the `&` is the stage's
+} PwImm;
+static PwImm *pw_imms;
+static size_t pw_nimms, pw_imms_cap;
+static int immutable_root(Check *c, NodeId id, NodeId *ident);
 
 static int pw_carries(TypeId t);
 // The same, at once for the numbers, bools and []u8 (most values): those cannot.
@@ -6874,6 +6888,15 @@ static uint32_t pw_call_tok(const Unit *u, NodeId call)
 static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call)
 {
     Unit *u = c->u;
+    const AstNode *en = NODE(u, expr);
+    NodeId ident = 0;
+    int how = en->kind == AST_UNARY_OP && TOK(u, en->tok)->kind == TOK_AMP ? immutable_root(c, en->a, &ident) : 0;
+    if (how) // `fill(&a)` with a type-last: an error if fill writes through it (sema_forks_finish)
+    {
+        pw_imms = (PwImm *)grow(pw_imms, &pw_imms_cap, pw_nimms + 1, sizeof(PwImm));
+        pw_imms[pw_nimms++] = (PwImm){u, *TOK(u, NODE(u, ident)->tok), fn, param, (uint8_t)how,
+                                      (uint8_t)(en->tok == u->amp_tok)};
+    }
     if ((!pw_depth && !c->pw_fork) || (param != PW_SELF && !pw_may_carry(u->types[expr])))
     {
         return; // (a number given leads nowhere)
@@ -8384,6 +8407,47 @@ static TypeId check_slice(Check *c, NodeId id, TypeId base)
         note_panic(c, PANIC_INDEX);
     }
     return type_make(type_kind(base) == T_DYN_MUT ? T_DYN_MUT : T_DYN, type_ref(base)); // a writing one's slices write
+}
+
+// `&a`, `&q.inner`, `&a[2]`: the local or parameter a reference is taken of, reached by fields and
+// elements without a reference on the way (through one, the place is the pointee's). Its name's
+// node in *ident, and how it is immutable: 1 bound (`a := ...`), 2 a type-last local, 3 a type-last
+// parameter; 0 when it may be written (type-first), or is no local.
+static int immutable_root(Check *c, NodeId id, NodeId *ident)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    for (int depth = 0; depth < 64; depth++)
+    {
+        int field = n->kind == AST_SELECTOR &&
+                    ((n->aux & SELECTOR_BODY) || (u->refs[id] && SYM(u->refs[id])->kind == SYM_FIELD));
+        int element = n->kind == AST_INDEX && !(n->aux & (INDEX_FROM | INDEX_TO));
+        if (n->kind == AST_PAREN_GROUP)
+        {
+            id = n->a;
+        }
+        else if ((field || element) && type_kind(u->types[n->a]) != T_PTR && !type_is_slice(u->types[n->a]) &&
+                 u->types[n->a] != T_STR)
+        {
+            id = n->a;
+        }
+        else
+        {
+            break;
+        }
+        n = NODE(u, id);
+    }
+    if (n->kind != AST_IDENT || (c->has_self && is_self_node(u, id)))
+    {
+        return 0;
+    }
+    int k = local_find(c, token_name(TOK(u, n->tok)));
+    if (k < 0 || c->locals[k].mut || c->locals[k].context)
+    {
+        return 0;
+    }
+    *ident = id;
+    return c->locals[k].bound ? 1 : c->locals[k].param ? 3 : 2;
 }
 
 // `&x[1..]`: a slice that writes (as Rust's `&mut y[1..]`), of an array the function may change:
@@ -11136,9 +11200,10 @@ static int pw_fork_order(const void *a, const void *b)
 // Once every body is checked: no branch of a fork writes what the branches share (study G1). A
 // branch is given the fork's value, and the module's variables are everyone's; a device register
 // is touched in an order, so a branch touches none.
+static void pw_imms_finish(const uint8_t *unknown, size_t nunknown);
 void sema_forks_finish(void)
 {
-    if (!pw_nforks)
+    if (!pw_nforks && !pw_nimms)
     {
         return;
     }
@@ -11200,8 +11265,60 @@ void sema_forks_finish(void)
                      len, name, place);
         }
     }
+    pw_imms_finish(unknown, nunknown);
     free(unknown);
     pw_nforks = 0;
+}
+
+// Each reference to an immutable local given to a function that writes through it is an error.
+static int pw_imm_order(const void *a, const void *b)
+{
+    const PwImm *x = (const PwImm *)a, *y = (const PwImm *)b;
+    if (x->u != y->u)
+    {
+        return x->u->id < y->u->id ? -1 : 1;
+    }
+    if (x->name.off != y->name.off)
+    {
+        return x->name.off < y->name.off ? -1 : 1;
+    }
+    return (x->callee > y->callee) - (x->callee < y->callee);
+}
+
+static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
+{
+    qsort(pw_imms, pw_nimms, sizeof(PwImm), pw_imm_order);
+    for (size_t k = 0; k < pw_nimms; k++)
+    {
+        const PwImm *f = &pw_imms[k];
+        if ((k && pw_imm_order(f, &pw_imms[k - 1]) == 0) || !(pw_cl[f->callee] & f->param) ||
+            (f->callee < nunknown && unknown[f->callee] && cx.units[SYM(f->callee)->unit].errors))
+        {
+            continue; // (a body checked twice: once; one that did not check: reported already)
+        }
+        int len, pl, nl = (int)f->name.len;
+        const char *name = symbol_name(f->callee, &len), *ns = TSTART(&f->name);
+        const char *param = pw_param_name(f->callee, f->param, &pl);
+        char where[300];
+        pw_source(f->callee, f->param, where, sizeof(where));
+        char fix[200];
+        if (f->how == 1)
+        {
+            snprintf(fix, sizeof(fix), "declare it type-first, `T %.*s = ...`", nl, ns);
+        }
+        else
+        {
+            snprintf(fix, sizeof(fix), "declare it type-first, `T %.*s`%s", nl, ns,
+                     f->stage ? " (`vec(u8) xs = {}`)" : "");
+        }
+        char said[120];
+        snprintf(said, sizeof(said), f->how == 1 ? "bound with `%.*s := ...`" : "declared `%.*s: T`", nl, ns);
+        diag_tok(f->u, &f->name, "error",
+                 "%s'%.*s' is immutable (%s), and '%.*s' writes through %s (its parameter '%.*s', %s): %s",
+                 f->how == 3 ? "parameter " : f->how == 2 ? "local " : "", nl, ns, said, len, name,
+                 f->stage ? "what the stage gives it" : "the reference", pl, param, where, fix);
+    }
+    pw_nimms = 0;
 }
 
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",
