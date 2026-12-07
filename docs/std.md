@@ -375,6 +375,12 @@ at compile time, so what the program does at run time is known before it runs:
   its elements cannot be assigned, and a local, a result, a field or a mutable parameter of it
   is an error until std's `array` and `vec` (study, "À espera do dono: o tipo array da std").
   `[]u8` keeps its own representation (the string's: a pointer to its length and bytes).
+- **Slices, as in Rust** (the owner, R44): `x[2..]` is the elements from 2 to the end, `x[..2]`
+  the first 2, each a `[..]T` over x's own elements (nothing is copied); a slice slices again
+  (`parte[..2]`), goes to a `[..]T` parameter, or is bound to an immutable local (`parte :=
+  x[2..]`, `ys: [..]u32 = x`). A bound the compiler knows is checked now, any other when it runs
+  ("slice out of range"). `x[a..b]` is not decided (Modal's `..` takes its end, Rust's does not),
+  and a `[]u8` is not sliced yet.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

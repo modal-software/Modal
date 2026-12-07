@@ -2310,6 +2310,49 @@ static void emit_index(Emit *e, NodeId id)
     Unit *u = e->u;
     const AstNode *n = NODE(u, id);
     TypeId at = u->types[n->a];
+    if (n->aux & (INDEX_FROM | INDEX_TO)) // `xs[a..]`, `xs[..n]`: a slice over the same elements
+    {
+        char tmp[32], k[32];
+        snprintf(tmp, sizeof(tmp), "m_i%u", id);
+        snprintf(k, sizeof(k), "m_k%u", id);
+        PUT(e, "({ m_dyn ");
+        put(e, tmp);
+        PUT(e, " = ");
+        emit_as(e, n->a, u->types[id]);
+        PUT(e, "; uint64_t ");
+        put(e, k);
+        PUT(e, " = m_index((uint64_t)(");
+        emit_expr(e, n->b);
+        PUT(e, "), ");
+        put(e, tmp);
+        PUT(e, ".len + 1, ");
+        out_place(e, n->tok, (n->aux & INDEX_FROM) ? "slice out of range (its start is past the end)"
+                                                   : "slice out of range (longer than what it slices)");
+        PUT(e, "); ");
+        if (n->aux & INDEX_FROM)
+        {
+            PUT(e, "(m_dyn){(const char *)");
+            put(e, tmp);
+            PUT(e, ".ptr + ");
+            put(e, k);
+            PUT(e, " * sizeof(");
+            out_type(e, type_ref(u->types[id]), n->tok);
+            PUT(e, "), ");
+            put(e, tmp);
+            PUT(e, ".len - ");
+            put(e, k);
+            PUT(e, "}; })");
+        }
+        else
+        {
+            PUT(e, "(m_dyn){");
+            put(e, tmp);
+            PUT(e, ".ptr, ");
+            put(e, k);
+            PUT(e, "}; })");
+        }
+        return;
+    }
     if (at == T_STR)
     {
         char tmp[32];

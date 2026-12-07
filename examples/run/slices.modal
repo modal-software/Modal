@@ -1,0 +1,26 @@
+-- Slices, as in Rust (the owner, after R43): `x[2..]` is the elements from 2 to the end, and
+-- `x[..2]` the first 2, each a [..]T over x's own elements (nothing is copied). A slice can be
+-- sliced again, passed to a [..]T parameter, or bound to an immutable local.
+print := import("std").io.print
+u64 sum(xs: [..]u32) {
+    u64 t
+    for x: xs { t = t + u64(x) }
+    return t
+}
+main(): u8 {
+    [5]u32 x
+    for i: 0..4 { x[i] = u32(i + 1) * 10 }
+    parte := x[2..]
+    print(parte.len, parte[0], sum(parte))
+    primeiros := x[..2]
+    print(primeiros.len, primeiros[1], sum(x[..3]), sum(x[1..]))
+    meio := parte[..2]
+    print(meio.len, meio[1], sum(meio[1..]))
+    vazio := x[5..]
+    print(vazio.len, sum(vazio))
+    ys: [..]u32 = x
+    print(ys.len, sum(ys))
+    n := u64(x[0]) / 5
+    print(sum(x[n..]))
+    return 0
+}

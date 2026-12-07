@@ -441,13 +441,32 @@ static NodeId led_index(Parser *p, NodeId left)
     const Token *open = p->current;
     parser_advance(p);
     p->paren_depth++;
+    uint16_t slice = 0;
+    if (parser_match(p, TOK_DOTDOT)) // `xs[..n]`: the first n
+    {
+        slice = INDEX_TO;
+    }
     NodeId index = parse_precedence(p, PREC_NONE);
+    if (index && !slice && p->current->kind == TOK_DOTDOT) // `xs[a..]`: from a to the end
+    {
+        parser_advance(p);
+        if (p->current->kind != TOK_RBRACKET)
+        {
+            parser_error_at(p, p->current, "a slice is `xs[a..]` (from a to the end) or `xs[..n]` (the first n): "
+                            "`xs[a..b]` is not decided yet, since Modal's `..` takes its end and Rust's does not");
+            p->paren_depth--;
+            return 0;
+        }
+        slice = INDEX_FROM;
+    }
     p->paren_depth--;
     if (!index || !parser_consume(p, TOK_RBRACKET, "expected ']' after the index"))
     {
         return 0;
     }
-    return node_new(p->unit, AST_INDEX, tok_idx(p, open), left, index);
+    NodeId n = node_new(p->unit, AST_INDEX, tok_idx(p, open), left, index);
+    NODE(p->unit, n)->aux = slice;
+    return n;
 }
 
 // A stage without a pattern, applied to `value`: a name alone is a function given the value

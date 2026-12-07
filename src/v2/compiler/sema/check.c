@@ -8136,8 +8136,44 @@ static int is_zero_literal(const Unit *u, NodeId e)
 static void dyn_only_param(Unit *u, uint32_t tok)
 {
     diag_at(u, tok, "error",
-            "a slice ([..]T) is, for now, the type of an immutable parameter only (`xs: [..]u32`): it reads the "
-            "caller's array in place. A local, a result, a field or a mutable one is not built yet");
+            "a slice ([..]T) is, for now, an immutable parameter's or local's type (`xs: [..]u32`, `ys := xs[2..]`): "
+            "it reads an array in place. A result, a field or a mutable one is not built yet");
+}
+
+// `xs[a..]`, `xs[..n]`: a slice, as in Rust (the owner, after R43), of an array, of what a
+// pointer to one points to, or of another slice: a [..]T over the same elements. A bound the
+// compiler knows is checked against an array's length now; any other, when it runs.
+static TypeId check_slice(Check *c, NodeId id, TypeId base)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)
+    {
+        base = type_ref(base);
+    }
+    if (type_kind(base) != T_ARRAY && type_kind(base) != T_DYN)
+    {
+        char got[64];
+        diag_at(u, n->tok, "error",
+                base == T_STR ? "a []u8 cannot be sliced yet: it keeps the string's representation (R40)"
+                              : "only an array or a slice can be sliced, not %s",
+                type_str(base, got, sizeof(got)));
+        return T_NONE;
+    }
+    Exact k;
+    int known = exact_value(u, n->b, &k);
+    if (known && type_kind(base) == T_ARRAY && (k < 0 || k > (Exact)type_len(base)))
+    {
+        char got[64];
+        diag_at(u, NODE(u, n->b)->tok, "error", "%s %lld is past the end of %s (0 to %u)",
+                (n->aux & INDEX_FROM) ? "the slice's start" : "the slice's length", (long long)k,
+                type_str(base, got, sizeof(got)), type_len(base));
+    }
+    if (!known || type_kind(base) == T_DYN)
+    {
+        note_panic(c, PANIC_INDEX);
+    }
+    return type_make(T_DYN, type_ref(base));
 }
 
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
@@ -8769,6 +8805,11 @@ static TypeId check_expr(Check *c, NodeId id)
             type = T_NONE;
             break;
         }
+        if (n->aux & (INDEX_FROM | INDEX_TO))
+        {
+            type = check_slice(c, id, base);
+            break;
+        }
         if (base == T_STR)
         {
             note_panic(c, PANIC_INDEX);
@@ -9006,11 +9047,7 @@ static TypeId check_expr(Check *c, NodeId id)
         c->handled = saved_handled;
         c->guard = saved_guard;
         c->local_ref = 0;
-        if (type_kind(type) == T_DYN)
-        {
-            dyn_only_param(u, n->tok); // `ys := xs`: a local of it waits for array and vec
-            type = T_NONE;
-        }
+
         if (n->b) // the value, then the error (guards.md §5)
         {
             const Token *second = TOK(u, n->b);
@@ -9110,9 +9147,9 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_FIELD_DECL: // a local with its type: `name: T = v`, `T name [= v]` (parse_local)
     {
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
-        if (type_kind(declared) == T_DYN)
+        if (type_kind(declared) == T_DYN && (n->flags & AST_F_MUT))
         {
-            dyn_only_param(u, n->tok);
+            dyn_only_param(u, n->tok); // `[..]u32 ys = xs`: a slice that writes waits (`ys: [..]u32 = xs` reads)
             declared = T_NONE;
         }
         if (n->b && is_zero_literal(u, n->b)) // `c: [3]u16 = {}`: the zero value, as `[3]u16 c` starts

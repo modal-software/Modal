@@ -1717,8 +1717,47 @@ static MirSlot lower_struct_addr(NodeId id);
 static MirSlot element_addr(NodeId id, uint32_t *off);
 static void unsupported(uint32_t tok, const char *what);
 
-// The two slots of a `[..]T` (its address, then its length): a parameter's, the one place a
-// `[..]T` comes from for now.
+static MirSlot array_addr(NodeId arr, uint32_t tok);
+static MirSlot emit_const(uint64_t v);
+static void copy_slots(MirSlot dst, MirSlot src, uint32_t k);
+static MirSlot lower_as(NodeId id, TypeId want);
+static MirSlot string_slot(const uint8_t *bytes, size_t n);
+static MirInst *bini(uint8_t op, int var, MirSlot d, MirSlot a, uint64_t imm);
+static void dyn_into(NodeId id, MirSlot b);
+
+// Goes on when `a op b` (unsigned), else traps with `what` at tok: a bounds check.
+static void index_trap(int op, MirSlot a, MirSlot b, uint32_t tok, const char *what)
+{
+    Unit *u = L.u;
+    uint32_t ok = new_label();
+    MirSlot t = temp();
+    MirInst *c = inst(MIR_BIN);
+    c->sub = op;
+    c->var = MV_U64;
+    c->d = t;
+    c->a = a;
+    c->b = b;
+    MirInst *j = inst(MIR_JNZ);
+    j->a = t;
+    j->imm = ok;
+    int line, col;
+    source_pos(u->src, TSTART(TOK(u, tok)), &line, &col);
+    char text[600], place[540], shown[540];
+    int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
+    trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown,
+               sizeof(shown));
+    int k = snprintf(text, sizeof(text), "%s: %s\n", shown, what);
+    k = k < 0 ? 0 : k >= (int)sizeof(text) ? (int)sizeof(text) - 1 : k;
+    MirSlot msg = string_slot((const uint8_t *)text, (size_t)k);
+    MirInst *tr = inst(MIR_TRAP);
+    tr->a = msg;
+    tr->imm = PANIC_INDEX;
+    L.f->strings[L.f->nstrings - 1].panic = (uint8_t)tr->imm;
+    place_label(ok);
+}
+
+// The two slots of a `[..]T` (its address, then its length): a parameter's or a local's, or
+// new ones holding what id makes (a slice `xs[a..]`, an array, a pointer to one).
 static MirSlot dyn_slots(NodeId id)
 {
     Unit *u = L.u;
@@ -1730,12 +1769,75 @@ static MirSlot dyn_slots(NodeId id)
     }
     MirSlot slot;
     int ref;
-    if (n->kind == AST_IDENT && find_local_ref(token_name(TOK(u, n->tok)), &slot, &ref) && !ref)
+    if (n->kind == AST_IDENT && is_dyn(u->types[id]) && find_local_ref(token_name(TOK(u, n->tok)), &slot, &ref) &&
+        !ref)
     {
         return slot;
     }
-    unsupported(n->tok, "a slice ([..]T) that is not a parameter's name");
-    return temp_n(2);
+    MirSlot b = temp_n(2);
+    dyn_into(id, b);
+    return b;
+}
+
+// What id makes, as a `[..]T`, into the slots b and b + 1. A slice: `xs[a..]` starts a elements
+// on and is a shorter, `xs[..n]` is n long; either is checked against the length first.
+static void dyn_into(NodeId id, MirSlot b)
+{
+    Unit *u = L.u;
+    const AstNode *n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    TypeId at = u->types[id];
+    if (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        MirSlot v = dyn_slots(n->a);
+        MirSlot k = lower_as(n->b, T_U64);
+        index_trap(MB_LE, k, v + 1, n->tok,
+                   (n->aux & INDEX_FROM) ? "slice out of range (its start is past the end)"
+                                         : "slice out of range (longer than what it slices)");
+        if (n->aux & INDEX_TO)
+        {
+            into(v, b);
+            into(k, b + 1);
+            return;
+        }
+        uint32_t size = type_layout(type_ref(at)).size;
+        MirSlot o = k;
+        if (size != 1)
+        {
+            o = temp();
+            bini(MB_MUL, MV_U64, o, k, size);
+        }
+        MirInst *add = inst(MIR_BIN);
+        add->sub = MB_ADD;
+        add->var = MV_U64;
+        add->d = b;
+        add->a = v;
+        add->b = o;
+        MirInst *sub = inst(MIR_BIN);
+        sub->sub = MB_SUB;
+        sub->var = MV_U64;
+        sub->d = b + 1;
+        sub->a = v + 1;
+        sub->b = k;
+        return;
+    }
+    if (is_dyn(at))
+    {
+        copy_slots(b, dyn_slots(id), 2);
+        return;
+    }
+    if (type_kind(at) == T_ARRAY || (type_kind(at) == T_PTR && type_kind(type_ref(at)) == T_ARRAY))
+    {
+        TypeId arr = type_kind(at) == T_PTR ? type_ref(at) : at;
+        into(type_kind(at) == T_PTR ? lower_expr(id) : array_addr(id, n->tok), b);
+        into(emit_const(type_len(arr)), b + 1);
+        return;
+    }
+    unsupported(n->tok, "this slice ([..]T)");
 }
 static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
 static MirSlot array_addr(NodeId arr, uint32_t tok);
@@ -3784,17 +3886,7 @@ static MirSlot lower_call(NodeId id)
         if (is_dyn(pt)) // `[..]T`: the address and length of the array given, or the `[..]T` passed on
         {
             MirSlot b = calls_after || inline_body ? temp_n(2) : (SLOT_WIN | win);
-            TypeId at = u->types[a];
-            if (is_dyn(at))
-            {
-                copy_slots(b, dyn_slots(a), 2);
-            }
-            else
-            {
-                TypeId arr = type_kind(at) == T_PTR ? type_ref(at) : at;
-                into(type_kind(at) == T_PTR ? lower_expr(a) : array_addr(a, NODE(u, a)->tok), b);
-                into(emit_const(type_len(arr)), b + 1);
-            }
+            dyn_into(a, b);
             args[nargs] = b;
             argk[nargs] = 2;
             win += 2;
@@ -4189,31 +4281,7 @@ static MirSlot element_addr(NodeId id, uint32_t *off)
     {
         MirSlot v = dyn_slots(n->a);
         MirSlot i = lower_as(n->b, T_U64);
-        uint32_t ok = new_label();
-        MirSlot t = temp();
-        MirInst *c = inst(MIR_BIN);
-        c->sub = MB_LT;
-        c->var = MV_U64;
-        c->d = t;
-        c->a = i;
-        c->b = v + 1;
-        MirInst *j = inst(MIR_JNZ);
-        j->a = t;
-        j->imm = ok;
-        int line, col;
-        source_pos(u->src, TSTART(TOK(u, n->tok)), &line, &col);
-        char text[600], place[540], shown[540];
-        int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
-        trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown,
-                   sizeof(shown));
-        int k = snprintf(text, sizeof(text), "%s: index out of range (past the array's length)\n", shown);
-        k = k < 0 ? 0 : k >= (int)sizeof(text) ? (int)sizeof(text) - 1 : k;
-        MirSlot msg = string_slot((const uint8_t *)text, (size_t)k);
-        MirInst *tr = inst(MIR_TRAP);
-        tr->a = msg;
-        tr->imm = PANIC_INDEX;
-        L.f->strings[L.f->nstrings - 1].panic = (uint8_t)tr->imm;
-        place_label(ok);
+        index_trap(MB_LT, i, v + 1, n->tok, "index out of range (past the array's length)");
         uint32_t size = type_layout(type_ref(at)).size;
         MirSlot o = i;
         if (size != 1)
@@ -5387,6 +5455,14 @@ static void lower_stmt(NodeId id)
             }
             return;
         }
+        if (is_dyn(u->types[id])) // `parte := x[2..]`: a slice, its address and length
+        {
+            MirSlot slot = temp_n(2);
+            dyn_into(n->a, slot);
+            push_local_n(token_name(TOK(u, n->tok)), slot, 2);
+            L.top = top + 2;
+            return;
+        }
         if (is_array(u->types[id])) // `c := a`: a copy of a's elements
         {
             uint32_t k = slots_of(u->types[id]);
@@ -5425,6 +5501,22 @@ static void lower_stmt(NodeId id)
     case AST_FIELD_DECL: // a local with its type: its value converted to it, or zero
     {
         TypeId t = u->types[id];
+        if (is_dyn(t)) // `ys: [..]u32 = x`: a slice of its value, or empty
+        {
+            MirSlot slot = temp_n(2);
+            if (n->b)
+            {
+                dyn_into(n->b, slot);
+            }
+            else
+            {
+                into(emit_const(0), slot);
+                into(emit_const(0), slot + 1);
+            }
+            push_local_n(token_name(TOK(u, n->tok)), slot, 2);
+            L.top = top + 2;
+            return;
+        }
         if (is_array(t)) // its elements start at zero, or are a copy of its value's
         {
             uint32_t k = slots_of(t);
