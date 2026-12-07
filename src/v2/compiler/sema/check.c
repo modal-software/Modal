@@ -1402,7 +1402,12 @@ static int fits(TypeId from, TypeId to)
     if (type_kind(to) == T_DYN) // `[..]T` takes an array of T, or a reference to one: its address and length
     {
         TypeId a = type_kind(from) == T_PTR ? type_ref(from) : from;
-        return type_kind(a) == T_ARRAY && type_ref(a) == type_ref(to);
+        return (type_kind(a) == T_ARRAY || type_kind(from) == T_DYN_MUT) && type_ref(a) == type_ref(to);
+    }
+    if (type_kind(to) == T_DYN_MUT) // `*[..]T`, a slice that writes: `&a`, or `&x[1..]`
+    {
+        return type_kind(from) == T_PTR && type_kind(type_ref(from)) == T_ARRAY &&
+               type_ref(type_ref(from)) == type_ref(to);
     }
     return 0; // a value is never a reference by itself: `&x` makes one (and `*p` reads one)
 }
@@ -1861,6 +1866,10 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
     case AST_TYPE_PTR:
     {
         TypeId elem = resolve_type(u, n->a, owner, loud);
+        if (type_kind(elem) == T_DYN) // `*[..]T`: a slice that writes the elements it views
+        {
+            return type_make(T_DYN_MUT, type_ref(elem));
+        }
         return elem == T_NONE ? T_NONE : type_make(T_PTR, elem);
     }
     case AST_TYPE_FUNC: // `function(T): U`: a function given while compiling (the bound one, in a specialization)
@@ -4102,7 +4111,7 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
         {
             at = type_ref(at);
         }
-        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_kind(at) == T_DYN)
+        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_is_slice(at))
         {
             at = type_ref(at); // `[..]T` given a `[..]u32`
         }
@@ -6269,7 +6278,7 @@ static TypeId check_for(Check *c, NodeId id)
         TypeId xt = check_expr(c, what);
         TypeId at = type_kind(xt) == T_PTR ? type_ref(xt) : xt;
         TypeId elem = at == T_STR ? T_U8
-                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE || type_kind(at) == T_DYN ? type_ref(at)
+                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE || type_is_slice(at) ? type_ref(at)
                                                                                                          : T_NONE;
         if (xt != T_NONE && xt != T_EXTERN && elem == T_NONE)
         {
@@ -6402,7 +6411,7 @@ static TypeId check_selector(Check *c, NodeId id)
     TypeId base = (is_self_node(u, n->a) && c->has_self) ? set_type(c, n->a, self_type(c))
                                                          : check_expr(c, n->a);
     SymId s = struct_of(base);
-    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY || type_kind(base) == T_DYN ||
+    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY || type_is_slice(base) ||
                                  (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)))
     {
         return T_U64; // every collection's length (an array's: a constant)
@@ -8151,7 +8160,7 @@ static TypeId check_slice(Check *c, NodeId id, TypeId base)
     {
         base = type_ref(base);
     }
-    if (type_kind(base) != T_ARRAY && type_kind(base) != T_DYN)
+    if (type_kind(base) != T_ARRAY && !type_is_slice(base))
     {
         char got[64];
         diag_at(u, n->tok, "error",
@@ -8169,11 +8178,62 @@ static TypeId check_slice(Check *c, NodeId id, TypeId base)
                 (n->aux & INDEX_FROM) ? "the slice's start" : "the slice's length", (long long)k,
                 type_str(base, got, sizeof(got)), type_len(base));
     }
-    if (!known || type_kind(base) == T_DYN)
+    if (!known || type_is_slice(base))
     {
         note_panic(c, PANIC_INDEX);
     }
-    return type_make(T_DYN, type_ref(base));
+    return type_make(type_kind(base) == T_DYN_MUT ? T_DYN_MUT : T_DYN, type_ref(base)); // a writing one's slices write
+}
+
+// `&x[1..]`: a slice that writes (as Rust's `&mut y[1..]`), of an array the function may change:
+// a mutable local or parameter (type-first), what a pointer points to, or a slice that writes.
+// 0 after saying why not.
+static int writable_slice(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    if (n->kind != AST_INDEX || !(n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        diag_at(u, n->tok, "error", "`&` makes a slice that writes from a slice expression, `&x[1..]`: "
+                "a slice that reads cannot be made one that writes");
+        return 0;
+    }
+    id = n->a;
+    n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    TypeId base = u->types[id];
+    if (type_kind(base) == T_DYN_MUT || (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY))
+    {
+        return 1;
+    }
+    if (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        return writable_slice(c, id); // `&x[1..][..2]`: x's
+    }
+    if (type_kind(base) == T_ARRAY && n->kind == AST_IDENT)
+    {
+        int at = local_find(c, token_name(TOK(u, n->tok)));
+        if (at >= 0 && c->locals[at].mut)
+        {
+            return 1;
+        }
+        const Token *name = TOK(u, n->tok);
+        diag_at(u, n->tok, "error", "'%.*s' is immutable: a slice that writes needs an array declared type-first, "
+                "`[N]T %.*s`", name->len, TSTART(name), name->len, TSTART(name));
+        return 0;
+    }
+    diag_at(u, n->tok, "error", "a slice that writes is of a local or parameter array, of what a pointer points to, "
+            "or of another slice that writes");
+    return 0;
 }
 
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
@@ -8294,7 +8354,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     result_of = kind == AST_FN_LIT ? 0 : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(u, ret_node, owner, 1);
     result_of = outer_result;
-    if (type_kind(c->ret) == T_DYN)
+    if (type_is_slice(c->ret))
     {
         dyn_only_param(u, ret_node ? NODE(u, ret_node)->tok : NODE(u, fn)->tok);
         c->ret = T_NONE;
@@ -8321,7 +8381,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         if (!is_self_token(TSTART(name), (int)name->len))
         {
             TypeId pt = param_type(u, p, owner, 1);
-            if (type_kind(pt) == T_DYN && (NODE(u, p)->flags & AST_F_MUT))
+            if (type_is_slice(pt) && (NODE(u, p)->flags & AST_F_MUT))
             {
                 dyn_only_param(u, NODE(u, p)->tok); // `[..]u32 xs`: the view is read, never written
             }
@@ -8699,6 +8759,10 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             type = operand;
         }
+        else if (op == TOK_AMP && type_is_slice(operand))
+        {
+            type = writable_slice(c, n->a) ? type_make(T_DYN_MUT, type_ref(operand)) : T_NONE;
+        }
         else if (op == TOK_AMP)
         {
             type = type_make(T_PTR, operand);
@@ -8816,7 +8880,7 @@ static TypeId check_expr(Check *c, NodeId id)
             type = T_U8;
             break;
         }
-        if (type_kind(base) == T_DYN) // `xs[i]` of a `[..]T`: its length is checked when it runs
+        if (type_is_slice(base)) // `xs[i]` of a `[..]T`: its length is checked when it runs
         {
             note_panic(c, PANIC_INDEX);
             type = type_ref(base);
@@ -8891,7 +8955,8 @@ static TypeId check_expr(Check *c, NodeId id)
             }
         }
         TypeId through = t->kind == AST_INDEX ? u->types[t->a] : T_NONE;
-        int by_pointer = type_kind(through) == T_PTR && type_kind(type_ref(through)) == T_ARRAY;
+        int by_pointer = (type_kind(through) == T_PTR && type_kind(type_ref(through)) == T_ARRAY) ||
+                         type_kind(through) == T_DYN_MUT; // `parte[0] = 99`: the array it views is written
         // `g.x[i] = v`: an element of an array field, written as the field itself would be (`g.n = v`)
         SymId afield = t->kind == AST_INDEX && named->kind == AST_SELECTOR ? u->refs[t->a] : 0;
         afield = afield && SYM(afield)->kind == SYM_FIELD && type_kind(through) == T_ARRAY ? afield : 0;
@@ -8932,8 +8997,8 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             diag_at(u, n->tok, "error",
                     u->types[t->a] == T_STR ? "a []u8 is read only: its bytes cannot be assigned"
-                    : type_kind(u->types[t->a]) == T_DYN
-                        ? "a slice ([..]T) is read only: it reads the caller's array, and its elements cannot be assigned"
+                    : type_is_slice(u->types[t->a])
+                        ? "a slice ([..]T) is read only: `&x[1..]` makes one that writes x (a *[..]T)"
                         : "only the elements of an array local, parameter or field can be assigned");
         }
         else if (t->kind == AST_INDEX)
@@ -9147,7 +9212,7 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_FIELD_DECL: // a local with its type: `name: T = v`, `T name [= v]` (parse_local)
     {
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
-        if (type_kind(declared) == T_DYN && (n->flags & AST_F_MUT))
+        if (type_is_slice(declared) && (n->flags & AST_F_MUT))
         {
             dyn_only_param(u, n->tok); // `[..]u32 ys = xs`: a slice that writes waits (`ys: [..]u32 = xs` reads)
             declared = T_NONE;
@@ -9446,7 +9511,7 @@ static void check_field(Check *c, NodeId decl, SymId owner)
         NODE(c->u, decl)->b = 0;
     }
     const AstNode *n = NODE(c->u, decl);
-    if (type_kind(declared) == T_DYN) // a field, or a module variable, of it: waits for array and vec
+    if (type_is_slice(declared)) // a field, or a module variable, of it: waits for array and vec
     {
         dyn_only_param(c->u, n->tok);
         return;

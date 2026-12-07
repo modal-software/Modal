@@ -723,7 +723,7 @@ static void out_type(Emit *e, TypeId t, uint32_t at)
     {
         out_struct_name(e, type_ref(t));
     }
-    else if (k == T_DYN)
+    else if (k == T_DYN || k == T_DYN_MUT)
     {
         PUT(e, "m_dyn");
     }
@@ -950,7 +950,7 @@ static void emit_as(Emit *e, NodeId id, TypeId want)
         (void)tid;
         return;
     }
-    if (type_kind(want) == T_DYN && type_kind(have) != T_DYN) // an array (or a reference to one): its address and length
+    if (type_is_slice(want) && !type_is_slice(have)) // an array (or a reference to one): its address and length
     {
         TypeId a = type_kind(have) == T_PTR ? type_ref(have) : have;
         char len[40];
@@ -2372,15 +2372,15 @@ static void emit_index(Emit *e, NodeId id)
         PUT(e, ")]; })");
         return;
     }
-    if (type_kind(at) == T_DYN) // `xs[i]` of a `[..]T`: in its length, which the run knows
+    if (type_is_slice(at)) // `xs[i]` of a `[..]T`: in its length, which the run knows
     {
         char tmp[32];
         snprintf(tmp, sizeof(tmp), "m_i%u", id);
-        PUT(e, "({ m_dyn ");
+        PUT(e, "(*({ m_dyn "); // (an lvalue: a slice that writes assigns through it)
         put(e, tmp);
         PUT(e, " = ");
         emit_expr(e, n->a);
-        PUT(e, "; ((const ");
+        PUT(e, "; &((");
         out_type(e, type_ref(at), n->tok);
         PUT(e, " *)");
         put(e, tmp);
@@ -2390,7 +2390,7 @@ static void emit_index(Emit *e, NodeId id)
         put(e, tmp);
         PUT(e, ".len, ");
         out_place(e, n->tok, "index out of range (past the array's length)");
-        PUT(e, ")]; })");
+        PUT(e, ")]; }))");
         return;
     }
     emit_expr(e, n->a);
@@ -2622,6 +2622,11 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, "self"); // &self: the reference itself
             break;
         }
+        if (t->kind == TOK_AMP && type_is_slice(u->types[n->a])) // `&x[1..]`: the same address and length
+        {
+            emit_expr(e, n->a);
+            break;
+        }
         if (t->kind == TOK_AMP && type_kind(u->types[n->a]) == T_ARRAY) // &a: its first element's address
         {
             PUT(e, "((");
@@ -2733,7 +2738,7 @@ static void emit_expr(Emit *e, NodeId id)
     case AST_SELECTOR:
     {
         SymId member = u->refs[id];
-        if ((u->types[n->a] == T_STR || type_kind(u->types[n->a]) == T_DYN) && TOK(u, n->tok)->len == 3 &&
+        if ((u->types[n->a] == T_STR || type_is_slice(u->types[n->a])) && TOK(u, n->tok)->len == 3 &&
             memcmp(TSTART(TOK(u, n->tok)), "len", 3) == 0)
         {
             PUT(e, "((uint64_t)("); // `s.len`
@@ -3149,7 +3154,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
             PUT(e, "uint64_t ");
             put(e, hi);
             PUT(e, " = ");
-            if (at == T_STR || type_kind(at) == T_DYN)
+            if (at == T_STR || type_is_slice(at))
             {
                 PUT(e, "(");
                 emit_expr(e, h->a);

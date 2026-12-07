@@ -40,6 +40,7 @@ typedef enum
     T_TYPE,                   // ref = struct symbol: the type itself used as a value, `T.new()`
     T_ARRAY,                  // ref = element type, len = its count: `[24]u8`
     T_DYN,                    // ref = element type: `[..]T`, a length only the run knows (an address and a length)
+    T_DYN_MUT,                // ref = element type: `*[..]T`, a slice that writes the elements it views (`&x[1..]`)
 } TypeKind;
 
 typedef struct
@@ -61,6 +62,11 @@ TypeId type_make(TypeKind kind, uint32_t ref);
 TypeId type_array(TypeId elem, uint32_t len); // [len]elem
 uint32_t type_len(TypeId t);                    // a T_ARRAY's count
 TypeKind type_kind(TypeId t);
+// `[..]T` or `*[..]T`: a slice, the two words of an address and a length
+static inline int type_is_slice(TypeId t)
+{
+    return type_kind(t) == T_DYN || type_kind(t) == T_DYN_MUT;
+}
 uint32_t type_ref(TypeId t);
 int type_is_int(TypeId t); // a sized integer or an integer literal
 // Source-like spelling of a type, for diagnostics; returns buf.

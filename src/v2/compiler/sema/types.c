@@ -148,9 +148,10 @@ char *type_str(TypeId t, char *buf, size_t cap)
             t = type_ref(t);
             continue;
         }
-        if (k == T_PTR || k == T_SLICE || k == T_DYN)
+        if (k == T_PTR || k == T_SLICE || k == T_DYN || k == T_DYN_MUT)
         {
-            n += (size_t)snprintf(buf + n, cap - n, "%s", k == T_PTR ? "*" : k == T_DYN ? "[..]" : "[]");
+            n += (size_t)snprintf(buf + n, cap - n, "%s",
+                                  k == T_PTR ? "*" : k == T_DYN ? "[..]" : k == T_DYN_MUT ? "*[..]" : "[]");
             if (n >= cap)
             {
                 return buf;

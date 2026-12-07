@@ -381,6 +381,11 @@ at compile time, so what the program does at run time is known before it runs:
   x[2..]`, `ys: [..]u32 = x`). A bound the compiler knows is checked now, any other when it runs
   ("slice out of range"). `x[a..b]` is not decided (Modal's `..` takes its end, Rust's does not),
   and a `[]u8` is not sliced yet.
+- **A slice that writes, `*[..]T`** (R45), as Rust's `&mut y[1..]`: `parte_mut := &y[1..]`, then
+  `parte_mut[0] = 99` writes y[1]. `&` makes one from a slice of an array declared type-first,
+  of what a pointer points to, or of another slice that writes (its own slices write too); `&y`
+  of an array goes to a `*[..]T` parameter as well. A `*[..]T` goes where a `[..]T` is asked
+  (writing is given up); a `[..]T` never becomes one.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

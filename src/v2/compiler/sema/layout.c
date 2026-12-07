@@ -640,6 +640,7 @@ Layout type_layout(TypeId t)
     case T_STRUCT:
         return struct_layout(type_ref(t));
     case T_DYN: // `[..]T`: the elements' address, then how many
+    case T_DYN_MUT:
         return (Layout){16, 8};
     case T_ARRAY: // its elements, one after another
     {

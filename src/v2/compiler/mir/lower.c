@@ -1021,7 +1021,7 @@ static int is_array(TypeId t)
 // `[..]T`: two slots, the elements' address and then how many (a length only the run knows).
 static int is_dyn(TypeId t)
 {
-    return type_kind(t) == T_DYN;
+    return type_is_slice(t); // `[..]T`, `*[..]T`
 }
 
 // The frame slots a value of type t takes (an array local: its elements, packed).
@@ -1791,6 +1791,11 @@ static void dyn_into(NodeId id, MirSlot b)
         n = NODE(u, id);
     }
     TypeId at = u->types[id];
+    if (n->kind == AST_UNARY_OP && TOK(u, n->tok)->kind == TOK_AMP && is_dyn(u->types[n->a]))
+    {
+        dyn_into(n->a, b); // `&x[1..]`: the same address and length, now one that writes
+        return;
+    }
     if (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO)))
     {
         MirSlot v = dyn_slots(n->a);
