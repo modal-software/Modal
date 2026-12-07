@@ -1,0 +1,21 @@
+-- study §5.9: one junction, read through two module variables. Prints 9 4.
+
+print := import("std").io.print
+
+u32 choose(bool flag, u32 x) {
+    u32 r = 0
+    if flag {
+        r = x + 2
+    } else {
+        r = x - 3
+    }
+    return r
+}
+
+u8 flags = 1
+u32 input = 7
+
+main(): u8 {
+    print(choose(flags != 0, input), choose(flags == 0, input))
+    return 0
+}

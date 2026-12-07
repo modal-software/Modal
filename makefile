@@ -8,7 +8,9 @@ NATIVE = ./src/v2/compiler/backend/native
 HDRS = $(wildcard ./src/v2/compiler/*.h ./src/v2/compiler/*/*.h ./src/v2/compiler/*/*/*.h)
 # -flto: the sources are optimized as one program (about 7% faster: hot helpers inline
 # across files, as in TCC's one-source build).
-CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src
+# _GNU_SOURCE: on glibc, -std=c17 hides the POSIX names the driver uses (realpath, PATH_MAX,
+# sigaltstack, memmem, strdup); macOS shows them without it.
+CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src -D_GNU_SOURCE
 OBJS = $(SRCS:.c=.o)
 
 OUT_DIR := ./out
@@ -62,6 +64,11 @@ bench: modal
 fuzz: modal
 	python3 -I ./src/v2/tools/fuzz.py $(or $(N),100) $(or $(SEED),1)
 
+# The claims of docs/study.md about this compiler, each checked by a program
+# (src/v2/tests/study/proofs.py). P=id runs one proof; MD=file also writes the report.
+study: modal
+	python3 -I ./src/v2/tests/study/proofs.py $(P) $(if $(MD),--md $(MD))
+
 # One program on every backend: each line must show the same status and output hash.
 backends: modal
 	sh ./src/v2/tools/backends.sh $(F)
@@ -69,7 +76,7 @@ backends: modal
 # The compiler with AddressSanitizer and UndefinedBehaviorSanitizer, as ./modal-asan. Run the
 # suite with it: BIN=./modal-asan make test (and the fuzzer the same way).
 asan: $(SRCS) $(HDRS) $(NATIVE)/stencils_arm64.h $(NATIVE)/stencils_x86_64.h
-	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src $(SRCS) -o ./modal-asan
+	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src -D_GNU_SOURCE $(SRCS) -o ./modal-asan
 
 test_parser3: src/v2/tests/ll1_parsing_3.c
 	$(CC) -Wall -Wextra -O2 -std=c17 -pthread src/v2/tests/ll1_parsing_3.c -o src/v2/tests/test_parser3

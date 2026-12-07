@@ -1,4 +1,1 @@
--- memory budgets for this folder's programs, checked when they are compiled
-max_code := 1200
-max_ram := 512
-output_buffer := 64
+-- domain budget: nothing of its own to configure (its budgets are the build's: build.modal)

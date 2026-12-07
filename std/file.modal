@@ -1,0 +1,90 @@
+-- file: files the program reads while it runs (study "Arquivos", I4), in Modal over
+-- std.sys.call: Linux only (elsewhere, sys.call says so). Reached as std.io.file (std/io.modal).
+--
+--   file := import("std").io.file
+--   [4096]u8 buf
+--   n, e := file.read("notes.txt", &buf)   -- the file's first bytes are in buf: n of them
+--   if e { nil: ..., file.missing: ..., _: ... }
+type := import("./type").type
+B: type
+call := import("std").sys.call
+target := import("target")
+
+missing: error      -- no file at that path (ENOENT, ENOTDIR)
+denied: error       -- the system does not allow it (EACCES, EPERM)
+too_long: error     -- a path of 4096 bytes or more, or a name in it over 255 (ENAMETOOLONG)
+failed: error       -- any other refusal of the system
+
+-- Linux's numbers for the calls made here: arm64's, or x86-64's.
+sys_read := if target.arch { "arm64": 63, _: 0 }
+sys_openat := if target.arch { "arm64": 56, _: 257 }
+sys_close := if target.arch { "arm64": 57, _: 3 }
+here := -100        -- AT_FDCWD: a path from the program's folder
+read_only := 524288 -- O_RDONLY | O_CLOEXEC
+
+-- The file at path, from its start, into buf (an array of bytes): as many as fit. Its value is
+-- how many it put there, which is less than buf.len only at the file's end.
+read(path: []u8, buf: *[]B): u64, error {
+    assert(sizeof(B) == 1)
+    if path.len > 4095 {
+        return too_long
+    }
+    [4096]u8 name
+    terminated(path, &name, 0)
+    fd := call(sys_openat, here, &name, read_only, 0)
+    if fd < 0 {
+        return refused(fd)
+    }
+    got := fill(fd, buf, 0)
+    call(sys_close, fd)
+    if got < 0 {
+        return refused(got)
+    }
+    return u64(got)
+}
+
+-- The path, then a 0: the system reads a name up to its first 0.
+nil terminated(path: []u8, name: *[4096]u8, u64 i) {
+    if i {
+        path.len: name[i] = 0
+        _: {
+            name[i] = path[i]
+            terminated(path, name, i + 1)
+        }
+    }
+}
+
+-- read(2) until buf is full or the file ends: how many bytes, or -errno. A read the system
+-- interrupted (EINTR) is made again.
+i64 fill(i64 fd, buf: *[]B, u64 at) {
+    if at {
+        buf.len: return i64(at)
+        _: {
+            got := call(sys_read, fd, &buf[at], buf.len - at)
+            if got == 0 {
+                return i64(at)
+            }
+            if got == -4 {
+                return fill(fd, buf, at)
+            }
+            if got < 0 {
+                return got
+            }
+            return fill(fd, buf, at + u64(got))
+        }
+    }
+}
+
+-- The error for what the system said (-errno).
+refused(i64 e): u64, error {
+    if e {
+        -2: return missing
+        -20: return missing
+        -13: return denied
+        -36: return too_long
+        -1: return denied
+        _: return failed
+    }
+}
+
+assert := import("./debug").assert

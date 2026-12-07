@@ -1,0 +1,17 @@
+-- A call that can give nil, and nothing takes the nil: each is an error that says what to write.
+find(u64 k): u64, nil {
+    if k {
+        0: return nil
+        _: return k * 2
+    }
+}
+wider(u64 k): u32, nil {
+    return find(k)
+}
+main(): u8 {
+    a := find(1).(u64: 5)
+    b := find(2)
+    c := find(3).(error: 3, nil: 4)
+    m, e := find(5)
+    return 0
+}

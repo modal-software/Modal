@@ -53,15 +53,75 @@ static const char *base_name(const char *path)
     return slash ? slash + 1 : path;
 }
 
-const char *domain_name(uint16_t domain)
+const char *domain_name(uint32_t domain)
 {
     return cx.domain_names[domain];
 }
 
-static uint16_t domain_intern(const char *dir, size_t len)
+// An index of 1 + a position (0: empty), open addressing, a power of two at least twice its
+// entries: grown with them, so a build pays for the files it has, not for the ceiling.
+typedef struct
 {
-    for (uint16_t i = 0; i < cx.ndomains; i++)
+    uint32_t *slot;
+    uint32_t cap; // 0 or a power of two
+} PosIndex;
+
+// Room for `entries` (emptied when `fresh`): grown, and every entry put back by `rehash`.
+static int pos_index_room(PosIndex *x, uint32_t entries, int fresh)
+{
+    if (fresh && x->cap)
     {
+        memset(x->slot, 0, (size_t)x->cap * sizeof(uint32_t));
+    }
+    if (2 * (size_t)entries < x->cap)
+    {
+        return 0;
+    }
+    uint32_t cap = x->cap ? x->cap : 1024;
+    while (cap <= 2 * (size_t)entries)
+    {
+        cap *= 2;
+    }
+    free(x->slot);
+    x->slot = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!x->slot)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    x->cap = cap;
+    return 1; // emptied: the caller puts its entries back
+}
+
+static void pos_index_put(PosIndex *x, uint32_t h, uint32_t pos)
+{
+    for (h &= x->cap - 1; x->slot[h]; h = (h + 1) & (x->cap - 1))
+    {
+    }
+    x->slot[h] = pos + 1;
+}
+
+// The folders by path, 1 + a domain.
+static PosIndex domain_by_path;
+
+static uint32_t domain_slot(const char *dir, size_t len)
+{
+    return (uint32_t)hash_bytes(dir, len, 9);
+}
+
+static uint32_t domain_intern(const char *dir, size_t len)
+{
+    if (pos_index_room(&domain_by_path, cx.ndomains + 1, cx.ndomains == 0))
+    {
+        for (uint32_t i = 0; i < cx.ndomains; i++)
+        {
+            pos_index_put(&domain_by_path, domain_slot(cx.domains[i], strlen(cx.domains[i])), i);
+        }
+    }
+    uint32_t mask = domain_by_path.cap - 1, h = domain_slot(dir, len) & mask;
+    for (; domain_by_path.slot[h]; h = (h + 1) & mask)
+    {
+        uint32_t i = domain_by_path.slot[h] - 1;
         if (strlen(cx.domains[i]) == len && memcmp(cx.domains[i], dir, len) == 0)
         {
             return i;
@@ -69,11 +129,12 @@ static uint16_t domain_intern(const char *dir, size_t len)
     }
     if (cx.ndomains == MAX_DOMAINS)
     {
-        fprintf(stderr, "fatal: too many domains (limit is %d)\n", MAX_DOMAINS);
+        fprintf(stderr, "fatal: too many domains (limit is %u)\n", MAX_DOMAINS);
         exit(2);
     }
     cx.domains[cx.ndomains] = arena_strndup(dir, len);
     cx.domain_names[cx.ndomains] = base_name(cx.domains[cx.ndomains]);
+    domain_by_path.slot[h] = cx.ndomains + 1;
     return cx.ndomains++;
 }
 
@@ -193,6 +254,75 @@ static const char *read_source(const char *path, size_t *len, uint64_t *dev, uin
 static Unit *unit_from_source(const char *path, const char *canon, size_t canon_len, const char *src,
                               size_t len, uint64_t dev, uint64_t ino);
 
+// The loaded units by canonical path and by inode: 1 + an index in cx.units. Emptied when a
+// compilation loads its first unit, grown with the units.
+static PosIndex unit_by_path, unit_by_inode;
+
+static uint32_t path_slot(const char *canon, size_t len)
+{
+    return (uint32_t)hash_bytes(canon, len, 7);
+}
+
+static uint32_t inode_slot(uint64_t dev, uint64_t ino)
+{
+    uint64_t k[2] = {dev, ino};
+    return (uint32_t)hash_bytes(k, sizeof(k), 8);
+}
+
+static Unit *unit_by_canon(const char *canon, size_t len)
+{
+    uint32_t mask = unit_by_path.cap - 1;
+    for (uint32_t h = path_slot(canon, len) & mask; unit_by_path.cap && unit_by_path.slot[h]; h = (h + 1) & mask)
+    {
+        uint32_t i = unit_by_path.slot[h] - 1;
+        if (i < cx.nunits && strcmp(cx.units[i].canon, canon) == 0)
+        {
+            return &cx.units[i];
+        }
+    }
+    return NULL;
+}
+
+static Unit *unit_by_file(uint64_t dev, uint64_t ino)
+{
+    uint32_t mask = unit_by_inode.cap - 1;
+    for (uint32_t h = inode_slot(dev, ino) & mask; unit_by_inode.cap && unit_by_inode.slot[h]; h = (h + 1) & mask)
+    {
+        uint32_t i = unit_by_inode.slot[h] - 1;
+        if (i < cx.nunits && cx.units[i].dev == dev && cx.units[i].ino == ino)
+        {
+            return &cx.units[i];
+        }
+    }
+    return NULL;
+}
+
+static void unit_index_add(const Unit *u)
+{
+    // (u is in cx.units already: a grown index takes it back with the others)
+    int fresh = u->id == 0;
+    if (pos_index_room(&unit_by_path, u->id + 1, fresh) | pos_index_room(&unit_by_inode, u->id + 1, fresh))
+    {
+        memset(unit_by_path.slot, 0, (size_t)unit_by_path.cap * sizeof(uint32_t));
+        memset(unit_by_inode.slot, 0, (size_t)unit_by_inode.cap * sizeof(uint32_t));
+        for (uint32_t i = 0; i <= u->id; i++)
+        {
+            const Unit *v = &cx.units[i];
+            pos_index_put(&unit_by_path, path_slot(v->canon, strlen(v->canon)), i);
+            if (v->dev || v->ino) // (a unit made from text has no file)
+            {
+                pos_index_put(&unit_by_inode, inode_slot(v->dev, v->ino), i);
+            }
+        }
+        return;
+    }
+    pos_index_put(&unit_by_path, path_slot(u->canon, strlen(u->canon)), u->id);
+    if (u->dev || u->ino)
+    {
+        pos_index_put(&unit_by_inode, inode_slot(u->dev, u->ino), u->id);
+    }
+}
+
 Unit *unit_load(const char *path)
 {
     char canon[PATH_MAX];
@@ -202,12 +332,10 @@ Unit *unit_load(const char *path)
         return NULL;
     }
     // Same path as a loaded file: no system call at all.
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    Unit *known = unit_by_canon(canon, canon_len);
+    if (known)
     {
-        if (strcmp(cx.units[i].canon, canon) == 0)
-        {
-            return &cx.units[i];
-        }
+        return known;
     }
 
     // Opening is the existence test: a missing file costs one failed open(), and leaves
@@ -221,13 +349,10 @@ Unit *unit_load(const char *path)
         arena_release(mark);
         return NULL;
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    if ((known = unit_by_file(dev, ino)))
     {
-        if (cx.units[i].dev == dev && cx.units[i].ino == ino)
-        {
-            arena_release(mark); // the same file under another name (a link)
-            return &cx.units[i];
-        }
+        arena_release(mark); // the same file under another name (a link)
+        return known;
     }
     return unit_from_source(path, canon, canon_len, src, len, dev, ino);
 }
@@ -238,7 +363,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
 {
     if (cx.nunits == MAX_UNITS)
     {
-        fprintf(stderr, "fatal: too many source files (limit is %d)\n", MAX_UNITS);
+        fprintf(stderr, "fatal: too many source files (limit is %u)\n", MAX_UNITS);
         exit(2);
     }
 
@@ -251,6 +376,10 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     size_t dir_len = base > u->canon + 1 ? (size_t)(base - u->canon) - 1 : 1;
     u->domain = domain_intern(u->canon, dir_len);
     u->is_manifest = strcmp(base, "mod.modal") == 0;
+    if (u->is_manifest && !cx.manifest_unit[u->domain]) // (one per folder: paths and inodes dedupe)
+    {
+        cx.manifest_unit[u->domain] = u->id + 1;
+    }
 
     if (u->is_manifest)
     {
@@ -265,6 +394,7 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     }
 
     cx.nunits++;
+    unit_index_add(u);
 
     uint64_t t = clock_ns();
     int lex_errors = scan_all(u->path, u->src, u->len, cx.eager, &u->tokens, &u->max_body);
@@ -279,6 +409,10 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     Parser parser;
     parser_init(&parser, u);
     u->root = parse_program(&parser);
+    // A `&` no text has, after the EOF (the parser never reads it): the checker makes `&xs` of a
+    // stage's value with it. There is room: a file of n bytes has at most n + 1 tokens, of n + 2.
+    u->amp_tok = (uint32_t)u->tokens.size;
+    u->tokens.data[u->tokens.size++] = (Token){.off = (uint32_t)(u->src - token_base), .len = 1, .kind = TOK_AMP};
 
     // Both arrays end their regions, so they are cut to the declarations plus room for the
     // largest deferred body in place: the scanner bounded that body's token count while
@@ -308,12 +442,11 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
 // The module is made from text, once per compilation, and needs no file.
 Unit *module_target_unit(void)
 {
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    static const char path[] = "/(compiler)/target.modal";
+    Unit *known = unit_by_canon(path, sizeof(path) - 1); // (no file has this path)
+    if (known && known->provided)
     {
-        if (cx.units[i].provided)
-        {
-            return &cx.units[i];
-        }
+        return known;
     }
     const MachineTarget *t = target_get();
     static const char *const arch[] = {[TCPU_ARM64] = "arm64", [TCPU_X86_64] = "x86_64"};
@@ -327,7 +460,6 @@ Unit *module_target_unit(void)
                      (t->caps & TCAP_SYSOUT) ? "true" : "false", t->big_endian ? "true" : "false");
     char *src = (char *)arena_alloc((size_t)n + 1);
     memcpy(src, text, (size_t)n + 1);
-    static const char path[] = "/(compiler)/target.modal";
     Unit *u = unit_from_source(path, path, sizeof(path) - 1, src, (size_t)n, 0, 0);
     if (u)
     {
@@ -627,7 +759,7 @@ static Target chain_eval(Unit *u, NodeId chain, ChainMode mode, int depth)
 
     if (base->kind == AST_IMPORT)
     {
-        uint16_t target = base->aux;
+        uint32_t target = base->a; // (an import's target: 1 + a unit, set by the linker)
         if (!target || cx.units[target - 1].broken)
         {
             return (Target){0}; // external module, or one that did not compile
@@ -749,8 +881,14 @@ static int compiler_namespace(const Unit *u, NodeId import)
         if (n->kind == AST_SELECTOR && n->a == import)
         {
             const Token *t = TOK(u, n->tok);
-            return (t->len == 2 && memcmp(TSTART(t), "io", 2) == 0) ||
-                   (t->len == 3 && memcmp(TSTART(t), "sys", 3) == 0);
+            if (t->len == 2 && memcmp(TSTART(t), "io", 2) == 0)
+            {
+                // `import("std").io.file`: std's, in Modal (std/io.modal; study, I4)
+                const AstNode *next = id + 1 < u->nodes.size ? NODE(u, id + 1) : NULL;
+                const Token *m = next && next->kind == AST_SELECTOR && next->a == id ? TOK(u, next->tok) : NULL;
+                return !(m && m->len == 4 && memcmp(TSTART(m), "file", 4) == 0);
+            }
+            return t->len == 3 && memcmp(TSTART(t), "sys", 3) == 0;
         }
     }
     return 0;
@@ -764,7 +902,7 @@ static uint32_t discover_imports(Unit *u, NodeId from, NodeId to)
         if (NODE(u, id)->kind == AST_IMPORT)
         {
             Unit *target = compiler_namespace(u, id) ? NULL : import_target(u, id);
-            NODE(u, id)->aux = target ? (uint16_t)(target->id + 1) : 0;
+            NODE(u, id)->a = target ? target->id + 1 : 0;
             found++;
         }
     }
@@ -783,29 +921,32 @@ typedef enum
 
 // The closed set of behaviour switches. A name outside it is an error, so a typo never
 // silently does nothing.
+// `build` marks the build's own (study C2): they go in build.modal, beside the entry file, and a
+// mod.modal that sets one is told so. The others are the domain's.
 static const struct
 {
     const char *name;
     ConfigKind kind;
+    uint8_t build;
 } config_keys[] = {
-    {"implicit_self", CONFIG_BOOL}, // may `n1` stand for `self.n1` in a method body
-    {"nil_return", CONFIG_BOOL},    // the compiler adds the implicit nil to return types
-    {"profile", CONFIG_STRING},     // which function declaration forms the domain accepts
-    {"version", CONFIG_STRING},     // version of the domain's contract
+    {"implicit_self", CONFIG_BOOL, 0}, // may `n1` stand for `self.n1` in a method body
+    {"nil_return", CONFIG_BOOL, 0},    // the compiler adds the implicit nil to return types
+    {"profile", CONFIG_STRING, 0},     // which function declaration forms the domain accepts
+    {"version", CONFIG_STRING, 0},     // version of the domain's contract
     // Memory budgets, checked when the program is compiled (native backend):
-    {"max_code", CONFIG_INT}, // bytes of machine code the program may take (flash)
-    {"max_ram", CONFIG_INT},  // bytes of memory it may use at run time: stacks and buffers
-    {"stack", CONFIG_INT},    // bytes of value stack for a program whose depth is not known
-    {"output_buffer", CONFIG_INT}, // bytes buffered before the system output is written
+    {"max_code", CONFIG_INT, 1}, // bytes of machine code the program may take (flash)
+    {"max_ram", CONFIG_INT, 1},  // bytes of memory it may use at run time: stacks and buffers
+    {"stack", CONFIG_INT, 1},    // bytes of value stack for a program whose depth is not known
+    {"output_buffer", CONFIG_INT, 1}, // bytes buffered before the system output is written
     // Compile time (docs/comptime.md §4): what one evaluation may take.
-    {"comptime_steps", CONFIG_INT}, // MIR instructions (1,000,000 by default)
-    {"comptime_depth", CONFIG_INT}, // nested calls (1,000 by default)
+    {"comptime_steps", CONFIG_INT, 1}, // MIR instructions (1,000,000 by default)
+    {"comptime_depth", CONFIG_INT, 1}, // nested calls (1,000 by default)
     // The memory map of a bare-metal target (`--target arm64-none`): where the image goes and
     // where the stack is. flash_size and ram_size are also the default max_code and max_ram.
-    {"flash_origin", CONFIG_INT},
-    {"flash_size", CONFIG_INT},
-    {"ram_origin", CONFIG_INT},
-    {"ram_size", CONFIG_INT},
+    {"flash_origin", CONFIG_INT, 1},
+    {"flash_size", CONFIG_INT, 1},
+    {"ram_origin", CONFIG_INT, 1},
+    {"ram_size", CONFIG_INT, 1},
 };
 
 // In a manifest, `name := <literal>` is configuration; `name := import(...)` binds a module.
@@ -828,6 +969,13 @@ static void check_config(Unit *u, NodeId decl)
         {
             continue;
         }
+        if (config_keys[i].build)
+        {
+            diag_at(u, NODE(u, decl)->tok, "error",
+                    "'%.*s' is the build's, not the domain's: write it in build.modal, beside the entry file",
+                    name->len, TSTART(name));
+            return;
+        }
         int is_bool =
             value->kind == AST_IDENT && ((vt->len == 4 && !memcmp(TSTART(vt), "true", 4)) ||
                                          (vt->len == 5 && !memcmp(TSTART(vt), "false", 5)));
@@ -846,8 +994,7 @@ static void check_config(Unit *u, NodeId decl)
     }
     diag_at(u, NODE(u, decl)->tok, "error",
             "'%.*s' is not a known configuration of a domain (known: implicit_self, nil_return, "
-            "profile, version, max_code, max_ram, stack, output_buffer, comptime_steps, "
-            "comptime_depth, flash_origin, flash_size, ram_origin, ram_size)",
+            "profile, version; the build's own go in build.modal)",
             name->len, TSTART(name));
 }
 
@@ -862,7 +1009,7 @@ static void read_manifest(Unit *m)
             continue;
         }
         NodeId chain = decl_chain(m, d);
-        uint16_t target = chain ? NODE(m, ast_import_root(m, chain))->aux : 0;
+        uint32_t target = chain ? NODE(m, ast_import_root(m, chain))->a : 0;
         if (target && cx.units[target - 1].domain == m->domain)
         {
             cx.units[target - 1].bound = 1;
@@ -870,16 +1017,20 @@ static void read_manifest(Unit *m)
     }
 }
 
-int domain_config_bool(uint16_t domain, const char *key, int fallback)
+// The domain's mod.modal, when it is loaded and clean.
+static const Unit *domain_manifest_unit(uint32_t domain)
+{
+    uint32_t at = cx.manifest_unit[domain];
+    const Unit *m = at ? &cx.units[at - 1] : NULL;
+    return m && !m->broken ? m : NULL;
+}
+
+int domain_config_bool(uint32_t domain, const char *key, int fallback)
 {
     size_t klen = strlen(key);
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(domain);
+    if (m)
     {
-        const Unit *m = &cx.units[i];
-        if (!m->is_manifest || m->domain != domain || m->broken)
-        {
-            continue;
-        }
         for (NodeId d = NODE(m, m->root)->a; d; d = NEXT(m, d))
         {
             const Token *name = TOK(m, NODE(m, d)->tok);
@@ -893,16 +1044,12 @@ int domain_config_bool(uint16_t domain, const char *key, int fallback)
     return fallback;
 }
 
-uint64_t domain_config_int(uint16_t domain, const char *key, uint64_t fallback)
+uint64_t domain_config_int(uint32_t domain, const char *key, uint64_t fallback)
 {
     size_t klen = strlen(key);
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(domain);
+    if (m)
     {
-        const Unit *m = &cx.units[i];
-        if (!m->is_manifest || m->domain != domain || m->broken)
-        {
-            continue;
-        }
         for (NodeId d = NODE(m, m->root)->a; d; d = NEXT(m, d))
         {
             const Token *name = TOK(m, NODE(m, d)->tok);
@@ -929,20 +1076,17 @@ SymId module_domain_function(const Unit *u, const Token *name)
     {
         return 0; // its own scope already has them
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    const Unit *m = domain_manifest_unit(u->domain);
+    if (!m)
     {
-        const Unit *m = &cx.units[i];
-        if (m->is_manifest && m->domain == u->domain && !m->broken)
-        {
-            SymId s = scope_find_token(m->scope, name);
-            if (s && SYM(s)->kind == SYM_CONST && is_config(m, SYM(s)->decl))
-            {
-                return s; // the domain's configuration: a compile-time value (`max_ram`)
-            }
-            return s && SYM(s)->kind == SYM_METHOD ? s : 0;
-        }
+        return 0;
     }
-    return 0;
+    SymId s = scope_find_token(m->scope, name);
+    if (s && SYM(s)->kind == SYM_CONST && is_config(m, SYM(s)->decl))
+    {
+        return s; // the domain's configuration: a compile-time value (`max_ram`)
+    }
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
 }
 
 int module_wildcard_provides(Unit *u, const char *name, size_t len)
@@ -978,12 +1122,36 @@ static void sig_line(const char *indent, const char *sig, const char *kind)
     putchar('\n');
 }
 
+// The effect card under a function's line: `effects: prints, error`, or `effects: none`.
+static void effects_line(const char *indent, SymId fn)
+{
+    static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
+    static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                               EFFECT_ALLOCATES, EFFECT_SYSTEM};
+    int fx = sema_effects(fn);
+    if (fx < 0)
+    {
+        return;
+    }
+    printf("%seffects:", indent);
+    const char *sep = " ";
+    for (int i = 0; i < 7; i++)
+    {
+        if (fx & bits[i])
+        {
+            printf("%s%s", sep, names[i]);
+            sep = ", ";
+        }
+    }
+    puts(fx ? "" : " none");
+}
+
 // The derived contract: what other domains can rely on. Nobody writes this by hand.
 void contract_print(void)
 {
     char sig[256];
 
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         Unit *m = &cx.units[i];
         if (!m->is_manifest)
@@ -1007,7 +1175,7 @@ void contract_print(void)
             }
         }
 
-        for (uint16_t j = 0; j < cx.nunits; j++)
+        for (uint32_t j = 0; j < cx.nunits; j++)
         {
             Unit *u = &cx.units[j];
             if (u->domain != m->domain || u->is_manifest)
@@ -1045,6 +1213,10 @@ void contract_print(void)
                     char why[160];
                     sig_line(s->owner ? "    " : "  ", ast.sig_str(u, s->decl, sig, sizeof(sig)),
                              s->kind == SYM_METHOD ? sema_fn_kind(id, why, sizeof(why)) : "");
+                    if (s->kind == SYM_METHOD)
+                    {
+                        effects_line(s->owner ? "        " : "      ", id);
+                    }
                 }
             }
         }
@@ -1053,7 +1225,7 @@ void contract_print(void)
 
     // Files no contract covers (no mod.modal binds them, as an entry file): their functions and
     // kinds, which is what a reader of this file can rely on.
-    for (uint16_t j = 0; j < cx.nunits; j++)
+    for (uint32_t j = 0; j < cx.nunits; j++)
     {
         Unit *u = &cx.units[j];
         if (u->is_manifest || u->bound)
@@ -1091,6 +1263,7 @@ void contract_print(void)
                 ast.sig_str(u, s->decl, sig, sizeof(sig));
             }
             sig_line("  ", sig, sema_fn_kind(id, why, sizeof(why)));
+            effects_line(sema_spec_index(id) ? "        " : "      ", id);
             {
                 uint8_t panics;
                 const uint64_t *ids;
@@ -1149,6 +1322,684 @@ void contract_print(void)
     }
 }
 
+// ---- type.each: a struct made from another's fields (std.md §11, study E2) --------------------
+//
+// `grid := type.each(point, F: [1024]F)` at module level binds a struct with point's fields, in
+// their order, with their names and mutability; the type of each is the rule's body with F
+// standing for that field's type. Nothing new is in the compiler's checks: the struct is written
+// as text, a unit of its own,
+//     grid: struct { [1024]F x, [1024]F y }
+// declared like any file, and `grid` names it in the file that wrote the binding. Its type
+// names resolve there; F, in field i, is point's field i's type (module_each_type).
+typedef struct
+{
+    uint32_t unit;     // the unit made
+    SymId from;        // the struct its fields come from
+    NameId param;      // the rule's parameter, `F`
+    NodeId *fields;    // the made struct's field declarations, in order
+    NodeId *types;     // the type node of the field of `from` each comes from
+    uint32_t n;
+} EachMade;
+
+static EachMade *each_made;
+static uint32_t each_nmade, each_cap;
+
+typedef struct
+{
+    uint32_t unit;
+    NodeId method, binding; // `show(self: grid)`, and `grid := type.each(...)`
+} EachMethod;
+
+static EachMethod *each_methods;
+static uint32_t each_nmethods, each_methods_cap;
+
+void module_each_method(Unit *u, NodeId method, NodeId binding)
+{
+    if (each_nmethods == each_methods_cap)
+    {
+        each_methods_cap = each_methods_cap ? each_methods_cap * 2 : 8;
+        each_methods = (EachMethod *)realloc(each_methods, each_methods_cap * sizeof(EachMethod));
+    }
+    each_methods[each_nmethods++] = (EachMethod){u->id, method, binding};
+}
+static uint32_t each_scanned; // units below this were looked at for type.each bindings
+
+// The callee of a call is std's type.each: `type.each(...)`, `std.type.each(...)`.
+static int std_each_call(Unit *u, NodeId call)
+{
+    const AstNode *c = NODE(u, call);
+    if (c->kind != AST_CALL || NODE(u, c->a)->kind != AST_SELECTOR)
+    {
+        return 0;
+    }
+    const AstNode *sel = NODE(u, c->a);
+    const Token *name = TOK(u, sel->tok);
+    SymId st = sema_std_type();
+    if (!st || name->len != 4 || memcmp(TSTART(name), "each", 4) != 0)
+    {
+        return 0;
+    }
+    const AstNode *base = NODE(u, sel->a);
+    SymId s = base->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, base->tok)))
+              : base->kind == AST_SELECTOR ? module_member(u, base->a, base->tok)
+                                           : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    return s == st;
+}
+
+static SymId each_expand(Unit *u, NodeId d, uint32_t depth);
+
+// The struct an expression names (`point`, `geo.point`, `p := import("./geo").point`), made
+// first when it is itself a type.each binding not made yet; 0 if it names no struct.
+static SymId each_struct_of(Unit *u, NodeId e, uint32_t depth)
+{
+    const AstNode *n = NODE(u, e);
+    SymId s = n->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, n->tok)))
+              : n->kind == AST_SELECTOR ? module_member(u, n->a, n->tok)
+                                        : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    if (s && SYM(s)->kind != SYM_STRUCT)
+    {
+        Unit *h = &cx.units[SYM(s)->unit];
+        const AstNode *dn = NODE(h, SYM(s)->decl);
+        s = dn->kind == AST_DEFINE && std_each_call(h, dn->a) ? each_expand(h, SYM(s)->decl, depth + 1) : 0;
+    }
+    return s && SYM(s)->kind == SYM_STRUCT ? s : 0;
+}
+
+static void text_put(char **buf, size_t *len, size_t *cap, const char *p, size_t n)
+{
+    if (*len + n + 1 > *cap)
+    {
+        *cap = (*len + n + 1) * 2;
+        *buf = (char *)realloc(*buf, *cap);
+    }
+    memcpy(*buf + *len, p, n);
+    *len += n;
+    (*buf)[*len] = 0;
+}
+
+// Makes the struct of the binding d (`grid := type.each(point, F: [1024]F)`); its symbol, or 0
+// after an error. The binding's name then names the struct, and the binding leaves the file's
+// declarations (its node is left as nothing): nothing is computed for it or emitted.
+static SymId each_expand(Unit *u, NodeId d, uint32_t depth)
+{
+    const AstNode *dn = NODE(u, d);
+    const Token *name = TOK(u, dn->tok);
+    SymId bound = scope_find_token(u->scope, name);
+    if (bound && SYM(bound)->kind == SYM_STRUCT && cx.units[SYM(bound)->unit].generated)
+    {
+        return bound; // made already (another binding's rule named it)
+    }
+    if (depth > 64)
+    {
+        diag_at(u, dn->tok, "error", "type.each: '%.*s' is made from itself", (int)name->len, TSTART(name));
+        return 0;
+    }
+    const AstNode *call = NODE(u, dn->a);
+    NodeId from = call->b, rule = from ? NEXT(u, from) : 0;
+    const AstNode *rn = rule ? NODE(u, rule) : NULL;
+    if (!rn || NEXT(u, rule) || rn->kind != AST_FN_LIT || !(rn->flags & AST_F_ONELINE))
+    {
+        diag_at(u, call->tok, "error",
+                "type.each takes a struct and a rule for its fields' types: `type.each(point, F: [1024]F)`");
+        return 0;
+    }
+    int errors = cx.errors;
+    SymId st = each_struct_of(u, from, depth);
+    if (!st && cx.errors > errors)
+    {
+        return 0; // (reported where it was made from)
+    }
+    if (!st)
+    {
+        const Token *t = TOK(u, NODE(u, from)->tok);
+        diag_at(u, NODE(u, from)->tok, "error", "type.each makes a struct from a struct: '%.*s' is not one",
+                (int)t->len, TSTART(t));
+        return 0;
+    }
+    if (sema_is_register_block(st))
+    {
+        diag_at(u, NODE(u, from)->tok, "error",
+                "type.each over a register block: its fields are at fixed offsets, a rule cannot keep them");
+        return 0;
+    }
+
+    // The rule's body as written: from after `F:` to the `,` or `)` that ends the argument.
+    uint32_t first = rn->tok + 2, last = first;
+    for (uint32_t k = first; k < u->tokens.size; k++)
+    {
+        const Token *t = TOK(u, k);
+        if (t->kind == TOK_COMMA || t->kind == TOK_RPAREN || t->kind == TOK_EOF)
+        {
+            break;
+        }
+        if ((t->kind == TOK_LPAREN || t->kind == TOK_LBRACKET || t->kind == TOK_LBRACE) && t->match > k)
+        {
+            k = t->match;
+        }
+        last = k;
+    }
+    const Token *rf = TOK(u, first), *rl = TOK(u, last);
+    const char *body = TSTART(rf);
+    size_t body_len = (size_t)(TSTART(rl) + rl->len - body);
+
+    Unit *home = &cx.units[SYM(st)->unit];
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    char line[256];
+    int ln = snprintf(line, sizeof(line), "-- made by the compiler: %s, %.*s := type.each(...)\n%.*s: struct {\n",
+                      u->path, (int)name->len, TSTART(name), (int)name->len, TSTART(name));
+    text_put(&text, &len, &cap, line, (size_t)ln);
+    uint32_t nf = 0;
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        const AstNode *f = NODE(home, m);
+        if (f->kind != AST_FIELD_DECL)
+        {
+            continue; // methods and constants work on the struct they are written in
+        }
+        const Token *fname = TOK(home, f->tok);
+        text_put(&text, &len, &cap, "    ", 4);
+        if (f->flags & AST_F_MUT) // `u32 x` stays mutable: `[1024]F x`
+        {
+            text_put(&text, &len, &cap, body, body_len);
+            text_put(&text, &len, &cap, " ", 1);
+            text_put(&text, &len, &cap, TSTART(fname), fname->len);
+        }
+        else // `x: u32` stays immutable: `x: [1024]F`
+        {
+            text_put(&text, &len, &cap, TSTART(fname), fname->len);
+            text_put(&text, &len, &cap, ": ", 2);
+            text_put(&text, &len, &cap, body, body_len);
+        }
+        text_put(&text, &len, &cap, ",\n", 2);
+        nf++;
+    }
+    text_put(&text, &len, &cap, "}\n", 2);
+    char *src = (char *)arena_alloc(len + 1);
+    memcpy(src, text, len + 1);
+    free(text);
+
+    // A path of its own: the binding's file (as given, never absolute when the file is not) and
+    // name. The made unit is in the binding's domain, which can see what the binding can.
+    char path[PATH_MAX], canon[PATH_MAX];
+    snprintf(path, sizeof(path), "%s (%.*s := type.each)", u->path, (int)name->len, TSTART(name));
+    int cn = snprintf(canon, sizeof(canon), "/(compiler)/each/%s.%.*s", u->path, (int)name->len, TSTART(name));
+    for (int i = (int)sizeof("/(compiler)/each/") - 1; i < cn && canon[i]; i++)
+    {
+        canon[i] = canon[i] == '/' ? '|' : canon[i];
+    }
+    Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
+    if (!g || g->broken)
+    {
+        diag_at(u, dn->tok, "error", "type.each: the struct made from this rule does not parse (the rule's body is a type: `F: [1024]F`)");
+        return 0;
+    }
+    g->generated = 1;
+    g->domain = u->domain;
+    g->bound = u->bound;
+    SymId made = scope_find_token(g->scope, name);
+    if (!made || SYM(made)->kind != SYM_STRUCT)
+    {
+        return 0;
+    }
+
+    if (each_nmade == each_cap)
+    {
+        each_cap = each_cap ? each_cap * 2 : 8;
+        each_made = (EachMade *)realloc(each_made, each_cap * sizeof(EachMade));
+    }
+    EachMade *row = &each_made[each_nmade++];
+    *row = (EachMade){.unit = g->id, .from = st, .param = token_name(TOK(u, rn->tok)), .n = nf};
+    row->fields = (NodeId *)malloc((nf ? nf : 1) * sizeof(NodeId));
+    row->types = (NodeId *)malloc((nf ? nf : 1) * sizeof(NodeId));
+    uint32_t i = 0;
+    for (NodeId m = NODE(g, SYM(made)->decl)->a; m && i < nf; m = NEXT(g, m))
+    {
+        if (NODE(g, m)->kind == AST_FIELD_DECL)
+        {
+            row->fields[i++] = m;
+        }
+    }
+    i = 0;
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m && i < nf; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind == AST_FIELD_DECL)
+        {
+            row->types[i++] = NODE(home, m)->a;
+        }
+    }
+
+    // `grid` names the struct where the binding was written; the struct's names resolve there.
+    if (bound)
+    {
+        scope_replace(u->scope, bound, made);
+    }
+    scope_at(SYM(made)->scope_ref)->parent = u->scope;
+    g->scope = u->scope;
+    NODE(u, d)->kind = AST_NONE; // (siblings are consecutive nodes: it stays, as nothing)
+    for (uint32_t k = 0; k < each_nmethods; k++)
+    {
+        if (each_methods[k].unit == u->id && each_methods[k].binding == d)
+        {
+            sema_declare_method(u, each_methods[k].method, made);
+            each_methods[k].binding = 0; // attached
+        }
+    }
+    return made;
+}
+
+// ---- type functions: `vec(T: type): struct { ... }` (the owner, after R47) ---------------------
+//
+// `vec(u8)` is a struct of its own: its text is the type function's struct, as written, in a
+// unit the compiler makes (as type.each's), where T names the type given. The same function and
+// types give the same struct, made once.
+
+typedef struct
+{
+    SymId fn;
+    uint32_t unit; // the made unit
+    uint32_t n;
+    NameId names[8];
+    TypeId types[8];
+    SymId made;
+} TypeFnMade;
+
+static TypeFnMade *typefn_made;
+static uint32_t typefn_nmade, typefn_cap;
+
+SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint32_t n)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        const TypeFnMade *row = &typefn_made[r];
+        if (row->fn == fn && row->n == n && !memcmp(row->types, types, n * sizeof(TypeId)))
+        {
+            return row->made;
+        }
+    }
+    Unit *h = &cx.units[SYM(fn)->unit];
+    const AstNode *d = NODE(h, SYM(fn)->decl);
+    NameId names[8];
+    uint32_t np = 0;
+    for (NodeId prm = d->a; prm; prm = NEXT(h, prm))
+    {
+        const AstNode *pn = NODE(h, prm);
+        const Token *pt = pn->a ? TOK(h, NODE(h, pn->a)->tok) : NULL;
+        if (np == 8 || !pt || pt->len != 4 || memcmp(TSTART(pt), "type", 4) != 0)
+        {
+            diag_at(h, pn->tok, "error", "a type function's parameters are types, `T: type` (up to 8)");
+            return 0;
+        }
+        names[np++] = token_name(TOK(h, pn->tok));
+    }
+    const Token *name = TOK(h, d->tok);
+    if (np != n)
+    {
+        diag_at(at, tok, "error", "'%.*s' takes %u type%s, and %u %s given", (int)name->len, TSTART(name), np,
+                np == 1 ? "" : "s", n, n == 1 ? "is" : "are");
+        return 0;
+    }
+    uint32_t open = NODE(h, d->b)->tok + 1; // the struct's `{`, and its `}`
+    const Token *ot = TOK(h, open), *ct = TOK(h, ot->match);
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    char line[256];
+    int ln = snprintf(line, sizeof(line), "-- made by the compiler: %.*s(...), from %s\n%.*s: struct ",
+                      (int)name->len, TSTART(name), h->path, (int)name->len, TSTART(name));
+    text_put(&text, &len, &cap, line, (size_t)ln);
+    text_put(&text, &len, &cap, TSTART(ot), (size_t)(TSTART(ct) + 1 - TSTART(ot)));
+    text_put(&text, &len, &cap, "\n", 1);
+    char *src = (char *)arena_alloc(len + 1);
+    memcpy(src, text, len + 1);
+    free(text);
+    char path[PATH_MAX], canon[PATH_MAX];
+    snprintf(path, sizeof(path), "%s (%.*s, made #%u)", h->path, (int)name->len, TSTART(name), typefn_nmade);
+    int cn = snprintf(canon, sizeof(canon), "/(compiler)/typefn/%s.%.*s.%u", h->path, (int)name->len, TSTART(name),
+                      typefn_nmade);
+    for (int i = (int)sizeof("/(compiler)/typefn/") - 1; i < cn && canon[i]; i++)
+    {
+        canon[i] = canon[i] == '/' ? '|' : canon[i];
+    }
+    if (typefn_nmade == typefn_cap)
+    {
+        typefn_cap = typefn_cap ? typefn_cap * 2 : 8;
+        typefn_made = (TypeFnMade *)realloc(typefn_made, typefn_cap * sizeof(TypeFnMade));
+    }
+    TypeFnMade *row = &typefn_made[typefn_nmade++];
+    *row = (TypeFnMade){.fn = fn, .unit = cx.nunits, .n = n};
+    memcpy(row->names, names, n * sizeof(NameId));
+    memcpy(row->types, types, n * sizeof(TypeId));
+    Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
+    cx.std_demand++; // brought in by a body, but no other file: what is cached of that body stays
+    row = &typefn_made[typefn_nmade - 1];
+    if (!g || g->broken)
+    {
+        diag_at(at, tok, "error", "the struct '%.*s' gives does not parse", (int)name->len, TSTART(name));
+        return 0;
+    }
+    g->generated = 1;
+    g->domain = h->domain;
+    g->bound = h->bound;
+    SymId made = scope_find_token(g->scope, name);
+    row->made = made && SYM(made)->kind == SYM_STRUCT ? made : 0;
+    return row->made;
+}
+
+// In a unit a type function made: the type its parameter `name` was given. 0 if none.
+int module_type_fn_param(const Unit *u, NameId name, TypeId *out)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        const TypeFnMade *row = &typefn_made[r];
+        if (row->unit != u->id)
+        {
+            continue;
+        }
+        for (uint32_t i = 0; i < row->n; i++)
+        {
+            if (row->names[i] == name)
+            {
+                *out = row->types[i];
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+
+// The struct s, if a type function made it: the function, and the types given (n of them).
+SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n)
+{
+    for (uint32_t r = 0; r < typefn_nmade; r++)
+    {
+        if (typefn_made[r].made == s && s)
+        {
+            *types = typefn_made[r].types;
+            *n = typefn_made[r].n;
+            return typefn_made[r].fn;
+        }
+    }
+    return 0;
+}
+
+int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out)
+{
+    for (uint32_t r = 0; r < each_nmade; r++)
+    {
+        const EachMade *row = &each_made[r];
+        if (row->unit != u->id)
+        {
+            continue;
+        }
+        if (name != row->param)
+        {
+            return 0;
+        }
+        uint32_t i = 0; // the field whose type tn is in
+        for (; i < row->n; i++)
+        {
+            NodeId t = NODE(u, row->fields[i])->a;
+            while (t && t != tn && (NODE(u, t)->kind == AST_TYPE_PTR || NODE(u, t)->kind == AST_TYPE_SLICE ||
+                                    NODE(u, t)->kind == AST_TYPE_ARRAY))
+            {
+                t = NODE(u, t)->a;
+            }
+            if (t == tn)
+            {
+                break;
+            }
+        }
+        if (i == row->n)
+        {
+            return 0;
+        }
+        Unit *home = &cx.units[SYM(row->from)->unit];
+        *out = sema_type_of(home, row->types[i], row->from);
+        return 1;
+    }
+    return 0;
+}
+
+// ---- embed: a file's bytes, read while compiling (study E1) ------------------------------------
+//
+// `config := embed("data/config.json")` at module level binds a string, the file's bytes. The
+// compiler reads only files under a folder (or a file) the build.modal declares,
+// `data := build.read("data")`, both paths from the build.modal's folder, never absolute and
+// never through `..`; nothing of the environment or the clock. The binding becomes
+// `config := "..."` in its own file, before any body is checked, and the file's bytes are part of
+// that file's cache key: an edit to a file it did not read changes nothing.
+static uint32_t build_at;
+int module_std_build_fn(SymId fn, const char *name);
+
+// The function a call's callee names when it is one of std's build.modal, by name; 0 otherwise.
+static int std_build_call(Unit *u, NodeId call, const char *name)
+{
+    const AstNode *c = NODE(u, call);
+    if (c->kind != AST_CALL)
+    {
+        return 0;
+    }
+    const AstNode *callee = NODE(u, c->a);
+    SymId s = callee->kind == AST_IDENT ? scope_lookup_name(u->scope, token_name(TOK(u, callee->tok)))
+              : callee->kind == AST_SELECTOR ? module_member(u, callee->a, callee->tok)
+                                             : 0;
+    if (s && SYM(s)->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(s);
+    }
+    return module_std_build_fn(s, name);
+}
+
+// A path written in a string literal, between its quotes (no escapes in a path).
+static int literal_path(Unit *u, NodeId e, char *out, size_t cap)
+{
+    const AstNode *n = NODE(u, e);
+    if (n->kind != AST_STRING_LIT)
+    {
+        return 0;
+    }
+    const Token *t = TOK(u, n->tok);
+    if (t->len < 3 || t->len - 2 >= cap || memchr(TSTART(t), '\\', t->len))
+    {
+        return 0;
+    }
+    memcpy(out, TSTART(t) + 1, t->len - 2);
+    out[t->len - 2] = 0;
+    return 1;
+}
+
+// Relative and without `..` (nor `.` segments): a path inside the project.
+static int inside_path(const char *p)
+{
+    if (!*p || *p == '/')
+    {
+        return 0;
+    }
+    for (const char *seg = p; *seg;)
+    {
+        const char *end = strchr(seg, '/');
+        size_t n = end ? (size_t)(end - seg) : strlen(seg);
+        if (n == 0 || (n == 1 && seg[0] == '.') || (n == 2 && seg[0] == '.' && seg[1] == '.'))
+        {
+            return 0;
+        }
+        seg += n + (end ? 1 : 0);
+    }
+    return 1;
+}
+
+// The folder build.modal is in, with a '/' (or "" for the working folder).
+static void build_dir(char *out, size_t cap)
+{
+    const Unit *b = build_at ? &cx.units[build_at - 1] : NULL;
+    const char *slash = b ? strrchr(b->path, '/') : NULL;
+    snprintf(out, cap, "%.*s", slash ? (int)(slash - b->path + 1) : 0, slash ? b->path : "");
+}
+
+// Does the build.modal let the compiler read path? (`x := build.read("data")`: path is data, or
+// under it)
+static int build_reads(const char *path)
+{
+    if (!build_at || cx.units[build_at - 1].broken)
+    {
+        return 0;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    for (NodeId d = NODE(b, b->root)->a; d; d = NEXT(b, d))
+    {
+        const AstNode *dn = NODE(b, d);
+        char grant[PATH_MAX];
+        if (dn->kind != AST_DEFINE || !std_build_call(b, dn->a, "read") || !NODE(b, dn->a)->b ||
+            !literal_path(b, NODE(b, dn->a)->b, grant, sizeof(grant)) || !inside_path(grant))
+        {
+            continue;
+        }
+        size_t n = strlen(grant);
+        if (strncmp(path, grant, n) == 0 && (path[n] == 0 || path[n] == '/'))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+#define EMBED_MAX ((size_t)8 << 20) // bytes: a literal of the made unit is one token (16 MB at most)
+
+// Is fn std's build.modal function of that name (`embed`)?
+int module_std_build_fn(SymId fn, const char *name)
+{
+    if (!fn || SYM(fn)->kind != SYM_METHOD || SYM(fn)->owner)
+    {
+        return 0;
+    }
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    size_t len = strlen(home->canon);
+    int nl;
+    const char *sn = symbol_name(fn, &nl);
+    return len >= 16 && strcmp(home->canon + len - 16, "/std/build.modal") == 0 && (size_t)nl == strlen(name) &&
+           memcmp(sn, name, (size_t)nl) == 0;
+}
+
+// Makes the string of the binding d (`config := embed("data/config.json")`).
+static void embed_expand(Unit *u, NodeId d)
+{
+    const AstNode *dn = NODE(u, d);
+    const AstNode *call = NODE(u, dn->a);
+    char rel[PATH_MAX];
+    if (!call->b || NEXT(u, call->b) || !literal_path(u, call->b, rel, sizeof(rel)))
+    {
+        diag_at(u, call->tok, "error", "embed takes the path of one file, as a string literal: `embed(\"data/config.json\")`");
+        return;
+    }
+    if (!inside_path(rel))
+    {
+        diag_at(u, NODE(u, call->b)->tok, "error",
+                "embed reads a file of the project: a path from the build.modal's folder, not absolute, "
+                "without `.` or `..`");
+        return;
+    }
+    if (!build_reads(rel))
+    {
+        const char *slash = strchr(rel, '/');
+        diag_at(u, NODE(u, call->b)->tok, "error",
+                "the build does not read '%s': declare its folder or the file in build.modal, "
+                "`data := build.read(\"%.*s\")`",
+                rel, slash ? (int)(slash - rel) : (int)strlen(rel), rel);
+        return;
+    }
+    char dir[PATH_MAX], full[PATH_MAX * 2];
+    build_dir(dir, sizeof(dir));
+    snprintf(full, sizeof(full), "%s%s", dir, rel);
+    FILE *f = fopen(full, "rb");
+    if (!f)
+    {
+        diag_at(u, NODE(u, call->b)->tok, "error", "embed: cannot read '%s'", rel);
+        return;
+    }
+    char *bytes = (char *)malloc(EMBED_MAX + 1);
+    size_t n = fread(bytes, 1, EMBED_MAX + 1, f);
+    fclose(f);
+    if (n > EMBED_MAX)
+    {
+        free(bytes);
+        diag_at(u, NODE(u, call->b)->tok, "error", "embed: '%s' has more than %zu bytes", rel, EMBED_MAX);
+        return;
+    }
+
+    // The literal, quotes and all, in the arena with every source: the path's token is pointed
+    // at it, and the binding's value is that literal. `config := "..."` is then an ordinary
+    // module-level string of this file.
+    char *text = NULL;
+    size_t len = 0, cap = 0;
+    text_put(&text, &len, &cap, "\"", 1);
+    for (size_t i = 0; i < n; i++)
+    {
+        char ch = bytes[i];
+        const char *esc = ch == '\\' ? "\\\\" : ch == '"' ? "\\\"" : ch == '\n' ? "\\n" : ch == '\r' ? "\\r"
+                          : ch == '\t' ? "\\t" : ch == '\0' ? "\\0" : NULL;
+        if (esc)
+        {
+            text_put(&text, &len, &cap, esc, 2);
+        }
+        else
+        {
+            text_put(&text, &len, &cap, &ch, 1);
+        }
+    }
+    text_put(&text, &len, &cap, "\"", 1);
+    u->inputs_hash = hash_bytes(bytes, n, hash_bytes(rel, strlen(rel), u->inputs_hash ^ 0x9e3779b97f4a7c15ull));
+    free(bytes);
+    char *lit = (char *)arena_alloc(len + 1);
+    memcpy(lit, text, len + 1);
+    free(text);
+    Token *t = &u->tokens.data[NODE(u, call->b)->tok];
+    t->off = (uint32_t)(lit - token_base);
+    t->len = (uint32_t)len;
+    NODE(u, d)->a = call->b;
+}
+
+// Makes the structs of the type.each bindings, and the strings of the embed bindings, of the units
+// loaded since the last time.
+static void each_expand_new(void)
+{
+    while (each_scanned < cx.nunits)
+    {
+        Unit *u = &cx.units[each_scanned++];
+        if (u->broken || u->generated || !u->root)
+        {
+            continue;
+        }
+        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        {
+            if (NODE(u, d)->kind == AST_DEFINE && std_each_call(u, NODE(u, d)->a))
+            {
+                each_expand(u, d, 0);
+            }
+            else if (NODE(u, d)->kind == AST_DEFINE && !u->is_build && std_build_call(u, NODE(u, d)->a, "embed"))
+            {
+                embed_expand(u, d);
+            }
+        }
+    }
+    for (uint32_t k = 0; k < each_nmethods; k++) // a self whose binding was not std's type.each
+    {
+        if (each_methods[k].binding)
+        {
+            sema_method_self_error(&cx.units[each_methods[k].unit], each_methods[k].method);
+            each_methods[k].binding = 0;
+        }
+    }
+}
+
 // ---- linking ---------------------------------------------------------------------------------
 
 // Brings every unit loaded so far up to date: its domain's mod.modal is loaded, its imports
@@ -1188,6 +2039,10 @@ static void link_new_units(void)
         cx.phase_ns[PHASE_LINK] += clock_ns() - t -
                                    (cx.phase_ns[PHASE_SCAN] + cx.phase_ns[PHASE_PARSE] +
                                     cx.phase_ns[PHASE_DECLARE] - loading);
+    }    if (each_scanned < cx.nunits)
+    {
+        each_expand_new(); // the units it makes have no imports: nothing more to link
+        cx.linked = cx.nunits;
     }
 }
 
@@ -1217,6 +2072,23 @@ SymId module_binding_function(SymId binding)
     return t && SYM(t)->kind == SYM_METHOD ? t : 0;
 }
 
+// std's file `name` (`array`: std/array.modal), loaded and linked if no import brought it yet: the
+// methods of an array are its functions (study, I1). NULL without a std folder.
+Unit *module_std_file(const char *name)
+{
+    char path[PATH_MAX];
+    int n = cx.std_dir ? snprintf(path, sizeof(path), "%s/%s.modal", cx.std_dir, name) : -1;
+    if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+        return NULL;
+    }
+    uint32_t before = cx.nunits;
+    Unit *u = unit_load(path);
+    link_new_units();
+    cx.std_demand += cx.nunits - before; // with the files it imports
+    return u;
+}
+
 // What `base.name` names when `base` leads to a module (an import binding, or a path through
 // them): its declaration there, or 0. Visibility is checked separately (module_check_paths).
 SymId module_member(Unit *u, NodeId base, uint32_t name_tok)
@@ -1243,7 +2115,7 @@ void module_body_nodes(Unit *u, NodeId from)
         if (kind == AST_IMPORT)
         {
             Unit *target = compiler_namespace(u, id) ? NULL : import_target(u, id);
-            NODE(u, id)->aux = target ? (uint16_t)(target->id + 1) : 0;
+            NODE(u, id)->a = target ? target->id + 1 : 0;
             found++;
         }
         paths |= kind == AST_IMPORT || kind == AST_VAL_DECL || is_chain_segment(kind);
@@ -1261,47 +2133,396 @@ void module_body_nodes(Unit *u, NodeId from)
 
 // Files in checking order: the ones a file imports before it (a depth-first walk over the imports
 // of its declarations; a cycle keeps the order files were loaded in).
-static void unit_order(uint16_t i, uint16_t n, uint8_t *state, uint16_t *order, uint16_t *norder)
+// Iterative (a chain of imports as long as the build has files is no recursion): `stack` holds
+// the units being walked, `at` the declaration each is at; both have room for n.
+static NodeId first_decl(uint32_t i)
 {
-    if (state[i])
+    const Unit *u = &cx.units[i];
+    return !u->broken && u->root ? NODE(u, u->root)->a : 0;
+}
+
+static void unit_order(uint32_t root, uint32_t n, uint8_t *state, uint32_t *order, uint32_t *norder,
+                       uint32_t *stack, NodeId *at)
+{
+    if (state[root])
     {
         return;
     }
-    state[i] = 1;
-    const Unit *u = &cx.units[i];
-    if (!u->broken && u->root)
+    state[root] = 1;
+    uint32_t sp = 0;
+    stack[sp] = root;
+    at[sp++] = first_decl(root);
+    while (sp)
     {
-        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        uint32_t i = stack[sp - 1];
+        NodeId d = at[sp - 1];
+        if (!d)
         {
-            const AstNode *dn = NODE(u, d);
-            NodeId imp = dn->kind == AST_DEFINE ? ast_import_root(u, dn->a) : 0;
-            uint16_t to = imp && NODE(u, imp)->aux ? (uint16_t)(NODE(u, imp)->aux - 1) : (uint16_t)0xffff;
-            if (to < n && to != i)
-            {
-                unit_order(to, n, state, order, norder);
-            }
+            order[(*norder)++] = i;
+            sp--;
+            continue;
+        }
+        const Unit *u = &cx.units[i];
+        at[sp - 1] = NEXT(u, d);
+        const AstNode *dn = NODE(u, d);
+        NodeId imp = dn->kind == AST_DEFINE ? ast_import_root(u, dn->a) : 0;
+        uint32_t to = imp && NODE(u, imp)->a ? NODE(u, imp)->a - 1 : UINT32_MAX;
+        if (to < n && to != i && !state[to])
+        {
+            state[to] = 1;
+            stack[sp] = to;
+            at[sp++] = first_decl(to);
         }
     }
-    order[(*norder)++] = i;
+}
+
+// ---- build.modal: the build's configuration, in Modal (study C2) ---------------------------
+//
+// A build.modal beside the entry file is Modal code: it is checked with the program and its
+// module-level values are computed while compiling, as any file's; nothing of it is generated
+// (nothing the program runs imports it). The compiler reads what it computed: each value of
+// std's `build.limit` is the limit of a domain (study C2, C3). A call from outside the domain into
+// one of its functions whose effect card has an effect the limit does not allow is an error, at
+// the limit: the build that declared it is the one it breaks. Without a limit, --audit says what
+// each domain brings in.
+// build_at: 1 + the unit of build.modal; 0: none (declared with embed, which reads it)
+typedef struct
+{
+    uint32_t domain;
+    int allowed; // EFFECT_ bits
+} Limit;
+static Limit *limits;
+static uint32_t nlimits, limits_cap;
+
+static void build_load(void)
+{
+    build_at = 0;
+    nlimits = 0;
+    if (!cx.nunits)
+    {
+        return;
+    }
+    const Unit *entry = &cx.units[0];
+    const char *base = base_name(entry->path);
+    if (strcmp(base, "build.modal") == 0)
+    {
+        return; // compiled on its own: an ordinary file
+    }
+    char path[PATH_MAX];
+    int n = base > entry->path ? snprintf(path, sizeof(path), "%.*s/build.modal", (int)(base - entry->path - 1),
+                                          entry->path)
+                               : snprintf(path, sizeof(path), "build.modal");
+    if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+        return;
+    }
+    Unit *b = unit_load(path);
+    if (!b)
+    {
+        return;
+    }
+    b->is_build = 1;
+    b->bound = 1;
+    build_at = b->id + 1;
+    // The limits need every card, and a file the cache skips is not checked: no cache until
+    // cards are kept in it (stage F). A build.modal with no limit keeps it: its text is in every
+    // key (its settings bound what comptime computes). A function of it might make a limit.
+    for (size_t k = 0; k < b->tokens.size && cx.cache; k++)
+    {
+        const Token *t = &b->tokens.data[k];
+        if (t->kind == TOK_BODY || (t->kind == TOK_IDENTIFIER && t->len == 6 && memcmp(TSTART(t), "domain", 6) == 0))
+        {
+            cx.cache = 0;
+        }
+    }
+}
+
+// The build's settings (config_keys marked build), read from what build.modal computed: one
+// binding each, named as the setting, whose value is a whole number (`stack := 64 * 1024`).
+#define NCONFIG (sizeof(config_keys) / sizeof(config_keys[0]))
+static uint64_t build_value[NCONFIG];
+static uint8_t build_has[NCONFIG];
+
+uint64_t build_config_int(const char *key, uint64_t fallback)
+{
+    for (size_t i = 0; i < NCONFIG; i++)
+    {
+        if (config_keys[i].build && strcmp(config_keys[i].name, key) == 0)
+        {
+            return build_has[i] ? build_value[i] : fallback;
+        }
+    }
+    return fallback;
+}
+
+static int is_build_limit(SymId st);
+static int is_build_input(SymId st);
+
+// Every value build.modal binds is a setting of the build or a limit; anything else is a typo or
+// a helper value, and is said so (a helper is written as a function).
+static void build_settings(void)
+{
+    memset(build_has, 0, sizeof(build_has));
+    if (!build_at)
+    {
+        return;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    if (b->broken)
+    {
+        return;
+    }
+    for (SymId id = 1; id < cx.syms.size; id++)
+    {
+        const Symbol *s = SYM(id);
+        if (s->unit != b->id || s->owner || (s->kind != SYM_FIELD && s->kind != SYM_CONST))
+        {
+            continue;
+        }
+        TypeId t = sema_value_type(b, id);
+        if (type_kind(t) == T_STRUCT && (is_build_limit(type_ref(t)) || is_build_input(type_ref(t))))
+        {
+            continue;
+        }
+        int len;
+        const char *name = symbol_name(id, &len);
+        uint32_t tok = NODE(b, s->decl)->tok;
+        size_t k = 0;
+        while (k < NCONFIG && !(config_keys[k].build && strlen(config_keys[k].name) == (size_t)len &&
+                                memcmp(config_keys[k].name, name, (size_t)len) == 0))
+        {
+            k++;
+        }
+        if (k == NCONFIG)
+        {
+            diag_at(b, tok, "error",
+                    "'%.*s' is neither a setting of the build (max_code, max_ram, stack, output_buffer, "
+                    "comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size), a "
+                    "limit (build.domain(...)) nor a folder read (build.read(...)); a value used to compute them is written as a function",
+                    len, name);
+            continue;
+        }
+        uint64_t v;
+        if (!(type_is_int(t) || type_kind(t) == T_INT_LIT))
+        {
+            diag_at(b, tok, "error", "'%.*s' is a whole number of bytes", len, name);
+            continue;
+        }
+        // A computed value is the VM's; an unsized one (`stack := 64 * 1024`) or a literal, the
+        // checker's exact value.
+        const AstNode *dn = NODE(b, s->decl);
+        NodeId init = dn->kind == AST_DEFINE ? dn->a : dn->kind == AST_FIELD_DECL ? dn->b : 0;
+        int negative = 0;
+        int known = sema_comptime_value(id, &v) || (init && sema_exact_value(b, init, &v, &negative));
+        if (negative)
+        {
+            diag_at(b, tok, "error", "'%.*s' is a whole number of bytes, not negative", len, name);
+        }
+        else if (known)
+        {
+            build_value[k] = v;
+            build_has[k] = 1;
+        }
+    }
+}
+
+int module_domain_limit(uint32_t domain)
+{
+    for (uint32_t i = 0; i < nlimits; i++)
+    {
+        if (limits[i].domain == domain)
+        {
+            return limits[i].allowed;
+        }
+    }
+    return -1;
+}
+
+// Is st a struct of std's build.modal? The compiler reads its values: its fields keep their bytes
+// even when no Modal code reads them.
+int module_build_struct(SymId st)
+{
+    const Unit *home = &cx.units[SYM(st)->unit];
+    size_t len = strlen(home->canon);
+    return SYM(st)->kind == SYM_STRUCT && len >= 16 && strcmp(home->canon + len - 16, "/std/build.modal") == 0;
+}
+
+// Is st std's build.limit?
+static int is_build_limit(SymId st)
+{
+    int nl;
+    const char *name = symbol_name(st, &nl);
+    return module_build_struct(st) && nl == 5 && memcmp(name, "limit", 5) == 0;
+}
+
+// Is st std's build.input (`build.read("data")`)?
+static int is_build_input(SymId st)
+{
+    int nl;
+    const char *name = symbol_name(st, &nl);
+    return module_build_struct(st) && nl == 5 && memcmp(name, "input", 5) == 0;
+}
+
+static void build_limits(void)
+{
+    if (!build_at || cx.units[build_at - 1].errors)
+    {
+        return;
+    }
+    Unit *b = &cx.units[build_at - 1];
+    static const char *const fields[] = {"prints", "device", "global", "fails", "stops", "allocates", "system"};
+    static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                               EFFECT_ALLOCATES, EFFECT_SYSTEM};
+    static const char *const card[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
+    for (SymId id = 1; id < cx.syms.size; id++)
+    {
+        const Symbol *s = SYM(id);
+        if (s->unit != b->id || s->owner || (s->kind != SYM_FIELD && s->kind != SYM_CONST))
+        {
+            continue;
+        }
+        TypeId t = sema_value_type(b, id);
+        if (type_kind(t) != T_STRUCT || !is_build_limit(type_ref(t)))
+        {
+            continue;
+        }
+        const ComptimeAggregate *agg = sema_comptime_aggregate(id);
+        if (!agg)
+        {
+            continue; // it could not be computed: that was reported
+        }
+        // Its fields, by name, at their offsets in the computed bytes.
+        SymId st = type_ref(t);
+        const uint8_t *dname = NULL;
+        uint32_t dlen = 0;
+        int allowed = 0;
+        for (SymId f = 1; f < cx.syms.size; f++)
+        {
+            if (SYM(f)->owner != st || SYM(f)->kind != SYM_FIELD)
+            {
+                continue;
+            }
+            int fl;
+            const char *fname = symbol_name(f, &fl);
+            uint32_t off = field_offset_of(f);
+            if (off / 8 >= agg->n)
+            {
+                continue;
+            }
+            if (fl == 6 && memcmp(fname, "domain", 6) == 0)
+            {
+                dname = agg->str[off / 8];
+                dlen = agg->len[off / 8];
+                continue;
+            }
+            for (int k = 0; k < 7; k++)
+            {
+                if ((size_t)fl == strlen(fields[k]) && memcmp(fname, fields[k], (size_t)fl) == 0 &&
+                    ((agg->slots[off / 8] >> (8 * (off % 8))) & 0xff))
+                {
+                    allowed |= bits[k];
+                }
+            }
+        }
+        uint32_t tok = NODE(b, s->decl)->tok;
+        uint32_t domain = UINT32_MAX;
+        for (uint32_t d = 0; dname && d < cx.ndomains; d++)
+        {
+            const char *dn = domain_name(d);
+            if (dn && strlen(dn) == dlen && memcmp(dn, dname, dlen) == 0)
+            {
+                domain = d;
+                break;
+            }
+        }
+        if (domain == UINT32_MAX)
+        {
+            diag_at(b, tok, "error", "no domain named '%.*s' is part of this build: the limit would hold nothing",
+                    (int)dlen, dname ? (const char *)dname : "");
+            continue;
+        }
+        if (nlimits == limits_cap)
+        {
+            limits_cap = limits_cap ? limits_cap * 2 : 8;
+            limits = (Limit *)realloc(limits, limits_cap * sizeof(Limit));
+        }
+        limits[nlimits++] = (Limit){domain, allowed};
+        // Each function of the domain called from outside it, once: its card against the limit.
+        SymId seen[64];
+        uint32_t nseen = 0, reported = 0;
+        size_t at = 0;
+        SymId caller, callee;
+        while (sema_call_into(domain, &at, &caller, &callee))
+        {
+            if (cx.units[SYM(caller)->unit].is_build)
+            {
+                continue;
+            }
+            int fx = sema_effects(callee);
+            int beyond = fx < 0 ? 0 : fx & ~allowed;
+            int known = 0;
+            for (uint32_t k = 0; k < nseen && !known; k++)
+            {
+                known = seen[k] == callee;
+            }
+            if (!beyond || known)
+            {
+                continue;
+            }
+            if (nseen < 64)
+            {
+                seen[nseen++] = callee;
+            }
+            if (++reported > 8)
+            {
+                continue; // (the first few say enough)
+            }
+            for (int k = 0; k < 7; k++)
+            {
+                if (!(beyond & bits[k]))
+                {
+                    continue;
+                }
+                char why[400];
+                sema_effect_reason(callee, bits[k], why, sizeof(why));
+                int cl, gl;
+                const char *cn = symbol_name(caller, &cl);
+                const char *gn = symbol_name(callee, &gl);
+                diag_at(b, tok, "error",
+                        "the limit of '%s' does not allow %s: '%.*s', called by '%.*s' (%s), has it (%s)",
+                        domain_name(domain), card[k], gl, gn, cl, cn, base_name(cx.units[SYM(caller)->unit].path),
+                        why);
+                break; // one effect a function: the first the limit refuses
+            }
+        }
+        if (reported > 8)
+        {
+            diag_at(b, tok, "error", "... and %u more functions of '%s' the limit refuses", reported - 8,
+                    domain_name(domain));
+        }
+    }
 }
 
 void modules_link(void)
 {
     sema_kinds_reset();
     comptime_reset();
+    build_load();
     link_new_units();
 
     // Every file's declarations first (load order), the entry's module values and the backend's
     // start, then the bodies: a file a file imports before it, so a function of another file is
     // checked (what it can raise is known, it is lowered: inlined if small) before its callers
     // (context.md §63). Files a body brings in while checked go after, as they come.
-    uint16_t first = cx.nunits;
+    uint32_t first = cx.nunits;
     uint8_t *skip = (uint8_t *)calloc(first + 1, 1);
-    uint16_t *order = (uint16_t *)malloc((first + 1) * sizeof(uint16_t));
+    uint32_t *order = (uint32_t *)malloc((first + 1) * sizeof(uint32_t));
+    uint32_t *walk = (uint32_t *)malloc((first + 1) * sizeof(uint32_t)); // unit_order's stack
+    NodeId *walk_at = (NodeId *)malloc((first + 1) * sizeof(NodeId));
     uint8_t *state = (uint8_t *)calloc(first + 1, 1);
     uint32_t *decl_names = (uint32_t *)calloc(first + 1, sizeof(uint32_t)); // what its declarations
     uint32_t *decl_calls = (uint32_t *)calloc(first + 1, sizeof(uint32_t)); // resolved (the cache's count)
-    for (uint16_t i = 0; i < first; i++)
+    for (uint32_t i = 0; i < first; i++)
     {
         Unit *u = &cx.units[i];
         if (u->broken)
@@ -1320,29 +2541,44 @@ void modules_link(void)
             continue;
         }
         uint32_t n0 = cx.names_resolved, c0 = cx.calls_resolved;
+        cache_note_begin(u); // what checking sees from here is this file's doing
         sema_check_decls(u);
         decl_names[i] = cx.names_resolved - n0;
         decl_calls[i] = cx.calls_resolved - c0;
         phase_end(PHASE_CHECK, t);
     }
+    if (build_at && build_at - 1 < first && !skip[build_at - 1])
+    {
+        // build.modal before every other file: its values (its settings bound the evaluation of
+        // everyone else's) and its bodies, which are few.
+        Unit *b = &cx.units[build_at - 1];
+        uint64_t t = clock_ns();
+        sema_check_bodies(b);
+        skip[build_at - 1] = 1;
+        phase_end(PHASE_CHECK, t);
+    }
+    build_settings();
     if (first && !skip[0])
     {
         Unit *entry = &cx.units[0];
         entry->valued = 1;
+        cache_note_begin(entry);
         if (!entry->errors)
         {
             comptime_unit(entry); // C writes its module values at the start
         }
         codegen_begin(entry);
     }
-    uint16_t norder = 0;
-    for (uint16_t i = 0; i < first; i++)
+    uint32_t norder = 0;
+    for (uint32_t i = 0; i < first; i++)
     {
-        unit_order(i, first, state, order, &norder);
+        unit_order(i, first, state, order, &norder, walk, walk_at);
     }
-    for (uint16_t k = 0; k < norder; k++)
+    free(walk);
+    free(walk_at);
+    for (uint32_t k = 0; k < norder; k++)
     {
-        uint16_t i = order[k];
+        uint32_t i = order[k];
         if (skip[i])
         {
             continue;
@@ -1351,9 +2587,13 @@ void modules_link(void)
         uint64_t t = clock_ns();
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint16_t units = cx.nunits;
+        uint32_t units = cx.nunits, demand = cx.std_demand;
+        cache_note_begin(u);
         sema_check_bodies(u);
-        if (!u->errors && cx.nunits == units) // clean, and no body brought in another file
+        cache_note_unit(u); // what its declarations name, for the reach of the files that depend on it
+        // clean, and no body brought in another file (std/array.modal, for a method, is in its
+        // reach: a file loaded after the keys is reached whole, by its text)
+        if (!u->errors && cx.nunits - units == cx.std_demand - demand)
         {
             cache_record(u, cx.names_resolved - names + decl_names[i], cx.calls_resolved - calls + decl_calls[i]);
         }
@@ -1365,7 +2605,7 @@ void modules_link(void)
     free(state);
     free(decl_names);
     free(decl_calls);
-    for (uint16_t i = first; i < cx.nunits; i++) // brought in by a body: in turn
+    for (uint32_t i = first; i < cx.nunits; i++) // brought in by a body: in turn
     {
         Unit *u = &cx.units[i];
         if (u->broken)
@@ -1383,16 +2623,28 @@ void modules_link(void)
         }
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
-        uint16_t units = cx.nunits;
+        uint32_t units = cx.nunits, demand = cx.std_demand;
+        cache_note_begin(u);
         sema_check(u);
-        if (!u->errors && cx.nunits == units)
+        cache_note_unit(u);
+        if (!u->errors && cx.nunits - units == cx.std_demand - demand)
         {
             cache_record(u, cx.names_resolved - names, cx.calls_resolved - calls);
         }
         cx.phase_ns[PHASE_CHECK] +=
             clock_ns() - t - (cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT] - inside);
     }
+    cache_note_begin(NULL);
     sema_errors_finish(); // the errors each function can give are known now
+    sema_forks_finish();  // what each function writes through its parameters too
+    build_limits();       // and every function's card: the build's limits are held to them
+    for (uint32_t i = 0; i < cx.nunits; i++)
+    {
+        if (cx.units[i].errors)
+        {
+            cache_forget(&cx.units[i]); // an error found at the end: shown again next time
+        }
+    }
 }
 
 // ---- what the program can reach, from its text (development.md §9.4.2) ------------------------
@@ -1411,7 +2663,7 @@ void modules_link(void)
 static uint8_t *reach;      // per symbol: 1 reached (0 past reach_n: not known, so reached)
 static uint8_t *reach_whole; // per unit: every function of it is generated
 static size_t reach_n;      // symbols when it was found
-static uint16_t reach_units; // units when it was found: a later unit turns it off
+static uint32_t reach_units; // units when it was found: a later unit turns it off
 static int reach_state;     // 0 not found yet, 1 found, 2 off (everything is generated)
 
 typedef struct
@@ -1449,7 +2701,7 @@ static uint32_t decl_index(const DeclRanges *r, uint32_t off)
 
 // A unit's declarations and their first tokens (the module-level ones, in order: a body being
 // checked appends its own after them, so they stop where an offset goes back).
-static void decl_ranges(DeclRanges *r, uint16_t i)
+static void decl_ranges(DeclRanges *r, uint32_t i)
 {
     Unit *u = &cx.units[i];
     uint32_t count = 0;
@@ -1540,6 +2792,11 @@ static uint32_t text_imports(const char *src, size_t len)
     return n;
 }
 
+int module_body_imports(const Unit *u)
+{
+    return text_imports(u->src, u->len) != u->module_imports;
+}
+
 static void reach_compute(void)
 {
     reach_state = 2;
@@ -1548,7 +2805,7 @@ static void reach_compute(void)
     {
         return; // no entry to start from (or bodies parsed with their file): everything
     }
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         if (!cx.units[i].src || cx.units[i].broken)
         {
@@ -1641,7 +2898,7 @@ static void reach_compute(void)
 #define WHOLE(ui)                                                                                      \
     do                                                                                                 \
     {                                                                                                  \
-        uint16_t w_ = (ui);                                                                            \
+        uint32_t w_ = (ui);                                                                            \
         if (w_ < cx.nunits && !reach_whole[w_])                                                        \
         {                                                                                              \
             reach_whole[w_] = 1;                                                                       \
@@ -1766,7 +3023,7 @@ static void reach_compute(void)
 #undef WHOLE
 #undef REACH_NAME
 #undef REACH
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         free(ranges[i].start);
         free(ranges[i].tok);
@@ -1824,3 +3081,4 @@ void module_reachable_prepare(void) // before any body is checked: the units hol
         reach_compute();
     }
 }
+

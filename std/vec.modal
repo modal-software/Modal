@@ -1,0 +1,71 @@
+-- vec: a list that grows, written in Modal (the owner, R47 to R50). Its body, the nameless field,
+-- is a slice over memory the system gives: `xs[i]`, `xs.len`, `for x: xs` and `xs[1..]` are the
+-- body's, so a vec is read as an array is. push and pop are this file's: a stage reaches them,
+--
+--   vec := import("std").vec
+--   vec(u8) xs = {}            -- empty: no memory yet (type-first: push writes it)
+--   xs.(push: 'h')             -- push(&xs, 'h')
+--   c := xs.(pop)
+--   xs.(free)                  -- the memory goes back to the system
+--
+-- The memory: the first push asks the system for room for 8 (mmap); a full vec is moved where
+-- twice as many fit (mremap: the system moves the pages, nothing is copied here). Linux only, as
+-- std.io.file (sys.call says so elsewhere).
+type := import("./type").type
+T := import("./type").T
+call := import("std").sys.call
+target := import("target")
+
+vec(T: type): struct {
+    *[..]T
+    u64 cap
+}
+
+-- Linux's numbers: arm64's, or x86-64's.
+sys_mmap := if target.arch { "arm64": 222, _: 9 }
+sys_mremap := if target.arch { "arm64": 216, _: 25 }
+sys_munmap := if target.arch { "arm64": 215, _: 11 }
+read_write := 3     -- PROT_READ | PROT_WRITE
+private := 34       -- MAP_PRIVATE | MAP_ANONYMOUS
+may_move := 1       -- MREMAP_MAYMOVE
+
+-- v after the last element; the vec grows first when it is full.
+nil push(xs: *vec(T), v: T) {
+    if xs.len == xs.cap {
+        grow(xs)
+    }
+    xs.len = xs.len + 1
+    xs[xs.len - 1] = v
+}
+
+-- The last element, taken out. An empty vec stops the program (its index is out of range).
+T pop(xs: *vec(T)) {
+    T v = xs[xs.len - 1]
+    xs.len = xs.len - 1
+    return v
+}
+
+-- The memory back to the system: the vec is empty again, as `{}`.
+nil free(xs: *vec(T)) {
+    if xs.cap {
+        0: return
+        _: call(sys_munmap, xs.at, xs.cap * sizeof(T))
+    }
+    xs.at = 0
+    xs.len = 0
+    xs.cap = 0
+}
+
+-- Room for twice as many (8 the first time).
+nil grow(xs: *vec(T)) {
+    u64 c = if xs.cap { 0: 8, _: xs.cap * 2 }
+    i64 at = if xs.cap {
+        0: call(sys_mmap, 0, c * sizeof(T), read_write, private, -1, 0)
+        _: call(sys_mremap, xs.at, xs.cap * sizeof(T), c * sizeof(T), may_move)
+    }
+    if at < 0 {
+        panic("vec: the system gave no memory")
+    }
+    xs.at = u64(at)
+    xs.cap = c
+}

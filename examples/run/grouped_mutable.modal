@@ -1,0 +1,18 @@
+-- `u32 a, b` (study, I5): names after a type-first one take its type and are mutable too, as
+-- `a, b: u32` gives both theirs, immutable. In parameters and locals (a local group starts at
+-- zero); struct fields and module variables already grouped this way.
+print := import("std").io.print
+u32 sum(u32 a, b, u8 k, u8 c, n: u64) {
+    a = a + b
+    k = k + c
+    return a + u32(k) + u32(n)
+}
+main(): u8 {
+    u32 x, y
+    x = 2
+    y = 5
+    [3]u8 p, q
+    q[1] = 4
+    print(sum(x, y, 1, 2, 9), p[1], q[1])
+    return 0
+}

@@ -1,0 +1,17 @@
+-- A slice reads; `&x[1..]` writes, and only of an array that can change.
+nil set(xs: [..]u32) {
+    xs[0] = 1
+}
+nil put(xs: *[..]u32) {
+    xs[0] = 1
+}
+main(): u8 {
+    a: [3]u32 = {}
+    [3]u32 b
+    p := &a[1..]
+    ro := b[1..]
+    q := &ro
+    put(b[1..])
+    put(&b[1..])
+    return 0
+}

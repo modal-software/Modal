@@ -12,6 +12,7 @@ static const Keyword keywords[] = {
     {"as", 2, TOK_AS},
     {"if", 2, TOK_IF},
     {"or", 2, TOK_OR},
+    {"for", 3, TOK_FOR},
     {"fun", 3, TOK_FUNCTION},
     {"use", 3, TOK_USE},
     {"asm", 3, TOK_ASM},
@@ -277,6 +278,10 @@ static int literal_brace(const Token *toks, size_t first, uint32_t count, const 
         return 0;
     }
     const Token *name = &toks[count - 1];
+    if ((name->kind == TOK_EQ || name->kind == TOK_DEFINE) && brace[1] == '}')
+    {
+        return 1; // `count: u64 = {}`: the zero value (the owner, after R42), not a body
+    }
     if (name->kind != TOK_IDENTIFIER || token_base + name->off + name->len != brace)
     {
         return 0;

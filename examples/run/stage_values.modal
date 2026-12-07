@@ -1,0 +1,55 @@
+-- A stage whose value is a string or a struct, on a function or a method, with either second
+-- side: `, nil` or `, error`. A struct value takes its slots; an error returned beside one is
+-- kept (it was lost on native before: its slot was among the value's, zeroed first).
+print := import("std").io.print
+point: struct { u64 x, u64 y }
+box: struct { u64 size }
+bad: error
+name(u64 k): []u8, nil {
+    if k {
+        1: return "one"
+        2: return "two"
+        _: return nil
+    }
+}
+corner(u64 k): point, nil {
+    if k > 10 {
+        return nil
+    }
+    return point{ x: k, y: k + 1 }
+}
+edge(u64 k): point, error {
+    if k > 10 {
+        return bad
+    }
+    return point{ x: k, y: k * 2 }
+}
+grow(self: box, u64 by): u64, nil {
+    if by == 0 {
+        return nil
+    }
+    return self.size + by
+}
+shrink(self: box, u64 by): u64, error {
+    if by > self.size {
+        return bad
+    }
+    return self.size - by
+}
+main(): u8 {
+    print(name(1).(nil: "none"))
+    print(name(5).(nil: "none"))
+    b := box{ size: 3 }
+    print(b.grow(4).(nil: 0), b.grow(0).(nil: 0))
+    print(b.shrink(1).(error: 99), b.shrink(5).(error: 99))
+    p := corner(2).(nil: point{ x: 0, y: 0 })
+    q := corner(20).(nil: point{ x: 9, y: 9 })
+    print(p.x, p.y, q.x, q.y)
+    r := edge(4).(error: point{ x: 0, y: 0 })
+    t := edge(40).(error: point{ x: 8, y: 8 })
+    print(r.x, r.y, t.x, t.y)
+    n, e := edge(20)
+    e.(bad: print("bad"), nil: print("no error"))
+    print(n.x, n.y)
+    return 0
+}

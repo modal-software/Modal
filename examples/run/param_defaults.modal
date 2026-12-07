@@ -1,0 +1,20 @@
+-- Parameter defaults (study, I6): a literal after `=`; a call that leaves the parameter out
+-- gets it. The ones after a default need one too.
+print := import("std").io.print
+u64 count(u64 n, u64 step = 1, i32 sign = -1): n / step
+greet(name: []u8, sep: []u8 = ", ", loud: bool = false) {
+    print("hi", sep, name, loud)
+}
+u64 digits(u64 n, u64 i = 0) {
+    if n < 10 {
+        return i + 1
+    }
+    return digits(n / 10, i + 1)
+}
+main(): u8 {
+    print(count(10), count(10, 2), count(10, 5, 1))
+    greet("ana")
+    greet("bia", "; ", true)
+    print(digits(12345))
+    return 0
+}

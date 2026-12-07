@@ -1,3 +1,1 @@
--- compile-time budgets are configuration of the domain (docs/comptime.md §4)
-comptime_depth := 5
-comptime_steps := 100000
+-- domain budget_ct: its compile-time budgets are the build's (build.modal)

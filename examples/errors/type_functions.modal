@@ -1,0 +1,13 @@
+-- A type function is given its types, as many as it takes.
+type := import("std").type
+pair(T: type): struct {
+    T a
+    T b
+}
+point: struct { u32 x }
+main(): u8 {
+    p: pair = {}
+    q: pair(u8, u16) = {}
+    r: point(u8) = {}
+    return 0
+}

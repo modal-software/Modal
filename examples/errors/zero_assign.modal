@@ -1,0 +1,6 @@
+-- `{}` is, for now, the value of a declaration only.
+main(): u8 {
+    u32 n
+    n = {}
+    return 0
+}

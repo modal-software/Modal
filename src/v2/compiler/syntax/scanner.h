@@ -49,6 +49,7 @@ typedef enum
     TOK_WRITE,
     TOK_IF,   // if cond branch [else branch] (the owner's choice: a statement, apart from arms)
     TOK_ELSE,
+    TOK_FOR, // for x: xs { }, for i, x: xs { }, for i: lo..hi { } (study, I1)
     // Multi-char operators
     TOK_Q_DOT,
     TOK_EQ,

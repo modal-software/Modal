@@ -19,6 +19,60 @@ static NodeId stage_statement(Parser *p, NodeId e)
     return e;
 }
 
+// `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1): see AST_FOR.
+static NodeId parse_for(Parser *p)
+{
+    Unit *u = p->unit;
+    const Token *t = p->current;
+    parser_advance(p);
+    int names = 1;
+    if (!parser_consume(p, TOK_IDENTIFIER, "expected a name after 'for': `for x: xs { ... }`"))
+    {
+        return 0;
+    }
+    if (parser_match(p, TOK_COMMA))
+    {
+        if (!parser_consume(p, TOK_IDENTIFIER, "expected the value's name after the index's: `for i, x: xs { ... }`"))
+        {
+            return 0;
+        }
+        names = 2;
+    }
+    if (!parser_consume(p, TOK_COLON, "expected ':' after the name: `for x: xs { ... }`, `for i: 0..9 { ... }`"))
+    {
+        return 0;
+    }
+    int saved_lit = p->no_literal;
+    p->no_literal = 1; // `xs {`: the body, not a struct literal
+    NodeId what = parse_expression(p);
+    if (what && p->current->kind == TOK_DOTDOT)
+    {
+        const Token *dots = p->current;
+        parser_advance(p);
+        NodeId hi = parse_expression(p);
+        what = hi ? node_new(u, AST_BIN_OP, tok_idx(p, dots), what, hi) : 0;
+    }
+    p->no_literal = saved_lit;
+    if (!what)
+    {
+        return 0;
+    }
+    if (p->current->kind != TOK_LBRACE)
+    {
+        parser_error_at(p, p->current, "expected '{' to start the loop's body");
+        return 0;
+    }
+    NodeId body = parse_block(p);
+    if (!body)
+    {
+        return 0;
+    }
+    NodeId head = node_new(u, AST_ARM, tok_idx(p, t), what, 0);
+    NodeId loop = node_new(u, AST_FOR, tok_idx(p, t), head, body);
+    NODE(u, loop)->aux = (uint16_t)names;
+    return loop;
+}
+
 NodeId parse_statement(Parser *p)
 {
     const Token *t = p->current;
@@ -29,7 +83,8 @@ NodeId parse_statement(Parser *p)
     {
         parser_advance(p);
         NodeId value = 0;
-        if (!at_statement_end(p))
+        // (`xs.len: return, _: ...`: a bare return as an arm's result, the next arm after it)
+        if (!at_statement_end(p) && p->current->kind != TOK_COMMA)
         {
             value = parse_expression(p);
             if (!value)
@@ -43,6 +98,8 @@ NodeId parse_statement(Parser *p)
         return parse_block(p);
     case TOK_IF:
         return parse_if(p, 0);
+    case TOK_FOR:
+        return parse_for(p);
     case TOK_ELSE:
         parser_error_at(p, t, "'else' without an 'if' before it");
         return 0;
@@ -103,8 +160,27 @@ static int is_builtin_type(const Token *t)
 static int declaration_shape(const Token *t)
 {
     const Token *k = t + 2;
+    if (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_LPAREN && !k[1].nl) // `p: pair(u8) = {}`: `=` after the
+    {                                                                       // call makes it a local, not an arm
+        int depth = 0;
+        const Token *x = k + 1;
+        for (; x->kind != TOK_EOF; x++)
+        {
+            if (x != k + 1 && x->nl)
+            {
+                return 0;
+            }
+            depth += x->kind == TOK_LPAREN || x->kind == TOK_LBRACKET;
+            depth -= x->kind == TOK_RPAREN || x->kind == TOK_RBRACKET;
+            if (depth == 0)
+            {
+                break;
+            }
+        }
+        return x->kind != TOK_EOF && x[1].kind == TOK_EQ && !x[1].nl;
+    }
     return (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_EQ) || is_builtin_type(k) ||
-           (k->kind == TOK_LBRACKET && (k[1].kind == TOK_RBRACKET || ((k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER) && k[2].kind == TOK_RBRACKET))) ||
+           (k->kind == TOK_LBRACKET && type_starts_at(k)) ||
            k->kind == TOK_STAR || k->kind == TOK_STRUCT;
 }
 
@@ -223,6 +299,10 @@ static int cond_len(const Token *t)
 
 int arm_at(const Token *t)
 {
+    if (t->kind == TOK_ELSE && t[1].kind == TOK_COLON) // `else:`, the last arm
+    {
+        return 1;
+    }
     if (t->kind == TOK_LPAREN) // (p, p, ...):
     {
         const Token *k = t + 1;
@@ -273,7 +353,9 @@ static NodeId parse_pattern(Parser *p)
         NODE(u, n)->aux = PAT_COND;
         return n;
     }
-    if (is_any_token(t))
+    // `else:` takes what the arms before it did not: a wildcard, kept with its own token so the
+    // checker can say an arm after it never runs (study §1.2).
+    if (is_any_token(t) || (t->kind == TOK_ELSE && t[1].kind == TOK_COLON))
     {
         parser_advance(p);
         NodeId n = node_new(u, AST_PATTERN, tok_idx(p, t), 0, 0);
@@ -595,7 +677,7 @@ NodeId parse_if(Parser *p, int value)
         NodeId match = parse_arm_block(p, subject);
         if (match && p->current->kind == TOK_ELSE && !p->if_then)
         {
-            parser_error_at(p, p->current, "arms take no 'else': end them with `_: ...`, which takes the rest");
+            parser_error_at(p, p->current, "arms take no 'else' after them: end them with `else: ...` inside, which takes the rest");
             return 0;
         }
         if (match && !value) // a statement: it may leave values untaken (std.md §8)
@@ -625,7 +707,7 @@ NodeId parse_if(Parser *p, int value)
         return 0;
     }
     NodeId other = 0;
-    if (p->current->kind == TOK_ELSE)
+    if (p->current->kind == TOK_ELSE && p->current[1].kind != TOK_COLON) // (`else:` is an arm's)
     {
         parser_advance(p);
         other = parse_branch(p);

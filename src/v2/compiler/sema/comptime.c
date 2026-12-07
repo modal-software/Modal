@@ -8,7 +8,7 @@
 //
 // Compile time is a machine without capabilities: output, a device register, a mutable module
 // variable, a trap (a division by zero) stop the evaluation with an error that says which
-// function did it. Budgets in mod.modal bound it: `comptime_steps` instructions (1,000,000 by
+// function did it. Budgets in build.modal bound it: `comptime_steps` instructions (1,000,000 by
 // default) and `comptime_depth` nested calls (1,000).
 //
 // A function the evaluation calls is checked again, quietly (it is checked and reported in its
@@ -58,6 +58,8 @@ uint32_t comptime_folded(void)
 
 static void vms_reset(void);
 static int nct_descs;
+static uint32_t *ct_desc_hash; // 1 + an index in ct_descs; 0: empty. A power of two, half full at most
+static uint32_t ct_desc_hash_cap;
 static uint8_t *fold_notes;
 static size_t fold_notes_cap;
 
@@ -67,6 +69,10 @@ void comptime_reset(void)
     mir_reset();
     vms_reset();
     nct_descs = 0;
+    if (ct_desc_hash)
+    {
+        memset(ct_desc_hash, 0, ct_desc_hash_cap * sizeof(uint32_t));
+    }
     fold_notes = NULL;
     fold_notes_cap = 0;
     folds = NULL;
@@ -349,7 +355,7 @@ typedef struct
     uint32_t frames_cap;
     char trap_text[400];
     int trap_len;
-    char why[200];    // the reason it stopped
+    char why[512];    // the reason it stopped
     struct
     {
         const uint8_t *at;
@@ -381,7 +387,7 @@ static int stop(Vm *vm, SymId fn, const char *what)
 // Modal call (comptime_depth deep), so its frame must stay small.
 static __attribute__((noinline, format(printf, 3, 4))) int stopf(Vm *vm, SymId fn, const char *fmt, ...)
 {
-    char what[240];
+    char what[480];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(what, sizeof(what), fmt, ap);
@@ -391,27 +397,60 @@ static __attribute__((noinline, format(printf, 3, 4))) int stopf(Vm *vm, SymId f
 
 // Descriptors (std's type, then its member table) in the compiler's memory, made once per type
 // with real addresses: the interpreter's MIR_DESC. Each evaluation that reaches one may read them.
-#define CT_DESCS 256
-static struct
+// No limit on how many (study §4.2: a fixed 256 stopped a DSL over 255 structs): the table grows,
+// and a hash of TypeId finds an entry without walking it. Each entry's words are in the arena, so
+// the addresses the evaluations hold stay put while the table moves.
+typedef struct
 {
     TypeId t;
     uint64_t *at;
     uint32_t words;
-} ct_descs[CT_DESCS];
+} CtDesc;
+static CtDesc *ct_descs;
+static int ct_descs_cap;
+
+static uint32_t *ct_desc_slot(TypeId t)
+{
+    uint32_t mask = ct_desc_hash_cap - 1, h = (uint32_t)(t * 2654435761u) & mask;
+    while (ct_desc_hash[h] && ct_descs[ct_desc_hash[h] - 1].t != t)
+    {
+        h = (h + 1) & mask;
+    }
+    return &ct_desc_hash[h];
+}
+
+static void ct_desc_grow(void)
+{
+    if (nct_descs == ct_descs_cap)
+    {
+        ct_descs_cap = ct_descs_cap ? ct_descs_cap * 2 : 64;
+        ct_descs = (CtDesc *)realloc(ct_descs, (size_t)ct_descs_cap * sizeof(CtDesc));
+    }
+    if ((uint32_t)(nct_descs + 1) * 2 > ct_desc_hash_cap)
+    {
+        uint32_t cap = ct_desc_hash_cap ? ct_desc_hash_cap * 2 : 128;
+        free(ct_desc_hash);
+        ct_desc_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        ct_desc_hash_cap = cap;
+        for (int i = 0; i < nct_descs; i++)
+        {
+            *ct_desc_slot(ct_descs[i].t) = (uint32_t)i + 1;
+        }
+    }
+    if (!ct_descs || !ct_desc_hash)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+}
 
 static int ct_desc_index(TypeId t)
 {
-    for (int i = 0; i < nct_descs; i++)
+    if (ct_desc_hash_cap && *ct_desc_slot(t))
     {
-        if (ct_descs[i].t == t)
-        {
-            return i;
-        }
+        return (int)*ct_desc_slot(t) - 1;
     }
-    if (nct_descs == CT_DESCS)
-    {
-        return -1;
-    }
+    ct_desc_grow();
     uint64_t d[4];
     sema_type_desc(t, d);
     int me = nct_descs++;
@@ -419,6 +458,7 @@ static int ct_desc_index(TypeId t)
     uint64_t *w = (uint64_t *)arena_alloc(words * 8);
     memset(w, 0, words * 8);
     ct_descs[me].t = t;
+    *ct_desc_slot(t) = (uint32_t)me + 1;
     ct_descs[me].at = w;
     ct_descs[me].words = words;
     memcpy(w, d, 4 * 8);
@@ -480,6 +520,40 @@ struct CtFrame
     uint8_t guard; // the call is a boundary (MIR_CALL_GUARD): its var, + 1 (0: an ordinary call)
 };
 
+// What an evaluation prints is kept in a journal until its attempt is the last one: when the
+// value stack must grow, evaluate_value runs the expression again from the start, and the text
+// the abandoned attempt wrote is dropped, not printed twice (study §4.2). The outermost
+// evaluation publishes the journal when it ends, with its value or with its error.
+static char *ct_journal;
+static size_t ct_journal_len, ct_journal_cap;
+static int ct_journal_depth; // evaluations under way (one may start while another runs)
+
+static void ct_out(const void *bytes, size_t n)
+{
+    if (!ct_journal_depth)
+    {
+        fwrite(bytes, 1, n, stdout);
+        return;
+    }
+    if (ct_journal_len + n > ct_journal_cap)
+    {
+        size_t cap = ct_journal_cap ? ct_journal_cap : 256;
+        while (cap < ct_journal_len + n)
+        {
+            cap *= 2;
+        }
+        ct_journal = (char *)realloc(ct_journal, cap);
+        if (!ct_journal)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        ct_journal_cap = cap;
+    }
+    memcpy(ct_journal + ct_journal_len, bytes, n);
+    ct_journal_len += n;
+}
+
 // One write of the program, made by the compiler (its stdout), in the program's format: the same
 // text the program would print. Returns 0 for a string it does not hold.
 static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
@@ -494,14 +568,14 @@ static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
         {
             if ((uint64_t)(uintptr_t)vm->blocks[b].at == v)
             {
-                fwrite(vm->blocks[b].at + 8, 1, vm->blocks[b].n, stdout);
+                ct_out(vm->blocks[b].at + 8, vm->blocks[b].n);
                 return 1;
             }
         }
         return 0;
     }
     case MW_BOOL:
-        fputs(v ? "true" : "false", stdout);
+        ct_out(v ? "true" : "false", v ? 4 : 5);
         return 1;
     case MW_UINT:
         n = snprintf(num, sizeof(num), "%llu", (unsigned long long)v);
@@ -510,13 +584,65 @@ static int ct_write(const Vm *vm, uint8_t sub, uint64_t v)
         n = snprintf(num, sizeof(num), "%lld", (long long)v);
         break;
     case MW_BYTE:
-        fputc((int)(uint8_t)v, stdout);
+    {
+        uint8_t byte = (uint8_t)v;
+        ct_out(&byte, 1);
         return 1;
+    }
     default:
         return 0;
     }
-    fwrite(num, 1, (size_t)n, stdout);
+    ct_out(num, (size_t)n);
     return 1;
+}
+
+// A budget ran out: where the work was, the function running and the calls under way to it,
+// innermost first, a run of calls of one function told once with its count (study E4).
+static __attribute__((noinline)) int stop_budget(Vm *vm, SymId sym, uint32_t depth, int steps)
+{
+    char where[400];
+    size_t n = 0;
+    int len;
+    const char *name = symbol_name(sym, &len);
+    n += (size_t)snprintf(where + n, sizeof(where) - n, ": it was in '%.*s'", len, name);
+    NameId last = cx.sym_names[sym]; // (a function's clauses are symbols of one name)
+    for (uint32_t d = depth; d > 0 && n < sizeof(where) - 80;)
+    {
+        SymId caller = vm->frames[d - 1].sym;
+        uint32_t times = 0;
+        while (d > 0 && vm->frames[d - 1].sym && cx.sym_names[vm->frames[d - 1].sym] == cx.sym_names[caller])
+        {
+            times++;
+            d--;
+        }
+        if (!times) // the evaluation itself, below every call
+        {
+            d--;
+            continue;
+        }
+        name = symbol_name(caller, &len);
+        if (cx.sym_names[caller] == last)
+        {
+            n += (size_t)snprintf(where + n, sizeof(where) - n, ", which called itself %u time%s in a row", times,
+                                  times == 1 ? "" : "s");
+        }
+        else
+        {
+            n += (size_t)snprintf(where + n, sizeof(where) - n, ", called by '%.*s'", len, name);
+            if (times > 1)
+            {
+                n += (size_t)snprintf(where + n, sizeof(where) - n, " (itself %u times in a row)", times - 1);
+            }
+        }
+        last = cx.sym_names[caller];
+    }
+    if (!steps)
+    {
+        return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (build.modal) allows%s", vm->max_depth,
+                     where);
+    }
+    return stopf(vm, 0, "takes more steps than comptime_steps = %llu (build.modal) allows%s",
+                 (unsigned long long)vm->max_steps, where);
 }
 
 static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
@@ -537,8 +663,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         const MirInst *in = &f->code[k];
         if (++vm->steps > vm->max_steps)
         {
-            return stopf(vm, 0, "takes more steps than comptime_steps = %llu (mod.modal) allows",
-                         (unsigned long long)vm->max_steps);
+            return stop_budget(vm, sym, depth, 1);
         }
         uint64_t r;
         switch (in->op)
@@ -633,6 +758,10 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             break;
         case MIR_CALL:
         {
+            if (in->sub == MIR_CALL_SYS)
+            {
+                return stop(vm, sym, "makes a system call (std.sys.call), which the compiler does not make");
+            }
             SymId callee = (SymId)in->imm;
             const CtFunc *g = function(callee);
             if (g->state != 1)
@@ -656,7 +785,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             }
             if (depth + 1 > vm->max_depth)
             {
-                return stopf(vm, 0, "calls nest deeper than comptime_depth = %u (mod.modal) allows", vm->max_depth);
+                return stop_budget(vm, sym, depth, 0);
             }
             size_t callee_fp = fp + f->frame_size;
             if (callee_fp + g->uses + 1 > vm->cap)
@@ -867,8 +996,9 @@ static void vm_ready(Vm *vm, const Unit *u)
     {
         vm->cap = VM_FIRST_SLOTS;
         vm->stack = (uint64_t *)arena_alloc(vm->cap * 8);
-        vm->max_steps = domain_config_int(u->domain, "comptime_steps", 1000000);
-        vm->max_depth = (uint32_t)domain_config_int(u->domain, "comptime_depth", 1000);
+        vm->max_steps = build_config_int("comptime_steps", 1000000);
+        vm->max_depth = (uint32_t)build_config_int("comptime_depth", 1000);
+        (void)u;
     }
     vm->steps = 0;
     vm->why[0] = 0;
@@ -885,7 +1015,13 @@ static int evaluate(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, const ch
 {
     int outer = evaluating;
     evaluating = 1;
+    ct_journal_depth++;
     int ok = evaluate_value(vm, u, expr, type, s, why);
+    if (--ct_journal_depth == 0) // the outermost: what its last attempt printed is published
+    {
+        fwrite(ct_journal, 1, ct_journal_len, stdout);
+        ct_journal_len = 0;
+    }
     evaluating = outer;
     return ok;
 }
@@ -906,8 +1042,10 @@ static int evaluate_value(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, co
     CtFunc top;
     memset(&top, 0, sizeof(top));
     keep(&top, &f);
+    size_t mark = ct_journal_len; // where this evaluation's text starts in the journal
     for (;;)
     {
+        ct_journal_len = mark; // an attempt again from the start: the last one's text is dropped
         vm_ready(vm, u);
         if (top.uses + 1 <= vm->cap)
         {

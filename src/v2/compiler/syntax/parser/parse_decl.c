@@ -18,6 +18,48 @@
 
 static NodeId parse_struct_body(Parser *p);
 
+// `[N + 1]T`, `[xs.len - 1]T`: a length written as an expression (the owner, after R41). From the
+// '[' at t, the token after its ']' when what is between reads as a length, on one line, with no
+// braces, no assignment and no comma (an array literal `[a, b]` has one); else NULL.
+const Token *length_bracket_end(const Token *t)
+{
+    int depth = 0;
+    for (const Token *k = t; k->kind != TOK_EOF; k++)
+    {
+        if (k != t && k->nl)
+        {
+            return NULL;
+        }
+        switch (k->kind)
+        {
+        case TOK_LBRACKET:
+        case TOK_LPAREN:
+            depth++;
+            break;
+        case TOK_RPAREN:
+            depth--;
+            break;
+        case TOK_RBRACKET:
+            if (--depth == 0)
+            {
+                return k + 1;
+            }
+            break;
+        case TOK_LBRACE:
+        case TOK_RBRACE:
+        case TOK_EQ:
+        case TOK_DEFINE:
+        case TOK_SEMICOLON:
+        case TOK_COMMA:
+        case TOK_COLON:
+            return NULL;
+        default:
+            break;
+        }
+    }
+    return NULL;
+}
+
 int type_starts_at(const Token *t)
 {
     switch (t->kind)
@@ -27,10 +69,21 @@ int type_starts_at(const Token *t)
     case TOK_STRUCT:
         return 1;
     case TOK_LBRACKET: // `[]T`, `[N]T` with N a number or a constant's name, or `[xs.len]T`
-        return t[1].kind == TOK_RBRACKET ||
-               ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER) && t[2].kind == TOK_RBRACKET) ||
-               (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
-                t[4].kind == TOK_RBRACKET);
+    {
+        if (t[1].kind == TOK_RBRACKET ||
+            ((t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT ||
+              t[1].kind == TOK_DOTDOT) &&
+             t[2].kind == TOK_RBRACKET) ||
+            (t[1].kind == TOK_IDENTIFIER && t[2].kind == TOK_DOT && t[3].kind == TOK_IDENTIFIER &&
+             t[4].kind == TOK_RBRACKET))
+        {
+            return 1;
+        }
+        const Token *after = (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_LPAREN)
+                                 ? length_bracket_end(t)
+                                 : NULL; // `[N + 1]T`: the element's type follows on the line
+        return after && !after->nl && after > t + 2 && type_starts_at(after);
+    }
     default:
         return 0;
     }
@@ -52,13 +105,37 @@ NodeId parse_type(Parser *p)
     {
     case TOK_LBRACKET:
         parser_advance(p);
-        if (p->current->kind == TOK_NUMBER || p->current->kind == TOK_IDENTIFIER) // [N]T: an array
+        if (p->current->kind == TOK_NUMBER || p->current->kind == TOK_IDENTIFIER || p->current->kind == TOK_LPAREN) // [N]T, [N + 1]T: an array
         {
             NodeId length = parse_expression(p);
             if (length && parser_consume(p, TOK_RBRACKET, "expected ']' after the array's length"))
             {
                 NodeId elem = parse_type(p);
                 type = elem ? node_new(u, AST_TYPE_ARRAY, tok_idx(p, t), elem, length) : 0;
+            }
+            break;
+        }
+        if (p->current->kind == TOK_DOTDOT) // [..]T: a length only the run knows (the owner, after R39)
+        {
+            parser_advance(p);
+            if (parser_consume(p, TOK_RBRACKET, "expected ']' after '[..' (an array whose length the run knows: [..]T)"))
+            {
+                NodeId elem = parse_type(p);
+                type = elem ? node_new(u, AST_TYPE_SLICE, tok_idx(p, t), elem, 0) : 0;
+                if (type)
+                {
+                    NODE(u, type)->aux = 1;
+                }
+            }
+            break;
+        }
+        if (p->current->kind == TOK_DOT) // [.]T: a result array whose length the body gives (study, I3)
+        {
+            parser_advance(p);
+            if (parser_consume(p, TOK_RBRACKET, "expected ']' after '[.' (a result array: [.]T)"))
+            {
+                NodeId elem = parse_type(p);
+                type = elem ? node_new(u, AST_TYPE_ARRAY, tok_idx(p, t), elem, 0) : 0;
             }
             break;
         }
@@ -118,6 +195,34 @@ NodeId parse_type(Parser *p)
             type = node_new(u, AST_TYPE_FUNC, tok_idx(p, t), params, result);
             break;
         }
+        if (t[1].kind == TOK_LPAREN && t[1].match > tok_idx(p, t + 1) &&
+            TOK(u, t[1].match)[1].kind != TOK_DOT)
+        {
+            // `vec(u8)`: the struct a type function makes, its arguments types (`*point`, `[4]u8`)
+            parser_advance(p);
+            parser_advance(p); // '('
+            NodeList args = list_begin();
+            while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
+            {
+                NodeId at = parse_type(p);
+                if (!at)
+                {
+                    break;
+                }
+                node_list_push(u, &args, at);
+                if (!parser_match(p, TOK_COMMA))
+                {
+                    break;
+                }
+            }
+            if (!parser_consume(p, TOK_RPAREN, "expected ')' after a type function's types (`vec(u8)`)"))
+            {
+                list_abort(&args);
+                break;
+            }
+            type = node_new(u, AST_TYPE_APPLY, tok_idx(p, t), list_finish(u, &args), 0);
+            break;
+        }
         // `T.at(i).of`: a path with a call in it is a value known while compiling whose type is
         // std's type; it stands for the type it describes (std.md §11)
         const Token *k = t + 1;
@@ -165,11 +270,39 @@ NodeId parse_type(Parser *p)
 // A type applies backwards to the untyped names before it: (n3, n4: u8).
 // `self` is the only parameter that may stay untyped, and it never joins a group:
 // (self, n3: u8) leaves self as the owner.
+// A parameter's default, after its `=` (study, I6): a literal, which a call that leaves the
+// parameter out gets in its place (`u64 i = 4`, `step: i32 = -1`, `[]u8 sep = ", "`).
+static NodeId parse_default(Parser *p)
+{
+    Unit *u = p->unit;
+    parser_advance(p); // =
+    const Token *at = p->current;
+    NodeId v = parse_expression(p);
+    if (!v)
+    {
+        return 0;
+    }
+    const AstNode *n = NODE(u, v);
+    const Token *t = TOK(u, n->tok);
+    int literal = n->kind == AST_NUMBER_LIT || n->kind == AST_STRING_LIT ||
+                  (n->kind == AST_UNARY_OP && t->kind == TOK_MINUS && NODE(u, n->a)->kind == AST_NUMBER_LIT) ||
+                  (n->kind == AST_IDENT && ((t->len == 4 && memcmp(TSTART(t), "true", 4) == 0) ||
+                                            (t->len == 5 && memcmp(TSTART(t), "false", 5) == 0)));
+    if (!literal)
+    {
+        parser_error_at(p, at, "a parameter's default is a literal (`u64 i = 4`, `[]u8 sep = \", \"`): "
+                               "a value computed at each call is an argument");
+        return 0;
+    }
+    return v;
+}
+
 NodeId parse_params(Parser *p, int *has_self)
 {
     Unit *u = p->unit;
     int pending = -1; // first name still waiting for its type: an index in the list
     int index = 0;
+    int defaults = 0; // a parameter with a default was seen: the ones after it need one
 
     *has_self = 0;
     if (!parser_consume(p, TOK_LPAREN, "expected '(' to open the parameter list"))
@@ -189,8 +322,9 @@ NodeId parse_params(Parser *p, int *has_self)
              (t[1].kind == TOK_IDENTIFIER || t[1].kind == TOK_DOT || t[1].kind == TOK_NUMBER ||
               t[1].kind == TOK_STRING || (t[1].kind == TOK_MINUS && t[2].kind == TOK_NUMBER))) ||
             t->kind == TOK_STAR || (t->kind == TOK_LBRACKET && t[1].kind == TOK_RBRACKET) ||
-            (t->kind == TOK_LBRACKET && (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER) &&
-             t[2].kind == TOK_RBRACKET); // [N]T: an array, passed by reference
+            (t->kind == TOK_LBRACKET && (t[1].kind == TOK_NUMBER || t[1].kind == TOK_IDENTIFIER ||
+                                         t[1].kind == TOK_DOTDOT) &&
+             t[2].kind == TOK_RBRACKET); // [N]T: an array, passed by reference ([..]T: refused by the checker)
         // A pattern alone (`(0..10) { ... }`, a literal's): its type is the first call's (context.md §60)
         int bare = t->kind == TOK_NUMBER || (t->kind == TOK_MINUS && t[1].kind == TOK_NUMBER) ||
                    t->kind == TOK_STRING;
@@ -285,6 +419,64 @@ NodeId parse_params(Parser *p, int *has_self)
             NODE(u, param)->flags |= AST_F_MUT;
             node_list_push(u, &params, param);
             index++;
+            if (p->current->kind == TOK_EQ)
+            {
+                list_at(&params, params.count - 1)->b = parse_default(p);
+                if (!list_at(&params, params.count - 1)->b)
+                {
+                    break;
+                }
+                defaults = 1;
+            }
+            else if (defaults)
+            {
+                parser_error_at(p, name, "'%.*s' comes after a parameter with a default, so it needs one too",
+                                name->len, TSTART(name));
+                break;
+            }
+            // `u32 a, b`: a name alone after a type-first one takes its type, mutable too (study,
+            // I5), as `a, b: u32` gives both theirs. A run of names that ends in `: T` could take
+            // either type: an error.
+            while (!p->untyped_params && p->current->kind == TOK_COMMA &&
+                   p->current[1].kind == TOK_IDENTIFIER &&
+                   (p->current[2].kind == TOK_COMMA || p->current[2].kind == TOK_RPAREN))
+            {
+                const Token *k = p->current + 1;
+                while (k[1].kind == TOK_COMMA && k[2].kind == TOK_IDENTIFIER &&
+                       (k[3].kind == TOK_COMMA || k[3].kind == TOK_COLON || k[3].kind == TOK_RPAREN))
+                {
+                    k += 2;
+                }
+                if (k[1].kind == TOK_COLON)
+                {
+                    const Token *b = p->current + 1;
+                    parser_error_at(p, b,
+                                    "'%.*s' could take the type before it or the one after: write its type "
+                                    "(`T %.*s` or `%.*s: T`)",
+                                    b->len, TSTART(b), b->len, TSTART(b), b->len, TSTART(b));
+                    while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
+                    {
+                        parser_advance(p); // to the list's end: the rest is not read as a body
+                    }
+                    break;
+                }
+                parser_advance(p); // ,
+                const Token *more = p->current;
+                parser_advance(p);
+                if (is_self_token(TSTART(more), more->len))
+                {
+                    parser_error_at(p, more, "'self' must be the first parameter");
+                    break;
+                }
+                NodeId also = node_new(u, AST_PARAM, tok_idx(p, more), type, 0);
+                NODE(u, also)->flags |= AST_F_MUT;
+                node_list_push(u, &params, also);
+                index++;
+            }
+            if (p->panic)
+            {
+                break;
+            }
             if (!parser_match(p, TOK_COMMA))
             {
                 break;
@@ -324,6 +516,26 @@ NodeId parse_params(Parser *p, int *has_self)
             for (int i = pending; i >= 0 && i < mine; i++)
             {
                 list_at(&params, (uint32_t)i)->a = type; // a type applies backwards
+            }
+            if (p->current->kind == TOK_EQ)
+            {
+                if (pending >= 0)
+                {
+                    parser_error_at(p, p->current, "a default is one parameter's: give the names their own types");
+                    break;
+                }
+                list_at(&params, (uint32_t)mine)->b = parse_default(p);
+                if (!list_at(&params, (uint32_t)mine)->b)
+                {
+                    break;
+                }
+                defaults = 1;
+            }
+            else if (defaults && !is_self)
+            {
+                parser_error_at(p, name, "'%.*s' comes after a parameter with a default, so it needs one too",
+                                name->len, TSTART(name));
+                break;
             }
             pending = -1;
         }
@@ -378,7 +590,7 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
     Unit *u = p->unit;
     int has_self = 0;
     NodeId body = 0;
-    int deferred = 0, fails = 0;
+    int deferred = 0, fails = 0, gives_nil = 0;
     NodeId params = parse_params(p, &has_self);
 
     if (p->panic)
@@ -421,10 +633,23 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
                 parser_advance(p);
                 fails = 1;
             }
+            else if (ret && p->current->kind == TOK_COMMA && p->current[1].kind == TOK_IDENTIFIER &&
+                     p->current[1].len == 3 && memcmp(TSTART(p->current + 1), "nil", 3) == 0)
+            {
+                parser_advance(p); // `: T, nil`: a value or nothing (study, general unions)
+                parser_advance(p);
+                gives_nil = 1;
+            }
         }
         else if (!is_body_start(p->current) && !(p->current->nl) && type_starts_at(p->current))
         {
             ret = parse_type(p); // keyword profile: fun name(params) T { ... }
+        }
+        if (!p->panic && ret && NODE(u, ret)->kind == AST_TYPE_STRUCT && !is_body_start(p->current) && !fails &&
+            !gives_nil)
+        {
+            // `vec(T: type): struct { ... }`: no body, the struct is what it gives (a type function)
+            return node_new(u, AST_TYPEFN_DECL, tok_idx(p, name), params, ret);
         }
 
         if (!p->panic && !is_body_start(p->current))
@@ -449,7 +674,7 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
     NODE(u, method)->flags |=
         (uint8_t)(flags | (has_self ? AST_F_SELF : 0) | (deferred ? AST_F_LAZY : 0));
     NODE(u, NODE(u, method)->b)->flags |= deferred ? AST_F_LAZY : 0; // its signature node knows too
-    NODE(u, NODE(u, method)->b)->aux |= fails ? SIG_FAILS : 0;
+    NODE(u, NODE(u, method)->b)->aux |= (fails ? SIG_FAILS : 0) | (gives_nil ? SIG_NIL : 0);
     return method;
 }
 
@@ -627,8 +852,10 @@ int local_decl_at(const Token *t)
         {
             k += 2;
         }
-        else if (k->kind == TOK_LBRACKET && (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER) &&
-                 k[2].kind == TOK_RBRACKET) // [N]T
+        else if (k->kind == TOK_LBRACKET &&
+                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_DOT ||
+                  k[1].kind == TOK_DOTDOT) &&
+                 k[2].kind == TOK_RBRACKET) // [N]T, [.]T, [..]T
         {
             k += 3;
         }
@@ -636,6 +863,12 @@ int local_decl_at(const Token *t)
                  k[3].kind == TOK_IDENTIFIER && k[4].kind == TOK_RBRACKET) // [xs.len]T
         {
             k += 5;
+        }
+        else if (k->kind == TOK_LBRACKET &&
+                 (k[1].kind == TOK_NUMBER || k[1].kind == TOK_IDENTIFIER || k[1].kind == TOK_LPAREN) &&
+                 length_bracket_end(k) && !length_bracket_end(k)->nl) // [N + 1]T
+        {
+            k = length_bracket_end(k);
         }
         else
         {
@@ -647,6 +880,30 @@ int local_decl_at(const Token *t)
         return 0;
     }
     k++;
+    if (k->kind == TOK_LPAREN && !k->nl) // `pair(u64) q`: a type function's struct, then a name
+    {
+        int depth = 0;
+        for (; k->kind != TOK_EOF; k++)
+        {
+            if (k->nl && depth)
+            {
+                return 0;
+            }
+            depth += k->kind == TOK_LPAREN || k->kind == TOK_LBRACKET;
+            depth -= k->kind == TOK_RPAREN || k->kind == TOK_RBRACKET;
+            if (depth == 0)
+            {
+                break;
+            }
+        }
+        if (k->kind == TOK_EOF)
+        {
+            return 0;
+        }
+        k++;
+        return k->kind == TOK_IDENTIFIER && !k->nl && (k[1].kind == TOK_EQ || k[1].kind == TOK_COMMA || k[1].nl ||
+                                                       k[1].kind == TOK_RBRACE || k[1].kind == TOK_SEMICOLON);
+    }
     while (k->kind == TOK_DOT && !k->nl && k[1].kind == TOK_IDENTIFIER)
     {
         k += 2;
@@ -675,11 +932,30 @@ int parse_local(Parser *p, NodeList *into)
             return 0;
         }
         node_list_push(u, into, decl);
+        // `u32 a, b`: more names of the same type, each mutable and starting at zero (study, I5)
+        const AstNode *d0 = NODE(u, decl);
+        while (d0->kind == AST_FIELD_DECL && !d0->b && p->current->kind == TOK_COMMA && !p->current->nl &&
+               p->current[1].kind == TOK_IDENTIFIER && !p->current[1].nl)
+        {
+            parser_advance(p); // ,
+            NodeId more = node_new(u, AST_FIELD_DECL, tok_idx(p, p->current), d0->a, 0);
+            NODE(u, more)->flags |= AST_F_MUT;
+            parser_advance(p);
+            node_list_push(u, into, more);
+            d0 = NODE(u, decl); // (the node array may have moved)
+        }
+        if (into->count - first > 1 && (p->current->kind == TOK_EQ || p->current->kind == TOK_COMMA))
+        {
+            parser_error_at(p, p->current, "`T a, b` declares locals that start at zero: give a value "
+                                           "to each on its own line (`T a = 1`)");
+            list_truncate(into, first);
+            return 0;
+        }
     }
 
     const char *wrong = NULL;
     const AstNode *d = list_at(into, first);
-    if (into->count - first > 1)
+    if (into->count - first > 1 && !(d->flags & AST_F_MUT))
     {
         wrong = "a local declares one name: `a: T = value`, then `b: T = value` (one value "
                 "shared by several names would be computed again for each)";
@@ -840,6 +1116,59 @@ static NodeId parse_val_decl(Parser *p)
 }
 
 // '{' member* '}' with ',', ';' or a newline between members.
+// From t, a type that starts with `*` or `[` (`*[..]u8`, `[4]u32`, `**T`): the token after it,
+// read without parsing; NULL when t starts no such type. A type alone in a struct is its body.
+static const Token *alone_type_end(const Token *t)
+{
+    if (t->kind != TOK_STAR && t->kind != TOK_LBRACKET)
+    {
+        return NULL;
+    }
+    for (;;)
+    {
+        if (t->kind == TOK_STAR)
+        {
+            t++;
+            continue;
+        }
+        if (t->kind == TOK_LBRACKET)
+        {
+            int depth = 0;
+            const Token *k = t;
+            for (; k->kind != TOK_EOF; k++)
+            {
+                if (k != t && k->nl)
+                {
+                    return NULL;
+                }
+                depth += k->kind == TOK_LBRACKET || k->kind == TOK_LPAREN;
+                depth -= k->kind == TOK_RBRACKET || k->kind == TOK_RPAREN;
+                if (depth == 0)
+                {
+                    break;
+                }
+            }
+            if (k->kind == TOK_EOF)
+            {
+                return NULL;
+            }
+            t = k + 1;
+            continue;
+        }
+        break;
+    }
+    if (t->kind != TOK_IDENTIFIER || t->nl)
+    {
+        return NULL;
+    }
+    t++;
+    while (t->kind == TOK_DOT && !t->nl && t[1].kind == TOK_IDENTIFIER)
+    {
+        t += 2;
+    }
+    return t;
+}
+
 static NodeId parse_struct_body(Parser *p)
 {
     Unit *u = p->unit;
@@ -859,6 +1188,24 @@ static NodeId parse_struct_body(Parser *p)
             continue;
         }
 
+        const Token *first = p->current;
+        const Token *after = alone_type_end(first);
+        if (after && (after->kind == TOK_COMMA || after->kind == TOK_RBRACE || after->kind == TOK_SEMICOLON ||
+                      after->nl))
+        {
+            // `*[..]u8` alone: the struct's nameless field, its body (FIELD_BODY)
+            NodeId type = parse_type(p);
+            if (type)
+            {
+                NodeId body = node_new(u, AST_FIELD_DECL, tok_idx(p, first), type, 0);
+                NODE(u, body)->flags |= AST_F_MUT;
+                NODE(u, body)->aux = FIELD_BODY;
+                node_list_push(u, &members, body);
+                continue;
+            }
+            parser_synchronize(p);
+            continue;
+        }
         parse_declaration(p, DECL_STRUCT, &members);
         if (p->panic)
         {

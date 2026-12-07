@@ -3,19 +3,28 @@
 #include <stdio.h>
 #include <string.h>
 
-// Interning table: open addressing over (kind, ref), holding TypeIds. 0 = empty slot.
+// Interning table: open addressing over (kind, ref, len), holding TypeIds. 0 = empty slot. The
+// hash mixes every field equality compares: with (kind, ref) alone, every length of an array of
+// one element type started in the same bucket, and N distinct lengths cost N² probes (study,
+// appendix: superlinear work).
 static uint32_t *type_map;
 static size_t type_map_cap;
 
-static size_t type_slot(uint8_t kind, uint32_t ref, size_t cap)
+static size_t type_slot(uint8_t kind, uint32_t ref, uint32_t len, size_t cap)
 {
-    return (size_t)((ref * 2654435761u) ^ ((uint32_t)kind * 40503u)) & (cap - 1);
+    uint64_t h = (uint64_t)ref * 0x9E3779B97F4A7C15ull;
+    h ^= ((uint64_t)len + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full;
+    h ^= (uint64_t)kind * 0x165667B19E3779F9ull;
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return (size_t)h & (cap - 1);
 }
 
 static void type_map_put(TypeId id)
 {
     const Type *t = &cx.types.data[id];
-    size_t i = type_slot(t->kind, t->ref, type_map_cap);
+    size_t i = type_slot(t->kind, t->ref, t->len, type_map_cap);
     while (type_map[i])
     {
         i = (i + 1) & (type_map_cap - 1);
@@ -51,7 +60,7 @@ static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
     {
         return (TypeId)kind;
     }
-    for (size_t i = type_slot((uint8_t)kind, ref, type_map_cap); type_map[i];
+    for (size_t i = type_slot((uint8_t)kind, ref, len, type_map_cap); type_map[i];
          i = (i + 1) & (type_map_cap - 1))
     {
         const Type *t = &cx.types.data[type_map[i]];
@@ -139,9 +148,10 @@ char *type_str(TypeId t, char *buf, size_t cap)
             t = type_ref(t);
             continue;
         }
-        if (k == T_PTR || k == T_SLICE)
+        if (k == T_PTR || k == T_SLICE || k == T_DYN || k == T_DYN_MUT)
         {
-            n += (size_t)snprintf(buf + n, cap - n, "%s", k == T_PTR ? "*" : "[]");
+            n += (size_t)snprintf(buf + n, cap - n, "%s",
+                                  k == T_PTR ? "*" : k == T_DYN ? "[..]" : k == T_DYN_MUT ? "*[..]" : "[]");
             if (n >= cap)
             {
                 return buf;

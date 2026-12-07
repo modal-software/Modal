@@ -1,0 +1,22 @@
+-- for: what it walks, its names (study, I1).
+[2]u8 make() {
+    [2]u8 a
+    return a
+}
+main(): u8 {
+    u32 a
+    u64 b
+    for i: a..b {
+    }
+    for i, v: 0..3 {
+    }
+    for x: make() {
+    }
+    for x: a {
+    }
+    [2]u8 xs
+    for x: xs {
+        x = 1
+    }
+    return 0
+}

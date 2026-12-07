@@ -151,7 +151,7 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions; do
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair slice_words vec vec_calls; do
     if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
@@ -229,7 +229,7 @@ fi
 
 # the native backend (copy-and-patch): same output and exit status as the C backend
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair; do
         if $BIN --backend native --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
         else
@@ -259,7 +259,7 @@ if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
 fi
 # x86-64: on an x86-64 host, or on Apple Silicon through Rosetta
 if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair; do
         if $BIN --backend x86_64 --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
         else
@@ -290,7 +290,7 @@ for cpu in arm64 x86_64; do
     else
         continue
     fi
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair slice_words vec vec_calls; do
         if $BIN --target $cpu-linux -o "$ELF" $EX/run/$prog.modal >/dev/null 2>&1 &&
             $runner "$ELF" 2>&1 | untrap "$ELF.traps" | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal as a Linux $cpu ELF prints the expected output"
@@ -355,6 +355,15 @@ expect_output "the kind follows the calls" "step(n: u8): u8 *run time  (prints, 
 expect_output "a mutable module variable is run time" "count(): u8 *run time  (a mutable module variable, kinds.modal:19)" $EX/kinds.modal --sig
 expect_output "a cycle of calls has one kind" "u8 down(u8 0) *run time  (prints, through 'down'" $EX/kinds.modal --sig
 expect_output "a device register is run time" "send(self: pl011, b: u8) *run time  (a device register, device.modal:19)" $EX/run/device.modal --sig
+# A panic comes up through the next clause: `within` calls `check`, whose second clause traps.
+if $BIN --sig $EX/run/primitives.modal 2>&1 | grep -A2 "^  within(" | grep -q "errors: panic.raised"; then
+    echo "ok    a panic comes up through the next clause"
+else
+    echo "FAIL  a panic comes up through the next clause"
+    fail=1
+fi
+expect_output "the effect card: what main and its calls do" "effects: prints, global, stops, allocates" $EX/run/arena_errors.modal --sig
+expect_output "the effect card: a panic comes up through the next clause" "effects: prints, stops" $EX/run/primitives.modal --sig
 CT=$EX/errors/comptime.modal
 expect_output "compile time prints in the build (a module-level value)" "^n 3$" $CT
 expect_output "compile time sees only the first value of a mutable variable" "comptime.modal:15:.*'count' uses a mutable module variable" $CT
@@ -418,6 +427,17 @@ for b in c native; do
         fail=1
     fi
 done
+LM=$EX/run/limits/main.modal
+for b in c native; do
+    if $BIN --backend $b --run $LM 2>&1 | cmp -s - $EX/run/limits/main.expected; then
+        echo "ok    a domain under build.modal's limit runs ($b)"
+    else
+        echo "FAIL  a domain under build.modal's limit runs ($b)"
+        fail=1
+    fi
+done
+expect_output "audit: what a domain brings in, and its limit" "net: prints, stops  (limit: prints, stops)" $LM --audit
+expect_output "a limit refuses an effect, at the limit" "limit/build.modal:4:1.*the limit of 'net' does not allow stops: 'half', called by 'main'" $EX/errors/limit/main.modal
 expect_output "visibility: what another domain uses is public" "^    lo: i32" $DM --sig
 expect_output "visibility: a writable public field says so" "^    x: i32  (writable)" $DM --sig
 expect_output "visibility: a used method is public" "method  span.width *public" $DM --syms
@@ -532,6 +552,58 @@ expect_output "errors: a call alone sends its error up" "errors.modal:15:.*'chec
 PI=$EX/errors/pipes.modal
 expect_output "pipes: what no arm takes goes on, so it must fit the arms" "pipes.modal:5:.*the values no arm takes go on as the stage's value, but they are u8 and the arms give \[\]u8" $PI
 expect_output "pipes: a stage continues one arm" "pipes_open.modal:4:.*would continue several arms" $EX/errors/pipes_open.modal
+RL=$EX/errors/result_length.modal
+expect_output "[.]: only a function's result" "result_length.modal:14:.*\[.\] is a function's result only" $RL
+expect_output "[.]: no return gives a length" "result_length.modal:2:.*the length comes from what the body returns" $RL
+expect_output "[.]: every return has the length found" "result_length.modal:8:.*should be \[4\]u32.*but it is \[5\]u32" $RL
+expect_output "[.]: the element type is the body's" "result_length.modal:10:.*the result is \[.\]u8, but the body returns \[4\]u32" $RL
+GM=$EX/errors/grouped_mutable.modal
+expect_output "u32 a, b: a name between two types is an error" "grouped_mutable.modal:2:.*'b' could take the type before it or the one after" $GM
+expect_output "u32 a, b: a local group takes no value" "grouped_mutable.modal:4:.*declares locals that start at zero" $GM
+FL=$EX/errors/for_loops.modal
+expect_output "for: a range's ends have one type" "for_loops.modal:9:.*a range's ends have one type, not u32 and u64" $FL
+expect_output "for: a range gives one name" "for_loops.modal:11:.*a range gives one name" $FL
+expect_output "for: what it walks is read by name" "for_loops.modal:13:.*bind it first" $FL
+expect_output "for: an array, a []u8 or a range" "for_loops.modal:15:.*for walks an array, a \[\]u8 or a range" $FL
+expect_output "for: its names are the loop's" "for_loops.modal:19:.*'x' is a for's name" $FL
+PD=$EX/errors/param_defaults.modal
+expect_output "defaults: the ones after need one" "param_defaults.modal:3:.*'b' comes after a parameter with a default" $PD
+expect_output "defaults: a literal" "param_defaults.modal:4:.*a parameter's default is a literal" $PD
+expect_output "file.read: a buffer of bytes, at compile time" "file_buffer.modal:6:.*'read' asserts \`sizeof(B) == 1\`, which is false for this call: B is u32" $EX/errors/file_buffer.modal
+expect_output "a raw array has no methods" "raw_array_method.modal:5:.*\[3\]u32 is one of the language's arrays, which have no methods" $EX/errors/raw_array_method.modal
+expect_output "a []u8 has no methods" "raw_array_method.modal:7:.*\[\]u8 is one of the language's arrays" $EX/errors/raw_array_method.modal
+DA=$EX/errors/dyn_arrays.modal
+expect_output "[..]T is read only" "dyn_arrays.modal:3:.*a slice (\[..\]T) is read only" $DA
+expect_output "[..]T: not a result yet" "dyn_arrays.modal:5:.*a slice (\[..\]T) is, for now" $DA
+expect_output "[..]T: not a mutable local yet" "dyn_arrays.modal:7:.*a slice (\[..\]T) is, for now" $DA
+expect_output "[..]T: not a mutable parameter" "dyn_arrays.modal:9:.*a slice (\[..\]T) is, for now" $DA
+expect_output "{} only as a declaration's value" "zero_assign.modal:4:9.*is the zero value of a declaration" $EX/errors/zero_assign.modal
+SL=$EX/errors/slices.modal
+expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
+expect_output "a slice's end past the array" "slices.modal:5:14.*the slice's end 7 is past the end" $SL
+expect_output "a []u8 is not sliced yet" "slices.modal:7:11.*a \[\]u8 cannot be sliced yet" $SL
+SW=$EX/errors/slices_write.modal
+expect_output "a slice that reads is not written" "slices_write.modal:3:11.*is read only: .&x\[1..\]. makes one that writes" $SW
+expect_output "a slice that writes needs a mutable array" "slices_write.modal:11:11.*'a' is immutable: a slice that writes" $SW
+expect_output "& does not make a read slice write" "slices_write.modal:13:11.*a slice that reads cannot be made one that writes" $SW
+expect_output "a *[..]T parameter takes &x[1..]" "slices_write.modal:14:10.*should be \*\[..\]u32, but it is \[..\]u32" $SW
+BF=$EX/errors/body_field.modal
+expect_output "one nameless field per struct" "body_field.modal:4:5.*a struct has one nameless field" $BF
+expect_output "the nameless field is an array or a slice" "body_field.modal:7:5.*nameless field is its body, an array or a slice" $BF
+expect_output "a value without a name needs a nameless field" "body_field.modal:11:17.*a value without a name is a struct's nameless field" $BF
+TF=$EX/errors/type_functions.modal
+expect_output "a type function is given its types" "type_functions.modal:9:8.*'pair' is a type function: give it its types" $TF
+expect_output "a type function takes as many types as it has" "type_functions.modal:10:8.*'pair' takes 1 type, and 2 are given" $TF
+expect_output "only a type function is applied" "type_functions.modal:11:8.*'point' is not a type function" $TF
+SW=$EX/errors/slice_words.modal
+expect_output "only a held slice has its .len assigned" "slice_words.modal:5:12.*only a slice a field holds has its" $SW
+expect_output "a held slice's .len: the field is mutable" "slice_words.modal:9:14.*'xs' is immutable" $SW
+expect_output "a held slice's .len is a u64" "slice_words.modal:13:12.*cannot assign bool to a slice's len" $SW
+IR=$EX/errors/immutable_refs.modal
+expect_output "an immutable array is not given to a writer" "immutable_refs.modal:12:11.*local 'a' is immutable.*'fill' writes through the reference" $IR
+expect_output "a bound struct is not given to a writer" "immutable_refs.modal:14:11.*'q' is immutable (bound with.*'setx' writes" $IR
+expect_output "a stage does not give an immutable vec to push" "immutable_refs.modal:17:5.*local 'xs' is immutable.*'push' writes through the reference the call takes of it" $IR
+expect_no_output "a reader may take a reference to an immutable" "immutable_refs.modal:15:" $IR
 BC=$EX/errors/bound.modal
 expect_output "bound: a bound call takes no arguments" "bound.modal:7:.*holds a call with its arguments already given" $BC
 expect_output "bound: a bound call is not its result" "bound.modal:8:.*cannot be applied to function inc and int" $BC
@@ -575,7 +647,7 @@ expect_output "a nil clause set may leave values (a warning)" "clauses_disjoint.
 expect_no_output "an error before the bodies gives no stray '{' reports" "expected '\{' to start a block" $EX/errors/clauses_disjoint.modal
 expect_output "arms: a range with names at its ends takes values" "arm_forms.modal:51:.*this range takes no value" $EX/errors/arm_forms.modal
 expect_output "comptime_depth is configuration of the domain" "budget_ct/main.modal:3:.*nest deeper than comptime_depth = 5" $EX/errors/budget_ct/main.modal
-expect_output "configuration is a compile-time value" "ctvalues/main.modal:3:.*'max_ram' is configuration of the domain, a compile-time value" $EX/errors/ctvalues/main.modal
+expect_output "configuration is a compile-time value" "ctvalues/main.modal:3:.*'version' is configuration of the domain, a compile-time value" $EX/errors/ctvalues/main.modal
 expect_output "a target fact is a compile-time value" "ctvalues/main.modal:6:.*'ptr_size' is a fact of the target" $EX/errors/ctvalues/main.modal
 for backend in c native x86_64; do
     [ $backend = native ] && ! { [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; } && continue
@@ -610,10 +682,16 @@ expect_output "the value stack is sized exactly from the call graph" "^memory .*
 expect_output "a recursive program says which function has no known depth" "'fact' calls itself" $EX/run/patterns.modal --backend native -o "$BG" --stats
 expect_output "a program within its budgets compiles" "^ok: .*small.modal" $EX/budget/small.modal --backend native -o "$BG"
 expect_output "code over max_code is an error" "deep.modal:21:.*code is [0-9]* bytes, over max_code = 1200" $EX/budget/deep.modal --backend native -o "$BG"
-expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (mod.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
+expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (build.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
 rm -f "$BG"
 BM=${TMPDIR:-/tmp}/modal-test-bare-$$
-expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its mod.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
+expect_output "a nil no arm takes is an error" "nil_untaken.modal:12:.*'find' can give nil, and no arm takes it: add \`nil: ...\`" $EX/errors/nil_untaken.modal
+expect_output "a call that can give nil, unconsumed, is an error" "nil_untaken.modal:13:.*'find' gives a value or nil, and nothing here takes its nil" $EX/errors/nil_untaken.modal
+expect_output "a nil result has no error side" "nil_untaken.modal:14:.*'find' gives a value or nil, never an error" $EX/errors/nil_untaken.modal
+expect_output "a nil result is not a boundary" "nil_untaken.modal:15:.*'find' gives a value or nil, not an error" $EX/errors/nil_untaken.modal
+expect_output "a nil passed on keeps its value type" "nil_untaken.modal:9:.*this call gives u64 or nil, and this function u32 or nil" $EX/errors/nil_untaken.modal
+expect_output "a setting of the build is refused in mod.modal" "build_key/mod.modal:2:.*'max_ram' is the build's, not the domain's: write it in build.modal" $EX/errors/build_key/main.modal
+expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its build.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
 expect_output "bare metal has no system output: print needs an out" "hello.modal:5:.*arm64-none has no system output" $EX/run/hello.modal --target arm64-none -o "$BM"
 expect_output "the memory map is the budget" "^memory .*ram 1376 B" $EX/board/blink.modal --target arm64-none -o "$BM" --stats
 rm -f "$BM"

@@ -388,12 +388,61 @@ void *arena_grow(void *data, size_t elem, size_t *cap)
     return grown;
 }
 
+void context_init(void)
+{
+    if (cx.units)
+    {
+        return;
+    }
+    size_t units = (size_t)MAX_UNITS * sizeof(Unit);
+    size_t domains = (size_t)MAX_DOMAINS * (2 * sizeof(const char *) + sizeof(uint32_t) + 1);
+    char *p = (char *)mmap(NULL, units + domains, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
+    {
+        fprintf(stderr, "fatal: cannot reserve the table of files\n");
+        exit(2);
+    }
+#ifdef MADV_NOHUGEPAGE
+    // a page at a time: with transparent huge pages, the first touch of each table zeroed 2 MB
+    // (startup went from 1.3 to 2.1 ms)
+    madvise(p, units + domains, MADV_NOHUGEPAGE);
+#endif
+    cx.units = (Unit *)p;
+    p += units;
+    cx.domains = (const char **)p;
+    p += (size_t)MAX_DOMAINS * sizeof(const char *);
+    cx.domain_names = (const char **)p;
+    p += (size_t)MAX_DOMAINS * sizeof(const char *);
+    cx.manifest_unit = (uint32_t *)p;
+    p += (size_t)MAX_DOMAINS * sizeof(uint32_t);
+    cx.domain_manifest = (uint8_t *)p;
+}
+
 void context_reset(void)
 {
     Region regions[REGION__COUNT];
     memcpy(regions, cx.regions, sizeof(regions));
     const char *std_dir = cx.std_dir; // found once, by the driver
+    // the tables stay; what the last compilation wrote in them is emptied
+    Unit *units = cx.units;
+    const char **domains = cx.domains, **domain_names = cx.domain_names;
+    uint8_t *domain_manifest = cx.domain_manifest;
+    uint32_t *manifest_unit = cx.manifest_unit;
+    if (units)
+    {
+        memset(units, 0, (size_t)cx.nunits * sizeof(Unit));
+        memset(domains, 0, (size_t)cx.ndomains * sizeof(const char *));
+        memset(domain_names, 0, (size_t)cx.ndomains * sizeof(const char *));
+        memset(domain_manifest, 0, cx.ndomains);
+        memset(manifest_unit, 0, (size_t)cx.ndomains * sizeof(uint32_t));
+    }
     memset(&cx, 0, sizeof(cx));
+    cx.units = units;
+    cx.domains = domains;
+    cx.domain_names = domain_names;
+    cx.domain_manifest = domain_manifest;
+    cx.manifest_unit = manifest_unit;
     cx.std_dir = std_dir;
     cx.ok = 1;
     for (int i = 0; i < REGION__COUNT; i++)

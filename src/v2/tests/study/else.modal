@@ -1,0 +1,32 @@
+-- study §1.2: `else:` is the last arm, grouped, chained, as a value and in an `if` block.
+print := import("std").io.print
+nil f(u8 x) {
+    x.(
+        2: print("a"),
+        else: print("b")
+    )
+}
+nil g(u8 x) { x.(2: print("c")).(else: print("d")) }
+u8 v(u8 x) { return x.(2: 7, else: 9) }
+nil w(u8 x) {
+    if x {
+        1: print("um")
+        else: print("outro")
+    }
+}
+nil y(bool c, u8 x) {
+    x.(2: if c { print("e") },
+       else: print("f"))
+}
+main(): u8 { f(2)
+ f(3)
+ g(2)
+ g(3)
+ print(" ", v(2), v(3), " ")
+ w(1)
+ w(5)
+ y(true, 2)
+ y(false, 2)
+ y(true, 4)
+ print("\n")
+ return 0 }

@@ -1,0 +1,20 @@
+-- A type function (the owner, after R47): `pair(T: type): struct { ... }` gives a struct for each
+-- type, `pair(u8)`, made once from the struct's text with T the type given. std's vec will be
+-- one: `vec(T: type): struct { *[..]T, u64 cap }`.
+print := import("std").io.print
+type := import("std").type
+pair(T: type): struct {
+    T a
+    T b
+}
+point: struct { u32 x, u32 y }
+main(): u8 {
+    p: pair(u8) = {}
+    pair(u64) q = {}
+    q.a = 300
+    pair(point) r = {}
+    r.b.y = 7
+    s: pair(u8) = {}
+    print(p.a, q.a, r.b.y, s.b)
+    return 0
+}

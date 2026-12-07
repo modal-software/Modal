@@ -70,9 +70,14 @@ typedef struct
     size_t used;
 } ArenaMark;
 
-#define MAX_UNITS 1024 // (in cx: about 200 bytes each, pages touched only as files load)
+// A build's files: their table is reserved once (address space, MAP_NORESERVE) and its pages are
+// touched only as files load, so the ceiling costs nothing until it is used. A unit's id is 20 bits
+// in a Symbol (it stays 24 bytes), 32 elsewhere. Found by path, inode and domain through indexes
+// that grow with the build, so its work grows with its files, not their square (study §3.3: the
+// limit was 1024 files, then 16,384 with 16-bit ids).
+#define MAX_UNITS (1u << 20)
 #define MAX_REPORTED 20 // errors printed in full; the rest are only counted
-#define MAX_DOMAINS 256
+#define MAX_DOMAINS MAX_UNITS // one per folder: at most one per file
 
 // A source file. The file is also a module: `example/john.modal` is module `john` in domain
 // (folder) `example`, and `example/mod.modal` is the domain's public face.
@@ -92,19 +97,23 @@ struct Unit
     TypeId *types;   // per node: the type of each expression, filled by the checker
     SymId *refs;     // per node: the declaration a name or invocation resolved to
     size_t side_cap; // entries allocated in types and refs
-    uint16_t id;
-    uint16_t domain;
+    uint32_t id;
+    uint32_t domain;
     size_t max_body;     // bytes of the largest deferred body: a bound on its tokens and nodes
+    uint32_t amp_tok;    // a `&` after the EOF, for an `&xs` the checker makes (`xs.(push: v)`)
     uint32_t nimports;   // import(...) expressions in this file
     uint32_t module_imports; // of them, those outside bodies (counted before any body is parsed)
     uint8_t is_manifest; // this file is a mod.modal
     uint8_t provided;    // made by the compiler, not read from disk: import("target")
     uint8_t bound;       // the domain's mod.modal binds this module: it is part of the face
+    uint8_t is_build;    // the build.modal beside the entry: run while compiling, never generated
+    uint8_t generated;   // made by the compiler: the struct a module-level type.each binds
     uint8_t broken;      // did not scan, parse or declare cleanly: later phases skip it
     uint8_t valued;      // its module-level values were computed (comptime_unit)
     uint8_t cached;      // --cache: its bodies were checked in an earlier run; skipped now
     uint64_t src_hash;   // --cache: the whole file
-    uint64_t decl_hash;  // --cache: its declarations only, bodies left out: what others see
+    uint64_t path_hash;  // --cache: its canonical path (the entry it has in the cache)
+    uint64_t inputs_hash; // --cache: the files its module-level embed(...) read (0: none)
     int errors;
 };
 
@@ -154,9 +163,11 @@ typedef struct
 typedef struct
 {
     Region regions[REGION__COUNT];
-    uint16_t nunits;
-    uint16_t linked;                  // units whose imports and manifest have been processed
-    uint16_t ndomains;
+    uint32_t nunits;
+    uint32_t std_demand; // files module_std_file brought in (std/array.modal for an array's method),
+                         // and the structs type functions made (`pair(u8)`)
+    uint32_t linked;                  // units whose imports and manifest have been processed
+    uint32_t ndomains;
     SymVec syms;    // slot 0 is reserved as "no symbol"
     TypeVec types;  // the type table (see sema/types.h)
     Scope **scopes; // scope table: a 24-byte Symbol refers to its member scope by index
@@ -188,12 +199,13 @@ typedef struct
     int warnings;
     const MachineTarget *target; // see target_get()
     uint8_t target_given;        // --target named it
-    // The large arrays last: the fields above stay within a load's immediate offset of &cx (on
-    // arm64, 1024 units of ~200 bytes in front of them cost an extra instruction per access).
-    Unit units[MAX_UNITS];
-    const char *domains[MAX_DOMAINS];      // canonical folder paths
-    const char *domain_names[MAX_DOMAINS]; // their last component, computed once
-    uint8_t domain_manifest[MAX_DOMAINS];  // 0: not looked for yet, 1: looked for (loaded or none)
+    // The tables of files and domains, MAX_UNITS and MAX_DOMAINS entries each, in space reserved
+    // by context_init and kept by context_reset (which empties what a compilation used).
+    Unit *units;
+    const char **domains;      // canonical folder paths
+    const char **domain_names; // their last component, computed once
+    uint8_t *domain_manifest;  // 0: not looked for yet, 1: looked for (loaded or none)
+    uint32_t *manifest_unit;   // 1 + the index of the domain's loaded mod.modal; 0: none
 } context;
 
 extern context cx;
@@ -227,6 +239,8 @@ void arena_drop(void);
 // A fresh context for another compilation in the same process: every region is emptied but
 // keeps its address space and pages.
 void context_reset(void);
+// Reserves the tables of files and domains: once, before the first compilation.
+void context_init(void);
 
 static inline int arena_mark_equal(ArenaMark a, ArenaMark b)
 {
@@ -353,6 +367,7 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
 
 // module.c
 Unit *unit_load(const char *path); // read + scan + parse + declare; cached by canonical path
+Unit *module_std_file(const char *name); // std/<name>.modal, loaded and linked (array methods)
 void modules_link(void);           // load imports, read mod.modal, check visibility and bodies
 // A function body was just parsed into nodes [from, size): resolve the imports written in it
 // and check its module paths.
@@ -363,23 +378,42 @@ void contract_print(void); // derived public signatures of every loaded domain
 SymId module_member(Unit *u, NodeId base, uint32_t name_tok); // `base.name` through imports
 SymId module_binding_function(SymId binding); // the function `f := import(x).f` names, or 0
 SymId module_binding_target(SymId binding);   // what `x := import(y).x` names, or 0
-const char *domain_name(uint16_t domain);
+const char *domain_name(uint32_t domain);
 
 // What a mod.modal says for a domain; `fallback` when it does not say.
-int domain_config_bool(uint16_t domain, const char *key, int fallback);
-uint64_t domain_config_int(uint16_t domain, const char *key, uint64_t fallback);
+int domain_config_bool(uint32_t domain, const char *key, int fallback);
+uint64_t domain_config_int(uint32_t domain, const char *key, uint64_t fallback);
 // Could a wildcard import of this file (`import(x).*`) supply `name`?
 int module_wildcard_provides(Unit *u, const char *name, size_t len);
 SymId module_domain_function(const Unit *u, const Token *name); // declared in the domain's mod.modal
 Unit *module_target_unit(void); // import("target"): made by the compiler
+// In a unit type.each made, the type its rule's parameter (`F`) stands for at the type node tn
+// (that field's type in the struct it was made from); 0 when tn is not that parameter.
+int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out);
+SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint32_t n); // `vec(u8)`: its struct
+int module_type_fn_param(const Unit *u, NameId name, TypeId *out); // T, in a struct a type function made
+SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n); // the type function s was made by, or 0
+// A method of u whose self names `binding` (`grid := type.each(...)` in u): attached once it is made.
+void module_each_method(Unit *u, NodeId method, NodeId binding);
+void sema_declare_method(Unit *u, NodeId decl, SymId owner); // resolve.c
+void sema_method_self_error(Unit *u, NodeId decl);
+int module_std_build_fn(SymId fn, const char *name); // std's build.modal function of that name
 
 // cache.c: Go's build cache, at the granularity of a file. Check-only runs.
 uint64_t hash_bytes(const void *data, size_t len, uint64_t seed);
 void cache_unit_loaded(Unit *u);   // after declarations: computes the unit's hashes
 void cache_open(const char *entry); // reads the cache of this program, if any
 int cache_lookup(Unit *u);          // 1: unchanged and checked clean before; counters replayed
+void cache_note_body(Unit *u, NodeId body, SymId fn); // fn's body was checked: the functions it names
+void cache_note_unit(Unit *u);       // u was checked (clean or not): what its declarations name
+void cache_note_begin(Unit *u);      // what checking sees from now on is u's doing (NULL: no file's)
+SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
+void cache_forget(const Unit *u);   // u had errors after its record: it is checked again next time
+// Does u's text say `import` more times than its declarations import (one in a body, or in a
+// block comment)? Its bodies may then depend on files its declarations do not name.
+int module_body_imports(const Unit *u);
 
 // resolve.c
 void sema_declare(Unit *u);
@@ -410,6 +444,7 @@ void codegen_failure_clear(SymId fn);
 TypeId sema_fn_ret(Unit *u, SymId fn);                   // declared return type (T_VOID if none)
 TypeId sema_param_type(Unit *u, SymId fn, NodeId param); // type of one of its parameters
 TypeId sema_value_type(Unit *u, SymId field_or_const);
+SymId sema_body_field(TypeId t); // a struct's nameless field (its body: `*[..]T` in a vec), or 0
 NodeId sema_fn_params(const Unit *u, SymId fn);      // its parameters after `self`
 int sema_is_std_print(const Unit *u, SymId binding); // `x := import("std").io.print`
 // Which std function a binding names: `import("std").io.print`, `import("std").sys.put`.
@@ -418,6 +453,7 @@ typedef enum
     STD_NONE,
     STD_PRINT,
     STD_SYS_PUT, // one byte to the system output
+    STD_SYS_CALL, // a system call: its number and up to six arguments, its result (Linux)
 } StdMember;
 int sema_std_member(const Unit *u, SymId binding);
 // The language's primitives (docs/std.md §2): predeclared names, never keywords. The checker marks
@@ -459,7 +495,9 @@ int module_reachable(SymId fn);    // can the entry reach fn, from the program's
 void module_reachable_reset(void); // a new program: found again
 void module_reachable_prepare(void); // found now (codegen_begin)
 TypeId sema_bound_type(SymId fn, NameId name); // in specialization fn, the type `name: type` is bound to (or T_NONE)
-uint32_t sema_spec_functions(SymId fn, SymId *out, uint32_t cap); // the functions a specialization is for
+// The functions a specialization is for (given to its `function(...)` parameters), as many as it
+// takes: *out points at them, valid while the specialization lives (NULL for none); their count.
+uint32_t sema_spec_functions(SymId fn, const SymId **out);
 NameId sema_capture_name(SymId lit, NameId name); // a specialization's own name for a capture of lit
 void sema_drain_specs(void);     // check the specializations waiting for their turn
 int sema_capturing(void);        // lowering a function for the compiler to run (comptime.c)
@@ -515,7 +553,29 @@ void comptime_capture(Unit *u, SymId fn); // check.c hands it the function it ju
 // A function's kind (docs/comptime.md §2): "both", "run time  (why, where)", "compile time  (...)",
 // or "" when its body was not checked. Written into buf when it says why.
 const char *sema_fn_kind(SymId fn, char *buf, size_t size);
-void audit_use(SymId member, uint16_t domain); // --audit: `domain` uses `member` (another domain's)
+// A function's effect card (study C1): what it, or anything it calls, does that a caller can
+// see. Collected for every checked body, with or without --sig. -1: its body was not checked here.
+enum
+{
+    EFFECT_PRINTS = 1,    // print, write, std.sys.put, an `out`
+    EFFECT_DEVICE = 2,    // a device register
+    EFFECT_GLOBAL = 4,    // a mutable module-level variable, read or written
+    EFFECT_ALLOCATES = 8, // it takes the `arena` context
+    EFFECT_ERROR = 16,    // an error can come back from it
+    EFFECT_STOPS = 32,    // a panic can end the program from it (division, index, assert, ...)
+    EFFECT_SYSTEM = 64,   // a system call (std.sys.call): anything the system does
+};
+int sema_effects(SymId fn);
+// Why fn has effect fx (one EFFECT_ bit): "prints, util.modal:8", "..., through 'log', ...".
+int sema_effect_reason(SymId fn, int fx, char *buf, size_t size);
+// The calls from outside `domain` into its functions, one at a time from *at (0 to start).
+int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee);
+// build.modal (study C2): the effects a domain's limit allows (EFFECT_ bits), or -1: no limit.
+int module_domain_limit(uint32_t domain);
+uint64_t build_config_int(const char *key, uint64_t fallback); // a setting of build.modal
+int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative); // `64 * 1024`
+int module_build_struct(SymId st); // a struct of std/build.modal: the compiler reads its values
+void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
 void audit_print(void);
 // The place a guard names (`path:line:col`, or a call as written): with trap_codes, "trap N" goes
 // in the program instead and the text in the map. Writes what the program carries into out.
@@ -561,12 +621,18 @@ NodeId sema_arm_cond(Unit *u, NodeId pat);              // a condition pattern (
 // on as the match's value.
 // AST_SIG aux: SIG_FAILS, the result says `, error` (`parse(...): u64, error`, guards.md §5).
 #define SIG_FAILS 1
+// SIG_NIL: the result says `, nil` (`find(...): u64, nil`): a value or nothing, the first of the
+// general unions (study.md). Its representation is the one of `, error`: the value, then a word,
+// 0 for the value and 1 for nil; nothing about it goes up.
+#define SIG_NIL 2
 // AST_DEFINE aux: DEFINE_UNREAD, `n, e := f()` with an e no line reads.
 #define DEFINE_UNREAD 1
 // DEFINE_ROLLBACK: a boundary whose call takes the `arena` context and lets nothing it allocates
 // stay reachable: on an error the arena is put back as it was (guards.md §5 step 7).
 #define DEFINE_ROLLBACK 2
 int sema_fn_fails(SymId fn); // the result says `, error`
+int sema_fn_nil(SymId fn);   // the result says `, nil`
+int sema_fn_two(SymId fn);   // either: the result is the value, then one more word
 // The errors fn can give its caller (guards.md §5 step 6): the panics (bit kind - 1), the errors it
 // returns, and whether one is not known (it returns one it holds). Returns 1 when every function
 // it reaches was checked (the set is whole).
@@ -574,6 +640,7 @@ int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n,
 int sema_error_name(uint64_t id, char *buf, size_t cap); // `bad_input`, `panic.division`
 const uint64_t *sema_errors(uint32_t *count); // every error the program can name (print(e)); no cap
 void sema_errors_finish(void); // every body is checked: `if e` on a call's error against its set
+void sema_forks_finish(void);  // and no branch of a fork writes what the branches share (study G1)
 // A function literal's captures (context.md §60): locals of the function around it that it reads,
 // passed by every call after its declared arguments.
 typedef struct
@@ -582,13 +649,17 @@ typedef struct
     NameId name;
     TypeId type;
 } Capture;
-uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap);
+uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap); // returns the full count
+Capture *sema_captures_all(SymId lit, uint32_t *n);             // the whole list: free() it
 #define MATCH_STAGE 4
 #define MATCH_PARTIAL 8
 #define MATCH_PASS 16
 // MATCH_ERRORS: a stage on a call that can fail, `parse(s).(u64: double, error: 0)`: each arm tests
 // its value or its error (sema_error_arm); what no arm takes goes on (a value passes, an error up).
 #define MATCH_ERRORS 32
+// MATCH_NIL (with MATCH_ERRORS): the call gives a value or nil (`find(k).(u64: ..., nil: 0)`): the
+// word is the side, and `nil:` tests it as `error:` would; nothing goes up.
+#define MATCH_NIL 64
 enum
 {
     EARM_ANY,        // `_`: everything
@@ -611,7 +682,11 @@ enum
     PANIC_STACK = 7,
     ERROR_FIRST = 16,
 };
+// How many arms the last pattern stage of a pipe opened, in aux's high byte: 0, 1, or 2 for
+// several. Only these three states decide what the next stage continues, so the count saturates
+// (a raw count kept in 8 bits read 256 arms as none and 257 as one).
 #define MATCH_OPEN(aux) (((aux) >> 8) & 0xff)
+#define MATCH_OPEN_AUX(count) ((uint16_t)(((count) > 1 ? 2 : (count)) << 8))
 // A string literal's bytes, escapes decoded; returns the length (at most cap are written).
 size_t sema_pattern_text(const Unit *u, uint32_t tok, uint8_t *out, size_t cap);
 SymId sema_next_clause(Unit *u, SymId fn); // tried when fn's patterns do not match; 0: none

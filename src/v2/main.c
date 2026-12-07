@@ -2,7 +2,9 @@
 //
 //   modal-v2 [options] file.modal
 #include <stdint.h>
+#ifndef _XOPEN_SOURCE // _GNU_SOURCE (the makefile, on glibc) already gives it
 #define _XOPEN_SOURCE 700
+#endif
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/cx.h"
 #include <limits.h>
@@ -372,6 +374,7 @@ int main(int argc, char **argv)
     static char diag_buffer[1 << 16];
     setvbuf(stderr, diag_buffer, _IOFBF, sizeof(diag_buffer));
 
+    context_init();
     symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0); // slot 0 = "no symbol"
     types_init();
 
@@ -507,7 +510,7 @@ int main(int argc, char **argv)
     }
     fflush(stderr); // the reports come before any listing or summary on stdout
 
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         Unit *u = &cx.units[i];
         if (show_ast)
@@ -536,7 +539,7 @@ int main(int argc, char **argv)
     if (show_stats)
     {
         size_t source = 0, tokens = 0, nodes = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
             tokens += cx.units[i].tokens.size;
@@ -544,6 +547,15 @@ int main(int argc, char **argv)
         }
         printf("files %u  source %zu B  tokens %zu  nodes kept %zu  symbols %zu\n", cx.nunits,
                source, tokens, nodes, cx.syms.size - 1);
+        if (cx.cache)
+        {
+            uint32_t cached = 0;
+            for (uint32_t i = 0; i < cx.nunits; i++)
+            {
+                cached += cx.units[i].cached;
+            }
+            printf("cache: %u of %u files skipped (unchanged, and so is what they reach)\n", cached, cx.nunits);
+        }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);
         regions_print(stdout);
@@ -633,7 +645,7 @@ int main(int argc, char **argv)
                                                         "link", "check", "emit"};
         uint64_t total = 0;
         size_t source = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
         }

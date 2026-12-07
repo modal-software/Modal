@@ -25,6 +25,7 @@ typedef enum
     SYM_METHOD,
     SYM_CONST,
     SYM_IMPORT,
+    SYM_TYPEFN, // `vec(T: type): struct { ... }`: a function that gives a type (module_type_fn)
 } SymKind;
 
 enum
@@ -43,9 +44,10 @@ enum
 typedef struct Symbol
 {
     uint32_t tok; // name token, in the owning unit's stream
-    uint8_t kind;
-    uint8_t flags;
-    uint16_t unit;
+    // kind (a SymKind), flags (SYM_F_*) and unit (its file's id, below MAX_UNITS) in one word
+    uint32_t kind : 4;
+    uint32_t flags : 8;
+    uint32_t unit : 20;
     SymId owner; // enclosing struct, 0 = the module itself
     NodeId decl; // declaring node, in the owning unit
     union
@@ -57,6 +59,7 @@ typedef struct Symbol
 } Symbol;
 
 _Static_assert(sizeof(Symbol) == 24, "Symbol must stay 24 bytes");
+_Static_assert(SYM_IMPORT < 16, "a SymKind fits Symbol.kind");
 
 typedef struct
 {
@@ -157,6 +160,7 @@ Scope *scope_at(uint32_t ref);
 
 SymId symbol_new(Unit *u, SymKind kind, uint8_t flags, uint32_t tok, SymId owner, NodeId decl);
 void scope_insert(Scope *s, SymId id);
+void scope_replace(Scope *s, SymId old, SymId id); // id takes old's place in s
 // Looks in this scope only.
 SymId scope_find(const Scope *s, const char *name, size_t len);
 SymId scope_find_name(const Scope *s, NameId name);

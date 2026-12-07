@@ -1,0 +1,44 @@
+-- std/array.modal's functions over the language's arrays, which are raw and have no methods
+-- (the owner, R39): a stage gives the array to them, `xs.(f(args))` is `f(xs, args)`. each (with
+-- or without the index), map, fold, find (a value or nil) and walk (a cursor whose step says how
+-- far to move on, 0 to stop). The index is the function's own, so no caller passes it; on a []T
+-- parameter and an array of structs alike.
+print := import("std").io.print
+person: struct { u64 id }
+
+u64 token(u64 i, u8 c) {
+    print("token at", i)
+    return u64(c)
+}
+
+nil show(xs: []u32) {
+    xs.(each((i, v): print(i, v)))
+}
+
+u64 total(ps: []person): ps.(fold(u64(0), (s, p): s + p.id))
+
+main(): u8 {
+    [4]u32 den
+    den[1] = 7
+    den[3] = 12
+    u32 limit = 5
+    d := den.(map(v: v * 2))
+    print(d[1], d[3], den.(fold(u32(0), (a, v): a + v)), d.len)
+    den.(each(v: print("v", v)))
+    den.(each((i, v): {
+        print("item", i)
+        print(v + limit)
+    }))
+    print(den.(find(v: v > 10)).(nil: 0), den.(find(v: v > 100)).(nil: 77))
+    show(den)
+    [7]u8 src
+    src[0] = 2
+    src[2] = 3
+    src.(walk(token))
+    [3]person ps
+    ps[1].id = 5
+    ps[2].id = 4
+    print(total(ps))
+    ps.(each(p: print("id", p.id)))
+    return 0
+}

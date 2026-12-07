@@ -27,6 +27,7 @@ typedef enum
     AST_TYPE_NAME,   // first ident  (aux = number of extra `.segment`s)
     AST_TYPE_SLICE,  // '['          element
     AST_TYPE_ARRAY,  // '['          element, length (an expression: a literal or a constant's name)
+                     // (AST_TYPE_SLICE with aux 1 is `[..]T`, a length only the run knows)
     AST_TYPE_PTR,    // '*'          pointee
     AST_TYPE_STRUCT, // 'struct'     members
     AST_FN_LIT,      // '('          params       signature (AST_SIG: return type, body)
@@ -56,13 +57,23 @@ typedef enum
     AST_IF,      // 'if'         condition    branches (an AST_ARM: a = then, b = else or 0)
     // A struct literal `point{ x, y: e }`, and at module level alone on its line, the struct's
     // face: the members visible outside it (`point{ x, y, len: length }`).
-    AST_STRUCT_LIT, // type name   inits
-    AST_FIELD_INIT, // member name value (`x` alone: an AST_IDENT of the same token; aux = 1 when written `x: v`)
+    AST_STRUCT_LIT, // type name   inits   (aux 1, 2: a fork; aux 3: `{}`, the zero value of the type it is given; tok its `{`)
+    AST_FIELD_INIT, // member name value (`x` alone: an AST_IDENT of the same token; aux = 1 when written `x: v`, 2 for a value without a name: the nameless field)
     // An arm binds no name: inside it the subject keeps its own, known to be in the arm's values.
     // In an expression, an AST_IDENT's aux may hold IDENT_NONZERO: inside an arm, it names the
     // subject, whose values there exclude 0 (no divisor guard).
     AST_TYPE_EXPR,   // first token  expression   a type written as a value known while compiling
     AST_TYPE_FUNC,   // 'function'   param types  result type (0: none)   `function(T): T` (context.md §61)
+    // `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1). aux: how many names,
+    // the tokens after `for` (the first, and the one two after it). The head is an AST_ARM: a = what
+    // is walked (a range is an AST_BIN_OP whose token is `..`), b = `x := xs[i]`, which the checker
+    // makes for a collection (its index: the name written, else the `for` token's, which no
+    // program can write).
+    AST_FOR,         // 'for'        head         body
+    // `vec(T: type): struct { ... }`: a function that gives a type (the owner, after R47). Each
+    // `vec(u8)` is a struct of its own, made from the struct's text with T the type given.
+    AST_TYPEFN_DECL, // name         params       the struct (AST_TYPE_STRUCT)
+    AST_TYPE_APPLY,  // name         arg types    `vec(u8)`: the struct a type function makes
     AST__COUNT,
 } AstNodeKind;
 
@@ -71,6 +82,7 @@ enum
     AST_F_MUT = 1u << 0,     // type-first declaration: mutable field / overloadable method
     AST_F_ONELINE = 1u << 1, // method body is `: expression`
     AST_F_SELF = 1u << 2,    // callable whose first parameter is `self`
+    AST_F_STAGED = 1u << 2,  // on an AST_CALL: made of a stage, `xs.(pop)` (check.c, stage_by_address)
     // The body has not been parsed yet: `c` holds the TOKEN index of its '{', not a node.
     // It is parsed, checked, emitted and discarded one function at a time (see check.c).
     AST_F_LAZY = 1u << 3,
@@ -112,6 +124,17 @@ enum
 #define IDENT_PARAM 2
 // An AST_INDEX whose index the checker proved in range (an arm took it): no bounds check.
 #define INDEX_SAFE 1
+// Slices (the owner, after R43 and R45): `xs[a..]` is the elements from a to the end, and
+// `xs[..b]` those from 0 to b, b included, as `..` takes its end everywhere in Modal; `xs[a..b]`
+// is parsed as `xs[..b][a..]`. A [..]T over xs's. b is a, or b.
+#define INDEX_FROM 2
+#define INDEX_TO 4
+// A struct's nameless field, `vec: struct { *[..]u8, u64 cap }` (the owner, after R46, as Go's
+// embedding): the struct's body. `xs[i]`, `xs.len`, `xs[a..]` and `for x: xs` of the struct are
+// of it. On its AST_FIELD_DECL (tok: its type's first token); on the AST_SELECTOR the checker
+// puts in between (`xs` becomes `xs.<body>`), with the field in refs. C names it m_body.
+#define FIELD_BODY 1
+#define SELECTOR_BODY 0x40
 
 typedef struct AstNode
 {

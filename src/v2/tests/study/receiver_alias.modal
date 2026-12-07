@@ -1,0 +1,19 @@
+-- study §5.11: a method on a module-level struct that also uses the variable by name (here through
+-- a helper). Both writes reach it: 111 on every backend. Native code once gave the method a copy and
+-- printed 101; it then refused the program.
+print := import("std").io.print
+P: struct {
+    u64 x
+    nil bump(self) {
+        self.x = self.x + 1
+        poke()
+        self.x = self.x + 100
+    }
+}
+P g = P{ x: 0 }
+nil poke() { g.x = g.x + 10 }
+main(): u8 {
+    g.bump()
+    print(g.x)
+    return 0
+}

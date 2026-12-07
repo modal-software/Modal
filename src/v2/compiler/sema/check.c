@@ -15,6 +15,7 @@
 //   unit->refs[node]   the declaration a name or an invocation resolved to
 #include "v2/compiler/cx.h"
 #include "v2/compiler/syntax/parser/parser.h"
+#include "v2/compiler/ast/visitor.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,24 +23,75 @@
 
 #define MAX_LOCALS 256
 
-// Functions made once per type (see specialize): the specializations and their bound names.
-#define SPEC_MAX_BOUND 8
+// Functions made once per type (see specialize): the specializations and their bound names. A
+// function takes any number of parameters known while compiling: each array has n entries (nt
+// for the types written as values), allocated for this one (study §3.4: they were 8 at most).
 typedef struct
 {
     SymId fn, of;  // the specialization and the generic function
     uint32_t n;
-    NameId names[SPEC_MAX_BOUND];
-    TypeId types[SPEC_MAX_BOUND];  // a type parameter's type (T_NONE for a value)
-    uint8_t is_value[SPEC_MAX_BOUND];
-    uint64_t values[SPEC_MAX_BOUND]; // a value parameter's value (`i` of field(v, i))
-    NodeId texpr[SPEC_MAX_BOUND];  // the signature's types written as values (`T.at(i).of`)
-    TypeId ttype[SPEC_MAX_BOUND];  // and the types they stand for, here
+    NameId *names;
+    TypeId *types;    // a type parameter's type (T_NONE for a value)
+    uint8_t *is_value;
+    uint64_t *values; // a value parameter's value (`i` of field(v, i))
+    NodeId *texpr;    // the signature's types written as values (`T.at(i).of`)
+    TypeId *ttype;    // and the types they stand for, here
     uint32_t nt;
+    SymId *fns;       // the functions it is for (those of values with is_value 2), nfns of them
+    uint32_t nfns;
     uint8_t generated, queued;      // checked for the backend / waiting for its turn
     uint8_t failed;                 // a type of its signature could not be computed: reported
     uint32_t index;                 // its place: SPEC_AT(index) is this one
     uint32_t depth;                 // specializations made inside one another down to this one
+    uint32_t call_unit, call_tok;   // the call that made it: where a false constant assert is shown
+    uint8_t assert_told;            // (one such report for it)
 } Spec;
+// 0 a type, 1 a value, 2 a function (its symbol in values); is_value NULL: all types.
+#define SPEC_IS_VALUE(sp, i) ((sp)->is_value ? (sp)->is_value[i] : 0)
+// Parameters known while compiling, as a function's signature and body give them: their place in
+// the parameter list (-1: a type variable, read from the arguments) and their names. Grown as they
+// are found.
+typedef struct
+{
+    int *index;
+    NameId *names;
+    int cap;
+} Bound;
+
+static void *grow_or_die(void *p, size_t bytes)
+{
+    p = realloc(p, bytes ? bytes : 1);
+    if (!p)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    return p;
+}
+
+static void bound_room(Bound *b, int need)
+{
+    if (need <= b->cap)
+    {
+        return;
+    }
+    int cap = b->cap ? b->cap * 2 : 16;
+    while (cap < need)
+    {
+        cap *= 2;
+    }
+    b->index = (int *)grow_or_die(b->index, (size_t)cap * sizeof(int));
+    b->names = (NameId *)grow_or_die(b->names, (size_t)cap * sizeof(NameId));
+    b->cap = cap;
+}
+
+static void bound_free(Bound *b)
+{
+    free(b->index);
+    free(b->names);
+    memset(b, 0, sizeof(*b));
+}
+
 // No limit on how many: they are kept in blocks that never move (a binding points into one while
 // a nested one is made). A chain of specializations each made inside the last deeper than
 // SPEC_DEPTH_MAX is an endless recursion on values known while compiling.
@@ -47,6 +99,8 @@ typedef struct
 #define SPEC_BLOCKS_MAX 4096 // blocks: 4M specializations
 #define SPEC_DEPTH_MAX 8192 // a recursion over fields is as deep as its struct has fields
 static int resolving_signature; // a parameter's or a result's type: `[N]T` may name a length to bind
+static SymId result_of;         // the function whose result type is being read: `[.]T` asks its body
+static TypeId inferred_result(SymId fn);
 static NodeId length_name_node(const Unit *u, NodeId param);
 static NameId length_bound_name(const Token *param);
 static int is_length_param(SymId fn, int i, NameId name);
@@ -57,6 +111,34 @@ static inline Spec *SPEC_AT(uint32_t i) // a function: its argument is read once
     return &spec_blocks[i / SPEC_BLOCK][i % SPEC_BLOCK];
 }
 static uint32_t nspecs;
+
+// A specialization's bindings: one allocation for names, types, values and is_value.
+static void spec_bindings_alloc(Spec *sp, int k)
+{
+    size_t n = (size_t)(k ? k : 1);
+    char *m = (char *)grow_or_die(NULL, n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId) + 1));
+    memset(m, 0, n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId) + 1));
+    sp->values = (uint64_t *)m; // (first: the widest, aligned)
+    sp->names = (NameId *)(m + n * sizeof(uint64_t));
+    sp->types = (TypeId *)(m + n * (sizeof(uint64_t) + sizeof(NameId)));
+    sp->is_value = (uint8_t *)(m + n * (sizeof(uint64_t) + sizeof(NameId) + sizeof(TypeId)));
+}
+
+static void spec_bindings_free(Spec *sp)
+{
+    free(sp->values);
+    free(sp->texpr);
+    free(sp->ttype);
+    free(sp->fns);
+    sp->fns = NULL;
+    sp->nfns = 0;
+    sp->values = NULL;
+    sp->names = NULL;
+    sp->types = NULL;
+    sp->is_value = NULL;
+    sp->texpr = NULL;
+    sp->ttype = NULL;
+}
 
 // Indexes over specs, so no lookup walks the table (a walk per function or per call made the
 // check and the lowering O(functions x specializations)):
@@ -174,12 +256,13 @@ typedef struct
     uint8_t mut;     // can be assigned to: type-first parameters and locals (`T x`)
     uint8_t context; // a context parameter (`arena: arena`)
     uint8_t param;   // a parameter, not a local declared in the body
-    uint8_t bound;   // bound with `name := value`: immutable, like everywhere else
+    uint8_t bound;   // bound with `name := value`: immutable, like everywhere else (2: a `for`'s name)
     uint8_t nonzero; // inside an arm whose values exclude 0: as a divisor it needs no guard
     uint64_t below;  // inside an arm whose values are 0 .. below - 1 (0: not known): an index in range
     uint8_t frame;   // holds a reference into this function's frame (`a: *T = &T{ ... }`)
     NodeId call;     // `a := f(x)` called later as `a()`: the call, its arguments bound (0: none)
     SymId err_of;    // `n, e := f()`: e is f's error (its arms are checked against f's set)
+    uint32_t key;    // study G1: what it may reach (pw_roots), 0 outside a body
 } Local;
 
 typedef struct
@@ -208,6 +291,7 @@ typedef struct
     int returning_ref;     // checking `return &point{ ... }`: built in self's storage
     int local_ref;         // checking a local's `&point{ ... }`: built in this function's frame
     int fails;             // the function being checked says `, error`: an error may go up
+    int gives_nil;         // ... says `, nil`: `return nil` is its nil side
     SymId body_owner;      // the function whose body (its tokens and nodes) is being checked
     SymId lits[16];        // the literals being checked, outermost first, and each one's first local:
     int lit_base[16];      // a local below a literal's base is one it captures (context.md §60)
@@ -216,27 +300,46 @@ typedef struct
     NodeId guard;          // and that call, a boundary: its panics come back to it
     LocalSlot *lmap;       // past LOCALS_BY_WALK locals: name -> latest local (see local_find)
     uint32_t lmap_cap, lmap_used;
+    // study G1, what a body writes through its parameters: the keys of self, of the module's
+    // variables and of a place reached some other way, and the parameters a local bound some
+    // other way may reach (all of them)
+    uint32_t pw_self, pw_global, pw_any, pw_all;
+    int pw_fork; // checking a branch of a fork: its calls are held to reading what they share
+    TypeId expect; // the type of the place the next expression goes (`summary s = bytes.{ ... }`)
     // (not cleared: the memsets stop at `locals`) the locals: first_locals, then the arena
     // past MAX_LOCALS (a limit no more: it was an error)
     Local *locals;
     uint32_t locals_cap;
     Local first_locals[MAX_LOCALS];
 } Check;
+static TypeId to_body(Check *c, NodeId *child, TypeId type);
 
-// ---- error sets (guards.md §5, step 6) ----------------------------------------------------------
+// ---- effects and error sets (guards.md §5, step 6; study C1) ------------------------------------
 //
-// Noted while a body is checked: the panics it can raise (a guard the checker cannot prove away),
-// the errors it returns, and its calls (whether their errors and their panics go up from it).
-// The sets are the closure over the calls, computed when asked: `--sig` prints them, an `if e`
-// on a call's error is checked against them at the end, and a boundary whose call can raise
-// nothing is no boundary.
+// Noted while a body is checked, for every body (--sig or not): what it does that a caller can
+// see (prints, a device, a mutable module variable, the arena), the panics it can raise (a guard
+// the checker cannot prove away), the errors it returns, and its calls (whether their errors and
+// their panics go up from it). The closure over the calls is computed once per set of facts
+// (effects_close): `--sig` prints it as the function's kind and effect card, an `if e` on a
+// call's error is checked against it at the end, and a boundary whose call can raise nothing is
+// no boundary.
 enum
 {
     EE_ERRORS = 1, // the callee's errors go up from the caller
     EE_PANICS = 2, // its panics go up too (the call is not a boundary)
     EE_CALLS = 4,  // a call (every one: what the callee uses, it uses)
 };
-// Kept small (2 bytes a symbol, 12 a call, 16 a returned error) and outside the arena, which
+// What makes a function "run time" (sema_fn_kind), and the arena: its own effects.
+enum
+{
+    FX_OUTPUT = EFFECT_PRINTS,   // print, write, std.sys.put, an `out`
+    FX_DEVICE = EFFECT_DEVICE,   // a register: a field placed with `@`, or a device
+    FX_MUTABLE = EFFECT_GLOBAL,  // a mutable module-level variable, read or written
+    FX_ALLOC = EFFECT_ALLOCATES, // the `arena` context
+    FX_SYSTEM = EFFECT_SYSTEM,   // a system call (std.sys.call)
+    FX_KIND = FX_OUTPUT | FX_DEVICE | FX_MUTABLE | FX_SYSTEM,
+};
+// Kept small (3 bytes a symbol, 12 a call, 16 a returned error) and outside the arena, which
 // a big program fills with its bodies: malloc'd tables, grown in place.
 enum
 {
@@ -254,15 +357,33 @@ typedef struct
     SymId fn;
     uint64_t id;
 } ErrId;
-static uint8_t *ef_panics, *ef_flags; // own: per symbol
+static uint8_t *ef_panics, *ef_flags, *ef_fx; // own: per symbol
 static size_t ef_cap;
 static ErrEdge *ef_edges;
 static size_t ef_nedges, ef_edges_cap;
 static ErrId *ef_ids;
 static size_t ef_nids, ef_ids_cap;
-// the closure, recomputed when facts were added since the last one
-static uint8_t *cl_panics, *cl_flags; // EF_ANY, and 4: whole (every function it reaches is checked)
-static size_t cl_edges = (size_t)-1, cl_ids = (size_t)-1, cl_seen;
+// Where a function's first effect of each kind is (for --sig's reason): a byte offset in its
+// source, since a deferred body's tokens are gone once it is checked. One entry per function and
+// kind it has itself, so the table grows with the effects, not with the symbols.
+typedef struct
+{
+    SymId fn;
+    uint32_t unit, at;
+    uint8_t fx;
+} FxWhere;
+static FxWhere *fx_where;
+static size_t fx_nwhere, fx_where_cap, fx_sorted;
+static size_t ef_changes; // facts noted so far: the closure is computed again when it moved
+// The closure. cl_fx: its effects and those of everything it reaches; cl_panics: the panics that
+// come up to it; cl_flags: EF_ANY, and 4: whole (every function it reaches is checked).
+static uint8_t *cl_panics, *cl_flags, *cl_fx;
+static size_t cl_changes = (size_t)-1, cl_n; // cl_n: the functions it covers
+// The calls as lists, cl_to[cl_adj[f] .. cl_adj[f + 1]) with their flags in cl_fl, and each
+// function's own errors as ef_ids[cl_ids[f] .. cl_ids[f + 1]) (both sorted by caller).
+static uint32_t *cl_adj, *cl_ids;
+static SymId *cl_to;
+static uint8_t *cl_fl;
 static size_t ef_seen_count;
 
 static void *grow(void *p, size_t *cap, size_t need, size_t size)
@@ -296,8 +417,11 @@ static void ef_fit(SymId fn)
     ef_panics = (uint8_t *)grow(ef_panics, &cap, (size_t)fn + 1, 1);
     size_t cap2 = old;
     ef_flags = (uint8_t *)grow(ef_flags, &cap2, (size_t)fn + 1, 1);
+    size_t cap3 = old;
+    ef_fx = (uint8_t *)grow(ef_fx, &cap3, (size_t)fn + 1, 1);
     memset(ef_panics + old, 0, cap - old);
     memset(ef_flags + old, 0, cap - old);
+    memset(ef_fx + old, 0, cap - old);
     ef_cap = cap;
 }
 
@@ -308,6 +432,7 @@ static void note_seen(SymId fn)
     {
         ef_flags[fn] |= EF_SEEN;
         ef_seen_count++;
+        ef_changes++;
     }
 }
 
@@ -317,6 +442,7 @@ static void note_panic(Check *c, int kind)
     {
         ef_fit(c->fn);
         ef_panics[c->fn] |= (uint8_t)(1u << (kind - 1));
+        ef_changes++;
     }
 }
 
@@ -326,6 +452,7 @@ static void note_any(Check *c)
     {
         ef_fit(c->fn);
         ef_flags[c->fn] |= EF_ANY;
+        ef_changes++;
     }
 }
 
@@ -335,6 +462,7 @@ static void note_error_id(Check *c, uint64_t id)
     {
         ef_ids = (ErrId *)grow(ef_ids, &ef_ids_cap, ef_nids + 1, sizeof(ErrId));
         ef_ids[ef_nids++] = (ErrId){c->fn, id};
+        ef_changes++;
     }
 }
 
@@ -346,62 +474,394 @@ static void note_edge(Check *c, SymId to, uint8_t flags)
     }
     ef_edges = (ErrEdge *)grow(ef_edges, &ef_edges_cap, ef_nedges + 1, sizeof(ErrEdge));
     ef_edges[ef_nedges++] = (ErrEdge){c->fn, to, flags};
+    ef_changes++;
 }
 
-// The panics, the unknown errors and wholeness over the calls: a fixed point.
-static void errors_close(void)
+// ---- what a function writes through its parameters (study G1) ---------------------------------
+//
+// The branches of a fork share what they are given: a branch reads it, never writes it. A
+// function writes through a parameter when its body assigns to memory the caller sees through
+// it: a field of `self` (given by reference), or an element or a field behind a pointer reached
+// from it (`p[0] = v` with p: *[4]u8, `p.x = v` with p: *point). A parameter given by value
+// (`p: point`, `b: [4]u8`) is the function's own copy: assigning to it writes nothing of the
+// caller's. The module's variables are one more such parameter, given to every function.
+//
+// Each local has a key, and a key reaches the parameters its values reach: a local bound to an
+// expression reaches what every name in it reaches, whatever the order of the statements (`r =
+// p` after `r[0] = 1` counts), and a local bound some other way (an arm's value) reaches them
+// all. At the end of a body its keys are closed, and its facts become the
+// function's: the parameters it writes itself, and the calls that give a parameter on (written
+// when the callee writes the one it is given as). sema_forks_finish closes them over the calls.
+#define PW_GLOBAL (1u << 30) // the module's variables
+#define PW_SELF (1u << 31)
+static uint32_t pw_bit(int i) // parameter i (`self` apart): the 30th and those after share one
 {
-    if (cl_edges == ef_nedges && cl_ids == ef_nids && cl_seen == ef_seen_count)
+    return 1u << (i < 29 ? i : 29);
+}
+
+typedef struct
+{
+    uint32_t dst, src; // dst reaches what src reaches
+} PwAlias;
+typedef struct
+{
+    uint32_t key, unit, at; // what key reaches is given to callee as its parameter `param`
+    SymId callee;
+    uint32_t param;
+} PwPass;
+typedef struct
+{
+    uint32_t key, unit, at; // a write through key
+} PwWrite;
+// The facts of the bodies being checked, each body's on top of those of the body around it.
+static uint32_t *pw_roots; // per key: the parameters it reaches (key 0: none)
+static size_t pw_nkeys = 1, pw_roots_cap;
+static PwAlias *pw_alias;
+static size_t pw_nalias, pw_alias_cap;
+static PwPass *pw_pass;
+static size_t pw_npass, pw_pass_cap;
+static PwWrite *pw_write;
+static size_t pw_nwrite, pw_write_cap;
+static int pw_depth; // the bodies being checked: facts are noted only inside one
+
+// A function's facts, kept to the end.
+typedef struct
+{
+    SymId fn;
+    uint32_t bits, unit, at; // it writes through bits itself, first at
+} PwOwn;
+typedef struct
+{
+    SymId from, to;
+    uint32_t bits, param, unit, at; // from gives what bits reach to `to` as `param`
+} PwEdge;
+typedef struct
+{
+    Unit *u;
+    Token at, arg; // a copy: the body's tokens are gone by the end
+    SymId callee;
+    uint32_t param; // 0: the call itself (what the callee does to the module, a device)
+} PwFork;
+static PwOwn *pw_own;
+static size_t pw_nown, pw_own_cap;
+static PwEdge *pw_edges;
+static size_t pw_nedges, pw_edges_cap;
+static PwFork *pw_forks;
+static size_t pw_nforks, pw_forks_cap;
+// `fill(&a)`, `xs.(push: v)`: a reference to an immutable local given to a function (the owner,
+// after R51: what is declared immutable is never written, a reference included).
+typedef struct
+{
+    Unit *u;
+    Token name; // a copy: the body's tokens are gone by the end
+    SymId callee;
+    uint32_t param;
+    uint8_t how;   // immutable_root's
+    uint8_t stage; // the `&` is the stage's
+} PwImm;
+static PwImm *pw_imms;
+static size_t pw_nimms, pw_imms_cap;
+static int immutable_root(Check *c, NodeId id, NodeId *ident);
+
+static int pw_carries(TypeId t);
+// The same, at once for the numbers, bools and []u8 (most values): those cannot.
+static inline int pw_may_carry(TypeId t)
+{
+    return (t >= T__PRIM_COUNT || t == T_NONE || t == T_EXTERN || t == T_MODULE) && pw_carries(t);
+}
+
+static uint32_t pw_key(uint32_t roots)
+{
+    if (!pw_depth)
     {
-        return; // nothing new since
+        return 0;
     }
-    ef_fit((SymId)(cx.syms.size ? cx.syms.size - 1 : 0));
-    static size_t cl_cap;
-    size_t c1 = cl_cap, c2 = cl_cap;
-    cl_panics = (uint8_t *)grow(cl_panics, &c1, ef_cap, 1);
-    cl_flags = (uint8_t *)grow(cl_flags, &c2, ef_cap, 1);
-    cl_cap = c1;
-    for (size_t f = 0; f < ef_cap; f++)
+    pw_roots = (uint32_t *)grow(pw_roots, &pw_roots_cap, pw_nkeys + 1, sizeof(uint32_t));
+    pw_roots[pw_nkeys] = roots;
+    return (uint32_t)pw_nkeys++;
+}
+
+static void pw_add_alias(uint32_t dst, uint32_t src)
+{
+    if (dst && src && dst != src)
     {
-        cl_panics[f] = ef_panics[f];
-        cl_flags[f] = (uint8_t)((ef_flags[f] & (EF_ANY | EF_GLOBALS)) | (ef_flags[f] & EF_SEEN ? 4 : 0));
+        pw_alias = (PwAlias *)grow(pw_alias, &pw_alias_cap, pw_nalias + 1, sizeof(PwAlias));
+        pw_alias[pw_nalias++] = (PwAlias){dst, src};
     }
+}
+
+typedef struct
+{
+    uint32_t mark[4]; // where its facts start
+    uint32_t self, global, any, all;
+    int fork;
+} PwBody;
+
+// A function's body starts. Its keys of self, of the module's variables and of a place reached
+// some other way are made when first needed (most bodies need none); a local bound some other way
+// reaches every parameter (~0: the bits of parameters it does not have are never asked about).
+static void pw_body_begin(Check *c, PwBody *b)
+{
+    *b = (PwBody){{(uint32_t)pw_nkeys, (uint32_t)pw_nalias, (uint32_t)pw_npass, (uint32_t)pw_nwrite},
+                  c->pw_self, c->pw_global, c->pw_any, c->pw_all, c->pw_fork};
+    pw_depth++;
+    c->pw_all = ~0u;
+    c->pw_self = c->pw_global = c->pw_any = 0;
+    c->pw_fork = 0;
+}
+
+static uint32_t pw_self_key(Check *c)
+{
+    return c->pw_self ? c->pw_self : (c->pw_self = pw_key(PW_SELF));
+}
+static uint32_t pw_global_key(Check *c)
+{
+    return c->pw_global ? c->pw_global : (c->pw_global = pw_key(PW_GLOBAL));
+}
+static uint32_t pw_any_key(Check *c)
+{
+    return c->pw_any ? c->pw_any : (c->pw_any = pw_key(~0u));
+}
+
+// It ends: its keys are closed, and its facts are fn's.
+static void pw_body_end(Check *c, const PwBody *b, SymId fn)
+{
+    // Keys are made in the order of the text, and a value mostly names what was bound before
+    // it: one pass in order closes them, and a second finds nothing new (an assignment to a
+    // local declared earlier can take one more).
     for (int changed = 1; changed;)
     {
         changed = 0;
-        for (size_t e = 0; e < ef_nedges; e++)
+        for (size_t k = b->mark[1]; k < pw_nalias; k++)
         {
-            SymId x = ef_edges[e].from, y = ef_edges[e].to;
-            uint8_t fl = ef_edges[e].flags;
-            if (y >= ef_cap)
+            uint32_t r = pw_roots[pw_alias[k].dst] | pw_roots[pw_alias[k].src];
+            if (r != pw_roots[pw_alias[k].dst])
             {
-                continue;
-            }
-            if ((cl_flags[x] & 4) && !(cl_flags[y] & 4))
-            {
-                cl_flags[x] &= (uint8_t)~4;
-                changed = 1;
-            }
-            if ((fl & EE_PANICS) && (cl_panics[y] & ~cl_panics[x]))
-            {
-                cl_panics[x] |= cl_panics[y];
-                changed = 1;
-            }
-            if ((fl & EE_ERRORS) && (cl_flags[y] & EF_ANY) && !(cl_flags[x] & EF_ANY))
-            {
-                cl_flags[x] |= EF_ANY;
-                changed = 1;
-            }
-            if ((fl & EE_CALLS) && (cl_flags[y] & EF_GLOBALS) && !(cl_flags[x] & EF_GLOBALS))
-            {
-                cl_flags[x] |= EF_GLOBALS;
+                pw_roots[pw_alias[k].dst] = r;
                 changed = 1;
             }
         }
     }
-    cl_edges = ef_nedges;
-    cl_ids = ef_nids;
-    cl_seen = ef_seen_count;
+    uint32_t own = 0;
+    for (size_t k = b->mark[3]; fn && k < pw_nwrite; k++)
+    {
+        uint32_t r = pw_roots[pw_write[k].key] & ~own;
+        if (r)
+        {
+            pw_own = (PwOwn *)grow(pw_own, &pw_own_cap, pw_nown + 1, sizeof(PwOwn));
+            pw_own[pw_nown++] = (PwOwn){fn, r, pw_write[k].unit, pw_write[k].at};
+            own |= r;
+        }
+    }
+    for (size_t k = b->mark[2]; fn && k < pw_npass; k++)
+    {
+        const PwPass *pp = &pw_pass[k];
+        uint32_t r = pw_roots[pp->key];
+        int seen = 0; // the same parameters given to the same callee's same parameter: once (as
+                      // the last few edges show it)
+        for (size_t e = pw_nedges; e-- > 0 && e + 32 > pw_nedges && pw_edges[e].from == fn && !seen;)
+        {
+            seen = pw_edges[e].to == pp->callee && pw_edges[e].param == pp->param && pw_edges[e].bits == r;
+        }
+        if (r && !seen)
+        {
+            pw_edges = (PwEdge *)grow(pw_edges, &pw_edges_cap, pw_nedges + 1, sizeof(PwEdge));
+            pw_edges[pw_nedges++] = (PwEdge){fn, pp->callee, r, pp->param, pp->unit, pp->at};
+        }
+    }
+    pw_nkeys = b->mark[0];
+    pw_nalias = b->mark[1];
+    pw_npass = b->mark[2];
+    pw_nwrite = b->mark[3];
+    pw_depth--;
+    c->pw_self = b->self;
+    c->pw_global = b->global;
+    c->pw_any = b->any;
+    c->pw_all = b->all;
+    c->pw_fork = b->fork;
+}
+
+static void pw_call(Check *c, NodeId call, SymId fn);
+static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call);
+
+// Closes val over the calls whose flags meet mask: each function gets the OR of its own value and
+// of the values of every function it reaches through them. The functions of one strongly
+// connected component (a recursion) reach each other, so they share one value; components are
+// done callees first (iterative Tarjan), and each call is looked at once.
+static void close_over(uint8_t mask, uint8_t *val, size_t n)
+{
+    static uint32_t *idx, *low, *stack, *frame_v, *frame_e;
+    static uint8_t *on;
+    static size_t cap;
+    if (n > cap)
+    {
+        size_t c1 = cap, c2 = cap, c3 = cap, c4 = cap, c5 = cap, c6 = cap;
+        idx = (uint32_t *)grow(idx, &c1, n, sizeof(uint32_t));
+        low = (uint32_t *)grow(low, &c2, n, sizeof(uint32_t));
+        stack = (uint32_t *)grow(stack, &c3, n, sizeof(uint32_t));
+        frame_v = (uint32_t *)grow(frame_v, &c4, n, sizeof(uint32_t));
+        frame_e = (uint32_t *)grow(frame_e, &c5, n, sizeof(uint32_t));
+        on = (uint8_t *)grow(on, &c6, n, 1);
+        cap = c1;
+    }
+    memset(idx, 0, n * sizeof(uint32_t));
+    memset(on, 0, n);
+    uint32_t counter = 0, nstack = 0, nframes = 0;
+    for (size_t r = 1; r < n; r++)
+    {
+        if (idx[r] || cl_adj[r] == cl_adj[r + 1])
+        {
+            continue; // done, or it calls nothing: its own value is its closure
+        }
+        idx[r] = low[r] = ++counter;
+        stack[nstack++] = (uint32_t)r;
+        on[r] = 1;
+        frame_v[nframes] = (uint32_t)r;
+        frame_e[nframes++] = cl_adj[r];
+        while (nframes)
+        {
+            uint32_t v = frame_v[nframes - 1];
+            uint32_t e = frame_e[nframes - 1];
+            if (e < cl_adj[v + 1])
+            {
+                frame_e[nframes - 1]++;
+                SymId w = cl_to[e];
+                if (!(cl_fl[e] & mask) || w >= n)
+                {
+                    continue;
+                }
+                if (!idx[w])
+                {
+                    idx[w] = low[w] = ++counter;
+                    stack[nstack++] = w;
+                    on[w] = 1;
+                    frame_v[nframes] = w;
+                    frame_e[nframes++] = cl_adj[w];
+                }
+                else if (on[w])
+                {
+                    low[v] = idx[w] < low[v] ? idx[w] : low[v];
+                }
+                else
+                {
+                    val[v] |= val[w]; // a component already done
+                }
+                continue;
+            }
+            nframes--;
+            if (low[v] == idx[v]) // v roots a component: its members share one value
+            {
+                uint8_t all = 0;
+                for (uint32_t k = nstack; k-- > 0;)
+                {
+                    all |= val[stack[k]];
+                    if (stack[k] == v)
+                    {
+                        break;
+                    }
+                }
+                uint32_t m;
+                do
+                {
+                    m = stack[--nstack];
+                    val[m] = all;
+                    on[m] = 0;
+                } while (m != v);
+            }
+            if (nframes)
+            {
+                uint32_t p = frame_v[nframes - 1];
+                if (on[v])
+                {
+                    low[p] = low[v] < low[p] ? low[v] : low[p]; // the same component as p
+                }
+                else
+                {
+                    val[p] |= val[v];
+                }
+            }
+        }
+    }
+}
+
+// The calls as lists by caller (a counting sort), each function's own errors likewise, and the
+// closure of every fact over them: what each function does, the panics and unknown errors that
+// come up to it, and whether every function it reaches was checked. Linear in functions and
+// calls; done again only when facts were noted since.
+static void effects_close(void)
+{
+    if (cl_changes == ef_changes)
+    {
+        return; // nothing new since
+    }
+    ef_fit((SymId)(cx.syms.size ? cx.syms.size - 1 : 0));
+    size_t n = ef_cap;
+    static size_t cl_cap, adj_cap, to_cap, fl_cap, ids_cap;
+    size_t c1 = cl_cap, c2 = cl_cap, c3 = cl_cap;
+    cl_panics = (uint8_t *)grow(cl_panics, &c1, n, 1);
+    cl_flags = (uint8_t *)grow(cl_flags, &c2, n, 1);
+    cl_fx = (uint8_t *)grow(cl_fx, &c3, n, 1);
+    cl_cap = c1;
+    size_t i1 = ids_cap;
+    cl_adj = (uint32_t *)grow(cl_adj, &adj_cap, n + 1, sizeof(uint32_t));
+    cl_ids = (uint32_t *)grow(cl_ids, &i1, n + 1, sizeof(uint32_t));
+    ids_cap = i1;
+    cl_to = (SymId *)grow(cl_to, &to_cap, ef_nedges + 1, sizeof(SymId));
+    cl_fl = (uint8_t *)grow(cl_fl, &fl_cap, ef_nedges + 1, 1);
+    memset(cl_adj, 0, (n + 1) * sizeof(uint32_t));
+    memset(cl_ids, 0, (n + 1) * sizeof(uint32_t));
+    for (size_t e = 0; e < ef_nedges; e++)
+    {
+        cl_adj[ef_edges[e].from + 1]++;
+    }
+    for (size_t k = 0; k < ef_nids; k++)
+    {
+        cl_ids[ef_ids[k].fn + 1]++;
+    }
+    for (size_t f = 0; f < n; f++) // each list's start
+    {
+        cl_adj[f + 1] += cl_adj[f];
+        cl_ids[f + 1] += cl_ids[f];
+    }
+    for (size_t e = 0; e < ef_nedges; e++) // in order: each list keeps the order of its calls
+    {
+        uint32_t at = cl_adj[ef_edges[e].from]++;
+        cl_to[at] = ef_edges[e].to;
+        cl_fl[at] = ef_edges[e].flags;
+    }
+    if (ef_nids)
+    {
+        static ErrId *sorted; // the ids, stably, in the order of their functions
+        static size_t sorted_cap;
+        sorted = (ErrId *)grow(sorted, &sorted_cap, ef_nids + 1, sizeof(ErrId));
+        for (size_t k = 0; k < ef_nids; k++)
+        {
+            sorted[cl_ids[ef_ids[k].fn]++] = ef_ids[k];
+        }
+        memcpy(ef_ids, sorted, ef_nids * sizeof(ErrId));
+    }
+    for (size_t f = n; f > 0; f--) // each start moved on to its end: back by one
+    {
+        cl_adj[f] = cl_adj[f - 1];
+        cl_ids[f] = cl_ids[f - 1];
+    }
+    cl_adj[0] = cl_ids[0] = 0;
+    cl_n = n;
+    for (size_t f = 0; f < n; f++)
+    {
+        cl_panics[f] = ef_panics[f];
+        cl_fx[f] = (uint8_t)(ef_fx[f] | (ef_flags[f] & EF_SEEN ? 0 : 0x80)); // 0x80: not whole
+        cl_flags[f] = (uint8_t)(ef_flags[f] & EF_ANY);
+    }
+    close_over(EE_CALLS | EE_ERRORS | EE_PANICS, cl_fx, n);
+    close_over(EE_PANICS, cl_panics, n);
+    close_over(EE_ERRORS, cl_flags, n);
+    for (size_t f = 0; f < n; f++)
+    {
+        cl_flags[f] |= (uint8_t)((cl_fx[f] & 0x80 ? 0 : 4) | (cl_fx[f] & FX_MUTABLE ? EF_GLOBALS : 0));
+        cl_fx[f] &= 0x7f;
+    }
+    cl_changes = ef_changes;
 }
 
 // The errors fn returns, its own and those its error edges bring up (a walk over them: they are
@@ -415,12 +875,12 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
     while (ns)
     {
         SymId f = stack[--ns];
-        for (size_t i = 0; i < ef_nids; i++)
+        if (f >= cl_n)
         {
-            if (ef_ids[i].fn != f)
-            {
-                continue;
-            }
+            continue;
+        }
+        for (uint32_t i = cl_ids[f]; i < cl_ids[f + 1]; i++)
+        {
             int have = 0;
             for (uint32_t k = 0; k < n && !have; k++)
             {
@@ -431,21 +891,21 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
                 out[n++] = ef_ids[i].id;
             }
         }
-        for (size_t e = 0; e < ef_nedges; e++)
+        for (uint32_t e = cl_adj[f]; e < cl_adj[f + 1]; e++)
         {
-            if (ef_edges[e].from != f || !(ef_edges[e].flags & EE_ERRORS))
+            if (!(cl_fl[e] & EE_ERRORS))
             {
                 continue;
             }
             int was = 0;
             for (uint32_t k = 0; k < nseen && !was; k++)
             {
-                was = seen[k] == ef_edges[e].to;
+                was = seen[k] == cl_to[e];
             }
             if (!was && nseen < 256 && ns < 256)
             {
-                seen[nseen++] = ef_edges[e].to;
-                stack[ns++] = ef_edges[e].to;
+                seen[nseen++] = cl_to[e];
+                stack[ns++] = cl_to[e];
             }
         }
     }
@@ -455,7 +915,7 @@ static uint32_t error_ids_of(SymId fn, uint64_t *out, uint32_t cap)
 // Does fn, or a function it calls, use a mutable module variable? (1 also when not known.)
 static int uses_globals(SymId fn)
 {
-    errors_close();
+    effects_close();
     return !fn || fn >= ef_cap || !(cl_flags[fn] & 4) || (cl_flags[fn] & EF_GLOBALS);
 }
 
@@ -466,7 +926,7 @@ int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n,
     *ids = buf;
     *n = 0;
     *any = 0;
-    errors_close();
+    effects_close();
     if (!fn || fn >= ef_cap || !(ef_flags[fn] & EF_SEEN))
     {
         return 0;
@@ -576,7 +1036,7 @@ static uint32_t nerr_matches, err_matches_cap;
 
 void sema_errors_finish(void)
 {
-    errors_close();
+    effects_close();
     for (uint32_t m = 0; m < nerr_matches; m++)
     {
         ErrMatch *em = &err_matches[m];
@@ -645,41 +1105,10 @@ void sema_errors_finish(void)
 
 // ---- function kinds (docs/comptime.md §2, step 0) --------------------------------------------
 //
-// What a body does that only the running program can do, noted while it is checked, and the
-// functions it calls. A function's kind is then decided over the call graph (sema_fn_kind):
-// "compile time" when it is declared in mod.modal, "run time" when it or a function it calls
-// prints, touches a device register or reads or writes a mutable module variable, "both"
-// otherwise. Pure analysis: nothing generated depends on it yet.
-enum
-{
-    FX_OUTPUT = 1,  // print, write, std.sys.put, an `out`
-    FX_DEVICE = 2,  // a register: a field placed with `@`, or a device
-    FX_MUTABLE = 4, // a mutable module-level variable, read or written
-};
-
-typedef struct
-{
-    uint8_t fx;      // its own effects
-    uint8_t checked; // its body was checked (a cached file's was not)
-    uint8_t state;   // closure: 0 not done, 1 in progress, 2 done
-    uint8_t kind;    // closure: its effects and those of what it calls
-    uint16_t unit;   // its file
-    uint32_t at[3];  // where its first effect of each kind is: a byte offset in its source, since
-                     // a deferred body's tokens are gone once it is checked
-} FnFacts;
-
-static FnFacts *fn_facts;
-static size_t fn_facts_cap;
+// A function's kind is decided over the call graph (sema_fn_kind): "compile time" when it is
+// declared in mod.modal, "run time" when it or a function it calls prints, touches a device
+// register or reads or writes a mutable module variable, "both" otherwise.
 static int capture_mir; // check_callable hands the function to comptime_capture, not the backend
-static struct
-{
-    SymId from, to;
-} *fn_edges;
-static size_t fn_nedges, fn_edges_cap;
-
-static uint32_t *fn_adj;   // the callees of each function: fn_adj_to[fn_adj[f] .. fn_adj[f + 1])
-static SymId *fn_adj_to;
-static size_t fn_adj_edges = SIZE_MAX; // the edges it was built from (rebuilt when more came)
 
 static void check_tables_reset(void);
 
@@ -689,67 +1118,30 @@ static void check_tables_reset(void);
 void sema_kinds_reset(void)
 {
     check_tables_reset();
-    fn_adj = NULL;
-    fn_adj_to = NULL;
-    fn_adj_edges = SIZE_MAX;
-    fn_facts = NULL;
-    fn_facts_cap = 0;
-    fn_edges = NULL;
-    fn_nedges = fn_edges_cap = 0;
-}
-
-static FnFacts *facts_of(SymId fn)
-{
-    if (fn >= fn_facts_cap)
-    {
-        size_t cap = cx.syms.cap > fn + 1 ? cx.syms.cap : fn + 1;
-        FnFacts *grown = (FnFacts *)arena_alloc(cap * sizeof(FnFacts));
-        memset(grown, 0, cap * sizeof(FnFacts));
-        if (fn_facts_cap)
-        {
-            memcpy(grown, fn_facts, fn_facts_cap * sizeof(FnFacts));
-        }
-        fn_facts = grown;
-        fn_facts_cap = cap;
-    }
-    return &fn_facts[fn];
 }
 
 static void note_effect(Check *c, int fx, uint32_t tok)
 {
-    if (!c->fn || !cx.kinds)
+    if (!c->fn)
     {
         return;
     }
-    FnFacts *f = facts_of(c->fn);
-    int bit = fx == FX_OUTPUT ? 0 : fx == FX_DEVICE ? 1 : 2;
-    if (!(f->fx & fx))
+    ef_fit(c->fn);
+    if (!(ef_fx[c->fn] & fx))
     {
-        f->unit = c->u->id;
-        f->at[bit] = (uint32_t)(TSTART(TOK(c->u, tok)) - c->u->src);
+        fx_where = (FxWhere *)grow(fx_where, &fx_where_cap, fx_nwhere + 1, sizeof(FxWhere));
+        fx_where[fx_nwhere++] = (FxWhere){c->fn, c->u->id, (uint32_t)(TSTART(TOK(c->u, tok)) - c->u->src),
+                                          (uint8_t)fx};
+        ef_fx[c->fn] |= (uint8_t)fx;
+        ef_changes++;
     }
-    f->fx |= (uint8_t)fx;
 }
 
+// A call whose errors are not the caller's (a function named in an arm, a bound call): what the
+// callee does and its panics are.
 static void note_call(Check *c, SymId callee)
 {
-    if (!c->fn || !callee || !cx.kinds)
-    {
-        return;
-    }
-    if (fn_nedges == fn_edges_cap)
-    {
-        size_t cap = fn_edges_cap ? fn_edges_cap * 2 : 256;
-        void *grown = arena_alloc(cap * sizeof(*fn_edges));
-        if (fn_nedges)
-        {
-            memcpy(grown, fn_edges, fn_nedges * sizeof(*fn_edges));
-        }
-        fn_edges = grown;
-        fn_edges_cap = cap;
-    }
-    fn_edges[fn_nedges].from = c->fn;
-    fn_edges[fn_nedges++].to = callee;
+    note_edge(c, callee, EE_CALLS | EE_PANICS);
 }
 
 // A name that is a module-level field: a device, or a mutable variable, is an effect.
@@ -772,6 +1164,7 @@ static void note_global(Check *c, SymId sym, uint32_t tok)
         {
             ef_fit(c->fn);
             ef_flags[c->fn] |= EF_GLOBALS;
+            ef_changes++;
         }
     }
 }
@@ -872,7 +1265,7 @@ TypeId sema_named_type(const Unit *u, NodeId id)
     }
     for (uint32_t b = 0; binding && b < binding->n; b++)
     {
-        if (!binding->is_value[b] && binding->names[b] == token_name(TOK(u, n->tok)))
+        if (!SPEC_IS_VALUE(binding, b) && binding->names[b] == token_name(TOK(u, n->tok)))
         {
             return binding->types[b]; // T in a specialization: the type it was made for
         }
@@ -889,7 +1282,7 @@ SymId sema_std_type(void)
 {
     // Looked up once per set of loaded files: it can only appear when a file of std loads.
     static SymId found;
-    static uint16_t looked_at_units = 0xffff;
+    static uint32_t looked_at_units = UINT32_MAX;
     static size_t looked_at_syms;
     if (found && found < cx.syms.size)
     {
@@ -1021,6 +1414,16 @@ static int fits(TypeId from, TypeId to)
     {
         return 1; // any reference is an *any: it takes the type of what it points to along
     }
+    if (type_kind(to) == T_DYN) // `[..]T` takes an array of T, or a reference to one: its address and length
+    {
+        TypeId a = type_kind(from) == T_PTR ? type_ref(from) : from;
+        return (type_kind(a) == T_ARRAY || type_kind(from) == T_DYN_MUT) && type_ref(a) == type_ref(to);
+    }
+    if (type_kind(to) == T_DYN_MUT) // `*[..]T`, a slice that writes: `&a`, or `&x[1..]`
+    {
+        return type_kind(from) == T_PTR && type_kind(type_ref(from)) == T_ARRAY &&
+               type_ref(type_ref(from)) == type_ref(to);
+    }
     return 0; // a value is never a reference by itself: `&x` makes one (and `*p` reads one)
 }
 
@@ -1092,12 +1495,96 @@ static int unsized_const(SymId s, const Unit **home, NodeId *init)
     return 1;
 }
 
+// The string literal a name of a constant is bound to (`target.arch`, `arch := "arm64"`): its
+// token, in *home. NULL for anything else.
+static const Token *const_text(const Unit *u, NodeId id, const Unit **home)
+{
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_STRING_LIT)
+    {
+        *home = u;
+        return TOK(u, n->tok);
+    }
+    if ((n->kind != AST_IDENT && n->kind != AST_SELECTOR) || !u->refs)
+    {
+        return NULL;
+    }
+    SymId s = u->refs[id];
+    if (!s || SYM(s)->kind != SYM_CONST || SYM(s)->owner || !SYM(s)->decl)
+    {
+        return NULL;
+    }
+    const Unit *h = &cx.units[SYM(s)->unit];
+    const AstNode *decl = NODE(h, SYM(s)->decl);
+    if (decl->kind != AST_DEFINE || !decl->a || NODE(h, decl->a)->kind != AST_STRING_LIT)
+    {
+        return NULL;
+    }
+    *home = h;
+    return TOK(h, NODE(h, decl->a)->tok);
+}
+
 static int exact_value(const Unit *u, NodeId id, Exact *out)
 {
     const AstNode *n = NODE(u, id);
     const Token *t = TOK(u, n->tok);
     switch (n->kind)
     {
+    case AST_MATCH:
+    {
+        // `n := if target.arch { "arm64": 63, _: 7 }`: the arm a subject the compiler knows takes
+        // (a number, or a string a constant is bound to), and that arm's value when it is exact
+        if (!n->a || NEXT(u, n->a))
+        {
+            return 0;
+        }
+        Exact num = 0;
+        int is_num = exact_value(u, n->a, &num);
+        const Unit *th = NULL;
+        const Token *text = is_num ? NULL : const_text(u, n->a, &th);
+        if (!is_num && !text)
+        {
+            return 0;
+        }
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            const AstNode *a = NODE(u, arm);
+            if (a->kind != AST_ARM || !a->a || NEXT(u, a->a) || NODE(u, a->a)->kind != AST_PATTERN)
+            {
+                return 0;
+            }
+            const AstNode *pn = NODE(u, a->a);
+            const Token *pt = TOK(u, pn->tok);
+            int hit;
+            if (pn->aux & PAT_ANY)
+            {
+                hit = 1;
+            }
+            else if (pn->aux & (PAT_NAME | PAT_ENDS | PAT_COND | PAT_RANGE))
+            {
+                return 0;
+            }
+            else if (text)
+            {
+                hit = pt->kind == TOK_STRING && pt->len == text->len && memcmp(TSTART(pt), TSTART(text), pt->len) == 0;
+            }
+            else
+            {
+                uint64_t v;
+                int overflow;
+                if (pt->kind != TOK_NUMBER || !number_value(TSTART(pt), pt->len, &v, &overflow) || overflow)
+                {
+                    return 0;
+                }
+                hit = num == (Exact)v;
+            }
+            if (hit)
+            {
+                return a->b && exact_value(u, a->b, out);
+            }
+        }
+        return 0;
+    }
     case AST_IDENT:
     case AST_SELECTOR:
     {
@@ -1138,6 +1625,13 @@ static int exact_value(const Unit *u, NodeId id, Exact *out)
     }
     case AST_PAREN_GROUP:
         return exact_value(u, n->a, out);
+    case AST_STRUCT_LIT: // `{}` given to a number: 0
+        if (n->aux == 3 && u->types && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
+        {
+            *out = 0;
+            return 1;
+        }
+        return 0;
     case AST_CALL:
     {
         uint64_t size;
@@ -1308,6 +1802,63 @@ static TypeId prim_type(const Token *t)
 
 // Turns a type as written into a TypeId. `owner` gives `self` its meaning. With `loud` the
 // errors are reported; signatures are resolved loudly once and quietly afterwards.
+// An array's written length: a number, a module's immutable constant, or an expression of them,
+// `[N + 1]T`, `[N * 2 - 1]T` (the owner, after R41: `[EXPR]T`). A type is resolved before any
+// body is checked, so a name is looked up here, among the module's constants. 0 when it is not
+// known now.
+static int length_value(const Unit *u, NodeId id, Exact *out)
+{
+    const AstNode *n = NODE(u, id);
+    if (exact_value(u, id, out))
+    {
+        return 1;
+    }
+    switch (n->kind)
+    {
+    case AST_PAREN_GROUP:
+        return length_value(u, n->a, out);
+    case AST_IDENT:
+    {
+        if (!u->scope)
+        {
+            return 0;
+        }
+        SymId s = scope_find_token(u->scope, TOK(u, n->tok));
+        if (!s || SYM(s)->kind != SYM_CONST || SYM(s)->owner)
+        {
+            return 0;
+        }
+        const Unit *h = &cx.units[SYM(s)->unit];
+        const AstNode *d = NODE(h, SYM(s)->decl);
+        NodeId init = d->kind == AST_DEFINE ? d->a : d->kind == AST_FIELD_DECL && !(d->flags & AST_F_MUT) ? d->b : 0;
+        return init && length_value(h, init, out);
+    }
+    case AST_BIN_OP:
+    {
+        Exact a, b;
+        if (!length_value(u, n->a, &a) || !length_value(u, n->b, &b))
+        {
+            return 0;
+        }
+        switch (TOK(u, n->tok)->kind)
+        {
+        case TOK_PLUS:
+            return !__builtin_add_overflow(a, b, out);
+        case TOK_MINUS:
+            return !__builtin_sub_overflow(a, b, out);
+        case TOK_STAR:
+            return !__builtin_mul_overflow(a, b, out);
+        case TOK_SLASH:
+            return b != 0 && (*out = a / b, 1);
+        default:
+            return 0;
+        }
+    }
+    default:
+        return 0;
+    }
+}
+
 static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
 {
     if (!tn)
@@ -1321,11 +1872,19 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
     case AST_TYPE_SLICE:
     {
         TypeId elem = resolve_type(u, n->a, owner, loud);
+        if (n->aux == 1) // `[..]T`: a length only the run knows
+        {
+            return elem == T_NONE ? T_NONE : type_make(T_DYN, elem);
+        }
         return elem == T_U8 ? T_STR : elem == T_NONE ? T_NONE : type_make(T_SLICE, elem);
     }
     case AST_TYPE_PTR:
     {
         TypeId elem = resolve_type(u, n->a, owner, loud);
+        if (type_kind(elem) == T_DYN) // `*[..]T`: a slice that writes the elements it views
+        {
+            return type_make(T_DYN_MUT, type_ref(elem));
+        }
         return elem == T_NONE ? T_NONE : type_make(T_PTR, elem);
     }
     case AST_TYPE_FUNC: // `function(T): U`: a function given while compiling (the bound one, in a specialization)
@@ -1347,20 +1906,30 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         {
             return T_NONE;
         }
-        int known = exact_value(u, n->b, &len);
-        if (!known && NODE(u, n->b)->kind == AST_IDENT && u->scope)
+        if (!n->b) // [.]T: a function's result, as long as the array its body returns
         {
-            // `[N]u8`: a type is resolved before any body is checked, so the name is looked up
-            // here, among the module's immutable constants.
-            SymId s = scope_find_token(u->scope, TOK(u, NODE(u, n->b)->tok));
-            if (s && SYM(s)->kind == SYM_CONST && !SYM(s)->owner)
+            TypeId t = result_of ? inferred_result(result_of) : T_NONE;
+            if (t != T_NONE && type_ref(t) != elem)
             {
-                const Unit *h = &cx.units[SYM(s)->unit];
-                const AstNode *d = NODE(h, SYM(s)->decl);
-                NodeId init = d->kind == AST_DEFINE ? d->a : d->kind == AST_FIELD_DECL && !(d->flags & AST_F_MUT) ? d->b : 0;
-                known = init && exact_value(h, init, &len);
+                char a[64], b[64];
+                if (loud)
+                {
+                    diag_at(u, n->tok, "error", "the result is [.]%s, but the body returns %s",
+                            type_str(elem, a, sizeof(a)), type_str(t, b, sizeof(b)));
+                }
+                return T_NONE;
             }
+            if (t == T_NONE && loud)
+            {
+                diag_at(u, n->tok, "error",
+                        result_of ? "[.]: the length comes from what the body returns: a local declared "
+                                    "`[N]T name`, an array parameter, or a call with an array result. "
+                                    "Return one, or write the length"
+                                  : "[.] is a function's result only: write the length here");
+            }
+            return t;
         }
+        int known = length_value(u, n->b, &len);
         if (!known && resolving_signature && NODE(u, n->b)->kind == AST_SELECTOR)
         {
             return T_NONE; // `[xs.len]U` in a generic signature: each call binds it
@@ -1388,12 +1957,52 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         }
         return type_array(elem, (uint32_t)len);
     }
+    case AST_TYPE_APPLY: // `vec(u8)`: the struct the type function makes for these types
+    {
+        const Token *t = TOK(u, n->tok);
+        TypeId args[8];
+        uint32_t na = 0;
+        for (NodeId a = n->a; a; a = NEXT(u, a))
+        {
+            TypeId at = resolve_type(u, a, owner, loud);
+            if (at == T_NONE || na == 8)
+            {
+                return T_NONE;
+            }
+            args[na++] = at;
+        }
+        SymId fn = scope_lookup_name(u->scope, token_name(t));
+        if (fn && SYM(fn)->kind == SYM_IMPORT)
+        {
+            fn = module_binding_target(fn);
+        }
+        if (!fn || SYM(fn)->kind != SYM_TYPEFN)
+        {
+            if (loud)
+            {
+                diag_at(u, n->tok, "error", "'%.*s' is not a type function (`%.*s(T: type): struct { ... }`)",
+                        t->len, TSTART(t), t->len, TSTART(t));
+            }
+            return T_NONE;
+        }
+        SymId made = module_type_fn(u, n->tok, fn, args, na);
+        return made ? type_make(T_STRUCT, made) : T_NONE;
+    }
     case AST_TYPE_NAME:
     {
         const Token *t = TOK(u, n->tok);
         if (n->aux)
         {
             return T_EXTERN; // a dotted path: a type of another module
+        }
+        TypeId made;
+        if (u->generated && module_each_type(u, tn, token_name(t), &made))
+        {
+            return made; // `F` in a struct type.each made: the field's type in the struct it is made from
+        }
+        if (u->generated && module_type_fn_param(u, token_name(t), &made))
+        {
+            return made; // `T` in a struct a type function made: the type given
         }
         TypeId prim = prim_type(t);
         if (prim != T_NONE)
@@ -1402,7 +2011,7 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         }
         for (uint32_t i = 0; binding && i < binding->n; i++)
         {
-            if (binding->names[i] == token_name(t) && !binding->is_value[i])
+            if (binding->names[i] == token_name(t) && !SPEC_IS_VALUE(binding, i))
             {
                 return binding->types[i]; // `v: T` in a specialization: the type T was given
             }
@@ -1415,6 +2024,15 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
         if (s && SYM(s)->kind == SYM_STRUCT)
         {
             return type_make(T_STRUCT, s);
+        }
+        if (s && SYM(s)->kind == SYM_TYPEFN)
+        {
+            if (loud)
+            {
+                diag_at(u, n->tok, "error", "'%.*s' is a type function: give it its types, `%.*s(u8)`", t->len,
+                        TSTART(t), t->len, TSTART(t));
+            }
+            return T_NONE;
         }
         if (s && SYM(s)->kind == SYM_IMPORT) // `gpoint := import("./geo").shapes.point`: a struct
         {
@@ -1457,6 +2075,15 @@ static const AstNode *callable_node(const Unit *u, NodeId decl)
 // to it, a specialization, a symbol of its own with T bound. No marker says so: the use does.
 // The generic function itself is never checked or generated, only its specializations.
 
+static const Spec *spec_of(SymId fn);
+
+// The function a specialization was made of (itself for any other): what has a body in the text.
+SymId sema_fn_origin(SymId fn)
+{
+    const Spec *sp = spec_of(fn);
+    return sp ? sp->of : fn;
+}
+
 static const Spec *spec_of(SymId fn)
 {
     // most symbols are not one: a program with none reads one global, and one with some reads the
@@ -1469,18 +2096,11 @@ static const Spec *spec_of(SymId fn)
 }
 
 // The functions a specialization was made for (its `function(...)` parameters), in order.
-uint32_t sema_spec_functions(SymId fn, SymId *out, uint32_t cap)
+uint32_t sema_spec_functions(SymId fn, const SymId **out)
 {
     const Spec *sp = fn ? spec_of(fn) : NULL;
-    uint32_t n = 0;
-    for (uint32_t i = 0; sp && i < sp->n && n < cap; i++)
-    {
-        if (sp->is_value[i] == 2)
-        {
-            out[n++] = (SymId)sp->values[i];
-        }
-    }
-    return n;
+    *out = sp ? sp->fns : NULL;
+    return sp ? sp->nfns : 0;
 }
 
 // The name a specialization keeps a capture of literal `lit` under: its own, so no local of the
@@ -1498,7 +2118,7 @@ TypeId sema_bound_type(SymId fn, NameId name)
     const Spec *sp = fn ? spec_of(fn) : NULL;
     for (uint32_t i = 0; sp && i < sp->n; i++)
     {
-        if (!sp->is_value[i] && sp->names[i] == name)
+        if (!SPEC_IS_VALUE(sp, i) && sp->names[i] == name)
         {
             return sp->types[i];
         }
@@ -1533,7 +2153,7 @@ int sema_bound_value(const Unit *u, NodeId id, uint64_t *out)
     }
     for (uint32_t i = 0; i < binding->n; i++)
     {
-        if (binding->is_value[i] && binding->names[i] == name)
+        if (SPEC_IS_VALUE(binding, i) && binding->names[i] == name)
         {
             *out = binding->values[i];
             return 1;
@@ -1655,10 +2275,221 @@ static TypeId fn_ret_type(Unit *u, SymId fn)
         return t == T_INT_LIT ? T_INT : t == T_NONE ? T_VOID : t;
     }
     const Spec *old = bind_for(fn);
+    SymId old_result = result_of;
+    result_of = fn;
     resolving_signature++;
     TypeId t = resolve_type(u, fn_ret_node(u, callable), SYM(fn)->owner, 0);
     resolving_signature--;
+    result_of = old_result;
     binding = old;
+    return t;
+}
+
+// ---- `[.]T` results (study, I3) ----------------------------------------------------------------
+//
+// The length is the array the body returns: a local declared `[N]T name` (or `name := ...` of
+// one), an array parameter, or a call to another function with an array result. A call of the
+// function itself gives nothing (`return find(n + 1)`: the other returns say). The body is read
+// while the signature is: one not parsed yet is parsed quietly and given back. The checker then
+// holds every return to the type found, as for a written length.
+
+static void side_tables(Unit *u, NodeId from);
+static SymId called_function(const Unit *u, SymId fn, const Token *name);
+static int result_busy(SymId fn);
+
+typedef struct
+{
+    NodeId rets[64];
+    int nrets;
+    NodeId decls[256]; // AST_FIELD_DECL and AST_DEFINE, in the order written
+    int ndecls;
+    NodeId root;
+} ResultScan;
+
+static int scan_result(Unit *u, NodeId id, uint32_t depth, void *ctx)
+{
+    (void)depth;
+    ResultScan *r = (ResultScan *)ctx;
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_FN_LIT && id != r->root)
+    {
+        return VISIT_SKIP; // a literal's returns are its own
+    }
+    if (n->kind == AST_RETURN && n->a && r->nrets < 64)
+    {
+        r->rets[r->nrets++] = n->a;
+    }
+    if ((n->kind == AST_FIELD_DECL || n->kind == AST_DEFINE) && r->ndecls < 256)
+    {
+        r->decls[r->ndecls++] = id;
+    }
+    // The walk does not know arms: a match's subject and arms, an arm's result, an if's branches.
+    NodeId kids[2] = {0, 0};
+    if (n->kind == AST_MATCH)
+    {
+        kids[0] = n->b; // the arms (a list)
+    }
+    else if (n->kind == AST_ARM)
+    {
+        kids[0] = n->b; // its result
+    }
+    else if (n->kind == AST_IF)
+    {
+        kids[0] = n->b; // an AST_ARM: a = then, b = else
+    }
+    for (NodeId k = kids[0]; k; k = n->kind == AST_MATCH ? NEXT(u, k) : 0)
+    {
+        if (n->kind == AST_IF)
+        {
+            const AstNode *br = NODE(u, k);
+            walk_ast_iterative(u, br->a, scan_result, r);
+            walk_ast_iterative(u, br->b, scan_result, r);
+        }
+        else
+        {
+            walk_ast_iterative(u, k, scan_result, r);
+        }
+    }
+    return VISIT_CONTINUE;
+}
+
+static TypeId result_value(Unit *u, SymId fn, NodeId callable, const ResultScan *r, NodeId v, int depth)
+{
+    const AstNode *n = NODE(u, v);
+    if (depth > 8)
+    {
+        return T_NONE;
+    }
+    if (n->kind == AST_PAREN_GROUP)
+    {
+        return result_value(u, fn, callable, r, n->a, depth + 1);
+    }
+    if (n->kind == AST_CALL && NODE(u, n->a)->kind == AST_IDENT)
+    {
+        SymId callee = called_function(u, fn, TOK(u, NODE(u, n->a)->tok)); // 0 for fn itself
+        TypeId t = callee && !result_busy(callee) ? fn_ret_type(u, callee) : T_NONE;
+        return type_kind(t) == T_ARRAY ? t : T_NONE;
+    }
+    if (n->kind != AST_IDENT)
+    {
+        return T_NONE;
+    }
+    NameId name = token_name(TOK(u, n->tok));
+    for (int i = 0; i < r->ndecls; i++)
+    {
+        const AstNode *d = NODE(u, r->decls[i]);
+        if (token_name(TOK(u, d->tok)) != name)
+        {
+            continue;
+        }
+        if (d->kind == AST_DEFINE)
+        {
+            return result_value(u, fn, callable, r, d->a, depth + 1);
+        }
+        if (d->a && NODE(u, d->a)->kind == AST_TYPE_ARRAY && NODE(u, d->a)->b)
+        {
+            TypeId t = resolve_type(u, d->a, SYM(fn)->owner, 0);
+            return type_kind(t) == T_ARRAY ? t : T_NONE;
+        }
+        return d->a ? T_NONE : result_value(u, fn, callable, r, d->b, depth + 1);
+    }
+    for (NodeId p = NODE(u, callable)->a; p; p = NEXT(u, p)) // an array parameter
+    {
+        const AstNode *pn = NODE(u, p);
+        if (pn->kind == AST_PARAM && token_name(TOK(u, pn->tok)) == name && pn->a &&
+            NODE(u, pn->a)->kind == AST_TYPE_ARRAY && NODE(u, pn->a)->b)
+        {
+            TypeId t = resolve_type(u, pn->a, SYM(fn)->owner, 0);
+            return type_kind(t) == T_ARRAY ? t : T_NONE;
+        }
+    }
+    return T_NONE;
+}
+
+static struct
+{
+    SymId fn;
+    TypeId t;
+    uint8_t busy;
+} results[256];
+static int nresults;
+
+static int result_busy(SymId fn)
+{
+    for (int i = 0; i < nresults; i++)
+    {
+        if (results[i].fn == fn)
+        {
+            return results[i].busy;
+        }
+    }
+    return 0;
+}
+
+static TypeId inferred_result(SymId fn)
+{
+    for (int i = 0; i < nresults; i++)
+    {
+        if (results[i].fn == fn)
+        {
+            return results[i].busy ? T_NONE : results[i].t;
+        }
+    }
+    if (nresults == 256)
+    {
+        return T_NONE;
+    }
+    int slot = nresults++;
+    results[slot].fn = fn;
+    results[slot].t = T_NONE;
+    results[slot].busy = 1;
+
+    Unit *u = &cx.units[SYM(fn)->unit];
+    NodeId decl = SYM(fn)->decl;
+    NodeId callable = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
+    NodeId sig = NODE(u, callable)->b;
+    size_t mark = u->nodes.size, tok_mark = u->tokens.size;
+    int errors = u->errors, all_errors = cx.errors, quiet_errors = cx.quiet_errors;
+    NodeId body = fn_body(u, callable);
+    int lazy = sig && (NODE(u, sig)->flags & AST_F_LAZY);
+    if (lazy)
+    {
+        cx.quiet++;
+        body = parse_function_body(u, body);
+        cx.quiet--;
+        if (cx.quiet_errors != quiet_errors)
+        {
+            body = 0; // its errors are reported when it is checked
+        }
+        else if (body)
+        {
+            side_tables(u, (NodeId)mark);
+        }
+    }
+    TypeId t = T_NONE;
+    if (body)
+    {
+        ResultScan r = {.root = callable};
+        if (NODE(u, callable)->flags & AST_F_ONELINE)
+        {
+            r.rets[r.nrets++] = body; // `: value`
+        }
+        walk_ast_iterative(u, body, scan_result, &r);
+        for (int i = 0; i < r.nrets && t == T_NONE; i++)
+        {
+            t = result_value(u, fn, callable, &r, r.rets[i], 0);
+        }
+    }
+    if (lazy) // as it was: not parsed
+    {
+        u->nodes.size = mark;
+        u->tokens.size = tok_mark;
+        u->errors = errors;
+        cx.errors = all_errors;
+        cx.quiet_errors = quiet_errors;
+    }
+    results[slot].t = t;
+    results[slot].busy = 0;
     return t;
 }
 
@@ -1693,7 +2524,7 @@ static TypeId param_type(Unit *u, NodeId param, SymId owner, int loud)
         NameId name = length_bound_name(TOK(u, NODE(u, param)->tok));
         for (uint32_t b = 0; binding && b < binding->n; b++)
         {
-            if (binding->is_value[b] == 1 && binding->names[b] == name)
+            if (SPEC_IS_VALUE(binding, b) == 1 && binding->names[b] == name)
             {
                 TypeId elem = resolve_type(u, NODE(u, slice)->a, owner, loud);
                 if (elem == T_NONE)
@@ -1719,7 +2550,7 @@ static TypeId param_type(Unit *u, NodeId param, SymId owner, int loud)
         NameId name = token_name(TOK(u, NODE(u, param)->tok)); // the function a specialization was made for
         for (uint32_t b = 0; binding && b < binding->n; b++)
         {
-            if (binding->names[b] == name && binding->is_value[b] == 2)
+            if (binding->names[b] == name && SPEC_IS_VALUE(binding, b) == 2)
             {
                 return type_make(T_FUNC, (SymId)binding->values[b]);
             }
@@ -1858,7 +2689,7 @@ static void arena_decision(Check *c, NodeId define, NodeId call, SymId callee, T
     }
     if (!why && uses_globals(callee))
     {
-        errors_close();
+        effects_close();
         why = callee < ef_cap && (cl_flags[callee] & 4)
                   ? "it, or a function it calls, uses a mutable module variable, which could keep what it allocates"
                   : "what it does is not known here yet";
@@ -1913,17 +2744,38 @@ static void note_capture(Check *c, const Token *t, const Local *l)
     captures[ncaptures++] = (Capture){c->literal, name, ty == T_INT_LIT ? T_INT : ty};
 }
 
+// A literal's captures, in order: the first `cap` into out. Returns how many it has (all of them,
+// even past cap), so a caller can tell a full list from a prefix.
 uint32_t sema_captures(SymId lit, Capture *out, uint32_t cap)
 {
     uint32_t n = 0;
     for (uint32_t i = 0; i < ncaptures; i++)
     {
-        if (captures[i].lit == lit && n < cap)
+        if (captures[i].lit == lit)
         {
-            out[n++] = captures[i];
+            if (n < cap)
+            {
+                out[n] = captures[i];
+            }
+            n++;
         }
     }
     return n;
+}
+
+// All of a literal's captures, in a buffer the caller frees: every consumer (the signature, each
+// call and the lowering) reads the same complete list (study §2.5).
+Capture *sema_captures_all(SymId lit, uint32_t *n)
+{
+    *n = sema_captures(lit, NULL, 0);
+    Capture *all = (Capture *)malloc((*n ? *n : 1) * sizeof(Capture));
+    if (!all)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    sema_captures(lit, all, *n);
+    return all;
 }
 
 // ---- names -----------------------------------------------------------------------------------
@@ -2065,7 +2917,8 @@ static void push_local(Check *c, uint32_t tok, TypeId type, int mut)
         c->locals = grown;
         c->locals_cap *= 2;
     }
-    c->locals[c->nlocals++] = (Local){tok, type, name, (uint8_t)mut, 0, 0, 0, 0, 0, 0, 0, 0};
+    c->locals[c->nlocals++] = (Local){tok, type, name, (uint8_t)mut, 0, 0, 0, 0, 0, 0, 0, 0,
+                                      pw_may_carry(type) ? pw_key(c->pw_all) : 0};
     if (c->lmap)
     {
         *local_entry(c, name, 1) = (uint32_t)c->nlocals;
@@ -2208,7 +3061,7 @@ static NameKind find_name(Check *c, const Token *t, SymId *sym, TypeId *type)
     }
     for (uint32_t b = 0; binding && b < binding->n; b++)
     {
-        if (binding->is_value[b] == 1 && binding->names[b] == name)
+        if (SPEC_IS_VALUE(binding, b) == 1 && binding->names[b] == name)
         {
             *type = T_U64; // `N` of `xs: [N]T`: a number the specialization was made for
             return NAME_BUILTIN;
@@ -2346,6 +3199,7 @@ int sema_std_member(const Unit *u, SymId s)
 {
     return is_std_path(u, s, "print", "io")       ? STD_PRINT
            : is_std_path(u, s, "put", "sys")      ? STD_SYS_PUT
+           : is_std_path(u, s, "call", "sys")     ? STD_SYS_CALL
                                                   : STD_NONE;
 }
 
@@ -2365,6 +3219,19 @@ int sema_unsized_value(const Unit *u, NodeId id, uint64_t *bits, int *negative)
     return 1;
 }
 
+
+// The exact value of an expression the checker can compute (`64 * 1024`): 1 if it fits 64 bits.
+int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative)
+{
+    Exact v;
+    if (!exact_value(u, id, &v) || v < -(Exact)0x8000000000000000ull || v > (Exact)UINT64_MAX)
+    {
+        return 0;
+    }
+    *negative = v < 0;
+    *bits = (uint64_t)v;
+    return 1;
+}
 
 int sema_site_text(const Unit *u, NodeId site, char *text, size_t cap)
 {
@@ -2482,7 +3349,7 @@ static TypeId check_type_query(Check *c, NodeId id, uint32_t at, int prim)
     TypeId t = a->kind == AST_IDENT ? prim_type(TOK(u, a->tok)) : T_NONE;
     for (uint32_t b = 0; binding && a->kind == AST_IDENT && t == T_NONE && b < binding->n; b++)
     {
-        if (!binding->is_value[b] && binding->names[b] == token_name(TOK(u, a->tok)))
+        if (!SPEC_IS_VALUE(binding, b) && binding->names[b] == token_name(TOK(u, a->tok)))
         {
             t = binding->types[b]; // `fieldsof(T)` in a specialization: the type T was given
         }
@@ -2956,6 +3823,51 @@ static void check_sys_put(Check *c, NodeId id, uint32_t at)
 }
 
 static int same_group(SymId a, SymId b);
+static void pw_sys_args(Check *c, NodeId args, uint32_t at);
+
+// `call := import("std").sys.call`, `call(n, a, ...)`: Linux's system call n with up to six
+// arguments, each a number, a reference (`&buf`: its address) or a []u8 (the address of its
+// bytes). Its value is what the system gives back, an i64: a negative one is -errno. It is the
+// system's door, unchecked (the system reads and writes at the addresses it is given): std
+// wraps it in functions that are checked.
+static void check_sys_call(Check *c, NodeId id, uint32_t at)
+{
+    Unit *u = c->u;
+    note_effect(c, FX_SYSTEM, at);
+    NodeId args = NODE(u, id)->b;
+    // (with no --target, the C backend builds for this machine: its own compiler says)
+    if (target_get()->os == TOS_NONE || (cx.target_given && target_get()->os != TOS_LINUX))
+    {
+        diag_at(u, at, "error", "std.sys.call makes a Linux system call, and the target is %s: %s",
+                target_get()->name,
+                target_get()->os == TOS_NONE ? "bare metal has no system" : "macOS keeps its system-call numbers private");
+    }
+    int n = 0;
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        n++;
+    }
+    if (n < 1 || n > 7)
+    {
+        diag_at(u, at, "error", "std.sys.call takes the call's number and up to six arguments: call(n, a, b, ...)");
+        check_args(c, args, 0);
+        return;
+    }
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        TypeId t = check_expr(c, a);
+        TypeKind k = type_kind(t);
+        if (a == args ? !type_is_int(t) : !(type_is_int(t) || k == T_PTR || t == T_STR || t == T_BOOL))
+        {
+            char buf[64];
+            diag_at(u, NODE(u, a)->tok, "error",
+                    a == args ? "a system call's number is an integer, not %s"
+                              : "a system call takes numbers, references (`&buf`) and []u8, not %s",
+                    type_str(t, buf, sizeof(buf)));
+        }
+    }
+    pw_sys_args(c, args, at);
+}
 
 // Do two definitions of the set take this many arguments, of other types? Then the argument
 // types choose (docs/std.md §7): the first definition, in the order written, that every argument
@@ -3105,7 +4017,8 @@ static int expr_names(const Unit *u, NodeId id, NameId name, int list, int depth
     return 0;
 }
 
-// The types fn's signature writes as values (AST_TYPE_EXPR nodes: of its parameters, its result).
+// The types fn's signature writes as values (AST_TYPE_EXPR nodes: of its parameters, its result),
+// cap at most; out NULL: only counted.
 static int sig_type_exprs(SymId fn, NodeId *out, int cap)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
@@ -3117,7 +4030,11 @@ static int sig_type_exprs(SymId fn, NodeId *out, int cap)
     {
         if (NODE(u, t)->kind == AST_TYPE_EXPR)
         {
-            out[k++] = t;
+            if (out)
+            {
+                out[k] = t;
+            }
+            k++;
         }
     }
     for (NodeId p = fn_params(u, fn); p && k < cap; p = NEXT(u, p))
@@ -3126,26 +4043,37 @@ static int sig_type_exprs(SymId fn, NodeId *out, int cap)
         {
             if (NODE(u, t)->kind == AST_TYPE_EXPR)
             {
-                out[k++] = t;
+                if (out)
+                {
+                    out[k] = t;
+                }
+                k++;
             }
         }
     }
     return k;
 }
 
+// Every type fn's signature writes as a value, in an array of the caller's (to free); its count.
+static int sig_type_exprs_all(SymId fn, NodeId **out)
+{
+    int n = sig_type_exprs(fn, NULL, 1 << 30);
+    *out = n ? (NodeId *)grow_or_die(NULL, (size_t)n * sizeof(NodeId)) : NULL;
+    return n ? sig_type_exprs(fn, *out, n) : 0;
+}
+
 static int sig_exprs_name(SymId fn, NameId name)
 {
-    NodeId te[SPEC_MAX_BOUND];
-    int n = sig_type_exprs(fn, te, SPEC_MAX_BOUND);
+    NodeId *te;
+    int n = sig_type_exprs_all(fn, &te);
     const Unit *u = &cx.units[SYM(fn)->unit];
-    for (int i = 0; i < n; i++)
+    int hit = 0;
+    for (int i = 0; i < n && !hit; i++)
     {
-        if (expr_names(u, NODE(u, te[i])->a, name, 0, 0))
-        {
-            return 1;
-        }
+        hit = expr_names(u, NODE(u, te[i])->a, name, 0, 0);
     }
-    return 0;
+    free(te);
+    return hit;
 }
 
 // The parameters of fn that its signature takes as types (index into its parameter list, after
@@ -3185,19 +4113,27 @@ int sema_is_type_variable(SymId s)
 }
 
 // The type variables a type node names, added to names[k..] once each; the new count.
-static int type_vars_in(const Unit *u, NodeId t, SymId owner, NameId *names, int k, int depth)
+static int type_vars_in(const Unit *u, NodeId t, SymId owner, Bound *b, int k, int depth)
 {
-    for (; t && depth < 32 && k < SPEC_MAX_BOUND; depth++)
+    for (; t && depth < 32; depth++)
     {
         const AstNode *n = NODE(u, t);
         if (n->kind == AST_TYPE_FUNC)
         {
             for (NodeId q = n->a; q; q = NEXT(u, q))
             {
-                k = type_vars_in(u, q, owner, names, k, depth + 1);
+                k = type_vars_in(u, q, owner, b, k, depth + 1);
             }
             t = n->b;
             continue;
+        }
+        if (n->kind == AST_TYPE_APPLY) // `vec(T)`
+        {
+            for (NodeId q = n->a; q; q = NEXT(u, q))
+            {
+                k = type_vars_in(u, q, owner, b, k, depth + 1);
+            }
+            return k;
         }
         if (n->kind == AST_TYPE_NAME)
         {
@@ -3205,11 +4141,12 @@ static int type_vars_in(const Unit *u, NodeId t, SymId owner, NameId *names, int
             int seen = 0;
             for (int j = 0; j < k && !seen; j++)
             {
-                seen = names[j] == name;
+                seen = b->names[j] == name;
             }
             if (name && !seen && prim_type(TOK(u, n->tok)) == T_NONE && type_variable(u, name, owner))
             {
-                names[k++] = name;
+                bound_room(b, k + 1);
+                b->names[k++] = name;
             }
             return k;
         }
@@ -3233,6 +4170,28 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
         {
             return !n->aux && token_name(TOK(u, n->tok)) == name ? at : T_NONE;
         }
+        if (n->kind == AST_TYPE_APPLY) // `vec(T)` given a `vec(u8)`: T is what that struct was made with
+        {
+            const TypeId *made;
+            uint32_t nm = 0;
+            SymId fn = type_kind(at) == T_STRUCT ? module_type_fn_of(type_ref(at), &made, &nm) : 0;
+            const Token *ft = fn ? TOK(&cx.units[SYM(fn)->unit], SYM(fn)->tok) : NULL;
+            const Token *nt = TOK(u, n->tok);
+            if (!fn || ft->len != nt->len || memcmp(TSTART(ft), TSTART(nt), nt->len) != 0)
+            {
+                return T_NONE;
+            }
+            uint32_t i = 0;
+            for (NodeId q = n->a; q && i < nm; q = NEXT(u, q), i++)
+            {
+                TypeId r = infer_type_var(u, q, made[i], name);
+                if (r != T_NONE)
+                {
+                    return r;
+                }
+            }
+            return T_NONE;
+        }
         if (n->kind == AST_TYPE_PTR && type_kind(at) == T_PTR)
         {
             at = type_ref(at);
@@ -3240,6 +4199,14 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
         else if ((n->kind == AST_TYPE_SLICE || n->kind == AST_TYPE_ARRAY) && type_kind(at) == T_ARRAY)
         {
             at = type_ref(at);
+        }
+        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_is_slice(at))
+        {
+            at = type_ref(at); // `[..]T` given a `[..]u32`
+        }
+        else if (n->kind == AST_TYPE_SLICE && n->aux == 1 && type_kind(at) == T_PTR && type_kind(type_ref(at)) == T_ARRAY)
+        {
+            at = type_ref(type_ref(at)); // `[..]T` given `&xs`
         }
         else if (n->kind == AST_TYPE_PTR && NODE(u, n->a)->kind == AST_TYPE_SLICE && type_kind(at) == T_ARRAY)
         {
@@ -3256,7 +4223,7 @@ static TypeId infer_type_var(const Unit *u, NodeId t, TypeId at, NameId name)
     return T_NONE;
 }
 
-static int type_params(SymId fn, int *index, NameId *names)
+static int type_params(SymId fn, Bound *b)
 {
     SymId st = sema_std_type();
     if (!st || SYM(fn)->kind != SYM_METHOD || spec_of(fn))
@@ -3268,7 +4235,7 @@ static int type_params(SymId fn, int *index, NameId *names)
     NodeId decl = SYM(fn)->decl;
     NodeId ret = fn_ret_node(u, NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl);
     int k = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         const AstNode *pt = NODE(u, p)->a ? NODE(u, NODE(u, p)->a) : NULL;
         if (!pt || pt->kind != AST_TYPE_NAME || pt->aux || TOK(u, pt->tok)->len != 4 ||
@@ -3284,20 +4251,22 @@ static int type_params(SymId fn, int *index, NameId *names)
         }
         if (used)
         {
-            index[k] = i;
-            names[k++] = name;
+            bound_room(b, k + 1);
+            b->index[k] = i;
+            b->names[k++] = name;
         }
     }
     // then the type variables its parameters name: no argument of their own (index -1), read
     // from the arguments at each call
     int before = k;
-    for (NodeId p = fn_params(u, fn); p && k < SPEC_MAX_BOUND; p = NEXT(u, p))
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p))
     {
-        k = NODE(u, p)->a ? type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, names, k, 0) : k;
+        k = NODE(u, p)->a ? type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, b, k, 0) : k;
     }
+    bound_room(b, k);
     for (int j = before; j < k; j++)
     {
-        index[j] = -1;
+        b->index[j] = -1;
     }
     return k;
 }
@@ -3307,7 +4276,7 @@ static int type_params(SymId fn, int *index, NameId *names)
 // compiling from them. Found once per set of loaded files.
 static SymId *generic_names;
 static uint32_t ngeneric_names, cgeneric_names;
-static uint16_t generic_names_units = 0xffff;
+static uint32_t generic_names_units = UINT32_MAX;
 // Their names as a set (1 + an index in generic_names), so a body's text is read once: a memmem
 // per generic per body was O(bodies x generics x body); 400 generics made 20,000 bodies 4x slower.
 #define GENERIC_NAMES_BY_TEXT 16 // up to this many, each is searched for in the text
@@ -3352,8 +4321,10 @@ static int sig_generic(SymId fn)
         {
             return 1; // `xs: [N]T`: a length given while compiling
         }
-        NameId tv[1];
-        if (pt && type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, tv, 0, 0))
+        Bound tv = {0};
+        int named = pt && type_vars_in(u, NODE(u, p)->a, SYM(fn)->owner, &tv, 0, 0);
+        bound_free(&tv);
+        if (named)
         {
             return 1; // `a: T` of std's `T: type`: a type read from the argument
         }
@@ -3481,7 +4452,7 @@ static int body_tokens(SymId fn, TokenVec *out)
     return 1;
 }
 
-static int compile_params(SymId fn, int *index, NameId *names, int *types_count);
+static int compile_params(SymId fn, const int **index, const NameId **names, int *types_count);
 
 // A function a body calls by this name (in fn's file, or through an import binding), or 0.
 static SymId called_function(const Unit *u, SymId fn, const Token *name)
@@ -3504,13 +4475,14 @@ static int passes_compile_time(const Unit *u, SymId fn, const Token *callee, con
                                const Token *close, NameId p)
 {
     SymId g = called_function(u, fn, callee);
-    int index[SPEC_MAX_BOUND], ntypes;
-    NameId names[SPEC_MAX_BOUND];
+    const int *index;
+    const NameId *names;
+    int ntypes;
     if (!g || !sema_is_generic(g))
     {
         return 0;
     }
-    int k = compile_params(g, index, names, &ntypes);
+    int k = compile_params(g, &index, &names, &ntypes);
     int arg = 0, depth = 0;
     const Token *start = args;
     for (const Token *t = args; t <= close; t++)
@@ -3550,9 +4522,10 @@ static int tree_indexes(const Unit *u, NodeId id, NameId name, int list, int dep
         if (n->kind == AST_CALL && NODE(u, n->a)->kind == AST_IDENT && tree_fn)
         {
             SymId g = called_function(u, tree_fn, TOK(u, NODE(u, n->a)->tok));
-            int index[SPEC_MAX_BOUND], ntypes;
-            NameId names[SPEC_MAX_BOUND];
-            int k = g && sema_is_generic(g) ? compile_params(g, index, names, &ntypes) : 0;
+            const int *index = NULL;
+            const NameId *names = NULL;
+            int ntypes = 0;
+            int k = g && sema_is_generic(g) ? compile_params(g, &index, &names, &ntypes) : 0;
             int arg = 0;
             for (NodeId a = n->b; a && k; a = NEXT(u, a), arg++)
             {
@@ -3579,17 +4552,16 @@ static int tree_indexes(const Unit *u, NodeId id, NameId name, int list, int dep
     return 0;
 }
 
-static int index_params(SymId fn, int *index, NameId *names, int k)
+static int index_params(SymId fn, Bound *b, int k)
 {
     TokenVec tv;
     Unit *u = &cx.units[SYM(fn)->unit];
     {
         // a number a type written as a value reads (`i` of `T.at(i).of`) is known while compiling
         int added = 0, i = 0;
-        NodeId te[SPEC_MAX_BOUND];
-        if (sig_type_exprs(fn, te, SPEC_MAX_BOUND))
+        if (sig_type_exprs(fn, NULL, 1))
         {
-            for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+            for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
             {
                 if (length_name_node(u, p))
                 {
@@ -3599,8 +4571,9 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
                 TypeId pt = NODE(u, p)->a ? resolve_type(u, NODE(u, p)->a, SYM(fn)->owner, 0) : T_NONE;
                 if (type_is_int(pt) && sig_exprs_name(fn, name))
                 {
-                    index[k + added] = i;
-                    names[k + added] = name;
+                    bound_room(b, k + added + 1);
+                    b->index[k + added] = i;
+                    b->names[k + added] = name;
                     added++;
                 }
             }
@@ -3616,7 +4589,7 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
         NodeId node = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
         NodeId body = (NODE(u, node)->flags & AST_F_LAZY) ? 0 : fn_body(u, node);
         int added = 0, i = 0;
-        for (NodeId p = fn_params(u, fn); body && p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+        for (NodeId p = fn_params(u, fn); body && p; p = NEXT(u, p), i++)
         {
             if (length_name_node(u, p))
             {
@@ -3628,15 +4601,16 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
             tree_fn = 0;
             if (hit)
             {
-                index[k + added] = i;
-                names[k + added] = name;
+                bound_room(b, k + added + 1);
+                b->index[k + added] = i;
+                b->names[k + added] = name;
                 added++;
             }
         }
         return added;
     }
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         if (length_name_node(u, p))
         {
@@ -3656,8 +4630,9 @@ static int index_params(SymId fn, int *index, NameId *names, int k)
         }
         if (used)
         {
-            index[k + added] = i;
-            names[k + added] = name;
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = name;
             added++;
         }
     }
@@ -3675,8 +4650,8 @@ typedef struct
 {
     SymId fn;
     int k, ntypes;
-    int index[SPEC_MAX_BOUND];
-    NameId names[SPEC_MAX_BOUND];
+    int *index;     // k each, allocated for it: they never move while generics grows
+    NameId *names;
     uint32_t body_tok; // its body as written (a deferred token), 0 if it was parsed with it
 } Generic;
 static Generic *generics; // grown: past a fixed 1024 a generic was silently not remembered
@@ -3684,16 +4659,17 @@ static uint32_t ngenerics, cgenerics;
 
 // The parameters typed `function(...)` (context.md §61): known while compiling, each a function
 // given by name or as a literal; the function is made once per set of them.
-static int function_params(SymId fn, int *index, NameId *names, int k)
+static int function_params(SymId fn, Bound *b, int k)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         if (NODE(u, p)->a && NODE(u, NODE(u, p)->a)->kind == AST_TYPE_FUNC)
         {
-            index[k + added] = i;
-            names[k + added] = token_name(TOK(u, NODE(u, p)->tok));
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = token_name(TOK(u, NODE(u, p)->tok));
             added++;
         }
     }
@@ -3740,7 +4716,7 @@ static NodeId length_name_node(const Unit *u, NodeId param)
     {
         t = NODE(u, t)->a;
     }
-    if (!t || NODE(u, t)->kind != AST_TYPE_SLICE)
+    if (!t || NODE(u, t)->kind != AST_TYPE_SLICE || NODE(u, t)->aux == 1) // (`[..]T`: its length is the run's)
     {
         return 0;
     }
@@ -3749,11 +4725,11 @@ static NodeId length_name_node(const Unit *u, NodeId param)
     return is_u8 ? 0 : t;
 }
 
-static int length_params(SymId fn, int *index, NameId *names, int k)
+static int length_params(SymId fn, Bound *b, int k)
 {
     Unit *u = &cx.units[SYM(fn)->unit];
     int added = 0, i = 0;
-    for (NodeId p = fn_params(u, fn); p && k + added < SPEC_MAX_BOUND; p = NEXT(u, p), i++)
+    for (NodeId p = fn_params(u, fn); p; p = NEXT(u, p), i++)
     {
         NodeId len = length_name_node(u, p);
         if (!len)
@@ -3764,12 +4740,13 @@ static int length_params(SymId fn, int *index, NameId *names, int k)
         int seen = 0;
         for (int j = 0; j < k + added && !seen; j++)
         {
-            seen = names[j] == name;
+            seen = b->names[j] == name;
         }
         if (!seen)
         {
-            index[k + added] = i;
-            names[k + added] = name;
+            bound_room(b, k + added + 1);
+            b->index[k + added] = i;
+            b->names[k + added] = name;
             added++;
         }
     }
@@ -3787,24 +4764,32 @@ static int is_length_param(SymId fn, int i, NameId name)
     return p && length_name_node(u, p) && length_bound_name(TOK(u, NODE(u, p)->tok)) == name;
 }
 
-static int compile_params(SymId fn, int *index, NameId *names, int *types_count)
+// *index and *names point at the function's own arrays (kept: they stay valid), NULL for none.
+static int compile_params(SymId fn, const int **index, const NameId **names, int *types_count)
 {
     uint32_t known = fn < spec_syms_cap ? spec_syms[fn].generic : 0; // a read: no growth
     if (known)
     {
         uint32_t g = known - 1;
-        memcpy(index, generics[g].index, sizeof(generics[g].index));
-        memcpy(names, generics[g].names, sizeof(generics[g].names));
+        *index = generics[g].index;
+        *names = generics[g].names;
         *types_count = generics[g].ntypes;
         return generics[g].k;
     }
-    int k = type_params(fn, index, names);
+    Bound b = {0};
+    int k = type_params(fn, &b);
     *types_count = k;
     if (SYM(fn)->kind == SYM_METHOD && !spec_of(fn))
     {
-        k += index_params(fn, index, names, k);
-        k += function_params(fn, index, names, k);
-        k += length_params(fn, index, names, k);
+        k += index_params(fn, &b, k);
+        k += function_params(fn, &b, k);
+        k += length_params(fn, &b, k);
+    }
+    *index = NULL;
+    *names = NULL;
+    if (!k)
+    {
+        bound_free(&b);
     }
     if (k)
     {
@@ -3816,8 +4801,10 @@ static int compile_params(SymId fn, int *index, NameId *names, int *types_count)
         generics[ngenerics].fn = fn;
         generics[ngenerics].k = k;
         generics[ngenerics].ntypes = *types_count;
-        memcpy(generics[ngenerics].index, index, sizeof(generics[ngenerics].index));
-        memcpy(generics[ngenerics].names, names, sizeof(generics[ngenerics].names));
+        generics[ngenerics].index = b.index; // (its own: compile_params made it for this one)
+        generics[ngenerics].names = b.names;
+        *index = b.index;
+        *names = b.names;
         Unit *u = &cx.units[SYM(fn)->unit];
         NodeId decl = SYM(fn)->decl;
         NodeId node = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
@@ -3872,7 +4859,7 @@ static int literal_specs_waiting(SymId fn)
         }
         for (uint32_t k = 0; k < sp->n; k++)
         {
-            SymId l = sp->is_value[k] == 2 ? (SymId)sp->values[k] : 0;
+            SymId l = SPEC_IS_VALUE(sp, k) == 2 ? (SymId)sp->values[k] : 0;
             if (l && (SYM(l)->flags & SYM_F_LITERAL) && l < lit_owner_cap && lit_owner[l] == fn)
             {
                 return 1;
@@ -3914,10 +4901,11 @@ int sema_is_generic(SymId fn)
     }
     if (!generic_cache[fn])
     {
-        int index[SPEC_MAX_BOUND], nt;
-        NameId names[SPEC_MAX_BOUND];
+        const int *index;
+        const NameId *names;
+        int nt;
         generic_cache[fn] = 1; // (while it is found: a call back to it says "not generic")
-        generic_cache[fn] = (uint8_t)(1 + (spec_of(fn) ? 0 : compile_params(fn, index, names, &nt)));
+        generic_cache[fn] = (uint8_t)(1 + (spec_of(fn) ? 0 : compile_params(fn, &index, &names, &nt) != 0));
     }
     return generic_cache[fn] > 1;
 }
@@ -4014,12 +5002,14 @@ static int known_value(const Unit *u, NodeId e, uint64_t *v)
 // names: its parameters are locals of a check of their own, and the interpreter runs each.
 static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
 {
-    NodeId te[SPEC_MAX_BOUND];
-    int n = sig_type_exprs(sp->of, te, SPEC_MAX_BOUND);
+    NodeId *te;
+    int n = sig_type_exprs_all(sp->of, &te);
     if (!n)
     {
         return;
     }
+    sp->texpr = (NodeId *)grow_or_die(NULL, (size_t)n * sizeof(NodeId));
+    sp->ttype = (TypeId *)grow_or_die(NULL, (size_t)n * sizeof(TypeId));
     Unit *u = &cx.units[SYM(sp->of)->unit];
     Check c;
     memset(&c, 0, offsetof(Check, locals));
@@ -4064,13 +5054,11 @@ static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
             t = T_NONE;
             sp->failed = 1;
         }
-        if (sp->nt < SPEC_MAX_BOUND)
-        {
-            sp->texpr[sp->nt] = te[i];
-            sp->ttype[sp->nt++] = t;
-        }
+        sp->texpr[sp->nt] = te[i];
+        sp->ttype[sp->nt++] = t;
     }
     binding = old;
+    free(te);
 }
 
 // A call of a function made once per type: the specialization for the types its arguments
@@ -4078,8 +5066,33 @@ static void spec_type_exprs(Check *caller, Spec *sp, uint32_t at)
 // The function given to parameter `pi` of fn (`function(T): U`): a function's name, or a literal.
 // A literal with a parameter of no type (`x: x * 2`) takes the signature's types, the type
 // parameters bound as this call binds them, and is checked now, where it is written.
+static SymId function_argument_into(Check *c, SymId fn, int pi, NodeId a, const NameId *names,
+                                    TypeId *types, int ntypes, TypeId *want);
+
+// (The signature's parameter types are read into an array of their count: `function(...)` takes
+// any number.)
 static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameId *names, TypeId *types,
                                int ntypes)
+{
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(home, fn);
+    for (int j = 0; p && j < pi; j++)
+    {
+        p = NEXT(home, p);
+    }
+    size_t n = 1;
+    for (NodeId t = NODE(home, NODE(home, p)->a)->a; t; t = NEXT(home, t))
+    {
+        n++;
+    }
+    TypeId *want = (TypeId *)grow_or_die(NULL, n * sizeof(TypeId));
+    SymId given = function_argument_into(c, fn, pi, a, names, types, ntypes, want);
+    free(want);
+    return given;
+}
+
+static SymId function_argument_into(Check *c, SymId fn, int pi, NodeId a, const NameId *names,
+                                    TypeId *types, int ntypes, TypeId *want)
 {
     Unit *u = c->u;
     Unit *home = &cx.units[SYM(fn)->unit];
@@ -4090,15 +5103,15 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
     }
     const AstNode *ft = NODE(home, NODE(home, p)->a);
     Spec tmp;
-    memset(&tmp, 0, sizeof(tmp)); // the type parameters as this call binds them
+    memset(&tmp, 0, sizeof(tmp)); // the type parameters as this call binds them (its arrays)
     tmp.n = (uint32_t)ntypes;
-    memcpy(tmp.names, names, (size_t)ntypes * sizeof(NameId));
-    memcpy(tmp.types, types, (size_t)ntypes * sizeof(TypeId));
+    tmp.names = (NameId *)names;
+    tmp.types = types;
+    tmp.is_value = NULL; // all types: no values
     const Spec *old = binding;
     binding = &tmp;
-    TypeId want[16];
     int nwant = 0;
-    for (NodeId t = ft->a; t && nwant < 16; t = NEXT(home, t))
+    for (NodeId t = ft->a; t; t = NEXT(home, t))
     {
         want[nwant++] = resolve_type(home, t, SYM(fn)->owner, 0);
     }
@@ -4114,24 +5127,26 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
         NodeId wt = ft->a;
         for (NodeId q = an->a; q && wt; q = NEXT(u, q), wt = NEXT(home, wt), i++)
         {
-            NameId tv[SPEC_MAX_BOUND];
-            int ntv = (!NODE(u, q)->a && i < nwant && want[i] == T_NONE) ? type_vars_in(home, wt, SYM(fn)->owner, tv, 0, 0) : 0;
+            Bound tv = {0};
+            int ntv = (!NODE(u, q)->a && i < nwant && want[i] == T_NONE) ? type_vars_in(home, wt, SYM(fn)->owner, &tv, 0, 0) : 0;
             for (int v = 0; v < ntv; v++)
             {
                 for (int j = 0; j < ntypes; j++)
                 {
-                    if (names[j] == tv[v] && types[j] == T_NONE)
+                    if (names[j] == tv.names[v] && types[j] == T_NONE)
                     {
-                        const Name *nm = name_at(tv[v]);
+                        const Name *nm = name_at(tv.names[v]);
                         const Token *qt = TOK(u, NODE(u, q)->tok);
                         diag_at(u, NODE(u, q)->tok, "error",
                                 "'%.*s': no argument gives %.*s, which '%.*s' takes (an untyped number takes "
                                 "the type the others give): say it, `u64(0)`",
                                 len, name, (int)nm->len, nm->start, qt->len, TSTART(qt));
+                        bound_free(&tv);
                         return 0;
                     }
                 }
             }
+            bound_free(&tv);
         }
         i = 0;
         for (NodeId q = an->a; q; q = NEXT(u, q), i++)
@@ -4209,14 +5224,29 @@ static SymId function_argument(Check *c, SymId fn, int pi, NodeId a, const NameI
     return given;
 }
 
+static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, const int *index,
+                              const NameId *names, int ntypes, int k, TypeId *types, uint64_t *values);
+
+// Any number of parameters known while compiling: the arguments' types and values are found in
+// arrays of their count, which the specialization made for them copies.
 static SymId specialize(Check *c, SymId fn, NodeId args, uint32_t at)
 {
-    int index[SPEC_MAX_BOUND], ntypes;
-    NameId names[SPEC_MAX_BOUND];
-    int k = compile_params(fn, index, names, &ntypes);
-    TypeId types[SPEC_MAX_BOUND];
-    uint64_t values[SPEC_MAX_BOUND];
-    memset(values, 0, sizeof(values));
+    const int *index;
+    const NameId *names;
+    int ntypes;
+    int k = compile_params(fn, &index, &names, &ntypes);
+    TypeId *types = (TypeId *)grow_or_die(NULL, (size_t)(k ? k : 1) * sizeof(TypeId));
+    uint64_t *values = (uint64_t *)grow_or_die(NULL, (size_t)(k ? k : 1) * sizeof(uint64_t));
+    memset(values, 0, (size_t)(k ? k : 1) * sizeof(uint64_t));
+    SymId made = specialize_bound(c, fn, args, at, index, names, ntypes, k, types, values);
+    free(types);
+    free(values);
+    return made;
+}
+
+static SymId specialize_bound(Check *c, SymId fn, NodeId args, uint32_t at, const int *index,
+                              const NameId *names, int ntypes, int k, TypeId *types, uint64_t *values)
+{
     for (int j = ntypes; j < k; j++) // a field number: a value known while compiling
     {
         NodeId a = args;
@@ -4391,14 +5421,26 @@ static SymId specialize(Check *c, SymId fn, NodeId args, uint32_t at)
         memset(sp, 0, sizeof(*sp));
         sp->index = nspecs++;
         sp->depth = depth;
+        sp->call_unit = c->u->id;
+        sp->call_tok = at;
         sp->of = fn;
         sp->n = (uint32_t)k;
+        spec_bindings_alloc(sp, k);
         memcpy(sp->names, names, (size_t)k * sizeof(NameId));
         memcpy(sp->types, types, (size_t)k * sizeof(TypeId));
         memcpy(sp->values, values, (size_t)k * sizeof(uint64_t));
         for (int j = ntypes; j < k; j++)
         {
             sp->is_value[j] = is_function_param(fn, index[j]) ? 2 : 1; // 2: a function (its symbol)
+            sp->nfns += sp->is_value[j] == 2;
+        }
+        sp->fns = sp->nfns ? (SymId *)grow_or_die(NULL, sp->nfns * sizeof(SymId)) : NULL;
+        for (uint32_t j = 0, f = 0; j < sp->n; j++)
+        {
+            if (sp->is_value[j] == 2)
+            {
+                sp->fns[f++] = (SymId)sp->values[j];
+            }
         }
         spec_sym(fn)->made++;
         spec_insert(sp); // found from here on, as a nested specialize found it in the table before
@@ -4423,6 +5465,9 @@ static SymId specialize(Check *c, SymId fn, NodeId args, uint32_t at)
 
 // A literal whose parameter is a pattern alone, `f := (0..10) { ... }`, waits for its first call:
 // that call's argument gives the parameter its type (use decides), and the body is checked then,
+static void nil_not_taken(Check *c, uint32_t at, SymId fn);
+static int call_with(Check *c, NodeId call, int (*is)(SymId));
+
 // seeing the locals that were there where it is written.
 typedef struct
 {
@@ -4465,13 +5510,222 @@ static void check_waiting_literal(Check *c, SymId lit, NodeId args)
     }
 }
 
+// Overloads of one count told apart by the function they are given (study, I1): a literal of
+// one parameter fits `function(T)`, one of two `function(u64, T)` (`xs.each(x: ...)`,
+// `xs.each((i, x): ...)`). The first definition, in the order written, every literal fits; 0
+// when no argument is a literal given to a `function(...)`, or none fits (the usual way decides).
+static SymId select_by_literals(Check *c, NodeId args, SymId first, int argc)
+{
+    Unit *u = c->u;
+    int literals = 0;
+    for (NodeId a = args; a; a = NEXT(u, a))
+    {
+        literals += NODE(u, a)->kind == AST_FN_LIT;
+    }
+    if (!literals || !SYM(first)->next_overload)
+    {
+        return 0;
+    }
+    for (SymId s = first; s; s = SYM(s)->kind == SYM_METHOD ? SYM(s)->next_overload : 0)
+    {
+        if (SYM(s)->kind != SYM_METHOD || arity_of(s) != argc)
+        {
+            continue;
+        }
+        const Unit *home = &cx.units[SYM(s)->unit];
+        int ok = 1, told = 0;
+        NodeId p = fn_params(home, s);
+        for (NodeId a = args; a && p && ok; a = NEXT(u, a), p = NEXT(home, p))
+        {
+            NodeId pt = NODE(home, p)->a;
+            if (NODE(u, a)->kind != AST_FN_LIT || !pt || NODE(home, pt)->kind != AST_TYPE_FUNC)
+            {
+                continue;
+            }
+            told = 1;
+            ok = count_list(u, NODE(u, a)->a) == count_list(home, NODE(home, pt)->a);
+        }
+        if (ok && told)
+        {
+            return s;
+        }
+    }
+    return 0;
+}
+
+// A call that leaves parameters out, when no definition takes that many arguments: the first
+// definition whose missing parameters all have defaults gets copies of them (study, I6). A
+// default is a literal of the definition's file, read by its token there, so a call from another
+// file is an error for now (a file's tokens do not grow once it is read).
+static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc)
+{
+    Unit *u = c->u;
+    for (SymId s = first; s; s = SYM(s)->kind == SYM_METHOD ? SYM(s)->next_overload : 0)
+    {
+        if (SYM(s)->kind != SYM_METHOD)
+        {
+            return 0;
+        }
+        int arity = arity_of(s), contexts = count_contexts(u, s);
+        if (arity == argc || (contexts && arity - contexts == argc))
+        {
+            return 0; // one takes these arguments as they are
+        }
+    }
+    for (SymId s = first; s; s = SYM(s)->next_overload)
+    {
+        const Unit *home = &cx.units[SYM(s)->unit];
+        if (arity_of(s) <= argc || count_contexts(u, s))
+        {
+            continue;
+        }
+        NodeId p = fn_params(home, s);
+        for (int k = 0; k < argc && p; k++)
+        {
+            p = NEXT(home, p);
+        }
+        int all = 1;
+        for (NodeId q = p; q && all; q = NEXT(home, q))
+        {
+            all = NODE(home, q)->b && !(NODE(home, q)->flags & AST_F_PATTERN);
+        }
+        if (!all)
+        {
+            continue;
+        }
+        if (home != u)
+        {
+            int len;
+            const char *name = symbol_name(s, &len);
+            diag_at(u, at, "error",
+                    "'%.*s' fills the parameters left out with its defaults only when called from its own "
+                    "file, for now: pass them here",
+                    len, name);
+            return 1;
+        }
+        AstNode args[257];
+        int n = 0;
+        for (NodeId a = NODE(u, id)->b; a && n < 256; a = NEXT(u, a))
+        {
+            args[n++] = *NODE(u, a);
+        }
+        for (NodeId q = p; q && n < 256; q = NEXT(u, q))
+        {
+            args[n++] = *NODE(u, NODE(u, q)->b); // the literal, by its own token
+        }
+        NodeId head = (NodeId)u->nodes.size;
+        for (int i = 0; i < n; i++)
+        {
+            args[i].flags = (uint8_t)((args[i].flags & ~AST_F_LAST) | (i + 1 == n ? AST_F_LAST : 0));
+            node_append(u, args[i]);
+        }
+        side_tables(u, head);
+        int i = 0;
+        for (NodeId a = NODE(u, id)->b; a && i < argc; a = NEXT(u, a), i++)
+        {
+            u->types[head + i] = u->types[a]; // (an argument already checked keeps its type)
+            u->refs[head + i] = u->refs[a];
+        }
+        NODE(u, id)->b = head;
+        return 0;
+    }
+    return 0;
+}
+
+// `assert(cond)` in the body of a function made once per type, cond known while compiling under
+// what this one was made for (`assert(sizeof(B) == 1)` with B a u32): false is a compile error at
+// the call that made it, which is where the wrong type came from (study, R27). (At run time the
+// assert would stop the program, or a `, e` would take it as panic.assert.)
+static int constant_bool(const Unit *u, NodeId id, int *out)
+{
+    const AstNode *n = NODE(u, id);
+    const Token *t = TOK(u, n->tok);
+    if (n->kind == AST_PAREN_GROUP)
+    {
+        return constant_bool(u, n->a, out);
+    }
+    if (n->kind == AST_IDENT && (text_is(t, "true") || text_is(t, "false")) && !u->refs[id])
+    {
+        *out = text_is(t, "true");
+        return 1;
+    }
+    Exact a, b;
+    if (n->kind != AST_BIN_OP || !exact_value(u, n->a, &a) || !exact_value(u, n->b, &b))
+    {
+        return 0;
+    }
+    switch (t->kind)
+    {
+    case TOK_CMP: *out = a == b; return 1;
+    case TOK_NEQ: *out = a != b; return 1;
+    case TOK_LT: *out = a < b; return 1;
+    case TOK_GT: *out = a > b; return 1;
+    case TOK_LE: *out = a <= b; return 1;
+    case TOK_GE: *out = a >= b; return 1;
+    default: return 0;
+    }
+}
+
+static void constant_assert(Check *c, NodeId call, SymId fn)
+{
+    Spec *sp = c->fn ? (Spec *)spec_of(c->fn) : NULL;
+    int len;
+    const char *name = symbol_name(fn, &len);
+    Unit *u = c->u;
+    NodeId cond = NODE(u, call)->b;
+    int ok;
+    if (!sp || sp->assert_told || !cond || len != 6 || memcmp(name, "assert", 6) != 0 ||
+        !strstr(cx.units[SYM(fn)->unit].path, "std/") || !constant_bool(u, cond, &ok) || ok)
+    {
+        return;
+    }
+    sp->assert_told = 1;
+    const Token *open = TOK(u, NODE(u, call)->a ? NODE(u, NODE(u, call)->a)->tok + 1 : NODE(u, call)->tok);
+    const Token *close = open->kind == TOK_LPAREN && open->match ? TOK(u, open->match) : NULL;
+    const char *from = TSTART(open) + 1;
+    int text = close && TSTART(close) > from ? (int)(TSTART(close) - from) : 0;
+    char bound[160];
+    size_t at = 0;
+    bound[0] = 0;
+    for (uint32_t i = 0; i < sp->n && at < sizeof(bound) - 40; i++)
+    {
+        if (sp->is_value[i])
+        {
+            continue;
+        }
+        char ty[64];
+        const Name *nm = name_at(sp->names[i]);
+        at += (size_t)snprintf(bound + at, sizeof(bound) - at, "%s%.*s is %s", at ? ", " : "", (int)nm->len,
+                               nm->start, type_str(sp->types[i], ty, sizeof(ty)));
+    }
+    int fl, line, col;
+    const char *of = symbol_name(sp->of, &fl);
+    source_pos(u->src, TSTART(TOK(u, NODE(u, call)->tok)), &line, &col);
+    Unit *caller = &cx.units[sp->call_unit];
+    diag_at(caller, sp->call_tok, "error", "'%.*s' asserts `%.*s`, which is false for this call%s%s (%s:%d)", fl, of,
+            text, from, bound[0] ? ": " : "", bound, u->path, line);
+}
+
 static void error_goes_up(Check *c, uint32_t at, SymId fn);
+static void stage_by_address(Check *c, NodeId arg, SymId fn);
 static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
 {
+    if (NODE(c->u, id)->flags & AST_F_STAGED)
+    {
+        stage_by_address(c, NODE(c->u, id)->b, first);
+    }
+    if (fill_defaults(c, id, at, first, count_list(c->u, NODE(c->u, id)->b)))
+    {
+        check_args(c, NODE(c->u, id)->b, 0);
+        c->u->refs[id] = 0;
+        return T_NONE;
+    }
     NodeId args = NODE(c->u, id)->b;
     int argc = count_list(c->u, args);
-    SymId fn = typed_overloads(first, argc) ? select_by_types(c, at, args, first, argc)
-                                            : select_overload(c, at, first, argc);
+    SymId by_literal = select_by_literals(c, args, first, argc);
+    SymId fn = by_literal                      ? by_literal
+               : typed_overloads(first, argc) ? select_by_types(c, at, args, first, argc)
+                                              : select_overload(c, at, first, argc);
     if (!fn && c->pretyped == 0 && typed_overloads(first, argc))
     {
         c->u->refs[id] = 0;
@@ -4485,6 +5739,28 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
                 "'%.*s' is declared in mod.modal, so it runs only in the compiler. To use its value here, "
                 "bind it at module level: `name := %.*s(...)`",
                 t->len, TSTART(t), t->len, TSTART(t));
+    }
+    if (fn && SYM(fn)->owner && SYM(fn)->owner == sema_std_type() && text_is(TOK(cx.units + SYM(fn)->unit, SYM(fn)->tok), "each"))
+    {
+        // a module-level binding of it was made into a struct before checking (module.c), or
+        // reported there when it could not be
+        if (c->fn || !c->u->errors)
+        {
+            diag_at(c->u, at, "error",
+                    "type.each makes a struct while compiling: bind it at module level, "
+                    "`grid := type.each(point, F: [1024]F)`, and use `grid` as a type");
+        }
+        c->u->refs[id] = 0;
+        return T_NONE;
+    }
+    if (fn && module_std_build_fn(fn, "embed") && !c->u->is_build && (c->fn || !c->u->errors))
+    {
+        // a module-level binding of it became the file's bytes before checking (module.c)
+        diag_at(c->u, at, "error",
+                "embed reads a file while compiling: bind it at module level, "
+                "`config := embed(\"data/config.json\")`, and use `config`");
+        c->u->refs[id] = 0;
+        return T_NONE;
     }
     if (fn && sema_is_generic(fn))
     {
@@ -4508,10 +5784,18 @@ static TypeId call_function(Check *c, NodeId id, uint32_t at, SymId first)
     }
     check_args(c, args, fn);
     c->u->refs[id] = fn;
-    note_call(c, fn);
+    if (fn)
+    {
+        constant_assert(c, id, fn);
+    }
+    pw_call(c, id, fn);
     if (fn && sema_fn_fails(fn) && c->handled != id)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
+    }
+    if (fn && sema_fn_nil(fn) && c->handled != id)
+    {
+        nil_not_taken(c, at, fn); // `n := find(k)`: nil has nowhere to go
     }
     note_edge(c, fn, (uint8_t)((sema_fn_fails(fn) && c->handled != id ? EE_ERRORS : 0) | (c->guard != id ? EE_PANICS : 0) |
                                EE_CALLS));
@@ -4569,6 +5853,96 @@ static SymId find_member(Check *c, SymId s, uint32_t name_tok, int is_call)
     return member;
 }
 
+// ---- array methods (study, I1) ------------------------------------------------------------------
+//
+// `xs.f(args)` on an array is `f(xs, args)`, f a function of std/array.modal: the methods of an
+// array are written in Modal, in std, and a program reaches them when it imports std.
+
+static int array_receiver(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    return type_kind(t) == T_ARRAY || type_kind(t) == T_SLICE;
+}
+
+static const Unit *std_array_unit(void)
+{
+    static uint32_t id = UINT32_MAX; // loaded once (unit_load also knows it by its path)
+    if (id == UINT32_MAX)
+    {
+        Unit *a = module_std_file("array");
+        id = a && !a->broken && a->scope ? a->id : UINT32_MAX - 1;
+    }
+    return id < cx.nunits ? &cx.units[id] : NULL;
+}
+
+static SymId std_array_function(const Token *name)
+{
+    const Unit *a = std_array_unit();
+    SymId s = a ? scope_find_token(a->scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+// std/bytes.modal's: the same functions for a []u8, whose length only the run knows.
+static SymId std_bytes_function(const Token *name)
+{
+    static uint32_t id = UINT32_MAX;
+    if (id == UINT32_MAX)
+    {
+        Unit *b = module_std_file("bytes");
+        id = b && !b->broken && b->scope ? b->id : UINT32_MAX - 1;
+    }
+    const Unit *b = id < cx.nunits ? &cx.units[id] : NULL;
+    SymId s = b ? scope_find_token(b->scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+// The function a stage of a value of type t names (`s.(each(f))`): array.modal's for an array,
+// bytes.modal's for a []u8; 0 when there is none.
+// For a struct a type function made (`vec(u8)`, or a reference to one): the function `name` of the
+// file that declares the type function (std/vec.modal's push), as array.modal's are an array's.
+static SymId type_fn_function(TypeId t, const Token *name)
+{
+    t = type_kind(t) == T_PTR ? type_ref(t) : t;
+    const TypeId *made;
+    uint32_t n;
+    SymId fn = type_kind(t) == T_STRUCT ? module_type_fn_of(type_ref(t), &made, &n) : 0;
+    SymId s = fn ? scope_find_token(cx.units[SYM(fn)->unit].scope, name) : 0;
+    return s && SYM(s)->kind == SYM_METHOD ? s : 0;
+}
+
+static SymId stage_function(TypeId t, const Token *name)
+{
+    return t == T_STR ? std_bytes_function(name) : array_receiver(t) ? std_array_function(name)
+                                                                     : type_fn_function(t, name);
+}
+
+// The call's arguments laid out again as consecutive nodes, `receiver` first (the old ones are
+// left inert).
+static void receiver_first(Check *c, NodeId call, NodeId receiver)
+{
+    Unit *u = c->u;
+    AstNode args[257];
+    int n = 0;
+    args[n++] = *NODE(u, receiver);
+    for (NodeId a = NODE(u, call)->b; a && n < 257; a = NEXT(u, a))
+    {
+        args[n++] = *NODE(u, a);
+    }
+    NodeId first = (NodeId)u->nodes.size;
+    for (int i = 0; i < n; i++)
+    {
+        args[i].flags = (uint8_t)((args[i].flags & ~AST_F_LAST) | (i + 1 == n ? AST_F_LAST : 0));
+        node_append(u, args[i]);
+    }
+    NODE(u, call)->b = first;
+    side_tables(u, first);
+    u->types[first] = u->types[receiver]; // checked already
+    u->refs[first] = u->refs[receiver];
+}
+
 // The struct a value of this type gives access to, or 0.
 static SymId struct_of(TypeId t)
 {
@@ -4579,6 +5953,147 @@ static SymId struct_of(TypeId t)
         k = type_kind(t);
     }
     return (k == T_STRUCT || k == T_TYPE) ? type_ref(t) : 0;
+}
+
+// `xs.(each(f))`: a stage that is a call, its function no free one but an array's method, is that
+// method on the stage's value, `each(xs, f)` (study, I1; R19 did it for a name alone). The parser
+// made `xs.(g())` a match of one `_` arm that runs g after xs; this one becomes the call.
+static int stage_method(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (n->aux || !n->a || NEXT(u, n->a) || !n->b || NEXT(u, n->b))
+    {
+        return 0;
+    }
+    const AstNode *arm = NODE(u, n->b);
+    NodeId call = arm->b;
+    if (NODE(u, arm->a)->kind != AST_PATTERN || NODE(u, arm->a)->aux != PAT_ANY || NODE(u, call)->kind != AST_CALL ||
+        NODE(u, NODE(u, call)->a)->kind != AST_IDENT || NODE(u, call)->tok != n->tok)
+    {
+        return 0;
+    }
+    const Token *name = TOK(u, NODE(u, NODE(u, call)->a)->tok);
+    SymId sym;
+    TypeId type;
+    if (find_name(c, name, &sym, &type) != NAME_MISSING)
+    {
+        return 0;
+    }
+    NodeId value = n->a;
+    if (!stage_function(check_expr(c, value), name))
+    {
+        return 0;
+    }
+    receiver_first(c, call, value);
+    AstNode *g = NODE(u, id); // the call itself, in the match's place (a `.(nil: ...)` after it sees a call)
+    uint8_t last = g->flags & AST_F_LAST;
+    *g = *NODE(u, call);
+    g->flags = (uint8_t)((g->flags & ~AST_F_LAST) | last);
+    return 1;
+}
+
+// `xs.(push: v)`: a stage of one arm whose pattern names a function, not a value, is that
+// function given the stage's value and then the arm's, `push(xs, v)` (the owner, after R40; a
+// name alone, `xs.(pop)`, is already `pop(xs)`). A name of a value stays a pattern:
+// `n.(limit: 0)` takes n when it equals limit. The function is a free one, or std's for the
+// value's type (array.modal's, bytes.modal's), as for `xs.(each(f))`.
+static int stage_call_arm(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (!(n->aux & MATCH_STAGE) || !n->a || NEXT(u, n->a) || !n->b)
+    {
+        return 0;
+    }
+    const AstNode *arm = NODE(u, n->b);
+    if (arm->kind != AST_ARM || !arm->a || NEXT(u, arm->a) || !arm->b)
+    {
+        return 0;
+    }
+    const AstNode *pn = NODE(u, arm->a);
+    if (pn->kind != AST_PATTERN || pn->aux != PAT_NAME || !pn->a || NODE(u, pn->a)->kind != AST_IDENT)
+    {
+        return 0;
+    }
+    const Token *name = TOK(u, NODE(u, pn->a)->tok);
+    SymId sym;
+    TypeId type;
+    NameKind k = find_name(c, name, &sym, &type);
+    if (k == NAME_SYMBOL && SYM(sym)->kind == SYM_IMPORT && module_binding_function(sym))
+    {
+        sym = module_binding_function(sym);
+    }
+    int function = (k == NAME_SYMBOL || k == NAME_MEMBER) && SYM(sym)->kind == SYM_METHOD;
+    NodeId value = n->a;
+    // std's, by its name alone: the value is not checked here, since an arm after it may be what
+    // takes its error (`parse(s).(error: 5)`); `error` and `nil` are the patterns of those arms
+    if (!function && !(k == NAME_MISSING && !text_is(name, "error") && !text_is(name, "nil") &&
+                       (std_array_function(name) || std_bytes_function(name) ||
+                        // `xs.(push: v)` of a `vec(u8)`: a name (or a field) is checked first, for its type
+                        ((NODE(u, value)->kind == AST_IDENT || NODE(u, value)->kind == AST_SELECTOR) &&
+                         type_fn_function(check_expr(c, value), name)))))
+    {
+        return 0;
+    }
+    check_expr(c, value);
+    NodeId given = arm->b;
+    NodeId callee = node_append(u, (AstNode){.kind = AST_IDENT, .tok = NODE(u, pn->a)->tok, .flags = AST_F_LAST});
+    AstNode first = *NODE(u, value), second = *NODE(u, given);
+    first.flags = (uint8_t)(first.flags & ~AST_F_LAST);
+    second.flags = (uint8_t)(second.flags | AST_F_LAST);
+    NodeId args = node_append(u, first);
+    node_append(u, second);
+    side_tables(u, callee);
+    u->types[args] = u->types[value]; // checked already
+    u->refs[args] = u->refs[value];
+    AstNode call = {.kind = AST_CALL, .flags = AST_F_LAST | AST_F_STAGED, .tok = NODE(u, pn->a)->tok, .a = callee,
+                    .b = args};
+    NodeId rest = NEXT(u, n->b);
+    if (rest) // `xs.(find: f).(nil: 0)`: the chain's other arms take the call's value
+    {
+        NodeId made = node_append(u, call);
+        side_tables(u, made);
+        NODE(u, id)->a = made;
+        NODE(u, id)->b = rest;
+        return 2;
+    }
+    AstNode *g = NODE(u, id); // the call, in the match's place
+    call.flags = (uint8_t)((g->flags & AST_F_LAST) | AST_F_STAGED);
+    *g = call;
+    return 1;
+}
+
+// `xs.(push: v)`, `xs.(pop)`: when the function takes a reference first (`push(xs: *vec(T), v:
+// T)`), the stage gives it the value's place, `push(&xs, v)`, as a method call would (the owner:
+// the stage is how std's functions are reached, R50). Only a place (a name, a field, an element)
+// of a struct or an array; a reference is given as it is.
+static void stage_by_address(Check *c, NodeId arg, SymId fn)
+{
+    Unit *u = c->u;
+    Unit *home = &cx.units[SYM(fn)->unit];
+    NodeId p = fn_params(u, fn);
+    AstNodeKind k = arg ? NODE(u, arg)->kind : AST_NONE;
+    if (!p || !NODE(home, p)->a || NODE(home, NODE(home, p)->a)->kind != AST_TYPE_PTR ||
+        (k != AST_IDENT && k != AST_SELECTOR && k != AST_INDEX))
+    {
+        return;
+    }
+    TypeId at = check_expr(c, arg);
+    if (type_kind(at) != T_STRUCT && type_kind(at) != T_ARRAY)
+    {
+        return;
+    }
+    AstNode copy = *NODE(u, arg);
+    copy.flags |= AST_F_LAST;
+    NodeId inner = node_append(u, copy);
+    side_tables(u, inner);
+    u->types[inner] = u->types[arg];
+    u->refs[inner] = u->refs[arg];
+    AstNode *w = NODE(u, arg);
+    *w = (AstNode){.kind = AST_UNARY_OP, .tok = u->amp_tok, .a = inner, .flags = (uint8_t)(w->flags & AST_F_LAST)};
+    u->refs[arg] = 0;
+    u->types[arg] = type_make(T_PTR, at);
 }
 
 static TypeId check_call(Check *c, NodeId id)
@@ -4598,6 +6113,16 @@ static TypeId check_call(Check *c, NodeId id)
         const Token *t = TOK(u, cn->tok);
         NameKind kind = find_name(c, t, &sym, &type);
 
+        if (kind == NAME_MISSING && args && NODE(u, args)->tok < cn->tok) // `xs.(sum)`: the stage's value first
+        {
+            SymId fn = stage_function(check_expr(c, args), t);
+            if (fn)
+            {
+                u->refs[callee] = fn; // an array's method, as in `xs.sum()` (study, I1)
+                set_type(c, callee, type_make(T_FUNC, fn));
+                return call_function(c, id, cn->tok, fn);
+            }
+        }
         if (kind == NAME_MISSING)
         {
             report_missing(c, cn->tok, 1);
@@ -4730,6 +6255,11 @@ static TypeId check_call(Check *c, NodeId id)
             check_sys_put(c, id, cn->tok);
             return T_VOID;
         }
+        if (member == STD_SYS_CALL)
+        {
+            check_sys_call(c, id, cn->tok);
+            return T_I64;
+        }
         if (kind == NAME_BUILTIN || member == STD_PRINT) // write(...) and std's print
         {
             route_output(c, id, cn->tok);
@@ -4747,6 +6277,20 @@ static TypeId check_call(Check *c, NodeId id)
         SymId s = struct_of(base);
         const Token *name = TOK(u, cn->tok);
 
+        SymId tf = s && !scope_find_token(scope_at(SYM(s)->scope_ref), name) ? type_fn_function(base, name) : 0;
+        if (tf)
+        {
+            // `xs.push(v)` of a `vec(u8)`: the same call as the stage `xs.(push: v)`, push(&xs, v),
+            // with the function of the file that declares vec (the owner, after R51). Not a method
+            // the type holds: another way to write the call.
+            receiver_first(c, id, cn->a);
+            AstNode *cl = NODE(u, callee);
+            *cl = (AstNode){.kind = AST_IDENT, .tok = cl->tok, .flags = cl->flags};
+            u->refs[callee] = tf;
+            set_type(c, callee, type_make(T_FUNC, tf));
+            NODE(u, id)->flags |= AST_F_STAGED;
+            return call_function(c, id, NODE(u, callee)->tok, tf);
+        }
         if (s)
         {
             SymId member = find_member(c, s, cn->tok, 1);
@@ -4781,14 +6325,36 @@ static TypeId check_call(Check *c, NodeId id)
         }
         else if (base == T_EXTERN)
         {
-            // `util.twice(2)`: a function of an imported module, checked like a local one.
+            // `util.twice(2)`: a function of an imported module, checked like a local one; and
+            // `io.say(3)`, a name a domain's mod.modal binds to a function (`say := import(...).say`).
             SymId member = module_member(u, cn->a, cn->tok);
+            if (member && SYM(member)->kind == SYM_IMPORT && sema_std_member(u, member) == STD_NONE &&
+                module_binding_function(member))
+            {
+                member = module_binding_function(member);
+            }
             if (member && SYM(member)->kind == SYM_METHOD)
             {
                 u->refs[callee] = member;
                 set_type(c, callee, type_make(T_FUNC, member));
                 return call_function(c, id, cn->tok, member);
             }
+        }
+        else if (base != T_NONE && stage_function(base, name))
+        {
+            // The language's arrays ([N]T, []T, []u8) are raw: no methods (the owner, R39). std's
+            // functions over them are reached through a stage, `xs.(each(f))`.
+            char got[64];
+            const Token *v = TOK(u, NODE(u, cn->a)->tok);
+            diag_at(u, cn->tok, "error",
+                    "%s is one of the language's arrays, which have no methods: std's '%.*s' takes it "
+                    "through a stage, `%.*s.(%.*s(...))`",
+                    type_str(base, got, sizeof(got)), name->len, TSTART(name), v->len, TSTART(v), name->len,
+                    TSTART(name));
+            cx.quiet++; // (its literal, untyped without the function: nothing more to say about it)
+            check_args(c, args, 0);
+            cx.quiet--;
+            return T_NONE;
         }
         else if (base != T_NONE)
         {
@@ -4806,6 +6372,118 @@ static TypeId check_call(Check *c, NodeId id)
 }
 
 // ---- expressions and statements --------------------------------------------------------------
+
+// `for x: xs { }`, `for i, x: xs { }`, `for i: lo..hi { }` (study, I1). A range takes lo, lo + 1,
+// ... hi, both ends included as in an arm (`0..9`), and nothing when lo > hi; its name has the
+// ends' type (two literals: u64, or i64 when one is negative). A collection is an array, a
+// `[]T` or a []u8, read by name (it is read again each turn): its index runs from 0 to its
+// length, and `x := xs[i]` binds each element. The index is the name written, or one no program
+// can write; either way no caller passes it, and an array's index needs no bounds check.
+static TypeId check_for(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    NodeId head = NODE(u, id)->a;
+    NodeId what = NODE(u, head)->a;
+    int names = NODE(u, id)->aux;
+    uint32_t for_tok = NODE(u, id)->tok, first = for_tok + 1, second = for_tok + 3;
+    const AstNode *w = NODE(u, what);
+    int range = w->kind == AST_BIN_OP && TOK(u, w->tok)->kind == TOK_DOTDOT;
+    int saved_count = c->nlocals, saved_base = c->block_base;
+    c->block_base = c->nlocals;
+    if (range)
+    {
+        TypeId lo = check_expr(c, w->a), hi = check_expr(c, w->b), t = T_NONE;
+        char a[64], b[64];
+        Exact k;
+        if (names == 2)
+        {
+            diag_at(u, second, "error", "a range gives one name, its value: `for i: 0..9 { ... }`");
+        }
+        if (lo == T_NONE || hi == T_NONE)
+        {
+            t = T_NONE;
+        }
+        else if (!type_is_int(lo) || !type_is_int(hi))
+        {
+            diag_at(u, w->tok, "error", "a range's ends are integers, not %s and %s", type_str(lo, a, sizeof(a)),
+                    type_str(hi, b, sizeof(b)));
+        }
+        else if (lo == T_INT_LIT && hi == T_INT_LIT)
+        {
+            t = (exact_value(u, w->a, &k) && k < 0) || (exact_value(u, w->b, &k) && k < 0) ? T_I64 : T_U64;
+        }
+        else if (lo == T_INT_LIT || hi == T_INT_LIT)
+        {
+            t = lo == T_INT_LIT ? hi : lo;
+            check_bounds(c, lo == T_INT_LIT ? w->a : w->b, t);
+        }
+        else if (fits(lo, hi) || ((lo == T_INT || lo == T_I32) && (hi == T_INT || hi == T_I32)))
+        {
+            t = lo;
+        }
+        else
+        {
+            diag_at(u, w->tok, "error", "a range's ends have one type, not %s and %s: convert one (`u64(x)`)",
+                    type_str(lo, a, sizeof(a)), type_str(hi, b, sizeof(b)));
+        }
+        set_type(c, what, t);
+        set_type(c, head, t);
+        push_local(c, first, t == T_NONE ? T_U64 : t, 0);
+    }
+    else
+    {
+        TypeId xt = check_expr(c, what);
+        if (sema_body_field(xt)) // `for x: xs` of a vec: its body
+        {
+            xt = to_body(c, &NODE(u, head)->a, xt);
+            what = NODE(u, head)->a;
+        }
+        TypeId at = type_kind(xt) == T_PTR ? type_ref(xt) : xt;
+        TypeId elem = at == T_STR ? T_U8
+                      : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE || type_is_slice(at) ? type_ref(at)
+                                                                                                         : T_NONE;
+        if (xt != T_NONE && xt != T_EXTERN && elem == T_NONE)
+        {
+            char got[64];
+            diag_at(u, w->tok, "error", "for walks an array, a []u8 or a range (`lo..hi`), not %s",
+                    type_str(xt, got, sizeof(got)));
+        }
+        else if (elem != T_NONE && w->kind != AST_IDENT && w->kind != AST_SELECTOR)
+        {
+            diag_at(u, w->tok, "error", "for reads what it walks by name, each turn: bind it first "
+                                        "(`xs := f()`, then `for x: xs { ... }`)");
+            elem = T_NONE;
+        }
+        set_type(c, head, T_U64);
+        uint32_t index_tok = names == 2 ? first : for_tok;
+        push_local(c, index_tok, T_U64, 0);
+        if (type_kind(at) == T_ARRAY)
+        {
+            c->locals[c->nlocals - 1].below = type_len(at); // xs[i]: in range
+        }
+        if (elem != T_NONE)
+        {
+            if (!NODE(u, head)->b) // `x := xs[i]`, made once (a body checked again keeps it)
+            {
+                NodeId ix = node_append(u, (AstNode){.kind = AST_IDENT, .tok = index_tok, .flags = AST_F_LAST});
+                node_append(u, (AstNode){.kind = AST_INDEX, .tok = for_tok, .a = what, .b = ix, .flags = AST_F_LAST});
+                node_append(u, (AstNode){.kind = AST_DEFINE, .tok = names == 2 ? second : first, .a = ix + 1,
+                                         .flags = AST_F_LAST});
+                side_tables(u, ix);
+                NODE(u, head)->b = ix + 2;
+            }
+            check_expr(c, NODE(u, head)->b);
+        }
+    }
+    for (int k = saved_count; k < c->nlocals; k++)
+    {
+        c->locals[k].bound = 2; // the loop's names: the loop moves them on
+    }
+    check_expr(c, NODE(u, id)->b);
+    c->nlocals = saved_count;
+    c->block_base = saved_base;
+    return T_VOID;
+}
 
 static TypeId check_binary(Check *c, const AstNode *n)
 {
@@ -4827,9 +6505,12 @@ static TypeId check_binary(Check *c, const AstNode *n)
 
     // `<` `>` `<=` `>=` order numbers; bools, strings and structs have no order.
     int order = op == TOK_LT || op == TOK_GT || op == TOK_LE || op == TOK_GE;
+    // Two integers of any widths and signs compare by their values, exactly (study, «Iteração»):
+    // `i32 -1 < u32 0` is true. Arithmetic and assignment stay explicit.
+    int ints = type_is_int(l) && type_is_int(r);
     int ok = logic     ? (l == T_BOOL && r == T_BOOL)
-             : order   ? (type_is_int(l) && type_is_int(r) && (fits(l, r) || fits(r, l)))
-             : compare ? (fits(l, r) || fits(r, l))
+             : order   ? ints
+             : compare ? (ints || fits(l, r) || fits(r, l))
                        : (type_is_int(l) && type_is_int(r) && fits(l, r));
     if (!ok)
     {
@@ -4884,18 +6565,83 @@ static void compile_time_value(Check *c, SymId s, uint32_t tok)
             t->len, TSTART(t));
 }
 
+// A struct's nameless field, its body (FIELD_BODY): of t, a struct or a reference to one. 0 if none.
+SymId sema_body_field(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    SymId st = type_ref(t);
+    const Unit *h = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(h, SYM(st)->decl)->a; m; m = NEXT(h, m))
+    {
+        if (NODE(h, m)->kind == AST_FIELD_DECL && NODE(h, m)->aux == FIELD_BODY)
+        {
+            SymId s = scope_find_token(struct_scope(st), TOK(h, NODE(h, m)->tok));
+            while (s && SYM(s)->kind != SYM_FIELD)
+            {
+                s = SYM(s)->next;
+            }
+            return s;
+        }
+    }
+    return 0;
+}
+
+// `xs` whose type is a struct with a body, where an array or a slice is read (`xs[i]`, `xs.len`,
+// `xs[a..]`, `for x: xs`): the body instead. A selector is put between the node holding it (in
+// *child) and it, so every backend reads the field as it reads any. Returns the body's type, or
+// the value's own when it has none.
+static TypeId to_body(Check *c, NodeId *child, TypeId type)
+{
+    Unit *u = c->u;
+    SymId body = sema_body_field(type);
+    if (!body)
+    {
+        return type;
+    }
+    NodeId base = *child;
+    NodeId sel = node_append(u, (AstNode){.kind = AST_SELECTOR, .tok = NODE(u, base)->tok, .a = base,
+                                          .aux = SELECTOR_BODY, .flags = AST_F_LAST}); // (no sibling)
+    side_tables(u, sel);
+    TypeId bt = sema_value_type(&cx.units[SYM(body)->unit], body);
+    u->refs[sel] = body;
+    u->types[sel] = bt;
+    *child = sel;
+    return bt;
+}
+
 static TypeId check_selector(Check *c, NodeId id)
 {
     Unit *u = c->u;
     const AstNode *n = NODE(u, id);
     const Token *name = TOK(u, n->tok);
+    if (n->aux & SELECTOR_BODY) // put by to_body: checked already
+    {
+        return u->types[id];
+    }
     TypeId base = (is_self_node(u, n->a) && c->has_self) ? set_type(c, n->a, self_type(c))
                                                          : check_expr(c, n->a);
+    if ((text_is(name, "len") || text_is(name, "at")) && sema_body_field(base) && struct_of(base) &&
+        !scope_find_token(scope_at(SYM(struct_of(base))->scope_ref), name))
+    {
+        base = to_body(c, &NODE(u, id)->a, base);
+        n = NODE(u, id);
+    }
     SymId s = struct_of(base);
-    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY ||
+    if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY || type_is_slice(base) ||
                                  (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)))
     {
         return T_U64; // every collection's length (an array's: a constant)
+    }
+    if (text_is(name, "at") && type_is_slice(base))
+    {
+        return T_U64; // a slice's address (R50): where its first element is
     }
 
     if (s)
@@ -4961,6 +6707,305 @@ static Local *local_named(Check *c, NodeId id)
     return at >= 0 ? &c->locals[at] : NULL;
 }
 
+// ---- study G1: the names an expression reaches, a write, a call --------------------------------
+
+static int pw_global_var(const Unit *u, NodeId id) // a name of a module variable (or a device)
+{
+    SymId s = u->refs[id];
+    return s && (SYM(s)->kind == SYM_FIELD || SYM(s)->kind == SYM_CONST) && !SYM(s)->owner &&
+           (SYM(s)->flags & SYM_F_MUT);
+}
+
+// Can a value of type t lead to memory of the caller's? A number, a bool or a []u8 cannot (a []u8
+// is read only): giving one, or binding one, notes nothing.
+static int pw_carries(TypeId t)
+{
+    switch (type_kind(t))
+    {
+    case T_ARRAY:
+    case T_SLICE:
+        return pw_carries(type_ref(t));
+    case T_PTR:
+    case T_STRUCT: // (a field may be a pointer)
+    case T_FUNC:
+    case T_NONE:
+    case T_EXTERN:
+    case T_MODULE:
+    case T_TYPE:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+typedef struct
+{
+    uint32_t keys[16];
+    int n, any; // any: it names a local, self or a module variable
+} PwNames;
+
+static void pw_names_add(Check *c, PwNames *out, uint32_t key)
+{
+    out->any = 1;
+    for (int i = 0; i < out->n; i++)
+    {
+        if (out->keys[i] == key)
+        {
+            return;
+        }
+    }
+    if (key && out->n < 16)
+    {
+        out->keys[out->n++] = key;
+    }
+    else if (key)
+    {
+        out->keys[15] = pw_any_key(c); // more names than kept: what any of them may reach
+    }
+}
+
+// The locals, self and module variables named anywhere in id (a function literal's body too: it
+// may give back what it captured).
+static void pw_names(Check *c, NodeId id, PwNames *out)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (n->kind == AST_IDENT)
+    {
+        if (is_self_node(u, id) && c->has_self)
+        {
+            pw_names_add(c, out, c->owner ? pw_self_key(c) : pw_global_key(c)); // a module's self: its variables
+            return;
+        }
+        Local *l = local_named(c, id);
+        if (l)
+        {
+            pw_names_add(c, out, l->key);
+        }
+        else if (pw_global_var(u, id))
+        {
+            pw_names_add(c, out, pw_global_key(c));
+        }
+        return;
+    }
+    uint8_t mask = ast_child_mask[n->kind];
+    if (n->kind == AST_SIG && (n->flags & AST_F_LAZY))
+    {
+        mask &= (uint8_t)~2u; // `b` is a token index while the body is unparsed
+    }
+    NodeId a = n->a, b = n->b;
+    for (NodeId k = (mask & 1) ? a : 0; k; k = NEXT(u, k))
+    {
+        pw_names(c, k, out);
+    }
+    for (NodeId k = (mask & 2) ? b : 0; k; k = NEXT(u, k))
+    {
+        pw_names(c, k, out);
+    }
+}
+
+// `x := v`, `T x = v`: the local bound at tok reaches what v names, and nothing else.
+static void pw_bind(Check *c, uint32_t tok, NodeId value)
+{
+    for (int i = c->nlocals - 1; pw_depth && i >= 0 && i >= c->nlocals - 2; i--)
+    {
+        if (c->locals[i].tok != tok || !c->locals[i].key)
+        {
+            continue;
+        }
+        uint32_t key = c->locals[i].key;
+        pw_roots[key] = 0;
+        PwNames names = {{0}, 0, 0};
+        if (value && pw_carries(c->locals[i].type))
+        {
+            pw_names(c, value, &names);
+        }
+        for (int k = 0; k < names.n; k++)
+        {
+            pw_add_alias(key, names.keys[k]);
+        }
+        return;
+    }
+}
+
+// `target = value`: a write through what target's root reaches when the path to the place goes
+// through a pointer or self, or when the root is a module variable; otherwise the root (a local
+// of its own) reaches what value names.
+static void pw_assign(Check *c, NodeId target, NodeId value, uint32_t tok)
+{
+    Unit *u = c->u;
+    int through = 0;
+    uint32_t key = 0;
+    for (NodeId t = target;;)
+    {
+        const AstNode *n = NODE(u, t);
+        if (n->kind == AST_INDEX || n->kind == AST_SELECTOR)
+        {
+            through |= type_kind(u->types[n->a]) == T_PTR;
+            t = n->a;
+            continue;
+        }
+        if (n->kind == AST_IDENT && is_self_node(u, t) && c->has_self)
+        {
+            key = c->owner ? pw_self_key(c) : pw_global_key(c);
+            through |= t != target; // a field of self: the caller's
+        }
+        else if (n->kind == AST_IDENT && local_named(c, t))
+        {
+            const Local *l = local_named(c, t);
+            key = through || pw_carries(l->type) ? l->key : 0; // a number of its own: nothing to note
+        }
+        else if (n->kind == AST_IDENT && pw_global_var(u, t))
+        {
+            key = pw_global_key(c);
+            through = 1; // a module variable is everyone's
+        }
+        else if (n->kind != AST_IDENT)
+        {
+            key = pw_any_key(c); // a place reached some other way (`f().x = v`)
+            through = 1;
+        }
+        break;
+    }
+    if (through && c->pw_fork)
+    {
+        diag_at(u, tok, "error",
+                "a branch of a fork writes here, to memory it may share with the other branches: "
+                "the branches only read what they share; write after the fork");
+    }
+    if (!pw_depth || !key)
+    {
+        return;
+    }
+    if (through)
+    {
+        pw_write = (PwWrite *)grow(pw_write, &pw_write_cap, pw_nwrite + 1, sizeof(PwWrite));
+        pw_write[pw_nwrite++] = (PwWrite){key, u->id, (uint32_t)(TSTART(TOK(u, tok)) - u->src)};
+        return;
+    }
+    PwNames names = {{0}, 0, 0};
+    pw_names(c, value, &names);
+    for (int k = 0; k < names.n; k++)
+    {
+        pw_add_alias(key, names.keys[k]);
+    }
+}
+
+// The token a call is shown at: its function's name (`escreve` in `u.escreve(q)`), not its '('.
+static uint32_t pw_call_tok(const Unit *u, NodeId call)
+{
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    return cn->kind == AST_IDENT || cn->kind == AST_SELECTOR ? cn->tok : NODE(u, call)->tok;
+}
+
+// What expr names is given to fn as its parameter `param`, at call.
+static void pw_pass_expr(Check *c, NodeId expr, SymId fn, uint32_t param, NodeId call)
+{
+    Unit *u = c->u;
+    const AstNode *en = NODE(u, expr);
+    NodeId ident = 0;
+    int how = en->kind == AST_UNARY_OP && TOK(u, en->tok)->kind == TOK_AMP ? immutable_root(c, en->a, &ident) : 0;
+    if (how) // `fill(&a)` with a type-last: an error if fill writes through it (sema_forks_finish)
+    {
+        pw_imms = (PwImm *)grow(pw_imms, &pw_imms_cap, pw_nimms + 1, sizeof(PwImm));
+        pw_imms[pw_nimms++] = (PwImm){u, *TOK(u, NODE(u, ident)->tok), fn, param, (uint8_t)how,
+                                      (uint8_t)(en->tok == u->amp_tok)};
+    }
+    if ((!pw_depth && !c->pw_fork) || (param != PW_SELF && !pw_may_carry(u->types[expr])))
+    {
+        return; // (a number given leads nowhere)
+    }
+    PwNames names = {{0}, 0, 0};
+    pw_names(c, expr, &names);
+    uint32_t at = (uint32_t)(TSTART(TOK(u, pw_call_tok(u, call))) - u->src);
+    for (int k = 0; pw_depth && k < names.n; k++)
+    {
+        pw_pass = (PwPass *)grow(pw_pass, &pw_pass_cap, pw_npass + 1, sizeof(PwPass));
+        pw_pass[pw_npass++] = (PwPass){names.keys[k], u->id, at, fn, param};
+    }
+    if (c->pw_fork && names.any)
+    {
+        pw_forks = (PwFork *)grow(pw_forks, &pw_forks_cap, pw_nforks + 1, sizeof(PwFork));
+        pw_forks[pw_nforks++] = (PwFork){u, *TOK(u, pw_call_tok(u, call)), *TOK(u, NODE(u, expr)->tok), fn, param};
+    }
+}
+
+// A system call's arguments: the system may write at every address it is given, so a reference
+// passed is a write through what it points to (G1), and a branch of a fork makes none (the
+// system's calls happen in an order, as a device register's touches do).
+static void pw_sys_args(Check *c, NodeId args, uint32_t at)
+{
+    Unit *u = c->u;
+    if (c->pw_fork)
+    {
+        diag_at(u, at, "error",
+                "a system call is made in an order, and this one is in a branch of a fork: make it before or "
+                "after the fork");
+    }
+    for (NodeId a = args; a && pw_depth; a = NEXT(u, a))
+    {
+        if (type_kind(u->types[a]) != T_PTR)
+        {
+            continue;
+        }
+        PwNames names = {{0}, 0, 0};
+        pw_names(c, a, &names);
+        for (int k = 0; k < names.n; k++)
+        {
+            pw_write = (PwWrite *)grow(pw_write, &pw_write_cap, pw_nwrite + 1, sizeof(PwWrite));
+            pw_write[pw_nwrite++] = (PwWrite){names.keys[k], u->id, (uint32_t)(TSTART(TOK(u, at)) - u->src)};
+        }
+    }
+}
+
+static int fn_has_self(SymId fn)
+{
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    if (!SYM(fn)->decl)
+    {
+        return 0;
+    }
+    NodeId params = callable_node(home, SYM(fn)->decl)->a;
+    return params &&
+           is_self_token(TSTART(TOK(home, NODE(home, params)->tok)), (int)TOK(home, NODE(home, params)->tok)->len);
+}
+
+// A call to fn: its receiver and each argument are given as its parameters; in a branch of a
+// fork, the call itself is held to what it does to the module (sema_forks_finish).
+static void pw_call(Check *c, NodeId call, SymId fn)
+{
+    Unit *u = c->u;
+    if (!fn || SYM(fn)->kind != SYM_METHOD || (!pw_depth && !c->pw_fork))
+    {
+        return;
+    }
+    if (c->pw_fork)
+    {
+        pw_forks = (PwFork *)grow(pw_forks, &pw_forks_cap, pw_nforks + 1, sizeof(PwFork));
+        uint32_t at = pw_call_tok(u, call);
+        pw_forks[pw_nforks++] = (PwFork){u, *TOK(u, at), *TOK(u, at), fn, 0};
+    }
+    const AstNode *cn = NODE(u, NODE(u, call)->a);
+    if ((cn->kind == AST_SELECTOR || c->has_self) && fn_has_self(fn))
+    {
+        if (cn->kind == AST_SELECTOR && struct_of(u->types[cn->a]))
+        {
+            pw_pass_expr(c, cn->a, fn, PW_SELF, call); // `v.grow(4)`
+        }
+        else if (c->has_self && c->owner && pw_depth)
+        {
+            pw_pass = (PwPass *)grow(pw_pass, &pw_pass_cap, pw_npass + 1, sizeof(PwPass));
+            pw_pass[pw_npass++] = (PwPass){pw_self_key(c), u->id, (uint32_t)(TSTART(TOK(u, pw_call_tok(u, call))) - u->src),
+                                           fn, PW_SELF}; // a bare member name: self's
+        }
+    }
+    int j = 0;
+    for (NodeId a = NODE(u, call)->b; a; a = NEXT(u, a), j++)
+    {
+        pw_pass_expr(c, a, fn, pw_bit(j), call);
+    }
+}
+
 // A reference into this function's frame: 1 for `&T{ ... }` (a literal given storage here),
 // 2 for a local that holds one (`a`, after `a: *T = &T{ ... }`), 0 otherwise.
 static int frame_reference(Check *c, NodeId id)
@@ -4993,6 +7038,36 @@ int sema_fn_fails(SymId fn)
     return sig && NODE(u, callable)->kind != AST_DEFINE && (NODE(u, sig)->aux & SIG_FAILS);
 }
 
+// Does fn say `, nil` in its result (a value or nothing)?
+int sema_fn_nil(SymId fn)
+{
+    if (!fn || SYM(fn)->kind != SYM_METHOD || !SYM(fn)->decl)
+    {
+        return 0;
+    }
+    const Unit *u = &cx.units[SYM(fn)->unit];
+    NodeId decl = SYM(fn)->decl;
+    NodeId callable = NODE(u, decl)->kind == AST_DEFINE ? NODE(u, decl)->a : decl;
+    NodeId sig = NODE(u, callable)->b;
+    return sig && NODE(u, callable)->kind != AST_DEFINE && (NODE(u, sig)->aux & SIG_NIL);
+}
+
+int sema_fn_two(SymId fn)
+{
+    return sema_fn_fails(fn) || sema_fn_nil(fn);
+}
+
+// A call that can give nil, and nothing here takes its nil.
+static void nil_not_taken(Check *c, uint32_t at, SymId fn)
+{
+    int len;
+    const char *name = symbol_name(fn, &len);
+    diag_at(c->u, at, "error",
+            "'%.*s' gives a value or nil, and nothing here takes its nil: take it where it is called, "
+            "`%.*s(...).(nil: ...)`, or return it from a function that says `, nil` too",
+            len, name, len, name);
+}
+
 // An error that is not handled here goes up: the function must say so.
 static void error_goes_up(Check *c, uint32_t at, SymId fn)
 {
@@ -5014,8 +7089,29 @@ static void check_return(Check *c, NodeId id, NodeId value)
     const AstNode *v = value ? NODE(c->u, value) : NULL;
     c->returning_ref = v && v->kind == AST_UNARY_OP && TOK(c->u, v->tok)->kind == TOK_AMP &&
                        NODE(c->u, v->a)->kind == AST_STRUCT_LIT;
+    NodeId saved_handled = c->handled;
+    if (c->gives_nil && v && v->kind == AST_CALL && call_with(c, value, sema_fn_nil))
+    {
+        c->handled = value; // `return find(k)` in a function that says `, nil`: its nil passes through
+    }
+    c->expect = value ? c->ret : T_NONE;
     TypeId got = value ? check_expr(c, value) : T_VOID;
+    c->handled = saved_handled;
     c->returning_ref = 0;
+    if (c->gives_nil && got == T_NIL)
+    {
+        return; // `return nil`: the nil side
+    }
+    if (c->gives_nil && v && v->kind == AST_CALL && sema_fn_nil(c->u->refs[value]))
+    {
+        char x[64], y[64];
+        if (got != c->ret)
+        {
+            diag_at(c->u, v->tok, "error", "this call gives %s or nil, and this function %s or nil",
+                    type_str(got, x, sizeof(x)), type_str(c->ret, y, sizeof(y)));
+        }
+        return;
+    }
     if (value && got == T_ERROR && (c->fails || c->ret == T_ERROR))
     {
         uint64_t eid;
@@ -5355,7 +7451,8 @@ static int match_subjects(Check *c, NodeId id, TypeId *types, NodeId *params, in
 static int is_statement(const Unit *u, NodeId result)
 {
     int k = NODE(u, result)->kind;
-    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF;
+    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF ||
+           k == AST_FOR;
 }
 
 // Does code `id` assign to the local `name` (`name = ...` anywhere in it)? Then an arm's range
@@ -5369,6 +7466,8 @@ static int assigns_to(const Unit *u, NodeId id, NameId name)
     const AstNode *n = NODE(u, id);
     switch (n->kind)
     {
+    case AST_FOR:
+        return assigns_to(u, n->b, name);
     case AST_ASSIGN:
         if (NODE(u, n->a)->kind == AST_IDENT && token_name(TOK(u, NODE(u, n->a)->tok)) == name)
         {
@@ -5454,7 +7553,7 @@ static int name_pattern(Check *c, const AstNode *pn, TypeId type, NameId subject
         diag_at(u, pn->tok, "error", "a name as a pattern on a []u8 is not supported yet: write the string");
         return 0;
     }
-    if (!fits(nt, type))
+    if (!fits(nt, type) && !(type_is_int(nt) && type_is_int(type))) // integers compare by value
     {
         diag_at(u, pn->tok, "error", "the pattern '%.*s' is %s, but the value matched is %s", t->len, TSTART(t),
                 type_str(nt, x, sizeof(x)), type_str(type, y, sizeof(y)));
@@ -5465,10 +7564,22 @@ static int name_pattern(Check *c, const AstNode *pn, TypeId type, NameId subject
     {
         return 0;
     }
-    if (nt == T_INT_LIT && type_is_int(type)) // an unsized constant: its value must fit
+    if (nt != type && type_is_int(nt) && type_is_int(type)) // a constant of another width: its value must fit
     {
-        int negative;
-        sema_unsized_value(u, pn->a, &v, &negative);
+        int negative = 0;
+        if (nt == T_INT_LIT)
+        {
+            sema_unsized_value(u, pn->a, &v, &negative);
+        }
+        else
+        {
+            unsigned bits = nt == T_I8 ? 8 : nt == T_I16 ? 16 : nt == T_I32 || nt == T_INT ? 32 : 64;
+            if (signed_type(nt) && bits < 64 && (v >> (bits - 1) & 1))
+            {
+                v |= ~0ull << bits; // sign-extended, as the slot holds it
+            }
+            negative = signed_type(nt) && (int64_t)v < 0;
+        }
         Exact val = negative ? (Exact)(int64_t)v : (Exact)v;
         int ok = val >= cover_min(type) && val <= cover_max(type);
         if (!ok)
@@ -5500,7 +7611,7 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
             NameId name = token_name(TOK(u, NODE(u, params[k])->tok));
             for (uint32_t b = 0; binding && b < binding->n; b++)
             {
-                if (binding->is_value[b] && binding->names[b] == name)
+                if (SPEC_IS_VALUE(binding, b) && binding->names[b] == name)
                 {
                     known[k] = binding->values[b];
                     is_known[k] = 1;
@@ -5553,12 +7664,33 @@ static NodeId static_arm(Check *c, NodeId id, const TypeId *types, const NodeId 
     return 0;
 }
 
-// Is `call` (not checked yet) a call to a function that says `, error`? Its callee is looked up
-// by name, as check_call will.
-static int call_fails(Check *c, NodeId call)
+static int array_receiver(TypeId t);
+static SymId std_array_function(const Token *name);
+
+// Is `call` (not checked yet) a call to a function that says `, error` (or, with call_with, that
+// `is` says)? Its callee is looked up by name, as check_call will.
+static int call_with(Check *c, NodeId call, int (*is)(SymId))
 {
     const AstNode *cn = NODE(c->u, NODE(c->u, call)->a);
-    if (cn->kind != AST_IDENT)
+    if (cn->kind == AST_SELECTOR) // `b.grow(4)`: a method of the receiver's struct, or a function (UFCS)
+    {
+        Local *l = NODE(c->u, cn->a)->kind == AST_IDENT ? local_named(c, cn->a) : NULL;
+        TypeId rt = l ? l->type : T_NONE;
+        if (type_kind(rt) == T_PTR)
+        {
+            rt = type_ref(rt);
+        }
+        if (type_kind(rt) != T_STRUCT)
+        {
+            return 0;
+        }
+        SymId m = scope_find_token(struct_scope(type_ref(rt)), TOK(c->u, cn->tok));
+        if (m)
+        {
+            return SYM(m)->kind == SYM_METHOD && is(m);
+        }
+    }
+    else if (cn->kind != AST_IDENT)
     {
         return 0;
     }
@@ -5569,14 +7701,26 @@ static int call_fails(Check *c, NodeId call)
     {
         sym = module_binding_function(sym);
     }
+    NodeId first = NODE(c->u, call)->b;
+    if (k == NAME_MISSING && first && NODE(c->u, first)->tok < cn->tok) // `xs.(find(f))`: stage_method's
+    {
+        k = NAME_SYMBOL;
+        TypeId ft = c->u->types[first];
+        sym = stage_function(ft, TOK(c->u, cn->tok)); // (its value, checked: the copy has its type)
+    }
     for (SymId f = (k == NAME_SYMBOL || k == NAME_MEMBER) ? sym : 0; f; f = SYM(f)->next_overload)
     {
-        if (SYM(f)->kind == SYM_METHOD && sema_fn_fails(f))
+        if (SYM(f)->kind == SYM_METHOD && is(f))
         {
             return 1;
         }
     }
     return 0;
+}
+
+static int call_fails(Check *c, NodeId call)
+{
+    return call_with(c, call, sema_fn_fails) || call_with(c, call, sema_fn_nil);
 }
 
 // What an arm of a stage on a call that can fail tests (guards.md §5): a type as a pattern says
@@ -5643,6 +7787,7 @@ static TypeId check_error_match(Check *c, NodeId id)
     c->handled = saved;
     SymId fn = u->refs[subject];
     int errors_taken = 0, values_taken = 0, value_arms = 1;
+    int gives_nil = fn && sema_fn_nil(fn); // `find(k).(u64: ..., nil: 0)`: the other side is nil
     TypeId result = T_NONE;
     char x[64], y[64];
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
@@ -5676,7 +7821,19 @@ static TypeId check_error_match(Check *c, NodeId id)
         uint64_t eid;
         int cls = sema_error_arm(u, pat, vt, &eid);
         Pattern pt;
-        if (cls == EARM_ANY)
+        if (gives_nil && (cls == EARM_ERROR || (cls == EARM_NAME && eid)))
+        {
+            int len;
+            const char *name = symbol_name(fn, &len);
+            diag_at(u, pn->tok, "error", "'%.*s' gives a value or nil, never an error: its other side is `nil:`",
+                    len, name);
+            continue;
+        }
+        if (gives_nil && cls == EARM_NAME)
+        {
+            errors_taken = 1; // `nil:`
+        }
+        else if (cls == EARM_ANY)
         {
             errors_taken = values_taken = 1;
         }
@@ -5712,6 +7869,7 @@ static TypeId check_error_match(Check *c, NodeId id)
                         "takes one parameter of that type", type_str(vt, x, sizeof(x)));
             }
             note_call(c, f);
+            pw_pass_expr(c, subject, f, pw_bit(0), r); // given the call's value
             t = fn_ret_type(u, f);
         }
         if (is_statement(u, r) || t == T_VOID)
@@ -5729,8 +7887,15 @@ static TypeId check_error_match(Check *c, NodeId id)
                     type_str(t, x, sizeof(x)), type_str(result, y, sizeof(y)));
         }
     }
-    m->aux |= MATCH_ERRORS;
-    if (!errors_taken && c->handled != id && fn)
+    m->aux |= MATCH_ERRORS | (gives_nil ? MATCH_NIL : 0);
+    if (gives_nil && !errors_taken && c->handled != id)
+    {
+        int len;
+        const char *name = symbol_name(fn, &len);
+        diag_at(u, m->tok, "error", "'%.*s' can give nil, and no arm takes it: add `nil: ...` (or `_: ...`)",
+                len, name);
+    }
+    else if (!gives_nil && !errors_taken && c->handled != id && fn)
     {
         error_goes_up(c, m->tok, fn);
         note_edge(c, fn, EE_ERRORS);
@@ -5831,6 +7996,7 @@ static TypeId check_match(Check *c, NodeId id)
     }
     TypeId result = T_NONE;
     int value_arms = 1, index = 0, all_names_last = 0;
+    uint32_t takes_all = 0; // the arm with `_` in each place (or `else:`): an arm after it never runs
     NodeId last_arm = 0;
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm), index++)
     {
@@ -5908,8 +8074,12 @@ static TypeId check_match(Check *c, NodeId id)
         }
         else if (all_names_last)
         {
-            diag_at(u, a->tok, "error", "this arm never runs: an arm above takes every value (`_` in each "
-                                        "place). Move it above that arm, or remove it");
+            const Token *all = TOK(u, takes_all);
+            int line, col;
+            source_pos(u->src, TSTART(all), &line, &col);
+            diag_at(u, a->tok, "error", "this arm never runs: the arm at line %d (%s) takes every value. "
+                                        "Move it above that arm, or remove it",
+                    line, all->kind == TOK_ELSE ? "`else:`" : "`_` in each place");
         }
         else if (runtime)
         {
@@ -5927,6 +8097,7 @@ static TypeId check_match(Check *c, NodeId id)
             if (literals == 0)
             {
                 all_names_last = 1;
+                takes_all = a->tok;
                 int full = ns == 1 && cover_full(&covers[0]);
                 if (full)
                 {
@@ -6183,6 +8354,167 @@ static int always_returns(const Unit *u, NodeId block)
     return 0;
 }
 
+// The `arena` context's type (a struct named arena, or a reference to one).
+static int is_arena(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    int len;
+    const char *name = symbol_name(type_ref(t), &len);
+    return len == 5 && memcmp(name, "arena", 5) == 0;
+}
+
+// `{}`: the zero value of the type it is given (the owner, after R42)
+static int is_zero_literal(const Unit *u, NodeId e)
+{
+    return NODE(u, e)->kind == AST_STRUCT_LIT && NODE(u, e)->aux == 3;
+}
+
+// `[..]T` is, for now, the type of an immutable parameter only: a view of the caller's array,
+// read in place. A local, a result or a field of it waits for the std types array and vec.
+static void dyn_only_param(Unit *u, uint32_t tok)
+{
+    diag_at(u, tok, "error",
+            "a slice ([..]T) is, for now, an immutable parameter's or local's type (`xs: [..]u32`, `ys := xs[2..]`): "
+            "it reads an array in place. A result, a field or a mutable one is not built yet");
+}
+
+// `xs[a..]`, `xs[..n]`: a slice, as in Rust (the owner, after R43), of an array, of what a
+// pointer to one points to, or of another slice: a [..]T over the same elements. A bound the
+// compiler knows is checked against an array's length now; any other, when it runs.
+static TypeId check_slice(Check *c, NodeId id, TypeId base)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    if (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)
+    {
+        base = type_ref(base);
+    }
+    if (type_kind(base) != T_ARRAY && !type_is_slice(base))
+    {
+        char got[64];
+        diag_at(u, n->tok, "error",
+                base == T_STR ? "a []u8 cannot be sliced yet: it keeps the string's representation (R40)"
+                              : "only an array or a slice can be sliced, not %s",
+                type_str(base, got, sizeof(got)));
+        return T_NONE;
+    }
+    Exact k;
+    int known = exact_value(u, n->b, &k);
+    // a start may be the length (an empty slice); an end is an element's index, taken
+    Exact past = (n->aux & INDEX_FROM) ? (Exact)type_len(base) : (Exact)type_len(base) - 1;
+    if (known && type_kind(base) == T_ARRAY && (k < 0 || k > past))
+    {
+        char got[64];
+        diag_at(u, NODE(u, n->b)->tok, "error", "%s %lld is past the end of %s (0 to %lld)",
+                (n->aux & INDEX_FROM) ? "the slice's start" : "the slice's end", (long long)k,
+                type_str(base, got, sizeof(got)), (long long)past);
+    }
+    if (!known || type_is_slice(base))
+    {
+        note_panic(c, PANIC_INDEX);
+    }
+    return type_make(type_kind(base) == T_DYN_MUT ? T_DYN_MUT : T_DYN, type_ref(base)); // a writing one's slices write
+}
+
+// `&a`, `&q.inner`, `&a[2]`: the local or parameter a reference is taken of, reached by fields and
+// elements without a reference on the way (through one, the place is the pointee's). Its name's
+// node in *ident, and how it is immutable: 1 bound (`a := ...`), 2 a type-last local, 3 a type-last
+// parameter; 0 when it may be written (type-first), or is no local.
+static int immutable_root(Check *c, NodeId id, NodeId *ident)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    for (int depth = 0; depth < 64; depth++)
+    {
+        int field = n->kind == AST_SELECTOR &&
+                    ((n->aux & SELECTOR_BODY) || (u->refs[id] && SYM(u->refs[id])->kind == SYM_FIELD));
+        int element = n->kind == AST_INDEX && !(n->aux & (INDEX_FROM | INDEX_TO));
+        if (n->kind == AST_PAREN_GROUP)
+        {
+            id = n->a;
+        }
+        else if ((field || element) && type_kind(u->types[n->a]) != T_PTR && !type_is_slice(u->types[n->a]) &&
+                 u->types[n->a] != T_STR)
+        {
+            id = n->a;
+        }
+        else
+        {
+            break;
+        }
+        n = NODE(u, id);
+    }
+    if (n->kind != AST_IDENT || (c->has_self && is_self_node(u, id)))
+    {
+        return 0;
+    }
+    int k = local_find(c, token_name(TOK(u, n->tok)));
+    if (k < 0 || c->locals[k].mut || c->locals[k].context)
+    {
+        return 0;
+    }
+    *ident = id;
+    return c->locals[k].bound ? 1 : c->locals[k].param ? 3 : 2;
+}
+
+// `&x[1..]`: a slice that writes (as Rust's `&mut y[1..]`), of an array the function may change:
+// a mutable local or parameter (type-first), what a pointer points to, or a slice that writes.
+// 0 after saying why not.
+static int writable_slice(Check *c, NodeId id)
+{
+    Unit *u = c->u;
+    const AstNode *n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    if (n->kind != AST_INDEX || !(n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        diag_at(u, n->tok, "error", "`&` makes a slice that writes from a slice expression, `&x[1..]`: "
+                "a slice that reads cannot be made one that writes");
+        return 0;
+    }
+    id = n->a;
+    n = NODE(u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(u, id);
+    }
+    TypeId base = u->types[id];
+    if (type_kind(base) == T_DYN_MUT || (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY))
+    {
+        return 1;
+    }
+    if (n->kind == AST_INDEX && (n->aux & (INDEX_FROM | INDEX_TO)))
+    {
+        return writable_slice(c, id); // `&x[1..][..2]`: x's
+    }
+    if (type_kind(base) == T_ARRAY && n->kind == AST_IDENT)
+    {
+        int at = local_find(c, token_name(TOK(u, n->tok)));
+        if (at >= 0 && c->locals[at].mut)
+        {
+            return 1;
+        }
+        const Token *name = TOK(u, n->tok);
+        diag_at(u, n->tok, "error", "'%.*s' is immutable: a slice that writes needs an array declared type-first, "
+                "`[N]T %.*s`", name->len, TSTART(name), name->len, TSTART(name));
+        return 0;
+    }
+    diag_at(u, n->tok, "error", "a slice that writes is of a local or parameter array, of what a pointer points to, "
+            "or of another slice that writes");
+    return 0;
+}
+
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 {
     Unit *u = c->u;
@@ -6269,13 +8601,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     {
         note_seen(sym); // its body: what it can raise is noted as it is checked
     }
-    if (sym && cx.kinds)
+    if (sym && SYM(sym)->kind == SYM_METHOD)
     {
-        facts_of(sym)->checked = 1;
-        if (SYM(sym)->kind == SYM_METHOD)
-        {
-            note_call(c, sema_next_clause(u, sym)); // a pattern that does not match goes on to the next
-        }
+        // A pattern that does not match goes on to the next clause: what it does, raises and lets
+        // fail, the call does.
+        note_edge(c, sema_next_clause(u, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
     }
     c->literal = kind == AST_FN_LIT ? sym : 0;
     c->fn_base = c->nlocals;
@@ -6294,14 +8624,29 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->owner = owner;
     c->has_self = (flags & AST_F_SELF) ? 1 : (kind == AST_FN_LIT && saved_self);
     c->in_callable = 1;
+    PwBody pw_body; // a literal's facts are its function's: it may run where that one is called
+    if (kind != AST_FN_LIT)
+    {
+        pw_body_begin(c, &pw_body);
+    }
+    SymId outer_result = result_of;
+    result_of = kind == AST_FN_LIT ? 0 : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(u, ret_node, owner, 1);
-    int saved_fails = c->fails;
+    result_of = outer_result;
+    if (type_is_slice(c->ret))
+    {
+        dyn_only_param(u, ret_node ? NODE(u, ret_node)->tok : NODE(u, fn)->tok);
+        c->ret = T_NONE;
+    }
+    int saved_fails = c->fails, saved_gives_nil = c->gives_nil;
     {
         NodeId sig = NODE(u, fn)->b;
         c->fails = sig && (NODE(u, sig)->aux & SIG_FAILS);
+        c->gives_nil = sig && (NODE(u, sig)->aux & SIG_NIL);
     }
     c->block_base = c->nlocals;
 
+    int param_at = 0; // its place among the parameters, `self` apart
     for (NodeId p = params; p; p = NEXT(u, p))
     {
         const Token *name = TOK(u, NODE(u, p)->tok);
@@ -6309,16 +8654,30 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         {
             uint64_t value;
             sema_pattern(u, p, owner, &value, 1); // a pattern binds no name: only its fit is checked
+            param_at++;
             continue;
         }
         if (!is_self_token(TSTART(name), (int)name->len))
         {
-            push_local(c, NODE(u, p)->tok, param_type(u, p, owner, 1),
-                       (NODE(u, p)->flags & AST_F_MUT) != 0);
+            TypeId pt = param_type(u, p, owner, 1);
+            if (type_is_slice(pt) && (NODE(u, p)->flags & AST_F_MUT))
+            {
+                dyn_only_param(u, NODE(u, p)->tok); // `[..]u32 xs`: the view is read, never written
+            }
+            push_local(c, NODE(u, p)->tok, pt, (NODE(u, p)->flags & AST_F_MUT) != 0);
+            if (kind != AST_FN_LIT && c->locals[c->nlocals - 1].key)
+            {
+                pw_roots[c->locals[c->nlocals - 1].key] = pw_bit(param_at); // (a literal's: what any may reach)
+            }
+            param_at++;
             c->locals[c->nlocals - 1].param = 1;
             if (NODE(u, p)->flags & AST_F_CONTEXT)
             {
                 c->locals[c->nlocals - 1].context = 1;
+                if (is_arena(c->locals[c->nlocals - 1].type))
+                {
+                    note_effect(c, FX_ALLOC, NODE(u, p)->tok); // it can allocate
+                }
             }
         }
     }
@@ -6350,6 +8709,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         }
     }
 
+    if (kind != AST_FN_LIT)
+    {
+        pw_body_end(c, &pw_body, sym);
+    }
     c->literal = saved_literal;
     if (pushed_lit)
     {
@@ -6364,6 +8727,7 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->nlocals = saved_locals;
     c->ret = saved_ret;
     c->fails = saved_fails;
+    c->gives_nil = saved_gives_nil;
 
     if (sym)
     {
@@ -6382,6 +8746,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // a specialization made for a literal of this body (`apply(u64, 5, x: x * limit)`) is
         // checked now, while the literal's nodes are here: once the body is released they are gone
         sema_drain_specs();
+    }
+    if (cx.cache && sym && kind != AST_FN_LIT && body)
+    {
+        cache_note_body(u, body, sema_fn_origin(sym)); // the functions this body names (cache.c)
     }
     if (flags & AST_F_LAZY)
     {
@@ -6417,43 +8785,119 @@ static SymId field_named(SymId s, const Token *name)
     return 0;
 }
 
+// A branch of a fork that is a name alone (parse_fork made `crc: crc32(bytes)` of it): when the
+// name is no free function but a method of the value's struct (`grow(self: buffer)`), the
+// branch is that method on the value, `bytes.grow()`. (A call written in the braces stays as it
+// is: its argument is after the struct's name; the one parse_fork gave is the value, before it.)
+static void fork_method(Check *c, NodeId value, uint32_t lit_tok)
+{
+    Unit *u = c->u;
+    const AstNode *call = NODE(u, value);
+    NodeId fn = call->a, recv = call->b;
+    if (call->kind != AST_CALL || !recv || NODE(u, fn)->kind != AST_IDENT || NODE(u, recv)->kind != AST_IDENT ||
+        NODE(u, recv)->tok >= lit_tok)
+    {
+        return;
+    }
+    SymId sym;
+    TypeId type;
+    if (find_name(c, TOK(u, NODE(u, fn)->tok), &sym, &type) != NAME_MISSING)
+    {
+        return;
+    }
+    const Local *l = local_named(c, recv);
+    SymId st = l ? struct_of(l->type) : 0;
+    SymId m = st ? scope_find_token(struct_scope(st), TOK(u, NODE(u, fn)->tok)) : 0;
+    if (m && SYM(m)->kind == SYM_METHOD)
+    {
+        NODE(u, fn)->kind = AST_SELECTOR; // `grow(bytes)` becomes `bytes.grow()`
+        NODE(u, fn)->a = recv;
+        NODE(u, value)->b = 0;
+    }
+}
+
 // `point{ x, y: e }`. Every field is given (no field starts at a value nobody wrote), each once.
 // It is built where point's fields are seen: in its methods, or anywhere when its face shows
 // every field.
-static TypeId check_struct_lit(Check *c, NodeId id)
+static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
 {
     Unit *u = c->u;
     const AstNode *n = NODE(u, id);
-    const Token *tname = TOK(u, n->tok);
     SymId s;
-    TypeId found;
-    NameKind kind = find_name(c, tname, &s, &found);
-    if (kind == NAME_MISSING)
+    int tl; // the struct's name, for the messages
+    const char *tn;
+    if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
     {
-        report_missing(c, n->tok, 0);
-        return T_NONE;
+        s = type_kind(want) == T_STRUCT ? type_ref(want) : 0;
+        if (!s)
+        {
+            char w[64];
+            if (want == T_NONE)
+            {
+                diag_at(u, n->tok, "error",
+                        "this fork has no struct to make: it makes the struct of the place it goes, and no "
+                        "type is known here. Give one, `summary s = bytes.{ ... }`, or write it, "
+                        "`bytes.summary{ ... }`");
+            }
+            else
+            {
+                diag_at(u, n->tok, "error",
+                        "this fork makes the struct of the place it goes, and that is %s here, not a "
+                        "struct: write the struct, `bytes.summary{ ... }`",
+                        type_str(want, w, sizeof(w)));
+            }
+            return T_NONE;
+        }
+        tn = symbol_name(s, &tl);
     }
-    if (s && SYM(s)->kind == SYM_IMPORT) // `point := import("./geo").shapes.point`
+    else
     {
-        s = module_binding_target(s);
-    }
-    if (!s || SYM(s)->kind != SYM_STRUCT)
-    {
-        diag_at(u, n->tok, "error", "'%.*s' is not a struct: a literal `name{ ... }` builds a struct", tname->len,
-                TSTART(tname));
-        return T_NONE;
+        const Token *tname = TOK(u, n->tok);
+        TypeId found;
+        NameKind kind = find_name(c, tname, &s, &found);
+        if (kind == NAME_MISSING)
+        {
+            report_missing(c, n->tok, 0);
+            return T_NONE;
+        }
+        if (s && SYM(s)->kind == SYM_IMPORT) // `point := import("./geo").shapes.point`
+        {
+            s = module_binding_target(s);
+        }
+        if (!s || SYM(s)->kind != SYM_STRUCT)
+        {
+            diag_at(u, n->tok, "error", "'%.*s' is not a struct: a literal `name{ ... }` builds a struct",
+                    tname->len, TSTART(tname));
+            return T_NONE;
+        }
+        tn = TSTART(tname);
+        tl = (int)tname->len;
     }
     const Unit *home = &cx.units[SYM(s)->unit];
+    int fork = n->aux != 0; // `bytes.summary{ crc: crc32 }`, `bytes.{ crc: crc32 }` (parse_fork)
     for (NodeId f = n->a; f; f = NEXT(u, f))
     {
         const AstNode *fn = NODE(u, f);
         const Token *fname = TOK(u, fn->tok);
-        SymId field = field_named(s, fname);
+        SymId field = fn->aux == 2 ? sema_body_field(type_make(T_STRUCT, s)) : field_named(s, fname);
+        if (fn->aux == 2 && !field)
+        {
+            diag_at(u, fn->tok, "error", "a value without a name is a struct's nameless field, and '%.*s' has none: "
+                    "give the field's name, `name: value`", tl, tn);
+            check_expr(c, fn->a);
+            continue;
+        }
+        if (fork)
+        {
+            fork_method(c, fn->a, n->tok);
+        }
+        c->pw_fork += fork; // a branch: it only reads what it shares
+        c->expect = field ? symbol_type(c, field) : T_NONE; // `outer{ inner: v.{ ... } }`
         TypeId vt = check_expr(c, fn->a);
+        c->pw_fork -= fork;
         if (!field)
         {
-            diag_at(u, fn->tok, "error", "'%.*s' has no field '%.*s'", tname->len, TSTART(tname), fname->len,
-                    TSTART(fname));
+            diag_at(u, fn->tok, "error", "'%.*s' has no field '%.*s'", tl, tn, fname->len, TSTART(fname));
             continue;
         }
         for (NodeId g = n->a; g != f; g = NEXT(u, g))
@@ -6479,9 +8923,9 @@ static TypeId check_struct_lit(Check *c, NodeId id)
     }
     for (NodeId m = NODE(home, SYM(s)->decl)->a; m; m = NEXT(home, m))
     {
-        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        if (NODE(home, m)->kind != AST_FIELD_DECL || NODE(home, m)->aux == FIELD_BODY)
         {
-            continue;
+            continue; // (the nameless field may be left out: an empty body)
         }
         SymId field = field_named(s, TOK(home, NODE(home, m)->tok));
         int given = 0;
@@ -6493,7 +8937,7 @@ static TypeId check_struct_lit(Check *c, NodeId id)
         {
             const Token *missing = TOK(home, NODE(home, m)->tok);
             diag_at(u, n->tok, "error", "'%.*s' is not given: a literal gives every field (`%.*s{ ..., %.*s: 0 }`)",
-                    missing->len, TSTART(missing), tname->len, TSTART(tname), missing->len, TSTART(missing));
+                    missing->len, TSTART(missing), tl, tn, missing->len, TSTART(missing));
         }
     }
     return type_make(T_STRUCT, s);
@@ -6501,6 +8945,8 @@ static TypeId check_struct_lit(Check *c, NodeId id)
 
 static TypeId check_expr(Check *c, NodeId id)
 {
+    TypeId want = c->expect; // for this expression only, not for those inside it
+    c->expect = T_NONE;
     if (!id)
     {
         return T_VOID;
@@ -6599,6 +9045,10 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             type = operand;
         }
+        else if (op == TOK_AMP && type_is_slice(operand))
+        {
+            type = writable_slice(c, n->a) ? type_make(T_DYN_MUT, type_ref(operand)) : T_NONE;
+        }
         else if (op == TOK_AMP)
         {
             type = type_make(T_PTR, operand);
@@ -6638,16 +9088,37 @@ static TypeId check_expr(Check *c, NodeId id)
         break;
     }
     case AST_PAREN_GROUP:
+        c->expect = want;
         type = check_expr(c, n->a);
         break;
     case AST_STRUCT_LIT:
-        type = check_struct_lit(c, id);
+        if (n->aux == 3) // `{}` where no declaration takes it
+        {
+            diag_at(u, n->tok, "error", "`{}` is the zero value of a declaration's type: for now it is the value "
+                    "of a declaration only, `name: T = {}`, `T name = {}`");
+            type = T_NONE;
+            break;
+        }
+        type = check_struct_lit(c, id, want);
         break;
     case AST_MATCH:
+        int arm_call = stage_method(c, id) ? 1 : stage_call_arm(c, id);
+        if (arm_call == 1)
+        {
+            type = check_expr(c, id);
+            break;
+        }
+        if (n->a && NODE(u, n->a)->kind == AST_MATCH)
+        {
+            stage_method(c, n->a); // `xs.(find(f)).(nil: 0)`: the value is a call, seen as one
+        }
         type = (n->aux & MATCH_STAGE) && n->a && !NEXT(u, n->a) && NODE(u, n->a)->kind == AST_CALL &&
                        call_fails(c, n->a)
                    ? check_error_match(c, id)
                    : check_match(c, id);
+        break;
+    case AST_FOR:
+        type = check_for(c, id);
         break;
     case AST_IF: // if cond then [else other]: a statement
     {
@@ -6670,6 +9141,11 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_INDEX: // a[i]: an array's element, or a []u8's byte (read only)
     {
         TypeId base = check_expr(c, n->a);
+        if (sema_body_field(base)) // `xs[i]` of a vec: its body's element
+        {
+            base = to_body(c, &NODE(u, id)->a, base);
+            n = NODE(u, id);
+        }
         TypeId index = check_expr(c, n->b);
         if (base == T_NONE || base == T_EXTERN)
         {
@@ -6684,10 +9160,21 @@ static TypeId check_expr(Check *c, NodeId id)
             type = T_NONE;
             break;
         }
+        if (n->aux & (INDEX_FROM | INDEX_TO))
+        {
+            type = check_slice(c, id, base);
+            break;
+        }
         if (base == T_STR)
         {
             note_panic(c, PANIC_INDEX);
             type = T_U8;
+            break;
+        }
+        if (type_is_slice(base)) // `xs[i]` of a `[..]T`: its length is checked when it runs
+        {
+            note_panic(c, PANIC_INDEX);
+            type = type_ref(base);
             break;
         }
         if (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)
@@ -6734,7 +9221,9 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_ASSIGN:
     {
         TypeId target = check_expr(c, n->a);
+        c->expect = target;
         TypeId value = check_expr(c, n->b);
+        pw_assign(c, n->a, n->b, n->tok);
         const AstNode *t = NODE(u, n->a);
         SymId field = t->kind == AST_SELECTOR ? u->refs[n->a] : 0;
 
@@ -6757,8 +9246,59 @@ static TypeId check_expr(Check *c, NodeId id)
             }
         }
         TypeId through = t->kind == AST_INDEX ? u->types[t->a] : T_NONE;
-        int by_pointer = type_kind(through) == T_PTR && type_kind(type_ref(through)) == T_ARRAY;
-        if (by_pointer)
+        int by_pointer = (type_kind(through) == T_PTR && type_kind(type_ref(through)) == T_ARRAY) ||
+                         type_kind(through) == T_DYN_MUT; // `parte[0] = 99`: the array it views is written
+        // `g.x[i] = v`: an element of an array field, written as the field itself would be (`g.n = v`)
+        SymId afield = t->kind == AST_INDEX && named->kind == AST_SELECTOR ? u->refs[t->a] : 0;
+        afield = afield && SYM(afield)->kind == SYM_FIELD && type_kind(through) == T_ARRAY ? afield : 0;
+        if (afield)
+        {
+            const Token *name = TOK(u, named->tok);
+            if (!(SYM(afield)->flags & SYM_F_MUT))
+            {
+                diag_at(u, n->tok, "error",
+                        "'%.*s' is immutable (declared `%.*s: T`). Declare it type-first, `T %.*s`, "
+                        "to assign to its elements",
+                        name->len, TSTART(name), name->len, TSTART(name), name->len, TSTART(name));
+            }
+            else if (!fits(value, target))
+            {
+                char a[64], b[64];
+                diag_at(u, n->tok, "error", "cannot assign %s to %s", type_str(value, a, sizeof(a)),
+                        type_str(target, b, sizeof(b)));
+            }
+            else
+            {
+                check_bounds(c, n->b, target);
+            }
+        }
+        else if (t->kind == AST_SELECTOR && type_is_slice(u->types[t->a]) &&
+                 (text_is(TOK(u, t->tok), "len") || text_is(TOK(u, t->tok), "at")))
+        {
+            // `xs.len = n`, `xs.at = a` (R50): the words of a slice a field holds, as std's vec
+            // grows and shrinks its body. Nothing checks them: the struct keeps its own bounds.
+            const AstNode *sl = NODE(u, t->a);
+            SymId sf = sl->kind == AST_SELECTOR ? u->refs[t->a] : 0;
+            if (!sf || SYM(sf)->kind != SYM_FIELD)
+            {
+                diag_at(u, n->tok, "error",
+                        "only a slice a field holds has its `.len` and `.at` assigned (std's vec: `xs.len = n`); "
+                        "slice it instead, `xs[..n]`");
+            }
+            else if (!(SYM(sf)->flags & SYM_F_MUT))
+            {
+                const Token *fname = TOK(&cx.units[SYM(sf)->unit], SYM(sf)->tok);
+                diag_at(u, n->tok, "error", "'%.*s' is immutable (declared `%.*s: T`). Declare it type-first, to "
+                        "assign to its `.len` and `.at`", (int)fname->len, TSTART(fname), (int)fname->len, TSTART(fname));
+            }
+            else if (!fits(value, T_U64))
+            {
+                char a[64];
+                diag_at(u, n->tok, "error", "cannot assign %s to a slice's %.*s (a u64)", type_str(value, a, sizeof(a)),
+                        (int)TOK(u, t->tok)->len, TSTART(TOK(u, t->tok)));
+            }
+        }
+        else if (by_pointer)
         {
             // `p[i] = v` with p: *[N]T: the array p points at is written, as the caller asked by
             // passing `&a` (the pointer itself is not changed)
@@ -6774,7 +9314,9 @@ static TypeId check_expr(Check *c, NodeId id)
         {
             diag_at(u, n->tok, "error",
                     u->types[t->a] == T_STR ? "a []u8 is read only: its bytes cannot be assigned"
-                                            : "only the elements of an array local or parameter can be assigned");
+                    : type_is_slice(u->types[t->a])
+                        ? "a slice ([..]T) is read only: `&x[1..]` makes one that writes x (a *[..]T)"
+                        : "only the elements of an array local, parameter or field can be assigned");
         }
         else if (t->kind == AST_INDEX)
         {
@@ -6821,6 +9363,14 @@ static TypeId check_expr(Check *c, NodeId id)
             diag_at(u, n->tok, "error",
                     "'%.*s' is a context parameter: it cannot be reassigned. To use another one "
                     "from here on, declare `%.*s := ...` in a block, or pass it to the call",
+                    name->len, TSTART(name), name->len, TSTART(name));
+        }
+        else if (local && local->bound == 2)
+        {
+            const Token *name = TOK(u, t->tok);
+            diag_at(u, n->tok, "error",
+                    "'%.*s' is a for's name: the loop gives it each value. To change a value, keep it in "
+                    "a local of your own (`T y = %.*s`)",
                     name->len, TSTART(name), name->len, TSTART(name));
         }
         else if (local && local->bound)
@@ -6879,6 +9429,7 @@ static TypeId check_expr(Check *c, NodeId id)
         c->handled = saved_handled;
         c->guard = saved_guard;
         c->local_ref = 0;
+
         if (n->b) // the value, then the error (guards.md §5)
         {
             const Token *second = TOK(u, n->b);
@@ -6891,6 +9442,14 @@ static TypeId check_expr(Check *c, NodeId id)
                 diag_at(u, n->b, "error", "'%.*s' would be the error of a call: `n, e := f(...)`", second->len,
                         TSTART(second));
             }
+            else if (sema_fn_nil(callee))
+            {
+                int len;
+                const char *fname = symbol_name(callee, &len);
+                diag_at(u, n->b, "error", "'%.*s' gives a value or nil, not an error: `, %.*s` would be nothing to "
+                        "take. Take its nil where it is called, `%.*s(...).(nil: ...)`",
+                        len, fname, second->len, TSTART(second), len, fname);
+            }
             else if (type == T_ERROR && !sema_fn_fails(callee))
             {
                 diag_at(u, n->b, "error", "this call gives only an error: bind it alone, `%.*s := ...`",
@@ -6902,6 +9461,7 @@ static TypeId check_expr(Check *c, NodeId id)
             }
             push_local(c, n->tok, type == T_VOID ? T_NONE : type, 0);
             c->locals[c->nlocals - 1].bound = 1;
+            pw_bind(c, n->tok, n->a);
             push_local(c, n->b, T_ERROR, 0);
             c->locals[c->nlocals - 1].bound = 1;
             c->locals[c->nlocals - 1].err_of = NODE(u, n->a)->kind == AST_CALL ? callee : 0;
@@ -6960,6 +9520,7 @@ static TypeId check_expr(Check *c, NodeId id)
         }
         check_bounds(c, n->a, type); // `x := 3000000000` does not fit the int it becomes
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
+        pw_bind(c, n->tok, n->a);
         c->locals[c->nlocals - 1].bound = 1;
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0);
         c->locals[c->nlocals - 1].call = bound_call;
@@ -6968,6 +9529,15 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_FIELD_DECL: // a local with its type: `name: T = v`, `T name [= v]` (parse_local)
     {
         TypeId declared = resolve_type(u, n->a, c->owner, 1);
+        if (type_is_slice(declared) && (n->flags & AST_F_MUT))
+        {
+            dyn_only_param(u, n->tok); // `[..]u32 ys = xs`: a slice that writes waits (`ys: [..]u32 = xs` reads)
+            declared = T_NONE;
+        }
+        if (n->b && is_zero_literal(u, n->b)) // `c: [3]u16 = {}`: the zero value, as `[3]u16 c` starts
+        {
+            NODE(u, id)->b = 0;
+        }
         if (declared == T_VOID || declared == T_NIL)
         {
             const Token *name = TOK(u, n->tok);
@@ -6979,6 +9549,7 @@ static TypeId check_expr(Check *c, NodeId id)
         if (n->b)
         {
             c->local_ref = frame == 1;
+            c->expect = declared;
             TypeId init = check_expr(c, n->b);
             c->local_ref = 0;
             if (!fits(init, declared))
@@ -7000,6 +9571,7 @@ static TypeId check_expr(Check *c, NodeId id)
             }
         }
         push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
+        pw_bind(c, n->tok, n->b);
         // an *any made here (`a: *any = &p`) is a pair in this frame, as a literal's reference is
         int made_any = n->b && sema_is_any_ref(declared) && !sema_is_any_ref(u->types[n->b]);
         c->locals[c->nlocals - 1].frame = (uint8_t)(frame != 0 || made_any);
@@ -7244,8 +9816,38 @@ uint64_t sema_device_address(SymId s)
 
 static void check_field(Check *c, NodeId decl, SymId owner)
 {
+    TypeId declared = resolve_type(c->u, NODE(c->u, decl)->a, owner, 1);
+    if (NODE(c->u, decl)->b && is_zero_literal(c->u, NODE(c->u, decl)->b)) // `u64 total = {}`
+    {
+        NodeId z = NODE(c->u, decl)->b;
+        if (!(NODE(c->u, decl)->flags & AST_F_MUT) && (type_is_int(declared) || declared == T_BOOL))
+        {
+            c->u->types[z] = declared; // `count: u64 = {}`: a constant, 0 (exact_value)
+            return;
+        }
+        NODE(c->u, decl)->b = 0;
+    }
     const AstNode *n = NODE(c->u, decl);
-    TypeId declared = resolve_type(c->u, n->a, owner, 1);
+    if (NODE(c->u, decl)->aux == FIELD_BODY && owner)
+    {
+        // the nameless field: the struct's body, an array or a slice, and only one
+        if (declared != T_NONE && !type_is_slice(declared) && type_kind(declared) != T_ARRAY)
+        {
+            char got[64];
+            diag_at(c->u, NODE(c->u, decl)->tok, "error", "a struct's nameless field is its body, an array or a "
+                    "slice (`*[..]T`, `[N]T`), not %s: give this field a name", type_str(declared, got, sizeof(got)));
+        }
+        if (sema_body_field(type_make(T_STRUCT, owner)) && sema_body_field(type_make(T_STRUCT, owner)) !=
+            scope_find_token(struct_scope(owner), TOK(c->u, NODE(c->u, decl)->tok)))
+        {
+            diag_at(c->u, NODE(c->u, decl)->tok, "error", "a struct has one nameless field, its body: name the others");
+        }
+    }
+    if (type_is_slice(declared) && !owner) // a module variable of it: a field holds one (the std's vec)
+    {
+        dyn_only_param(c->u, n->tok);
+        return;
+    }
     if (owner)
     {
         check_register(c, decl, owner, declared);
@@ -8226,82 +10828,511 @@ int sema_lower_for_comptime(SymId fn)
     return cx.quiet_errors == errors;
 }
 
-// ---- function kinds: over the call graph ------------------------------------------------------
+// ---- function kinds and effect cards: over the call graph -------------------------------------
 
-static uint8_t kind_closure(SymId fn, int depth);
-
-// The call graph as lists of callees (counting sort by caller), once per set of edges; the
-// kinds are computed again from it.
-static void build_adjacency(void)
+static int fx_where_order(const void *a, const void *b)
 {
-    if (fn_adj_edges == fn_nedges)
+    const FxWhere *x = (const FxWhere *)a, *y = (const FxWhere *)b;
+    return x->fn != y->fn ? (x->fn < y->fn ? -1 : 1) : (x->fx > y->fx) - (x->fx < y->fx);
+}
+
+// Where fn's own first effect fx is: sorted by function once per set of entries, then a search.
+static const FxWhere *where_of(SymId fn, int fx)
+{
+    if (fx_sorted != fx_nwhere)
     {
-        return;
+        qsort(fx_where, fx_nwhere, sizeof(FxWhere), fx_where_order);
+        fx_sorted = fx_nwhere;
     }
-    facts_of((SymId)(cx.syms.size ? cx.syms.size - 1 : 0)); // the table covers every symbol
-    size_t n = fn_facts_cap;
-    fn_adj = (uint32_t *)arena_alloc((n + 1) * sizeof(uint32_t));
-    fn_adj_to = (SymId *)arena_alloc((fn_nedges + 1) * sizeof(SymId));
-    memset(fn_adj, 0, (n + 1) * sizeof(uint32_t));
-    for (size_t e = 0; e < fn_nedges; e++)
+    size_t lo = 0, hi = fx_nwhere;
+    while (lo < hi)
     {
-        fn_adj[fn_edges[e].from + 1]++;
+        size_t mid = (lo + hi) / 2;
+        if (fx_where[mid].fn < fn || (fx_where[mid].fn == fn && fx_where[mid].fx < fx))
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
     }
-    for (size_t i = 0; i < n; i++)
+    return lo < fx_nwhere && fx_where[lo].fn == fn && fx_where[lo].fx == fx ? &fx_where[lo] : NULL;
+}
+
+// The line of a byte offset in u's source: where each line starts is found once per file (a
+// scan from the start for each function --sig prints was O(functions x file)).
+static int line_of(const Unit *u, uint32_t at)
+{
+    static uint32_t *starts;
+    static size_t cap, n;
+    static const char *src;
+    static size_t len;
+    if (src != u->src || len != u->len)
     {
-        fn_adj[i + 1] += fn_adj[i];
+        n = 0;
+        starts = (uint32_t *)grow(starts, &cap, 1, sizeof(uint32_t));
+        starts[n++] = 0;
+        for (size_t k = 0; k < u->len; k++)
+        {
+            if (u->src[k] == '\n')
+            {
+                starts = (uint32_t *)grow(starts, &cap, n + 1, sizeof(uint32_t));
+                starts[n++] = (uint32_t)(k + 1);
+            }
+        }
+        src = u->src;
+        len = u->len;
     }
-    uint32_t *fill = (uint32_t *)arena_alloc((n + 1) * sizeof(uint32_t));
-    memcpy(fill, fn_adj, (n + 1) * sizeof(uint32_t));
-    for (size_t e = 0; e < fn_nedges; e++)
+    size_t lo = 0, hi = n; // the lines that start at or before `at`
+    while (lo < hi)
     {
-        fn_adj_to[fill[fn_edges[e].from]++] = fn_edges[e].to;
+        size_t mid = (lo + hi) / 2;
+        if (starts[mid] <= at)
+        {
+            lo = mid + 1;
+        }
+        else
+        {
+            hi = mid;
+        }
     }
-    for (size_t i = 0; i < n; i++)
+    return (int)lo;
+}
+
+// The function nearest fn (breadth first over the calls that carry it) that has effect fx itself,
+// and the callee of fn the chain goes through (0: fn has it itself). A panic follows the calls
+// whose panics come up, an error those whose errors do; the other effects every call.
+static SymId effect_source(SymId fn, int fx, SymId *through)
+{
+    int mask = fx == EFFECT_STOPS ? EE_PANICS : fx == EFFECT_ERROR ? EE_ERRORS : EE_CALLS | EE_ERRORS | EE_PANICS;
+#define OWN(h)                                                                                     \
+    (fx == EFFECT_STOPS   ? ef_panics[h] != 0                                                     \
+     : fx == EFFECT_ERROR ? (cl_ids[(h) + 1] > cl_ids[h] || (ef_flags[h] & EF_ANY))                 \
+                          : (ef_fx[h] & fx) != 0)
+    *through = 0;
+    if (OWN(fn))
     {
-        fn_facts[i].state = 0;
+        return fn;
     }
-    fn_adj_edges = fn_nedges;
-    // Every function's kind: exact by the walk where there is no cycle; a cycle then settles by
-    // passing kinds back along the edges until nothing changes.
-    for (size_t i = 1; i < n; i++)
+    static SymId *queue, *first;
+    static uint32_t *stamp, gen;
+    static size_t cap;
+    if (cl_n > cap)
     {
-        kind_closure((SymId)i, 0);
+        size_t c1 = cap, c2 = cap, c3 = cap;
+        queue = (SymId *)grow(queue, &c1, cl_n, sizeof(SymId));
+        first = (SymId *)grow(first, &c2, cl_n, sizeof(SymId));
+        stamp = (uint32_t *)grow(stamp, &c3, cl_n, sizeof(uint32_t));
+        memset(stamp + cap, 0, (c3 - cap) * sizeof(uint32_t));
+        cap = c1;
     }
-    for (int changed = 1, rounds = 0; changed && rounds < 10000; rounds++)
+    if (++gen == 0) // (a seen mark per search, without clearing the table each time)
+    {
+        memset(stamp, 0, cap * sizeof(uint32_t));
+        gen = 1;
+    }
+    size_t head = 0, tail = 0;
+    stamp[fn] = gen;
+    queue[tail++] = fn;
+    first[fn] = 0;
+    while (head < tail)
+    {
+        SymId g = queue[head++];
+        for (uint32_t e = cl_adj[g]; e < cl_adj[g + 1]; e++)
+        {
+            SymId h = cl_to[e];
+            if (h >= cl_n || stamp[h] == gen || !(cl_fl[e] & mask))
+            {
+                continue;
+            }
+            stamp[h] = gen;
+            first[h] = g == fn ? h : first[g];
+            if (OWN(h))
+            {
+                *through = first[h];
+                return h;
+            }
+            queue[tail++] = h;
+        }
+    }
+#undef OWN
+    return fn;
+}
+
+// Why fn has effect fx, as --sig and a limit say it: "prints, util.modal:8", or "a mutable module
+// variable, through 'count', util.modal:19". The place is the effect's own (the function's, for
+// an error or a panic).
+int sema_effect_reason(SymId fn, int fx, char *buf, size_t size)
+{
+    effects_close();
+    if (fn >= cl_n)
+    {
+        return snprintf(buf, size, "?");
+    }
+    SymId through;
+    SymId at = effect_source(fn, fx, &through);
+    const FxWhere *w = fx & (FX_KIND | FX_ALLOC) ? where_of(at, fx) : NULL;
+    const char *what = fx == EFFECT_PRINTS     ? "prints"
+                       : fx == EFFECT_DEVICE   ? "a device register"
+                       : fx == EFFECT_GLOBAL   ? "a mutable module variable"
+                       : fx == EFFECT_ERROR    ? "an error can come back"
+                       : fx == EFFECT_STOPS    ? "a panic can stop the program"
+                       : fx == EFFECT_SYSTEM   ? "a system call"
+                                               : "takes the arena";
+    const Unit *u = &cx.units[w ? w->unit : SYM(at)->unit];
+    uint32_t off = 0;
+    if (w)
+    {
+        off = w->at;
+    }
+    else if (SYM(at)->decl)
+    {
+        off = (uint32_t)(TSTART(TOK(u, NODE(u, SYM(at)->decl)->tok)) - u->src);
+    }
+    int line = line_of(u, off);
+    const char *base = strrchr(u->path, '/');
+    int len;
+    const char *name = symbol_name(through, &len);
+    if (!through)
+    {
+        return snprintf(buf, size, "%s, %s:%d", what, base ? base + 1 : u->path, line);
+    }
+    return snprintf(buf, size, "%s, through '%.*s', %s:%d", what, len, name, base ? base + 1 : u->path, line);
+}
+
+// ---- study G1: the branches of a fork only read what they share -------------------------------
+
+static uint32_t *pw_cl; // per function: the parameters it writes through, itself or by its calls
+static size_t pw_cl_cap;
+
+static int pw_seen(SymId fn)
+{
+    return fn < ef_cap && (ef_flags[fn] & EF_SEEN);
+}
+
+// The facts closed over the calls: a function writes what it gives a callee that writes it, and
+// the module's variables when anything it calls writes them.
+static void pw_close(const uint8_t *unknown, size_t nunknown)
+{
+    size_t n = cx.syms.size + 1;
+    pw_cl = (uint32_t *)grow(pw_cl, &pw_cl_cap, n, sizeof(uint32_t));
+    memset(pw_cl, 0, n * sizeof(uint32_t));
+    for (size_t k = 0; k < pw_nown; k++)
+    {
+        pw_cl[pw_own[k].fn] |= pw_own[k].bits;
+    }
+    for (size_t f = 0; unknown && f < n && f < nunknown; f++)
+    {
+        pw_cl[f] |= unknown[f] ? ~0u : 0; // not checked: it may write anything it is given
+    }
+    for (int changed = 1; changed;)
     {
         changed = 0;
-        for (size_t e = 0; e < fn_nedges; e++)
+        for (size_t e = 0; e < pw_nedges; e++)
         {
-            FnFacts *from = &fn_facts[fn_edges[e].from], *to = &fn_facts[fn_edges[e].to];
-            if (to->kind & ~from->kind)
+            const PwEdge *pe = &pw_edges[e];
+            if ((pw_cl[pe->to] & pe->param) && (pw_cl[pe->from] | pe->bits) != pw_cl[pe->from])
             {
-                from->kind |= to->kind;
+                pw_cl[pe->from] |= pe->bits;
+                changed = 1;
+            }
+        }
+        for (size_t e = 0; e < ef_nedges; e++)
+        {
+            const ErrEdge *ee = &ef_edges[e];
+            if ((ee->flags & EE_CALLS) && (pw_cl[ee->to] & PW_GLOBAL) && !(pw_cl[ee->from] & PW_GLOBAL))
+            {
+                pw_cl[ee->from] |= PW_GLOBAL;
                 changed = 1;
             }
         }
     }
 }
 
-// A function's effects with those of everything it calls. In a cycle, a function sees what is
-// known of the others so far; the cycle's members are then done again from the top.
-static uint8_t kind_closure(SymId fn, int depth)
+// The functions the forks call, and those they call in turn, that no check saw (a file the cache
+// skipped): checked now, quietly, for their facts. Those that cannot be are unknown[f].
+static uint8_t *pw_check_reached(size_t *nunknown)
 {
-    FnFacts *f = &fn_facts[fn];
-    if (f->state == 2 || f->state == 1 || depth > 10000)
+    uint8_t *unknown = NULL;
+    *nunknown = 0;
+    for (int round = 0; round < 64; round++)
     {
-        return f->state == 2 ? f->kind : f->fx;
+        size_t n = cx.syms.size + 1; // (checking a body can make symbols: a specialization)
+        uint8_t *reach = (uint8_t *)calloc(n, 1);
+        unknown = (uint8_t *)realloc(unknown, n);
+        if (!reach || !unknown)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        memset(unknown + *nunknown, 0, n - *nunknown);
+        *nunknown = n;
+        for (size_t k = 0; k < pw_nforks; k++)
+        {
+            reach[pw_forks[k].callee] = 1;
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (size_t e = 0; e < pw_nedges; e++)
+            {
+                if (reach[pw_edges[e].from] && !reach[pw_edges[e].to])
+                {
+                    reach[pw_edges[e].to] = changed = 1;
+                }
+            }
+            for (size_t e = 0; e < ef_nedges; e++)
+            {
+                if ((ef_edges[e].flags & EE_CALLS) && reach[ef_edges[e].from] && !reach[ef_edges[e].to])
+                {
+                    reach[ef_edges[e].to] = changed = 1;
+                }
+            }
+        }
+        int checked = 0;
+        for (SymId f = 1; f < n; f++)
+        {
+            if (!reach[f] || pw_seen(f) || SYM(f)->kind != SYM_METHOD || unknown[f])
+            {
+                continue;
+            }
+            if (SYM(f)->decl && !sema_is_generic(f) && sema_lower_for_comptime(f) && pw_seen(f))
+            {
+                checked++;
+            }
+            else
+            {
+                unknown[f] = 1;
+            }
+        }
+        free(reach);
+        if (!checked)
+        {
+            break;
+        }
     }
-    f->state = 1;
-    uint8_t k = f->fx;
-    for (uint32_t e = fn_adj[fn]; e < fn_adj[fn + 1]; e++)
+    return unknown;
+}
+
+static const char *pw_param_name(SymId fn, uint32_t bit, int *len)
+{
+    if (bit == PW_SELF)
     {
-        k |= kind_closure(fn_adj_to[e], depth + 1);
+        *len = 4;
+        return "self";
     }
-    f = &fn_facts[fn];
-    f->kind = k;
-    f->state = 2;
-    return k;
+    const Unit *home = &cx.units[SYM(fn)->unit];
+    int i = 0;
+    for (NodeId p = fn_params(home, fn); p; p = NEXT(home, p), i++)
+    {
+        if (pw_bit(i) == bit)
+        {
+            const Token *t = TOK(home, NODE(home, p)->tok);
+            *len = (int)t->len;
+            return TSTART(t);
+        }
+    }
+    *len = 1;
+    return "?";
+}
+
+// Where fn writes through `bit`: its own write, or one of a function it gives it to ("through
+// 'g'"). A walk over (function, parameter): only an error needs it.
+static void pw_source(SymId fn, uint32_t bit, char *buf, size_t size)
+{
+    enum { MAX_STATES = 256 };
+    SymId fns[MAX_STATES], first[MAX_STATES];
+    uint32_t bits[MAX_STATES];
+    int n = 0;
+    fns[n] = fn, bits[n] = bit, first[n++] = 0;
+    for (int at = 0; at < n; at++)
+    {
+        for (size_t k = 0; k < pw_nown; k++)
+        {
+            if (pw_own[k].fn == fns[at] && (pw_own[k].bits & bits[at]))
+            {
+                const Unit *u = &cx.units[pw_own[k].unit];
+                const char *base = strrchr(u->path, '/');
+                int len;
+                const char *name = first[at] ? symbol_name(first[at], &len) : "";
+                if (first[at])
+                {
+                    snprintf(buf, size, "through '%.*s', %s:%d", len, name, base ? base + 1 : u->path,
+                             line_of(u, pw_own[k].at));
+                }
+                else
+                {
+                    snprintf(buf, size, "%s:%d", base ? base + 1 : u->path, line_of(u, pw_own[k].at));
+                }
+                return;
+            }
+        }
+        for (size_t e = 0; e < pw_nedges + ef_nedges && n < MAX_STATES; e++)
+        {
+            SymId from = e < pw_nedges ? pw_edges[e].from : ef_edges[e - pw_nedges].from;
+            SymId to = e < pw_nedges ? pw_edges[e].to : ef_edges[e - pw_nedges].to;
+            uint32_t param = e < pw_nedges ? pw_edges[e].param : PW_GLOBAL;
+            int gives = e < pw_nedges ? (pw_edges[e].bits & bits[at]) != 0
+                                      : bits[at] == PW_GLOBAL && (ef_edges[e - pw_nedges].flags & EE_CALLS);
+            if (from != fns[at] || !gives || !(pw_cl[to] & param))
+            {
+                continue;
+            }
+            int was = 0;
+            for (int k = 0; k < n && !was; k++)
+            {
+                was = fns[k] == to && bits[k] == param;
+            }
+            if (!was)
+            {
+                fns[n] = to, bits[n] = param, first[n++] = first[at] ? first[at] : to;
+            }
+        }
+    }
+    snprintf(buf, size, "it was not checked here");
+}
+
+static int pw_fork_order(const void *a, const void *b)
+{
+    const PwFork *x = (const PwFork *)a, *y = (const PwFork *)b;
+    if (x->u != y->u)
+    {
+        return x->u->id < y->u->id ? -1 : 1;
+    }
+    if (x->at.off != y->at.off)
+    {
+        return x->at.off < y->at.off ? -1 : 1;
+    }
+    if (x->param != y->param)
+    {
+        return x->param < y->param ? -1 : 1;
+    }
+    return (x->callee > y->callee) - (x->callee < y->callee);
+}
+
+// Once every body is checked: no branch of a fork writes what the branches share (study G1). A
+// branch is given the fork's value, and the module's variables are everyone's; a device register
+// is touched in an order, so a branch touches none.
+static void pw_imms_finish(const uint8_t *unknown, size_t nunknown);
+void sema_forks_finish(void)
+{
+    if (!pw_nforks && !pw_nimms)
+    {
+        return;
+    }
+    size_t nunknown;
+    uint8_t *unknown = pw_check_reached(&nunknown);
+    effects_close();
+    pw_close(unknown, nunknown);
+    qsort(pw_forks, pw_nforks, sizeof(PwFork), pw_fork_order);
+    for (size_t k = 0; k < pw_nforks; k++)
+    {
+        const PwFork *f = &pw_forks[k];
+        if (k && pw_fork_order(f, &pw_forks[k - 1]) == 0)
+        {
+            continue; // a body checked twice (for the compiler too): its fork once
+        }
+        if (f->callee < nunknown && unknown[f->callee] && cx.units[SYM(f->callee)->unit].errors)
+        {
+            continue; // its body did not check: that is reported already
+        }
+        int len;
+        const char *name = symbol_name(f->callee, &len);
+        char where[300];
+        if (f->param && (pw_cl[f->callee] & f->param))
+        {
+            int pl;
+            const char *param = pw_param_name(f->callee, f->param, &pl);
+            pw_source(f->callee, f->param, where, sizeof(where));
+            diag_tok(f->u, &f->at, "error",
+                     "the branches of a fork only read what they share, and '%.*s' writes through '%.*s' "
+                     "(its parameter '%.*s', %s): give this branch a copy of its own, or write after the fork",
+                     len, name, (int)f->arg.len, TSTART(&f->arg), pl, param, where);
+        }
+        else if (!f->param && (pw_cl[f->callee] & PW_GLOBAL))
+        {
+            pw_source(f->callee, PW_GLOBAL, where, sizeof(where));
+            diag_tok(f->u, &f->at, "error",
+                     "the branches of a fork only read what they share, and '%.*s' writes a module variable "
+                     "(%s): write it after the fork",
+                     len, name, where);
+        }
+        else if (!f->param && f->callee < cl_n && (cl_fx[f->callee] & FX_DEVICE))
+        {
+            sema_effect_reason(f->callee, EFFECT_DEVICE, where, sizeof(where));
+            const char *said = "a device register, "; // (what the reason starts with)
+            const char *place = strncmp(where, said, strlen(said)) == 0 ? where + strlen(said) : where;
+            diag_tok(f->u, &f->at, "error",
+                     "a device register is touched in an order, and '%.*s' touches one in a branch of a fork "
+                     "(%s): touch it before or after the fork",
+                     len, name, place);
+        }
+        else if (!f->param && f->callee < cl_n && (cl_fx[f->callee] & FX_SYSTEM))
+        {
+            sema_effect_reason(f->callee, EFFECT_SYSTEM, where, sizeof(where));
+            const char *said = "a system call, "; // (what the reason starts with)
+            const char *place = strncmp(where, said, strlen(said)) == 0 ? where + strlen(said) : where;
+            diag_tok(f->u, &f->at, "error",
+                     "a system call is made in an order, and '%.*s' makes one in a branch of a fork (%s): make "
+                     "it before or after the fork",
+                     len, name, place);
+        }
+    }
+    pw_imms_finish(unknown, nunknown);
+    free(unknown);
+    pw_nforks = 0;
+}
+
+// Each reference to an immutable local given to a function that writes through it is an error.
+static int pw_imm_order(const void *a, const void *b)
+{
+    const PwImm *x = (const PwImm *)a, *y = (const PwImm *)b;
+    if (x->u != y->u)
+    {
+        return x->u->id < y->u->id ? -1 : 1;
+    }
+    if (x->name.off != y->name.off)
+    {
+        return x->name.off < y->name.off ? -1 : 1;
+    }
+    return (x->callee > y->callee) - (x->callee < y->callee);
+}
+
+static void pw_imms_finish(const uint8_t *unknown, size_t nunknown)
+{
+    qsort(pw_imms, pw_nimms, sizeof(PwImm), pw_imm_order);
+    for (size_t k = 0; k < pw_nimms; k++)
+    {
+        const PwImm *f = &pw_imms[k];
+        if ((k && pw_imm_order(f, &pw_imms[k - 1]) == 0) || !(pw_cl[f->callee] & f->param) ||
+            (f->callee < nunknown && unknown[f->callee] && cx.units[SYM(f->callee)->unit].errors))
+        {
+            continue; // (a body checked twice: once; one that did not check: reported already)
+        }
+        int len, pl, nl = (int)f->name.len;
+        const char *name = symbol_name(f->callee, &len), *ns = TSTART(&f->name);
+        const char *param = pw_param_name(f->callee, f->param, &pl);
+        char where[300];
+        pw_source(f->callee, f->param, where, sizeof(where));
+        char fix[200];
+        if (f->how == 1)
+        {
+            snprintf(fix, sizeof(fix), "declare it type-first, `T %.*s = ...`", nl, ns);
+        }
+        else
+        {
+            snprintf(fix, sizeof(fix), "declare it type-first, `T %.*s`%s", nl, ns,
+                     f->stage ? " (`vec(u8) xs = {}`)" : "");
+        }
+        char said[120];
+        snprintf(said, sizeof(said), f->how == 1 ? "bound with `%.*s := ...`" : "declared `%.*s: T`", nl, ns);
+        diag_tok(f->u, &f->name, "error",
+                 "%s'%.*s' is immutable (%s), and '%.*s' writes through %s (its parameter '%.*s', %s): %s",
+                 f->how == 3 ? "parameter " : f->how == 2 ? "local " : "", nl, ns, said, len, name,
+                 f->stage ? "the reference the call takes of it" : "the reference", pl, param, where, fix);
+    }
+    pw_nimms = 0;
 }
 
 // The kind of a function, as `--sig` prints it: "both", "run time  (prints, at util.modal:8)",
@@ -8317,77 +11348,42 @@ const char *sema_fn_kind(SymId fn, char *buf, size_t size)
     {
         return "compile time  (declared in mod.modal)";
     }
-    if (fn >= fn_facts_cap || !fn_facts[fn].checked)
+    effects_close();
+    if (fn >= cl_n || !(ef_flags[fn] & EF_SEEN))
     {
         return "";
     }
-    build_adjacency();
-    uint8_t k = kind_closure(fn, 0);
+    uint8_t k = cl_fx[fn] & FX_KIND;
     if (!k)
     {
         return "both";
     }
-    // The reason given: output first, then a device, then a variable; found in the function
-    // itself, or along the chain of callees through which it has it.
-    int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : FX_MUTABLE;
-    int bit = fx == FX_OUTPUT ? 0 : fx == FX_DEVICE ? 1 : 2;
-    // The nearest function with the effect itself (breadth first over the calls), and the
-    // callee of `fn` that leads to it.
-    SymId at = fn, through = 0;
-    if (!(fn_facts[fn].fx & fx))
+    // The reason given: output first, then a device, then a system call, then a variable.
+    int fx = k & FX_OUTPUT ? FX_OUTPUT : k & FX_DEVICE ? FX_DEVICE : k & FX_SYSTEM ? FX_SYSTEM : FX_MUTABLE;
+    char why[300];
+    sema_effect_reason(fn, fx, why, sizeof(why));
+    snprintf(buf, size, "run time  (%s)", why);
+    return buf;
+}
+
+// The calls from a function outside `domain` into one of its functions, from position *at in the
+// calls on: 1 with the next one, 0 when there are no more. (The same call can come more than
+// once: a body checked again for the compiler notes its calls again.)
+int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee)
+{
+    for (; *at < ef_nedges; (*at)++)
     {
-        size_t n = fn_facts_cap;
-        SymId *queue = (SymId *)arena_alloc(n * sizeof(SymId));
-        SymId *first = (SymId *)arena_alloc(n * sizeof(SymId)); // the callee of fn it was reached by
-        uint8_t *seen = (uint8_t *)arena_alloc(n);
-        memset(seen, 0, n);
-        size_t head = 0, tail = 0;
-        seen[fn] = 1;
-        queue[tail++] = fn;
-        first[fn] = 0;
-        while (head < tail && at == fn)
+        SymId f = ef_edges[*at].from, g = ef_edges[*at].to;
+        if (cx.units[SYM(g)->unit].domain == domain && cx.units[SYM(f)->unit].domain != domain &&
+            SYM(g)->kind == SYM_METHOD)
         {
-            SymId g = queue[head++];
-            for (uint32_t e = fn_adj[g]; e < fn_adj[g + 1]; e++)
-            {
-                SymId h = fn_adj_to[e];
-                if (seen[h])
-                {
-                    continue;
-                }
-                seen[h] = 1;
-                first[h] = g == fn ? h : first[g];
-                if (fn_facts[h].fx & fx)
-                {
-                    at = h;
-                    through = first[h];
-                    break;
-                }
-                queue[tail++] = h;
-            }
+            *caller = f;
+            *callee = g;
+            (*at)++;
+            return 1;
         }
     }
-    const FnFacts *f = facts_of(at);
-    const char *what = fx == FX_OUTPUT ? "prints" : fx == FX_DEVICE ? "a device register" : "a mutable module variable";
-    const Unit *u = &cx.units[f->unit];
-    int line = 1;
-    for (const char *p = u->src; p < u->src + f->at[bit] && p < u->src + u->len; p++)
-    {
-        line += *p == '\n';
-    }
-    const char *base = strrchr(u->path, '/');
-    int len;
-    const char *name = symbol_name(through ? through : at, &len);
-    if (at == fn)
-    {
-        snprintf(buf, size, "run time  (%s, %s:%d)", what, base ? base + 1 : u->path, line);
-    }
-    else
-    {
-        snprintf(buf, size, "run time  (%s, through '%.*s', %s:%d)", what, len, name, base ? base + 1 : u->path,
-                 line);
-    }
-    return buf;
+    return 0;
 }
 
 // What print shows for a function value (std.md §13): its name and its signature as made,
@@ -8445,7 +11441,16 @@ size_t sema_fn_text(Unit *u, SymId fn, char *buf, size_t cap)
 
 static void check_tables_reset(void)
 {
-    nspecs = 0; // (the blocks stay allocated)
+    for (uint32_t i = 0; i < nspecs; i++) // the blocks stay allocated; their bindings go
+    {
+        spec_bindings_free(SPEC_AT(i));
+    }
+    nspecs = 0;
+    for (uint32_t g = 0; g < ngenerics; g++)
+    {
+        free(generics[g].index);
+        free(generics[g].names);
+    }
     ngenerics = 0;
     if (spec_syms)
     {
@@ -8460,14 +11465,18 @@ static void check_tables_reset(void)
     {
         memset(ef_panics, 0, ef_cap);
         memset(ef_flags, 0, ef_cap);
+        memset(ef_fx, 0, ef_cap);
     }
     ef_nedges = ef_nids = 0;
     ef_seen_count = 0;
+    fx_nwhere = fx_sorted = 0;
+    ef_changes++;
     nerror_syms = 0;
     error_syms_upto = 1;
     error_syms_known = error_ids_stable = 0;
     err_matches = NULL; // (in the arena)
     nerr_matches = err_matches_cap = 0;
+    pw_nown = pw_nedges = pw_nforks = 0;
     ntaken = nknown = 0;
     ncaptures = 0;
     ngeneric_names = 0;
@@ -8485,4 +11494,30 @@ static void check_tables_reset(void)
     placed_body = 0;
     decl_last_first = decl_last = 0;
     layout_reset();
+}
+
+// The effect card of a function: its effects and those of everything it calls, and whether an
+// error or a panic can come back from it (what a boundary `n, e := f()` handles does not).
+int sema_effects(SymId fn)
+{
+    effects_close();
+    if (!fn || SYM(fn)->kind != SYM_METHOD || fn >= cl_n || !(ef_flags[fn] & EF_SEEN))
+    {
+        return -1;
+    }
+    int fx = cl_fx[fn] & (FX_KIND | FX_ALLOC);
+    uint8_t panics;
+    const uint64_t *ids;
+    uint32_t n;
+    int any;
+    sema_error_set(fn, &panics, &ids, &n, &any);
+    if (n || any)
+    {
+        fx |= EFFECT_ERROR;
+    }
+    if (panics)
+    {
+        fx |= EFFECT_STOPS;
+    }
+    return fx;
 }

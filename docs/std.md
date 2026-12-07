@@ -45,7 +45,24 @@ not from a local of the caller. No new syntax is needed.
 std/
   mod.modal      -- the domain, and its face: assert := import("./debug").assert
   debug.modal    -- assert
+  build.modal    -- build.domain(...).allow(...): a domain's effect limit, for a build.modal
+  io.modal       -- io.file (io.print is still the compiler's, §4)
+  file.modal     -- file.read(path, &buf): Linux, over sys.call
+  array.modal    -- an array's methods: each, map, fold, find, walk (§9)
+  bytes.modal    -- the same for a []u8, through a stage: s.(each(...)) (§9)
 ```
+
+- **`std.build`** (study C2, `docs/study.md`): what a project's own `build.modal` uses. That file
+  sits beside the entry file and is Modal: the compiler checks it with the program, computes its
+  module-level values and reads each `build.limit` among them; nothing of it is generated.
+  `net := build.domain("net").allow("prints").allow("stops")` says that the functions of domain
+  `net` called from outside it may print and stop the program, and nothing else (the effects are
+  those of a function's card in `--sig`: prints, device, global, error, stops, allocates, system;
+  system is a Linux call through `std.sys.call`). A call
+  into net whose function does more is an error at the limit, with the chain of calls to the
+  effect (`examples/errors/limit`). The fields of `limit` keep their bytes though no Modal code
+  reads them: the compiler does, as with std's `type`. While a build.modal is present the cache
+  is off: it skips checking files, and a limit needs every card (stage F keeps the cards).
 
 - **Where std is found:** `$MODAL_STD`, else `std/` next to the compiler's executable (`find_std`
   in `main.c`).
@@ -86,10 +103,13 @@ bool assert(bool ok, site: site) {
 |---|---|---|
 | `print` (and `write`) formatting numbers, bools and strings | variadic over types; and a number formatted in Modal is 2.1× the C stencil without arrays (§6; speed first) | arrays, under the speed gate below (tail calls, the inline sink and constant division are done, §28); then §7 for `print` itself |
 | `std.sys.put` | the target's byte sink: the end of every output path | stays a target primitive |
+| `std.sys.call` | a Linux system call (number, then up to six arguments; an i64 back), the effect `system` | stays a target primitive; std.io.file is written over it |
 | the native runtime's `rt_write_*`, the C prelude's `m_write_*`, the generated `sink_*` MIR | formatting, as above | the same step as `print` |
 
-`import("std").io.print` and `import("std").sys.put` keep their paths. `std.io` and `std.sys` are
-the compiler's namespaces, so no std file is read for them (`compiler_namespace` in `module.c`).
+`import("std").io.print`, `import("std").sys.put` and `import("std").sys.call` keep their paths.
+`std.io` and `std.sys` are the compiler's namespaces, so no std file is read for them
+(`compiler_namespace` in `module.c`), except `import("std").io.file`, which is std/io.modal's
+(study, I4).
 
 **The speed gate** for moving formatting into Modal:
 - `make bench` exec times, plus an output-heavy example (many numbers printed), must match the
@@ -343,6 +363,90 @@ at compile time, so what the program does at run time is known before it runs:
   grow-only, shrink-only and grow-and-shrink arrays, which need an allocator (the `arena`
   context). Built since: arrays of structs (context.md §62), `xs.len` and `xs: []T` parameters,
   arrays as results, written in the caller's place (§64). Not yet: array literals, slices.
+- **`[..]T`, a slice: a length only the run knows** (the owner, R40). The owner's names: `[N]T` an
+  array of a written length; `[..]T` a slice; `[]T` a raw array whose length the compiler measures
+  from what the program does (it grows when an expression grows it, and shrinks when one shrinks
+  it; today, a parameter whose length its argument gives); arrays that only grow or only shrink
+  have no syntax yet, and will not be symbols (study, "À espera do dono: o tipo array da std"). `sum(xs: [..]u32)` is one function
+  for every length: it takes a `[4]u32`, a `[7]u32` or `&a`, as an address and a length (two
+  words), where `xs: []T` makes one function per length. `xs[i]` is checked against `xs.len`
+  when it runs, `for x: xs` walks it, and it is passed on as it is; a type variable works
+  (`T first(xs: [..]T): xs[0]`). For now it is an immutable parameter's type only, read in place:
+  its elements cannot be assigned, and a local, a result, a field or a mutable parameter of it
+  is an error until std's `array` and `vec` (study, "À espera do dono: o tipo array da std").
+  `[]u8` keeps its own representation (the string's: a pointer to its length and bytes).
+- **Slices** (the owner, R44, R46): `x[2..]` is the elements from 2 to the end, `x[..2]` those
+  from 0 to 2, `x[1..3]` from 1 to 3 (`..` takes its end, as `for i: 0..3` does; `x[2..1]` is
+  empty), each a `[..]T` over x's own elements (nothing is copied); a slice slices again
+  (`parte[..2]`), goes to a `[..]T` parameter, or is bound to an immutable local (`parte :=
+  x[2..]`, `ys: [..]u32 = x`). A bound the compiler knows is checked now, any other when it runs
+  ("slice out of range"). A `[]u8` is not sliced yet.
+- **A slice that writes, `*[..]T`** (R45), as Rust's `&mut y[1..]`: `parte_mut := &y[1..]`, then
+  `parte_mut[0] = 99` writes y[1]. `&` makes one from a slice of an array declared type-first,
+  of what a pointer points to, or of another slice that writes (its own slices write too); `&y`
+  of an array goes to a `*[..]T` parameter as well. A `*[..]T` goes where a `[..]T` is asked
+  (writing is given up); a `[..]T` never becomes one.
+- **A struct's nameless field is its body** (R47, as Go's embedding): in `bag: struct { *[..]u32,
+  u64 cap }`, `b[i]`, `b.len`, `b[1..]` and `for x: b` are of the body. A literal gives it as a
+  value without a name, `bag{ &a[1..], cap: 4 }`, or leaves it out (an empty slice). One per
+  struct, an array or a slice. A slice may be a field now (not a module variable): std's `vec`
+  will hold its elements in one.
+- **Type functions** (R48): `pair(T: type): struct { T a, T b }` gives a struct for each type,
+  `p: pair(u8) = {}`, `pair(u64) q = {}`. Each is made once, from the struct's text, with T the
+  type given (`pair(point)` too). For now: the struct's field types are the parameters, numbers
+  and other type functions' structs (a struct of the defining file is not seen by name), a literal
+  `pair(u8){ ... }` and `sizeof(pair(u8))` are not written yet. A function over one is generic by a
+  type variable (R49): `swap(p: *pair(T))`, `T total(p: pair(T))` read T from the struct given.
+- **A slice's words** (R50): `xs.at` is a slice's address (a u64), as `xs.len` is its length. Where
+  a field holds the slice (a mutable one), both are assigned: `xs.len = xs.len + 1`, `xs.at =
+  u64(at)`. Nothing checks them: the struct that holds the slice keeps its own bounds (std's vec,
+  with its `cap`). Elsewhere a slice is sliced instead, `xs[..n]`.
+- **A stage gives a reference** (R50): when the function a stage names takes a reference first
+  (`push(xs: *vec(T), v: T)`), `xs.(push: v)` is `push(&xs, v)` and `xs.(pop)` is `pop(&xs)`; the
+  value is a place (a name, a field, an element) of a struct or an array. A stage on a struct a
+  type function made also reaches the functions of the file that declares it, as an array's reach
+  std/array.modal's: `xs.(push: v)` with only `vec` imported.
+- **A reference to an immutable is read only** (the owner, R52): `a: [3]u32 = {}`, `q := point{...}`
+  and a type-last parameter may be given by reference to a function that reads (`show(&q)`), not to
+  one that writes through that parameter, itself or by a function it calls (`fill(&a)` is an
+  error that names where it writes). A stage's reference too: `xs.(push: v)` needs `vec(u8) xs`.
+  Not followed yet: a reference kept in a local first (`r := &a`, then `fill(r)`).
+- **std's vec** (R51, std/vec.modal): `vec := import("std").vec`, then `vec(u8) xs = {}` (empty,
+  no memory; type-first, since push writes it), `xs.(push: 'h')` or `xs.push('h')` (R53: the same
+  call, `push(&xs, 'h')`; not a method the type holds), `c := xs.(pop)`, `xs.(free)`. A vec is `vec(T: type): struct {
+  *[..]T, u64 cap }`: `xs[i]`, `xs.len`, `xs[1..]`, `for x: xs` are its body's. The memory is the
+  system's, asked in Modal: room for 8 at the first push (mmap), twice as much when full (mremap:
+  the system moves the pages). Linux only, as std.io.file. Popping an empty vec stops the program
+  (its index is out of range).
+- **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
+  storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
+  are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the
+  name, so a chain reads `xs.(map(twice)).(fold(u64(0), add))` and `xs.(find(f)).(nil: 0)`. The
+  compiler loads std/array.modal (std/bytes.modal for a []u8) when a program first names one (the
+  `print` of `import("std").io` alone does not load std). The index is the function's own: no
+  caller passes it.
+  - **The owner's stage form** (R41): `xs.(push: v)` is `push(xs, v)`, and `xs.(pop)` is
+    `pop(xs)`: an arm whose pattern names a function, not a value, calls it with the stage's value
+    first. `xs.(find: (v): v > 1).(nil: 0)`, `xs.(map: twice)`, `xs.(each: (i, v): ...)`. A name of a
+    value stays a pattern (`n.(limit: 0)`), and `error`/`nil` keep their meaning.
+  - `xs.(each(x: ...))`, `xs.(each((i, x): ...))`: f of each element, in order; with two
+    parameters it gets the index too (the literal's parameters choose the definition).
+  - `xs.(map(x: ...))`, a new array; `xs.(fold(acc, (a, x): ...))`, one value.
+  - `xs.(find(x: cond))`: the first element taken, or nil (`xs.(find(x: x > 3)).(nil: 0)`).
+  - `xs.(walk((i, x): n))`: a cursor for steps that vary (a token, a record). The step says how
+    many elements to move on from i; 0 stops, and so does the end, so every turn moves on or ends.
+  - A literal's body may be a block, `(i, x): { ... }`, when it gives nothing.
+  - A `[]u8` (its length known only when the program runs) reaches std/bytes.modal's `each`,
+    `fold`, `find` and `walk`, one function for every []u8, not one per length; no `map` yet (its
+    result would have a length only the run knows).
+  - **Methods** will belong to a std type, in std/array.modal, for a program that uses std: the
+    owner's design, still open (study, "À espera do dono: o tipo array da std").
+- **`for` (study, I1):** the guide's §6 has it: `for x: xs`, `for i, x: xs`, `for i: lo..hi`.
+- **A result's length from its body (study, I3):** `[.]u32 squares(u32 n) { [11]u32 out ... return
+  out }` is a `[11]u32`. The length is the array a `return` gives: a local declared `[N]T name`
+  (or `r := ...` of one), an array parameter, or a call with an array result; a call of the
+  function itself gives nothing, so a recursion's other return says. Every return is held to the
+  type found, as for a written length. `[.]` is a result only.
 
 ## 10. Struct literals and visibility by use (built, context.md §36, §37)
 
@@ -443,12 +547,25 @@ functions, with no cost to speed and nothing that helps reverse engineering.
   `load`) reads field number i, i known while compiling. A parameter given to it is known while compiling (no marker), so the function is
   made per value; arms on those values are decided while compiling, which ends a recursion:
   `(_, _, fieldsof(T)): 0` then `_: u64(field(v, i)) + soma(T, v, i + 1)`.
+- **A struct made from another's fields** (study E2, built 2026-12-06): at module level,
+  `grid := type.each(point, F: [1024]F)` binds a struct with point's fields, in their order,
+  with their names and mutability; the type of each is the rule's body with `F` standing for
+  that field's type in point. Every name is still written by hand, in point. The compiler writes
+  the struct as text, a unit of its own (`grid: struct { [1024]F x, [1024]F y }`, shown as
+  `main.modal (grid := type.each)` in a diagnostic), declares it like any file, and `grid` names
+  it in the file that wrote the binding, before any body is checked: the rule's other names
+  resolve there, and a method with `self: grid` is attached to it. point may be of another file
+  (`type.each(geo.point, ...)`, `p := import("./geo").point`) or made the same way. Field
+  initial values and point's methods are not carried. A struct that is not one, a register
+  block, and a call in a body are errors. Not yet: an array field (`[N]F`), which no backend
+  lays out inside a struct today.
 
 ## 12. `--audit` (built, context.md §39)
 
 `modal --audit file`: the domains each one uses and what of them; the functions main does not
-reach, and those only the compiler runs; every guard left at run time with its place and reason;
-recursion that is not a tail call; the writes to the system. It is made of what the compiler
+reach, and those only the compiler runs; the effects each domain brings in to the functions
+calling it, and its limit in build.modal if it has one; every guard left at run time with its
+place and reason; recursion that is not a tail call; the writes to the system. It is made of what the compiler
 knows anyway, and a normal compile does none of it.
 
 ## 13. A call bound to a name (built, context.md §51)
@@ -486,6 +603,8 @@ The owner's notes in run/arms.modal and decisions (2026-11-14). No word, no oper
 word := c.(48..57: "a digit", _: "not a digit")   -- a match as a stage
 x := u64(5).(double).(double)                     -- x.(f) is f(x): 20
 n.(0..10: n + 1).(seven()).(print).(_: print("big"))
+u8 y = read().(+ 2).(double)                      -- the value on the left: (read() + 2) * 2
+x.(2: print("two"), else: print("not two"))       -- `else:` takes the rest
 ```
 
 - **A stage of arms** is a match on the value before it.
@@ -497,6 +616,15 @@ n.(0..10: n + 1).(seven()).(print).(_: print("big"))
   (`.(seven())`). Before any arm it applies to the value itself. After a stage of several
   arms it is an error (which arm?): put it inside the arm. A match on an intermediate value
   goes inside the function, by convention, or in a nested chain (`f(n).(0: ..., _: ...)`).
+- **An operator first takes the value on its left** (study §1.2): `x.(+ 2)` is `x + 2`,
+  `read().(+ 2)` reads once, `x.(double).(+ 2)` adds to `double`'s result, and after an open
+  arm it continues that arm (`x.(2: 7).(+ 1)`). The operator is any binary one that cannot
+  start a value: `+ / < > <= >= == != and or`; the rest binds as written (`.(+ 2 * 3)` adds 6).
+  `-` and `*` start a value (`x.(-2)` is −2, `x.(*p)` reads p): write `x.(x - 2)`.
+- **`else:` is the last arm** (study §1.2): a wildcard like `_`, in a stage, a chain
+  (`x.(2: a).(else: b)`) or a block of arms (`if c { 1: a, else: b }`). An arm after it never
+  runs, and the error names the line of the `else:`. `_` stays for a place in several values
+  (`(0, _): ...`).
 - **A stage is partial:** what no arm takes goes on, as the stage's value (it must fit the
   arms' type, or end with `_`), or nothing for a statement. `if value { arms }` stays
   exhaustive.

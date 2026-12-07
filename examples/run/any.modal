@@ -27,8 +27,8 @@ grow(a: *any) {
     }
 }
 main(): u8 {
-    p := point{ x: 3, y: 4 }
-    s := span{ lo: 2, hi: 9 }
+    point p = point{ x: 3, y: 4 }
+    span s = span{ lo: 2, hi: 9 }
     n: u32 = 5
     print(size(&p), size(&s), size(&n))
     grow(&p)

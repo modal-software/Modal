@@ -263,9 +263,11 @@ static void scan_facts(const Token *t, size_t n)
             fact_fit(k->match);
             F.bits[k->match] |= FN_ZEROED;
         }
-        else if (k->kind == TOK_IDENTIFIER && t[i + 1].kind == TOK_LBRACE && t[i + 1].off == k->off + k->len &&
-                 t[i + 1].match > i + 1) // `T{ ... }`, the brace right after the name: a literal
+        else if ((k->kind == TOK_IDENTIFIER || k->kind == TOK_DOT) && t[i + 1].kind == TOK_LBRACE &&
+                 t[i + 1].off == k->off + k->len && t[i + 1].match > i + 1)
         {
+            // `T{ ... }`, the brace right after the name: a literal; `v.{ ... }`, a fork without its
+            // type, makes one too (of the struct of the place it goes: its names are fields)
             size_t close = t[i + 1].match;
             for (size_t j = i + 2; j < close;)
             {
@@ -331,14 +333,14 @@ static void gather_facts(void)
         return;
     }
     F.done = 1;
-    for (uint16_t d = 0; d < cx.ndomains; d++)
+    for (uint32_t d = 0; d < cx.ndomains; d++)
     {
         if (domain_config_bool(d, "implicit_self", 0))
         {
             F.off = 1; // a bare name may be a field: the tokens cannot tell
         }
     }
-    for (uint16_t i = 0; i < cx.nunits && !F.off; i++)
+    for (uint32_t i = 0; i < cx.nunits && !F.off; i++)
     {
         Unit *u = &cx.units[i];
         if (u->broken || u->provided || !u->src)
@@ -465,9 +467,12 @@ int layout_field_use(SymId field, uint64_t *value)
         int use = FIELD_KEPT;
         SymId s = SYM(field)->owner;
         gather_facts();
-        if (!F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
+        // a struct's nameless field (its body) is read and written without its name: always kept
+        int body = SYM(field)->kind == SYM_FIELD && NODE(&cx.units[SYM(field)->unit], SYM(field)->decl)->aux == FIELD_BODY;
+        if (!body && !F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
             !sema_is_any(s) && !(sema_std_type() && SYM(s)->unit == SYM(sema_std_type())->unit) &&
-            !struct_marked(s, FN_PINNED)) // std's any, type and member: read by the compiler
+            !module_build_struct(s) &&
+            !struct_marked(s, FN_PINNED)) // std's any, type and member, build's limit: read by the compiler
         {
             NameId name = cx.sym_names[field];
             uint8_t bits = name < F.n ? F.bits[name] : 0;
@@ -636,6 +641,9 @@ Layout type_layout(TypeId t)
         return (Layout){tg->ptr_size, tg->ptr_size};
     case T_STRUCT:
         return struct_layout(type_ref(t));
+    case T_DYN: // `[..]T`: the elements' address, then how many
+    case T_DYN_MUT:
+        return (Layout){16, 8};
     case T_ARRAY: // its elements, one after another
     {
         Layout e = type_layout(type_ref(t));

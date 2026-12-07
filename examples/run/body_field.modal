@@ -1,0 +1,25 @@
+-- A struct's nameless field is its body (the owner, after R46, as Go's embedding): `b[i]`, `b.len`,
+-- `b[1..]` and `for x: b` are of it. A literal gives it as a value without a name, or leaves it
+-- out (an empty slice). A slice may be a field now: std's vec holds its elements in one.
+print := import("std").io.print
+bag: struct {
+    *[..]u32
+    u64 cap
+}
+u64 total(b: bag) {
+    u64 t
+    for x: b { t = t + u64(x) }
+    return t
+}
+main(): u8 {
+    [4]u32 a
+    a[2] = 5
+    bag e = {}
+    print(e.len, e.cap)
+    bag b = bag{ &a[1..], cap: 4 }
+    b[0] = 9
+    print(b.len, b[0], b[1], a[1], total(b), b[1..].len)
+    b = bag{ &a[..1], cap: 2 }
+    print(b.len, b[1], b.cap)
+    return 0
+}

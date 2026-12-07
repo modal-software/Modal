@@ -1,0 +1,6 @@
+-- `u32 a, b` that could take two types, and a group given one value (study, I5).
+nil f(u32 a, b, c: u8) {}
+main(): u8 {
+    u32 x, y = 3
+    return 0
+}

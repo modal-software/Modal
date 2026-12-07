@@ -2414,6 +2414,11 @@ static void emit_regs(const MirFunc *f)
                 emit(ST_guarded_call, H(f->frame_size), in->var, 0, (SymId)in->imm, 0);
                 break;
             }
+            if (in->sub == MIR_CALL_SYS) // a system call: its values in the window, as a call's
+            {
+                emit(ST_sys, H(f->frame_size), 0, 0, 0, 0);
+                break;
+            }
             regs_call(f, (SymId)in->imm);
             break;
         case MIR_RET:
@@ -2645,6 +2650,11 @@ static void emit_stencils(const MirFunc *f)
                     emit(ST_copy, j, f->frame_size + j, 0, 0, 0);
                 }
                 emit(ST_tail, 0, 0, 0, (SymId)in->imm, 0);
+                break;
+            }
+            if (in->sub == MIR_CALL_SYS)
+            {
+                emit(ST_sys, f->frame_size, 0, 0, 0, 0);
                 break;
             }
             emit(in->sub == MIR_CALL_GUARD ? ST_guarded_call : ST_call, f->frame_size,
@@ -3018,8 +3028,8 @@ static size_t const_entry(void)
 //   - the runtime context and its output buffer, in the entry's frame;
 //   - the runtime functions at the bottom of the deepest chain.
 // So the value stack is sized exactly instead of a fixed 512 KB, and a program over the budgets
-// its mod.modal sets (max_code, max_ram) is an error now, not a crash on the device.
-// A program that calls itself has no known depth: it gets `stack` bytes (mod.modal, 512 KB if
+// its build.modal sets (max_code, max_ram) is an error now, not a crash on the device.
+// A program that calls itself has no known depth: it gets `stack` bytes (build.modal, 512 KB if
 // not set), and the report names a function of the cycle.
 
 typedef struct
@@ -3228,12 +3238,10 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
     }
     uint64_t ram = entry + calls + runtime;
     uint64_t code = nat.len;
-    // On bare metal the memory map is the budget unless mod.modal asks for less.
+    // On bare metal the memory map is the budget unless build.modal asks for less.
     int bare = target_get()->os == TOS_NONE;
-    uint64_t max_code = domain_config_int(u->domain, "max_code",
-                                          bare ? domain_config_int(u->domain, "flash_size", 0) : 0);
-    uint64_t max_ram = domain_config_int(u->domain, "max_ram",
-                                         bare ? domain_config_int(u->domain, "ram_size", 0) : 0);
+    uint64_t max_code = build_config_int("max_code", bare ? build_config_int("flash_size", 0) : 0);
+    uint64_t max_ram = build_config_int("max_ram", bare ? build_config_int("ram_size", 0) : 0);
     int len = 0;
     const char *rec = sn.recursive ? symbol_name(sn.recursive, &len) : "";
     if (cx.stats)
@@ -3258,24 +3266,24 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
     if (max_code && code > max_code)
     {
         diag_at(u, at, "error",
-                "the program's code is %llu bytes, over max_code = %llu (mod.modal)",
+                "the program's code is %llu bytes, over max_code = %llu (build.modal)",
                 (unsigned long long)code, (unsigned long long)max_code);
         errors++;
     }
     if (max_ram && ram > max_ram)
     {
         diag_at(u, at, "error",
-                "the program needs %llu bytes of memory, over max_ram = %llu (mod.modal): value "
+                "the program needs %llu bytes of memory, over max_ram = %llu (build.modal): value "
                 "stack %llu, output buffer %llu, %u nested calls %llu, runtime %llu, entry "
                 "%llu%s%.*s%s",
                 (unsigned long long)ram, (unsigned long long)max_ram,
                 (unsigned long long)(slots * 8), (unsigned long long)outbuf, sn.levels,
                 (unsigned long long)calls, (unsigned long long)runtime,
                 (unsigned long long)(entry - round16(slots * 8) - round16(outbuf)),
-                sn.recursive ? ". The value stack is `stack` from mod.modal, because '" : "", len,
+                sn.recursive ? ". The value stack is `stack` from build.modal, because '" : "", len,
                 rec,
                 sn.recursive
-                    ? "' calls itself: set `stack` in mod.modal to the bytes its calls may take"
+                    ? "' calls itself: set `stack` in build.modal to the bytes its calls may take"
                     : "");
         errors++;
     }
@@ -3481,13 +3489,13 @@ static int memory_map(Unit *u, MemoryMap *map, uint32_t at)
     int missing = 0;
     for (int i = 0; i < 4; i++)
     {
-        *v[i] = domain_config_int(u->domain, keys[i], UINT64_MAX);
+        *v[i] = build_config_int(keys[i], UINT64_MAX);
         missing |= *v[i] == UINT64_MAX;
     }
     if (missing)
     {
         diag_at(u, at, "error",
-                "target %s runs without a system: its mod.modal gives the memory map "
+                "target %s runs without a system: its build.modal gives the memory map "
                 "(flash_origin, flash_size, ram_origin, ram_size)",
                 target_get()->name);
         return 0;
@@ -3524,7 +3532,7 @@ static int native_end(const BackendJob *job)
     uint64_t slots = mir_global_count() + (sn.slots ? sn.slots : 1);
     if (sn.recursive)
     {
-        slots = mir_global_count() + domain_config_int(u->domain, "stack", 512 * 1024) / 8;
+        slots = mir_global_count() + build_config_int("stack", 512 * 1024) / 8;
     }
     int writes_out =
         0; // a stencil writes to the system output (a trap only flushes what they wrote)
@@ -3555,7 +3563,7 @@ static int native_end(const BackendJob *job)
         }
         writes_out = 0;
     }
-    uint64_t outbuf = writes_out ? domain_config_int(u->domain, "output_buffer", 4096)
+    uint64_t outbuf = writes_out ? build_config_int("output_buffer", 4096)
                       : direct   ? 0
                                  : 16;
     if (writes_out && sn.out != OUT_UNKNOWN && sn.out < outbuf)

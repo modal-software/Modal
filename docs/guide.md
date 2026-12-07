@@ -35,11 +35,16 @@ limit: u8 = 7        -- type last: immutable
 u8 hits              -- type first: mutable (starts at zero)
 u64 total = 1000     -- type first, with a value
 n := 5               -- bound to a value: immutable, its type taken from the value
+origin: point = {}   -- `{}`: the type's zero value (0, every field 0, every element 0)
 ```
 
 The same rule applies to fields, parameters (`a: u8` cannot be assigned, `u8 a` can), locals
 (`name: T = v`, `T name [= v]`) and methods (`f(..): T` is defined once; `T f(..)` may be
-overloaded). The position also decides *when* code runs (`docs/comptime.md`): module level
+overloaded). Names group the same way in both positions: `a, b: u32` are two immutable u32,
+`u32 a, b` two mutable ones (a local group starts at zero; a name between two types, as `b` in
+`(u32 a, b, c: u8)`, is an error). A parameter may have a default, a literal: `u64 i = 4`,
+`sep: []u8 = ", "`; a call that leaves it out gets it, and the parameters after it need one too
+(for now only calls in the definition's own file use them). The position also decides *when* code runs (`docs/comptime.md`): module level
 is the compiler.
 
 ## 3. Declarations
@@ -86,7 +91,9 @@ main(): u8 {
 
 - **Types:** `u8 u16 u32 u64 i8 i16 i32 i64`, `int` (32-bit signed), `bool`, `[]u8` (strings),
   `*T`, and struct names. There is **no implicit widening**: a `u8` is not a `u16`. A literal
-  takes the type it meets and must fit it.
+  takes the type it meets and must fit it. Comparisons are the exception: two integers of any
+  widths and signs compare by value, exactly (`i32 -1 < u32 0` is true; `xs.len` is a u64 and
+  compares with a u32 index), and so does a name pattern (`if i { xs.len: ... }`).
 - **Arithmetic:** `+ - *` wrap in their type, by design. `/` traps on zero
   (`docs/guards.md`). `== != < <= > >=` compare (ordering is for numbers only), `and or !`
   combine bools.
@@ -105,12 +112,22 @@ val (file as f, print as p): import(std).io
 - **A folder is a domain:** its `mod.modal` is its public face and its configuration.
 - **Visibility:** what a file declares is visible to its domain. What `mod.modal` binds is
   visible outside it.
-- **`mod.modal` keys:**
+- **`mod.modal` keys** (the domain's):
   - `implicit_self`
+  - `version`, `profile`, `nil_return` (these are accepted but not used yet)
+- **`build.modal`**, beside the entry file, is the build's, in Modal: its values are computed
+  while compiling and nothing of it is in the program. A value named as a setting sets it
+  (`stack := 64 * 1024`); a value of `build.domain(...)` limits what a domain's functions may do:
   - `stack`, `output_buffer`
   - `max_code`, `max_ram`
   - `flash_origin`, `flash_size`, `ram_origin`, `ram_size`
-  - `version`, `profile`, `nil_return` (these are accepted but not used yet)
+  - `comptime_steps`, `comptime_depth`
+  - `net := build.domain("net").allow("prints")`, with `build := import("std").build`
+  - `data := build.read("data")`: a folder (or a file) the compiler may read while compiling. At
+    module level, `config := embed("data/config.json")` (`embed := import("std").embed`) is that
+    file's bytes, a string; nothing else is read, no environment, no clock. With `--cache`, the
+    bytes read are part of the file's key; a build.modal without limits keeps the cache on.
+  Written in a mod.modal, a setting of the build is an error that says where it goes.
 
 ## 5. Context parameters: `out`, `arena`
 
@@ -152,7 +169,16 @@ u8(300)             -- 44: a conversion between integer types wraps, as a C cast
 trap("why: ", msg)  -- its strings to the error output, then status 1
 assert := import("std").assert    -- std: assert(n < 4) prints `f.modal:9:5: assert(n < 4) is false`
 print := import("std").io.print   -- still the compiler's (variadic), by this path
+file := import("std").io.file     -- std/file.modal: n, e := file.read("notes.txt", &buf)
+call := import("std").sys.call    -- a Linux system call: call(n, a, b, ...) gives an i64
 ```
+
+`file.read(path, &buf)` puts the file's first bytes in `buf` (an array of bytes) and gives how
+many, or an error: `file.missing`, `file.denied`, `file.too_long`, `file.failed`. It is written
+in Modal over `sys.call`, so it is Linux only, and today the C backend's (native has no system
+calls yet). `sys.call` takes the call's number and up to six integer or pointer arguments; a
+function that makes one has the effect `system` on its card (`--sig`), and a target other than
+Linux is a compile error.
 
 At module level, `assert(...)` or any call is a statement the compiler runs, and a false assert is
 a compile error there.
@@ -163,16 +189,69 @@ Compile-time values are read at module level only (a body that reads one is an e
 target := import("target")      -- the machine compiled for
 words := target.ptr_size * 8    -- also word_size, arch ("arm64"), os ("macos", "linux", "none"),
                                 -- has_output, big_endian
-budget := max_ram / 2           -- the domain's mod.modal values, by name
+release := version              -- the domain's mod.modal values, by name
+build := import("./build")       -- build.modal is a file like any other
+budget := build.max_ram / 2
 assert(target.ptr_size == 8)
+```
+
+A struct can be made from another's fields by a rule over each field's type (std.md §11):
+
+```
+type := import("std").type
+names := type.each(point, F: []u8)  -- point's fields, same names, each a []u8
+```
+
+## 5c. A result of two sides: `, error` and `, nil`
+
+`f(...): T, error` can fail (`docs/guards.md` §5). `f(...): T, nil` gives a value or nothing:
+`return nil` is its nil side. Where it is called, a stage takes the sides; the nil must be taken,
+by `nil:` or `_:`, or the call does not compile. A value no arm takes goes on.
+
+```
+find(u64 k): u64, nil {
+    if k {
+        0: return nil
+        _: return k * 2
+    }
+}
+again(u64 k): u64, nil { return find(k) }    -- passes both sides on
+n := find(3).(u64: double, nil: 0)            -- a function named in an arm is given the value
+m := find(5).(nil: 1)                         -- 10 goes on
+```
+
+- `n := find(3)` alone, `n, e := find(3)` and `error:` on it are errors: nil is not an error,
+  nothing about it goes up.
+- A value of `T, nil` lives only where it is called (no local holds both sides yet), and the
+  second side is `error` or `nil`: `A, B` of any two types is the next step (study.md §6).
+
+## 5d. A fork: several stages of one value, into a struct
+
+`v.T{ a: f, b: expr }` computes each field from the value `v`: a name alone is a function given
+`v` (or a method of `v`'s struct), any other expression is computed as written. The result is a
+`T`. Written `v.{ ... }`, it makes the struct of the place it goes: a local's declared type, the
+result's, an assignment's target, a literal's field. It runs in series, in the order written; a parallel executor may change only the time
+(study.md §1.6). So the branches only read what they share: one that writes through `v` (a field
+of `self`, memory behind a pointer), writes a module variable or touches a device register is an
+error, with the place of the write.
+
+```
+summary: struct { u64 size, u64 lines }
+s := text.summary{ size, lines: count_lines }   -- size(text), count_lines(text)
+summary t = text.{ size, lines: count_lines }   -- the same: summary is t's type
+r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 9`, util.modal:2
 ```
 
 ## 6. Known gaps (what to expect)
 
 - **Control flow:** pattern clauses, arms (`if value { ... }`, a body of arms), `if` / `else`,
-  recursion and `and`/`or`. No loop statement: a tail call is the loop. A match works at module level
+  `for`, recursion and `and`/`or`. `for x: xs { }`, `for i, x: xs { }` (an array, a `[]T` or a
+  `[]u8`, read by name) and `for i: lo..hi { }` (both ends included, as in an arm; nothing when
+  lo > hi). The index is the loop's own; the body writes the locals around it. No `break` yet:
+  a search is `xs.(find(...))`, a cursor `xs.(walk(...))` (std.md §9: the language's arrays have
+  no methods; std's functions take them through a stage). A match works at module level
   too (`family: []u8 = if target.arch { "arm64": "arm", _: "other" }`: the compiler picks).
-  A loop is a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
+  A recursion is a loop too: a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
   sum(n - 1, acc + n)`): that call is a jump, so it runs in constant stack on every backend, and
   in registers on native. A call that is not the last act (`n + sum(n - 1)`) takes a frame per turn.
 - **Arrays:** fixed width `[N]T` only (std.md §9). **No** slice operations, casts, floats, `%`, bitwise operators or shifts, if we want support array we wan to have 

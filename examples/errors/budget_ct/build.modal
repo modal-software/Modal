@@ -1,0 +1,3 @@
+-- compile-time budgets are the build's (docs/comptime.md §4, study C2)
+comptime_depth := 5
+comptime_steps := 100000
