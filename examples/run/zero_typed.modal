@@ -8,8 +8,8 @@ pair(T: type): struct {
     T b
 }
 main(): u8 {
-    p: point = {}
-    q: point = {}
+    point p = {}
+    point q = {}
     q.x = 300
     s: pair(u16) = {}
     pair(u16) t

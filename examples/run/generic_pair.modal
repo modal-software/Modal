@@ -14,7 +14,7 @@ swap(p: *pair(T)) {
     p.b = t
 }
 main(): u8 {
-    p: pair(u8) = {}
+    pair(u8) p = {}
     p.a = 3
     p.b = 4
     pair(u64) q = {}

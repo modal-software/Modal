@@ -1657,7 +1657,7 @@ def _(c):
                      "ponto: struct { u8 x, u8 y }\n"
                      "u8 setx(self: ponto) {\n    self.x = 9\n    return self.y\n}\n"
                      "u8 lex(self: ponto): self.x\n"
-                     "u8 copia(p: ponto) {\n    p.x = 7\n    return p.x\n}\n"
+                     "u8 copia(ponto p) {\n    p.x = 7\n    return p.x\n}\n"
                      "u8 total\n"
                      "u8 conta(u8 x) {\n    total = total + x\n    return total\n}\n"
                      "u8 soma(u8 x): x + total\n"

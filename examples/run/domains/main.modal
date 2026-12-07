@@ -4,7 +4,7 @@ point := import("./geo/shapes").point
 span := import("./geo/shapes").span
 
 main(): u8 {
-    p := point{ x: 1, y: 2 }
+    point p = point{ x: 1, y: 2 }
     p.x = 5
     s := span.new(3, 10)
     print(p.x + p.y, s.lo, s.hi, s.width())
