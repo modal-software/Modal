@@ -230,8 +230,6 @@ int main(int argc, char **argv)
     const char *out_path = NULL;
     const Backend *backend = backend_default();
     int backend_given = 0;
-    find_std(argv[0]);
-
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--ast") == 0)
@@ -339,6 +337,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: fatal: no input files\n", argv[0]);
         return usage(argv[0]);
     }
+    find_std(argv[0]); // only a compilation needs it: not --help, --backends or a usage error
     // A target is built by the native backend for its CPU; a native backend without a target
     // builds for this system.
     if (cx.target_given)
