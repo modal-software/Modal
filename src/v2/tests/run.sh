@@ -649,6 +649,10 @@ expect_output "nor of a type-first parameter" "view_calls.modal:63:27.*a type-fi
 expect_no_output "what a result does not view, or lives on, is kept" "view_calls.modal:\(6[4-9]\|[7-9][0-9]\|10[0-1]\):" $VC
 expect_output "a call that does not view hides none that does, in either order" "view_calls.modal:105:12.*'first' returns a view of its parameter 'xs', and 'second' of its parameter 'q'" $VC
 expect_output "nor does the same array given twice" "view_calls.modal:109:12.*the result of 'second' views 'a'" $VC
+expect_output "a call nested in itself 7 deep counts once" "view_calls.modal:115:12.*the result of 'first' views 'a'" $VC
+expect_output "and 40 deep" "view_calls.modal:119:12.*the result of 'first' views 'a'" $VC
+expect_output "7 calls deep: the 7th is taken as giving back a view" "view_calls.modal:130:12.*the result of 'v7' views 'a'.*'v1' returns a view" $VC
+expect_output "more than 32 sources: merged, not let go" "view_calls.modal:167:12.*the result of 'last_of' views 'a1'.*the calls here may give back a view of it" $VC
 SE=$EX/errors/struct_equal.modal
 expect_output "== of structs: a view is not compared" "struct_equal.modal:14:13.*'==' compares two named field by field.*'name' is \[\]u8" $SE
 expect_output "== of structs: an owner is not compared" "struct_equal.modal:16:13.*'items' is own, an owner of its memory" $SE

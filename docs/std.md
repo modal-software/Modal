@@ -383,7 +383,11 @@ at compile time, so what the program does at run time is known before it runs:
   its recursions, once every body is checked; `return first(a)`, `v := first(a)` then `return v`,
   `first(middle(a))`, `s.tail()` of a local `box s` and `holder{ b: first(a) }` are errors where
   the view of `a` itself would be, and the message says which call gives back a view of which
-  parameter. Not followed: a view given to a call that keeps it (a stage pushing it into a vec),
+  parameter. Past what is followed exactly nothing is let through: a call nested in itself counts
+  once, a chain past six calls takes the next as giving back a view, an expression with more than
+  32 such sources merges two into one that holds when either would, and a function whose body was
+  not checked may give back a view of any parameter (all erring on the side of an error). Not
+  followed: a view given to a call that keeps it (a stage pushing it into a vec),
   a function named in an arm (`x.(u64: f)`), a call through a function value, and a value an arm
   of a match gives.
 - **`==` and `!=` of two views** (a `[]u8`, a `[..]T`, a `*[..]T`, or two arrays): equal lengths

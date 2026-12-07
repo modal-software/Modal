@@ -108,6 +108,64 @@ u64 used_here() {
     [3]u8 a = {}
     return second(first(a), first(a))
 }
+-- nothing is let go: a call nested in itself counts once, calls past six are taken as
+-- giving back a view, terms past 32 are merged
+[]u8 seven_deep() {
+    [3]u8 a = {}
+    return first(first(first(first(first(first(first(a)))))))
+}
+[]u8 forty_deep() {
+    [3]u8 a = {}
+    return first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(first(a))))))))))))))))))))))))))))))))))))))))
+}
+[]u8 v1(xs: []u8): xs[..1]
+[]u8 v2(xs: []u8): xs[..1]
+[]u8 v3(xs: []u8): xs[..1]
+[]u8 v4(xs: []u8): xs[..1]
+[]u8 v5(xs: []u8): xs[..1]
+[]u8 v6(xs: []u8): xs[..1]
+[]u8 v7(xs: []u8): xs[..1]
+[]u8 seven_calls() {
+    [3]u8 a = {}
+    return v7(v6(v5(v4(v3(v2(v1(a)))))))
+}
+[]u8 last_of(p1: []u8, p2: []u8, p3: []u8, p4: []u8, p5: []u8, p6: []u8, p7: []u8, p8: []u8, p9: []u8, p10: []u8, p11: []u8, p12: []u8, p13: []u8, p14: []u8, p15: []u8, p16: []u8, p17: []u8, p18: []u8, p19: []u8, p20: []u8, p21: []u8, p22: []u8, p23: []u8, p24: []u8, p25: []u8, p26: []u8, p27: []u8, p28: []u8, p29: []u8, p30: []u8, p31: []u8, p32: []u8, p33: []u8): p33
+[]u8 many_sources() {
+    [1]u8 a1 = {}
+    [1]u8 a2 = {}
+    [1]u8 a3 = {}
+    [1]u8 a4 = {}
+    [1]u8 a5 = {}
+    [1]u8 a6 = {}
+    [1]u8 a7 = {}
+    [1]u8 a8 = {}
+    [1]u8 a9 = {}
+    [1]u8 a10 = {}
+    [1]u8 a11 = {}
+    [1]u8 a12 = {}
+    [1]u8 a13 = {}
+    [1]u8 a14 = {}
+    [1]u8 a15 = {}
+    [1]u8 a16 = {}
+    [1]u8 a17 = {}
+    [1]u8 a18 = {}
+    [1]u8 a19 = {}
+    [1]u8 a20 = {}
+    [1]u8 a21 = {}
+    [1]u8 a22 = {}
+    [1]u8 a23 = {}
+    [1]u8 a24 = {}
+    [1]u8 a25 = {}
+    [1]u8 a26 = {}
+    [1]u8 a27 = {}
+    [1]u8 a28 = {}
+    [1]u8 a29 = {}
+    [1]u8 a30 = {}
+    [1]u8 a31 = {}
+    [1]u8 a32 = {}
+    [1]u8 a33 = {}
+    return last_of(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33)
+}
 main(): u8 {
     return 0
 }
