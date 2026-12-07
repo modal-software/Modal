@@ -12942,6 +12942,140 @@ static int vw_esc_order(const void *a, const void *b)
     return (x->arr.off > y->arr.off) - (x->arr.off < y->arr.off);
 }
 
+// A fact adds its bits to its function's mask when its calls all view what they are given: the
+// function is queued, to look again at the facts that have a call of it.
+static void vw_apply(const VwFact *f, SymId *queue, size_t *tail)
+{
+    if ((vw_mask[f->fn] & f->bit) != f->bit && vw_holds(f->cond, f->ncond))
+    {
+        vw_mask[f->fn] |= f->bit;
+        queue[(*tail)++] = f->fn;
+    }
+}
+
+// The functions the noted views' calls reach, through the facts too, that no check saw (a file the
+// cache skipped): checked now, quietly, for their facts. Each round checks a function no round
+// tried before, and the symbols grow only by specializations, whose nesting is bounded
+// (SPEC_DEPTH_MAX): the rounds end. What was not seen still is unknown[f].
+static uint8_t *vw_check_reached(size_t *nunknown)
+{
+    size_t n = 0;
+    uint8_t *tried = NULL, *reach = NULL;
+    for (int checked = 1; checked;)
+    {
+        size_t was = n;
+        n = cx.syms.size + 1; // (checking a body can make symbols: a specialization)
+        tried = (uint8_t *)realloc(tried, n);
+        reach = (uint8_t *)realloc(reach, n);
+        if (!tried || !reach)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+        memset(tried + was, 0, n - was);
+        memset(reach, 0, n);
+        for (size_t k = 0; k < vw_nesc; k++)
+        {
+            for (int i = 0; i < vw_esc[k].ncond; i++)
+            {
+                reach[vw_esc[k].cond[i].fn] = 1;
+            }
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (size_t k = 0; k < vw_nfacts; k++)
+            {
+                for (int i = 0; reach[vw_facts[k].fn] && i < vw_facts[k].ncond; i++)
+                {
+                    if (!reach[vw_facts[k].cond[i].fn])
+                    {
+                        reach[vw_facts[k].cond[i].fn] = changed = 1;
+                    }
+                }
+            }
+        }
+        checked = 0;
+        for (SymId f = 1; f < n; f++)
+        {
+            if (reach[f] && !tried[f] && !pw_seen(f) && SYM(f)->kind == SYM_METHOD && SYM(f)->decl &&
+                !sema_is_generic(f))
+            {
+                tried[f] = 1;
+                sema_lower_for_comptime(f);
+                checked = 1;
+            }
+        }
+    }
+    for (SymId f = 1; f < n; f++)
+    {
+        reach[f] = reach[f] && !pw_seen(f); // (what is reached and was not seen: unknown)
+    }
+    free(tried);
+    *nunknown = n;
+    return reach;
+}
+
+// The masks, closed over the facts by a worklist (a recursion's result views what it gives
+// itself); the facts are found by the functions their calls are of (counted, then placed). An
+// unknown function's result may view any parameter.
+static void vw_close(const uint8_t *unknown, size_t nunknown)
+{
+    size_t n = cx.syms.size + 1;
+    vw_mask = (uint32_t *)grow(vw_mask, &vw_mask_cap, n, sizeof(uint32_t));
+    memset(vw_mask, 0, n * sizeof(uint32_t));
+    for (size_t f = 0; f < n && f < nunknown; f++)
+    {
+        vw_mask[f] = unknown[f] ? ~0u : 0;
+    }
+    uint32_t *first = (uint32_t *)calloc(n + 1, sizeof(uint32_t)), nrefs = 0;
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        for (int i = 0; i < vw_facts[k].ncond; i++)
+        {
+            first[vw_facts[k].cond[i].fn + 1]++;
+            nrefs++;
+        }
+    }
+    uint32_t *refs = (uint32_t *)malloc((nrefs + 1) * sizeof(uint32_t));
+    uint32_t *fill = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    SymId *queue = (SymId *)malloc((vw_nfacts + 1) * sizeof(SymId)); // (a fact adds its bits once)
+    if (!first || !refs || !fill || !queue)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t f = 0; f < n; f++)
+    {
+        first[f + 1] += first[f];
+    }
+    memcpy(fill, first, (n + 1) * sizeof(uint32_t));
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        for (int i = 0; i < vw_facts[k].ncond; i++)
+        {
+            refs[fill[vw_facts[k].cond[i].fn]++] = (uint32_t)k;
+        }
+    }
+    size_t head = 0, tail = 0;
+    for (size_t k = 0; k < vw_nfacts; k++)
+    {
+        vw_apply(&vw_facts[k], queue, &tail);
+    }
+    while (head < tail)
+    {
+        SymId g = queue[head++];
+        for (uint32_t r = first[g]; r < first[g + 1]; r++)
+        {
+            vw_apply(&vw_facts[refs[r]], queue, &tail);
+        }
+    }
+    free(first);
+    free(refs);
+    free(fill);
+    free(queue);
+}
+
 // The error for a view kept past its memory through the calls of e.
 static void vw_report(const VwEsc *e)
 {
@@ -13020,151 +13154,27 @@ static void vw_report(const VwEsc *e)
 }
 
 // Once every body is checked: the masks closed over the calls, and each view kept past its memory
-// through calls that all give back a view of what they are given is an error.
+// through calls that all give back a view of what they are given is an error (once per place and
+// array, among those that hold: one that does not hold hides none that does).
 void sema_views_finish(void)
 {
-    if (!vw_nesc)
+    if (vw_nesc)
     {
-        vw_nfacts = 0;
-        return;
-    }
-    // the functions the errors' calls reach that no check saw (a file the cache skipped): checked
-    // now, quietly, for their facts; what still was not seen is unknown: its result may view any
-    // parameter
-    size_t tried_n = 0, nunknown = 0;
-    uint8_t *tried = NULL, *unknown = NULL;
-    for (int round = 0; round < 16; round++)
-    {
-        size_t n = cx.syms.size + 1;
-        uint8_t *reach = (uint8_t *)calloc(n, 1);
-        tried = (uint8_t *)realloc(tried, n);
-        if (!reach || !tried)
-        {
-            fprintf(stderr, "fatal: out of memory\n");
-            exit(2);
-        }
-        memset(tried + tried_n, 0, n - tried_n);
-        tried_n = n;
+        size_t nunknown;
+        uint8_t *unknown = vw_check_reached(&nunknown);
+        vw_close(unknown, nunknown);
+        free(unknown);
+        qsort(vw_esc, vw_nesc, sizeof(VwEsc), vw_esc_order);
+        const VwEsc *last = NULL;
         for (size_t k = 0; k < vw_nesc; k++)
         {
-            for (int i = 0; i < vw_esc[k].ncond; i++)
+            const VwEsc *e = &vw_esc[k];
+            if (vw_holds(e->cond, e->ncond) && !(last && vw_esc_order(e, last) == 0))
             {
-                reach[vw_esc[k].cond[i].fn] = 1;
+                vw_report(e);
+                last = e;
             }
         }
-        for (int changed = 1; changed;)
-        {
-            changed = 0;
-            for (size_t k = 0; k < vw_nfacts; k++)
-            {
-                for (int i = 0; reach[vw_facts[k].fn] && i < vw_facts[k].ncond; i++)
-                {
-                    if (!reach[vw_facts[k].cond[i].fn])
-                    {
-                        reach[vw_facts[k].cond[i].fn] = changed = 1;
-                    }
-                }
-            }
-        }
-        int checked = 0;
-        for (SymId f = 1; f < n; f++)
-        {
-            if (!reach[f] || tried[f] || pw_seen(f) || SYM(f)->kind != SYM_METHOD || !SYM(f)->decl ||
-                sema_is_generic(f))
-            {
-                continue;
-            }
-            tried[f] = 1;
-            sema_lower_for_comptime(f);
-            checked++;
-        }
-        free(unknown);
-        unknown = reach;
-        nunknown = n;
-        if (!checked)
-        {
-            break;
-        }
-    }
-    free(tried);
-    size_t n = cx.syms.size + 1;
-    vw_mask = (uint32_t *)grow(vw_mask, &vw_mask_cap, n, sizeof(uint32_t));
-    memset(vw_mask, 0, n * sizeof(uint32_t));
-    for (SymId f = 1; f < n && f < nunknown; f++)
-    {
-        vw_mask[f] = unknown[f] && !pw_seen(f) ? ~0u : 0;
-    }
-    free(unknown);
-    // A worklist (a recursion's result views what it gives itself): a function whose mask grows
-    // looks again at the facts that have a call of it, found by function (counted, then placed).
-    uint32_t *first = (uint32_t *)calloc(n + 1, sizeof(uint32_t)), nrefs = 0;
-    for (size_t k = 0; k < vw_nfacts; k++)
-    {
-        for (int i = 0; i < vw_facts[k].ncond; i++)
-        {
-            first[vw_facts[k].cond[i].fn + 1]++;
-            nrefs++;
-        }
-    }
-    uint32_t *refs = (uint32_t *)malloc((nrefs + 1) * sizeof(uint32_t));
-    uint32_t *fill = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
-    SymId *queue = (SymId *)malloc((vw_nfacts + 1) * sizeof(SymId)); // (a fact sets its bit once)
-    if (!first || !refs || !fill || !queue)
-    {
-        fprintf(stderr, "fatal: out of memory\n");
-        exit(2);
-    }
-    for (size_t f = 0; f < n; f++)
-    {
-        first[f + 1] += first[f];
-    }
-    memcpy(fill, first, (n + 1) * sizeof(uint32_t));
-    for (size_t k = 0; k < vw_nfacts; k++)
-    {
-        for (int i = 0; i < vw_facts[k].ncond; i++)
-        {
-            refs[fill[vw_facts[k].cond[i].fn]++] = (uint32_t)k;
-        }
-    }
-    size_t head = 0, tail = 0;
-    for (size_t k = 0; k < vw_nfacts; k++)
-    {
-        const VwFact *f = &vw_facts[k];
-        if ((vw_mask[f->fn] & f->bit) != f->bit && vw_holds(f->cond, f->ncond))
-        {
-            vw_mask[f->fn] |= f->bit;
-            queue[tail++] = f->fn;
-        }
-    }
-    while (head < tail)
-    {
-        SymId g = queue[head++];
-        for (uint32_t r = first[g]; r < first[g + 1]; r++)
-        {
-            const VwFact *f = &vw_facts[refs[r]];
-            if ((vw_mask[f->fn] & f->bit) != f->bit && vw_holds(f->cond, f->ncond))
-            {
-                vw_mask[f->fn] |= f->bit;
-                queue[tail++] = f->fn;
-            }
-        }
-    }
-    free(first);
-    free(refs);
-    free(fill);
-    free(queue);
-    qsort(vw_esc, vw_nesc, sizeof(VwEsc), vw_esc_order);
-    const VwEsc *last = NULL; // the last one reported: once per place and array, among those that
-                              // hold (one that does not hold hides none that does)
-    for (size_t k = 0; k < vw_nesc; k++)
-    {
-        const VwEsc *e = &vw_esc[k];
-        if (!vw_holds(e->cond, e->ncond) || (last && vw_esc_order(e, last) == 0))
-        {
-            continue;
-        }
-        last = e;
-        vw_report(e);
     }
     vw_nesc = 0;
     vw_nfacts = 0;
