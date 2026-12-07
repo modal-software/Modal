@@ -68,6 +68,63 @@ static const uint16_t region_share[REGION__COUNT] = {
 
 static char *shared_page;
 
+// The size of the table of files and domains (context_init), in whole 64 KB: it starts on a
+// page boundary wherever it is placed.
+static size_t files_table_size(void)
+{
+    size_t size = (size_t)MAX_UNITS * sizeof(Unit) +
+                  (size_t)MAX_DOMAINS * (2 * sizeof(const char *) + sizeof(uint32_t) + 1);
+    return (size + 0xffff) & ~(size_t)0xffff;
+}
+
+// Every region's reservation, the shared page and the table of files are laid out in one
+// reservation, made the first time any of them is needed: one mmap and one madvise, where each
+// took a pair of its own (~1.5 us a region, ~10 in the smallest compile). Where the system
+// refuses it (a strict overcommit policy), each is reserved on its own as before.
+static char *space;
+static size_t space_size;
+static uint8_t space_refused, space_dropped; // dropped: arena_drop gave its regions back
+static size_t space_at[REGION__COUNT];        // where each region starts in it
+#define SPACE_SHARED (space_size - files_table_size() - SHARED_PAGE)
+#define SPACE_FILES (space_size - files_table_size())
+
+static int space_reserve(void)
+{
+    if (space || space_refused)
+    {
+        return space != NULL;
+    }
+    size_t at = 0;
+    for (int i = 0; i < REGION__COUNT; i++)
+    {
+        space_at[i] = at;
+        at += region_reserve[i];
+    }
+    at += SHARED_PAGE + files_table_size();
+    void *p = mmap(NULL, at, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                   -1, 0);
+    if (p == MAP_FAILED)
+    {
+        space_refused = 1;
+        return 0;
+    }
+#ifdef MADV_NOHUGEPAGE
+    // Small pages: with transparent huge pages on (`always`, the default of several systems),
+    // the first write to a region is a 2 MB page made zero, ~0.4 ms each, where a program uses
+    // a few KB of most regions. That was most of a small compile.
+    madvise(p, at, MADV_NOHUGEPAGE);
+#endif
+    space = (char *)p;
+    space_size = at;
+    return 1;
+}
+
+// The space, for the regions and the shared page: not once arena_drop gave them back.
+static int space_for_regions(void)
+{
+    return !space_dropped && space_reserve();
+}
+
 static int region_take_share(Region *r, RegionId id)
 {
     if (!region_share[id])
@@ -84,7 +141,11 @@ static int region_take_share(Region *r, RegionId id)
     }
     r->base = (char *)p;
 #else
-    if (!shared_page)
+    if (!shared_page && space_for_regions())
+    {
+        shared_page = space + SPACE_SHARED;
+    }
+    else if (!shared_page)
     {
         void *p = mmap(NULL, SHARED_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
@@ -118,6 +179,13 @@ static void region_reserve_space(Region *r, RegionId id)
 
 static void region_reserve_own(Region *r, RegionId id)
 {
+    if (space_for_regions())
+    {
+        r->base = space + space_at[id];
+        r->reserved = region_reserve[id];
+        r->shared = 0;
+        return;
+    }
     for (size_t size = region_reserve[id]; size >= REGION_MIN; size /= 2)
     {
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
@@ -125,10 +193,7 @@ static void region_reserve_own(Region *r, RegionId id)
         if (p != MAP_FAILED)
         {
 #ifdef MADV_NOHUGEPAGE
-            // Small pages: with transparent huge pages on (`always`, the default of several
-            // systems), the first write to a reservation is a 2 MB page made zero, ~0.4 ms each,
-            // where a program uses a few KB of most regions. That was most of a small compile.
-            madvise(p, size, MADV_NOHUGEPAGE);
+            madvise(p, size, MADV_NOHUGEPAGE); // small pages: see space_reserve
 #endif
             r->base = (char *)p;
             r->reserved = size;
@@ -401,19 +466,22 @@ void context_init(void)
         return;
     }
     size_t units = (size_t)MAX_UNITS * sizeof(Unit);
-    size_t domains = (size_t)MAX_DOMAINS * (2 * sizeof(const char *) + sizeof(uint32_t) + 1);
-    char *p = (char *)mmap(NULL, units + domains, PROT_READ | PROT_WRITE,
-                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (p == MAP_FAILED)
+    char *p = space_reserve() ? space + SPACE_FILES : NULL;
+    if (!p)
     {
-        fprintf(stderr, "fatal: cannot reserve the table of files\n");
-        exit(2);
-    }
+        p = (char *)mmap(NULL, files_table_size(), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED)
+        {
+            fprintf(stderr, "fatal: cannot reserve the table of files\n");
+            exit(2);
+        }
 #ifdef MADV_NOHUGEPAGE
-    // a page at a time: with transparent huge pages, the first touch of each table zeroed 2 MB
-    // (startup went from 1.3 to 2.1 ms)
-    madvise(p, units + domains, MADV_NOHUGEPAGE);
+        // a page at a time: with transparent huge pages, the first touch of each table zeroed
+        // 2 MB (startup went from 1.3 to 2.1 ms)
+        madvise(p, files_table_size(), MADV_NOHUGEPAGE);
 #endif
+    }
     cx.units = (Unit *)p;
     p += units;
     cx.domains = (const char **)p;
@@ -474,6 +542,7 @@ void arena_drop(void)
         munmap(shared_page, SHARED_PAGE);
         shared_page = NULL;
     }
+    space_dropped = space != NULL; // its regions are gone: later ones are reserved on their own
 }
 
 uint64_t clock_ns(void)
