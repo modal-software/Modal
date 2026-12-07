@@ -1,4 +1,4 @@
--- [..]T, a slice: read only, and for now an immutable parameter's or local's type.
+-- [..]T, a slice: read only, and for now not a result, a module variable or a mutable local.
 nil set(xs: [..]u32) {
     xs[0] = 1
 }
@@ -8,7 +8,6 @@ nil local(xs: [..]u32) {
 }
 nil mutable([..]u32 xs) {
 }
-holder: struct { [..]u32 xs }
 main(): u8 {
     return 0
 }

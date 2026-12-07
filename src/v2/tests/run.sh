@@ -151,7 +151,7 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write; do
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field; do
     if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
@@ -229,7 +229,7 @@ fi
 
 # the native backend (copy-and-patch): same output and exit status as the C backend
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field; do
         if $BIN --backend native --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
         else
@@ -259,7 +259,7 @@ if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
 fi
 # x86-64: on an x86-64 host, or on Apple Silicon through Rosetta
 if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field; do
         if $BIN --backend x86_64 --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
         else
@@ -290,7 +290,7 @@ for cpu in arm64 x86_64; do
     else
         continue
     fi
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write; do
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field; do
         if $BIN --target $cpu-linux -o "$ELF" $EX/run/$prog.modal >/dev/null 2>&1 &&
             $runner "$ELF" 2>&1 | untrap "$ELF.traps" | cmp -s - $EX/run/$prog.expected; then
             echo "ok    $prog.modal as a Linux $cpu ELF prints the expected output"
@@ -577,7 +577,6 @@ expect_output "[..]T is read only" "dyn_arrays.modal:3:.*a slice (\[..\]T) is re
 expect_output "[..]T: not a result yet" "dyn_arrays.modal:5:.*a slice (\[..\]T) is, for now" $DA
 expect_output "[..]T: not a mutable local yet" "dyn_arrays.modal:7:.*a slice (\[..\]T) is, for now" $DA
 expect_output "[..]T: not a mutable parameter" "dyn_arrays.modal:9:.*a slice (\[..\]T) is, for now" $DA
-expect_output "[..]T: not a field yet" "dyn_arrays.modal:11:.*a slice (\[..\]T) is, for now" $DA
 expect_output "{} only as a declaration's value" "zero_assign.modal:4:9.*is the zero value of a declaration" $EX/errors/zero_assign.modal
 SL=$EX/errors/slices.modal
 expect_output "a slice's start past the end" "slices.modal:4:12.*the slice's start 6 is past the end of \[5\]u32" $SL
@@ -588,6 +587,10 @@ expect_output "a slice that reads is not written" "slices_write.modal:3:11.*is r
 expect_output "a slice that writes needs a mutable array" "slices_write.modal:11:11.*'a' is immutable: a slice that writes" $SW
 expect_output "& does not make a read slice write" "slices_write.modal:13:11.*a slice that reads cannot be made one that writes" $SW
 expect_output "a *[..]T parameter takes &x[1..]" "slices_write.modal:14:10.*should be \*\[..\]u32, but it is \[..\]u32" $SW
+BF=$EX/errors/body_field.modal
+expect_output "one nameless field per struct" "body_field.modal:4:5.*a struct has one nameless field" $BF
+expect_output "the nameless field is an array or a slice" "body_field.modal:7:5.*nameless field is its body, an array or a slice" $BF
+expect_output "a value without a name needs a nameless field" "body_field.modal:11:17.*a value without a name is a struct's nameless field" $BF
 BC=$EX/errors/bound.modal
 expect_output "bound: a bound call takes no arguments" "bound.modal:7:.*holds a call with its arguments already given" $BC
 expect_output "bound: a bound call is not its result" "bound.modal:8:.*cannot be applied to function inc and int" $BC

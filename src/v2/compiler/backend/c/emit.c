@@ -2577,7 +2577,11 @@ static void emit_expr(Emit *e, NodeId id)
             }
             put(e, any ? ", ." : " .");
             any = 1;
-            if (f)
+            if (f && NODE(u, f)->aux == 2)
+            {
+                PUT(e, "m_body"); // `bag{ &a[..2], cap: 4 }`: the nameless field's value
+            }
+            else if (f)
             {
                 out_tok(e, NODE(u, f)->tok);
             }
@@ -2805,7 +2809,14 @@ static void emit_expr(Emit *e, NodeId id)
             emit_expr(e, n->a);
             put(e, type_kind(u->types[n->a]) == T_PTR ? ")->" : ").");
         }
-        out_tok(e, n->tok);
+        if (n->aux & SELECTOR_BODY)
+        {
+            PUT(e, "m_body");
+        }
+        else
+        {
+            out_tok(e, n->tok);
+        }
         if (is_array_type(u->types[id]))
         {
             PUT(e, ".a"); // an array field: the array in its struct (emit_struct)
@@ -3936,7 +3947,14 @@ static void emit_struct(Emit *e, NodeId decl)
             out_type(e, s ? sema_value_type(u, s) : T_NONE, member->tok);
         }
         put_c(e, ' ');
-        put_n(e, TSTART(field), field->len);
+        if (member->aux == FIELD_BODY)
+        {
+            PUT(e, "m_body"); // the nameless field: a name Modal cannot write
+        }
+        else
+        {
+            put_n(e, TSTART(field), field->len);
+        }
         PUT(e, ";\n");
         fields++;
         has_str |= s && (sema_value_type(u, s) == T_STR || type_kind(sema_value_type(u, s)) == T_STRUCT);
@@ -3969,11 +3987,20 @@ static void emit_struct(Emit *e, NodeId decl)
         PUT(e, "typedef char ");
         out_struct_name(e, self);
         PUT(e, "_layout_");
-        put_n(e, TSTART(field), field->len);
-        PUT(e, "[offsetof(struct ");
-        out_struct_name(e, self);
-        PUT(e, ", ");
-        put_n(e, TSTART(field), field->len);
+        if (member->aux == FIELD_BODY)
+        {
+            PUT(e, "m_body[offsetof(struct ");
+            out_struct_name(e, self);
+            PUT(e, ", m_body");
+        }
+        else
+        {
+            put_n(e, TSTART(field), field->len);
+            PUT(e, "[offsetof(struct ");
+            out_struct_name(e, self);
+            PUT(e, ", ");
+            put_n(e, TSTART(field), field->len);
+        }
         snprintf(check, sizeof(check), ") == %u ? 1 : -1];\n", field_offset_of(s));
         put(e, check);
     }

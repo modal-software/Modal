@@ -138,6 +138,25 @@ static NodeId parse_struct_literal(Parser *p, const Token *type)
     while (p->current->kind != TOK_RBRACE && p->current->kind != TOK_EOF)
     {
         const Token *name = p->current;
+        int named = name->kind == TOK_IDENTIFIER &&
+                    (name[1].kind == TOK_COLON || name[1].kind == TOK_COMMA || name[1].kind == TOK_RBRACE || name[1].nl);
+        if (!named) // `bag{ &a[..2], cap: 4 }`: a value without a name, the struct's nameless field
+        {
+            NodeId value = parse_precedence(p, PREC_ASSIGN);
+            if (!value)
+            {
+                break;
+            }
+            NodeId init = node_new(u, AST_FIELD_INIT, tok_idx(p, name), value, 0);
+            NODE(u, init)->aux = 2;
+            node_list_push(u, &inits, init);
+            if (!parser_match(p, TOK_COMMA) && p->current->kind != TOK_RBRACE && !p->current->nl)
+            {
+                parser_error_at(p, p->current, "expected ',' or a new line between the members of a literal");
+                break;
+            }
+            continue;
+        }
         if (!parser_consume(p, TOK_IDENTIFIER, "expected a member name in the literal (`point{ x, y: 0 }`)"))
         {
             break;

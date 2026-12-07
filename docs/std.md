@@ -386,6 +386,11 @@ at compile time, so what the program does at run time is known before it runs:
   of what a pointer points to, or of another slice that writes (its own slices write too); `&y`
   of an array goes to a `*[..]T` parameter as well. A `*[..]T` goes where a `[..]T` is asked
   (writing is given up); a `[..]T` never becomes one.
+- **A struct's nameless field is its body** (R47, as Go's embedding): in `bag: struct { *[..]u32,
+  u64 cap }`, `b[i]`, `b.len`, `b[1..]` and `for x: b` are of the body. A literal gives it as a
+  value without a name, `bag{ &a[1..], cap: 4 }`, or leaves it out (an empty slice). One per
+  struct, an array or a slice. A slice may be a field now (not a module variable): std's `vec`
+  will hold its elements in one.
 - **The language's arrays are raw: no methods** (the owner, R39). `[N]T`, `[]T` and `[]u8` are
   storage; `xs.each(...)` on one is an error that points to the stage. std's functions over them
   are reached through a stage (§14): `xs.(f(args))` is `f(xs, args)` when no free function has the

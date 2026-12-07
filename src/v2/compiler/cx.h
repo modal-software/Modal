@@ -439,6 +439,7 @@ void codegen_failure_clear(SymId fn);
 TypeId sema_fn_ret(Unit *u, SymId fn);                   // declared return type (T_VOID if none)
 TypeId sema_param_type(Unit *u, SymId fn, NodeId param); // type of one of its parameters
 TypeId sema_value_type(Unit *u, SymId field_or_const);
+SymId sema_body_field(TypeId t); // a struct's nameless field (its body: `*[..]T` in a vec), or 0
 NodeId sema_fn_params(const Unit *u, SymId fn);      // its parameters after `self`
 int sema_is_std_print(const Unit *u, SymId binding); // `x := import("std").io.print`
 // Which std function a binding names: `import("std").io.print`, `import("std").sys.put`.

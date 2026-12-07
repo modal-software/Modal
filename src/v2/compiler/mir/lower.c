@@ -1724,6 +1724,7 @@ static MirSlot lower_as(NodeId id, TypeId want);
 static MirSlot string_slot(const uint8_t *bytes, size_t n);
 static MirInst *bini(uint8_t op, int var, MirSlot d, MirSlot a, uint64_t imm);
 static void dyn_into(NodeId id, MirSlot b);
+static MirSlot lower_field_base(NodeId base, uint32_t tok, int *ok);
 
 // Goes on when `a op b` (unsigned), else traps with `what` at tok: a bounds check.
 static void index_trap(int op, MirSlot a, MirSlot b, uint32_t tok, const char *what)
@@ -1830,7 +1831,22 @@ static void dyn_into(NodeId id, MirSlot b)
         sub->b = k;
         return;
     }
-    if (is_dyn(at))
+    SymId member = n->kind == AST_SELECTOR ? u->refs[id] : 0;
+    if (is_dyn(at) && member && SYM(member)->kind == SYM_FIELD) // `h.items`: the two words in h
+    {
+        int ok;
+        MirSlot base = lower_field_base(n->a, n->tok, &ok);
+        for (uint32_t j = 0; ok && j < 2; j++)
+        {
+            MirInst *ld = inst(MIR_LOAD);
+            ld->var = MV_U64;
+            ld->d = b + j;
+            ld->a = base;
+            ld->imm = (uint32_t)field_offset(member) + 8 * j;
+        }
+        return;
+    }
+    if (is_dyn(at) && n->kind == AST_IDENT)
     {
         copy_slots(b, dyn_slots(id), 2);
         return;
@@ -2823,6 +2839,39 @@ static TypeId field_type(SymId field)
 // width: a struct held in another sits at any offset its alignment allows, so it is not whole
 // slots. A field with no bytes is not copied; padding is not either.
 static void copy_typed(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, TypeId t);
+
+// k words from the memory at src + soff to the memory at dst + doff.
+static void copy_words(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, uint32_t k)
+{
+    for (uint32_t j = 0; j < k; j++)
+    {
+        MirSlot v = temp();
+        MirInst *ld = inst(MIR_LOAD);
+        ld->var = MV_U64;
+        ld->d = v;
+        ld->a = src;
+        ld->imm = soff + 8 * j;
+        MirInst *st = inst(MIR_STORE);
+        st->var = MV_U64;
+        st->a = dst;
+        st->b = v;
+        st->imm = doff + 8 * j;
+    }
+}
+
+// k slots into the memory at dst + doff, a word each.
+static void store_words(MirSlot dst, uint32_t doff, MirSlot from, uint32_t k)
+{
+    for (uint32_t j = 0; j < k; j++)
+    {
+        MirInst *st = inst(MIR_STORE);
+        st->var = MV_U64;
+        st->a = dst;
+        st->b = from + j;
+        st->imm = doff + 8 * j;
+    }
+}
+
 static void copy_fields(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, SymId st)
 {
     Unit *home = &cx.units[SYM(st)->unit];
@@ -2844,6 +2893,11 @@ static void copy_typed(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, T
     if (is_struct(t))
     {
         copy_fields(dst, doff, src, soff, type_ref(t));
+        return;
+    }
+    if (is_dyn(t)) // a slice: its address and its length, two words
+    {
+        copy_words(dst, doff, src, soff, 2);
         return;
     }
     uint32_t n = is_array(t) ? type_len(t) : 1;
@@ -2972,6 +3026,12 @@ static void struct_literal_at(NodeId id, MirSlot block)
         {
             MirSlot from = lower_struct_addr(NODE(u, f)->a);
             copy_fields(addr, (uint32_t)field_offset(member), from, 0, type_ref(field_type(member)));
+            continue;
+        }
+        if (is_dyn(field_type(member))) // a slice held in it: its address and length
+        {
+            MirSlot from = dyn_slots(NODE(u, f)->a);
+            store_words(addr, (uint32_t)field_offset(member), from, 2);
             continue;
         }
         if (is_array(field_type(member))) // an array held in it: its elements, from where they are
@@ -4447,7 +4507,7 @@ static int lower_fields_local(NodeId id, NodeId lit, uint32_t top)
     }
     for (NodeId f = NODE(u, lit)->a; f; f = NEXT(u, f))
     {
-        if (!u->refs[f] || is_struct(field_type(u->refs[f])))
+        if (!u->refs[f] || is_struct(field_type(u->refs[f])) || is_dyn(field_type(u->refs[f])))
         {
             return 0;
         }
@@ -4988,6 +5048,12 @@ static MirSlot lower_expr(NodeId id)
             if (target->kind == AST_SELECTOR)
             {
                 base = lower_field_base(target->a, target->tok, &ok);
+            }
+            if (s && SYM(s)->kind == SYM_FIELD && is_dyn(field_type(s)) && ok && target->kind == AST_SELECTOR)
+            {
+                MirSlot from = dyn_slots(n->b); // `h.items = &a[1..]`: the slice's two words
+                store_words(base, (uint32_t)field_offset(s), from, 2);
+                return temp();
             }
             if (s && SYM(s)->kind == SYM_FIELD && is_struct(field_type(s))) // `b.corner = g`
             {

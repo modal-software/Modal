@@ -1058,6 +1058,59 @@ static NodeId parse_val_decl(Parser *p)
 }
 
 // '{' member* '}' with ',', ';' or a newline between members.
+// From t, a type that starts with `*` or `[` (`*[..]u8`, `[4]u32`, `**T`): the token after it,
+// read without parsing; NULL when t starts no such type. A type alone in a struct is its body.
+static const Token *alone_type_end(const Token *t)
+{
+    if (t->kind != TOK_STAR && t->kind != TOK_LBRACKET)
+    {
+        return NULL;
+    }
+    for (;;)
+    {
+        if (t->kind == TOK_STAR)
+        {
+            t++;
+            continue;
+        }
+        if (t->kind == TOK_LBRACKET)
+        {
+            int depth = 0;
+            const Token *k = t;
+            for (; k->kind != TOK_EOF; k++)
+            {
+                if (k != t && k->nl)
+                {
+                    return NULL;
+                }
+                depth += k->kind == TOK_LBRACKET || k->kind == TOK_LPAREN;
+                depth -= k->kind == TOK_RBRACKET || k->kind == TOK_RPAREN;
+                if (depth == 0)
+                {
+                    break;
+                }
+            }
+            if (k->kind == TOK_EOF)
+            {
+                return NULL;
+            }
+            t = k + 1;
+            continue;
+        }
+        break;
+    }
+    if (t->kind != TOK_IDENTIFIER || t->nl)
+    {
+        return NULL;
+    }
+    t++;
+    while (t->kind == TOK_DOT && !t->nl && t[1].kind == TOK_IDENTIFIER)
+    {
+        t += 2;
+    }
+    return t;
+}
+
 static NodeId parse_struct_body(Parser *p)
 {
     Unit *u = p->unit;
@@ -1077,6 +1130,24 @@ static NodeId parse_struct_body(Parser *p)
             continue;
         }
 
+        const Token *first = p->current;
+        const Token *after = alone_type_end(first);
+        if (after && (after->kind == TOK_COMMA || after->kind == TOK_RBRACE || after->kind == TOK_SEMICOLON ||
+                      after->nl))
+        {
+            // `*[..]u8` alone: the struct's nameless field, its body (FIELD_BODY)
+            NodeId type = parse_type(p);
+            if (type)
+            {
+                NodeId body = node_new(u, AST_FIELD_DECL, tok_idx(p, first), type, 0);
+                NODE(u, body)->flags |= AST_F_MUT;
+                NODE(u, body)->aux = FIELD_BODY;
+                node_list_push(u, &members, body);
+                continue;
+            }
+            parser_synchronize(p);
+            continue;
+        }
         parse_declaration(p, DECL_STRUCT, &members);
         if (p->panic)
         {

@@ -312,6 +312,7 @@ typedef struct
     uint32_t locals_cap;
     Local first_locals[MAX_LOCALS];
 } Check;
+static TypeId to_body(Check *c, NodeId *child, TypeId type);
 
 // ---- effects and error sets (guards.md §5, step 6; study C1) ------------------------------------
 //
@@ -6276,6 +6277,11 @@ static TypeId check_for(Check *c, NodeId id)
     else
     {
         TypeId xt = check_expr(c, what);
+        if (sema_body_field(xt)) // `for x: xs` of a vec: its body
+        {
+            xt = to_body(c, &NODE(u, head)->a, xt);
+            what = NODE(u, head)->a;
+        }
         TypeId at = type_kind(xt) == T_PTR ? type_ref(xt) : xt;
         TypeId elem = at == T_STR ? T_U8
                       : type_kind(at) == T_ARRAY || type_kind(at) == T_SLICE || type_is_slice(at) ? type_ref(at)
@@ -6403,13 +6409,73 @@ static void compile_time_value(Check *c, SymId s, uint32_t tok)
             t->len, TSTART(t));
 }
 
+// A struct's nameless field, its body (FIELD_BODY): of t, a struct or a reference to one. 0 if none.
+SymId sema_body_field(TypeId t)
+{
+    if (type_kind(t) == T_PTR)
+    {
+        t = type_ref(t);
+    }
+    if (type_kind(t) != T_STRUCT)
+    {
+        return 0;
+    }
+    SymId st = type_ref(t);
+    const Unit *h = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(h, SYM(st)->decl)->a; m; m = NEXT(h, m))
+    {
+        if (NODE(h, m)->kind == AST_FIELD_DECL && NODE(h, m)->aux == FIELD_BODY)
+        {
+            SymId s = scope_find_token(struct_scope(st), TOK(h, NODE(h, m)->tok));
+            while (s && SYM(s)->kind != SYM_FIELD)
+            {
+                s = SYM(s)->next;
+            }
+            return s;
+        }
+    }
+    return 0;
+}
+
+// `xs` whose type is a struct with a body, where an array or a slice is read (`xs[i]`, `xs.len`,
+// `xs[a..]`, `for x: xs`): the body instead. A selector is put between the node holding it (in
+// *child) and it, so every backend reads the field as it reads any. Returns the body's type, or
+// the value's own when it has none.
+static TypeId to_body(Check *c, NodeId *child, TypeId type)
+{
+    Unit *u = c->u;
+    SymId body = sema_body_field(type);
+    if (!body)
+    {
+        return type;
+    }
+    NodeId base = *child;
+    NodeId sel = node_append(u, (AstNode){.kind = AST_SELECTOR, .tok = NODE(u, base)->tok, .a = base,
+                                          .aux = SELECTOR_BODY});
+    side_tables(u, sel);
+    TypeId bt = sema_value_type(&cx.units[SYM(body)->unit], body);
+    u->refs[sel] = body;
+    u->types[sel] = bt;
+    *child = sel;
+    return bt;
+}
+
 static TypeId check_selector(Check *c, NodeId id)
 {
     Unit *u = c->u;
     const AstNode *n = NODE(u, id);
     const Token *name = TOK(u, n->tok);
+    if (n->aux & SELECTOR_BODY) // put by to_body: checked already
+    {
+        return u->types[id];
+    }
     TypeId base = (is_self_node(u, n->a) && c->has_self) ? set_type(c, n->a, self_type(c))
                                                          : check_expr(c, n->a);
+    if (text_is(name, "len") && sema_body_field(base))
+    {
+        base = to_body(c, &NODE(u, id)->a, base);
+        n = NODE(u, id);
+    }
     SymId s = struct_of(base);
     if (text_is(name, "len") && (base == T_STR || type_kind(base) == T_ARRAY || type_is_slice(base) ||
                                  (type_kind(base) == T_PTR && type_kind(type_ref(base)) == T_ARRAY)))
@@ -8602,7 +8668,14 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
     {
         const AstNode *fn = NODE(u, f);
         const Token *fname = TOK(u, fn->tok);
-        SymId field = field_named(s, fname);
+        SymId field = fn->aux == 2 ? sema_body_field(type_make(T_STRUCT, s)) : field_named(s, fname);
+        if (fn->aux == 2 && !field)
+        {
+            diag_at(u, fn->tok, "error", "a value without a name is a struct's nameless field, and '%.*s' has none: "
+                    "give the field's name, `name: value`", tl, tn);
+            check_expr(c, fn->a);
+            continue;
+        }
         if (fork)
         {
             fork_method(c, fn->a, n->tok);
@@ -8639,9 +8712,9 @@ static TypeId check_struct_lit(Check *c, NodeId id, TypeId want)
     }
     for (NodeId m = NODE(home, SYM(s)->decl)->a; m; m = NEXT(home, m))
     {
-        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        if (NODE(home, m)->kind != AST_FIELD_DECL || NODE(home, m)->aux == FIELD_BODY)
         {
-            continue;
+            continue; // (the nameless field may be left out: an empty body)
         }
         SymId field = field_named(s, TOK(home, NODE(home, m)->tok));
         int given = 0;
@@ -8857,6 +8930,11 @@ static TypeId check_expr(Check *c, NodeId id)
     case AST_INDEX: // a[i]: an array's element, or a []u8's byte (read only)
     {
         TypeId base = check_expr(c, n->a);
+        if (sema_body_field(base)) // `xs[i]` of a vec: its body's element
+        {
+            base = to_body(c, &NODE(u, id)->a, base);
+            n = NODE(u, id);
+        }
         TypeId index = check_expr(c, n->b);
         if (base == T_NONE || base == T_EXTERN)
         {
@@ -9513,7 +9591,22 @@ static void check_field(Check *c, NodeId decl, SymId owner)
         NODE(c->u, decl)->b = 0;
     }
     const AstNode *n = NODE(c->u, decl);
-    if (type_is_slice(declared)) // a field, or a module variable, of it: waits for array and vec
+    if (NODE(c->u, decl)->aux == FIELD_BODY && owner)
+    {
+        // the nameless field: the struct's body, an array or a slice, and only one
+        if (declared != T_NONE && !type_is_slice(declared) && type_kind(declared) != T_ARRAY)
+        {
+            char got[64];
+            diag_at(c->u, NODE(c->u, decl)->tok, "error", "a struct's nameless field is its body, an array or a "
+                    "slice (`*[..]T`, `[N]T`), not %s: give this field a name", type_str(declared, got, sizeof(got)));
+        }
+        if (sema_body_field(type_make(T_STRUCT, owner)) && sema_body_field(type_make(T_STRUCT, owner)) !=
+            scope_find_token(struct_scope(owner), TOK(c->u, NODE(c->u, decl)->tok)))
+        {
+            diag_at(c->u, NODE(c->u, decl)->tok, "error", "a struct has one nameless field, its body: name the others");
+        }
+    }
+    if (type_is_slice(declared) && !owner) // a module variable of it: a field holds one (the std's vec)
     {
         dyn_only_param(c->u, n->tok);
         return;

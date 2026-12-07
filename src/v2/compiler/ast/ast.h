@@ -58,7 +58,7 @@ typedef enum
     // A struct literal `point{ x, y: e }`, and at module level alone on its line, the struct's
     // face: the members visible outside it (`point{ x, y, len: length }`).
     AST_STRUCT_LIT, // type name   inits   (aux 1, 2: a fork; aux 3: `{}`, the zero value of the type it is given; tok its `{`)
-    AST_FIELD_INIT, // member name value (`x` alone: an AST_IDENT of the same token; aux = 1 when written `x: v`)
+    AST_FIELD_INIT, // member name value (`x` alone: an AST_IDENT of the same token; aux = 1 when written `x: v`, 2 for a value without a name: the nameless field)
     // An arm binds no name: inside it the subject keeps its own, known to be in the arm's values.
     // In an expression, an AST_IDENT's aux may hold IDENT_NONZERO: inside an arm, it names the
     // subject, whose values there exclude 0 (no divisor guard).
@@ -124,6 +124,12 @@ enum
 // is parsed as `xs[..b][a..]`. A [..]T over xs's. b is a, or b.
 #define INDEX_FROM 2
 #define INDEX_TO 4
+// A struct's nameless field, `vec: struct { *[..]u8, u64 cap }` (the owner, after R46, as Go's
+// embedding): the struct's body. `xs[i]`, `xs.len`, `xs[a..]` and `for x: xs` of the struct are
+// of it. On its AST_FIELD_DECL (tok: its type's first token); on the AST_SELECTOR the checker
+// puts in between (`xs` becomes `xs.<body>`), with the field in refs. C names it m_body.
+#define FIELD_BODY 1
+#define SELECTOR_BODY 0x40
 
 typedef struct AstNode
 {
