@@ -406,6 +406,10 @@ at compile time, so what the program does at run time is known before it runs:
   value is a place (a name, a field, an element) of a struct or an array. A stage on a struct a
   type function made also reaches the functions of the file that declares it, as an array's reach
   std/array.modal's: `xs.(push: v)` with only `vec` imported.
+- **`{}` is the zero value of the type of the place it goes** (R42 for declarations, R57 for the
+  rest): `T x = {}`, `p = {}`, `sum({})`, `return {}`, `b.p = {}`. A number 0, a bool false, every
+  field of a struct 0, an empty slice. Not an array's (an array is not assigned whole), and not
+  where no type is known (`x := {}`). `xs = {}` of a vec forgets its memory: `xs.free()` gives it back.
 - **A reference to an immutable is read only** (the owner, R52): `a: [3]u32 = {}`, `q := point{...}`
   and a type-last parameter may be given by reference to a function that reads (`show(&q)`), not to
   one that writes through that parameter, itself or by a function it calls (`fill(&a)` is an

@@ -2621,6 +2621,18 @@ static void emit_expr(Emit *e, NodeId id)
         // A field with no bytes (nothing reads it, or a constant) is not in the C struct, but a
         // value of it that does something (a call) still runs: inside the first initializer
         // there is, so the literal stays one (`&(T){ ... }` takes its address).
+        if (n->aux == 3 && !type_is_slice(u->types[id]) && type_kind(u->types[id]) != T_STRUCT)
+        {
+            PUT(e, "0"); // `{}` given to a number or a bool
+            break;
+        }
+        if (n->aux == 3) // `{}`: every field 0, or an empty slice
+        {
+            PUT(e, "((");
+            out_type(e, u->types[id], n->tok);
+            PUT(e, "){0})");
+            break;
+        }
         PUT(e, "((");
         out_type(e, u->types[id], n->tok);
         PUT(e, "){");

@@ -3582,6 +3582,7 @@ static SymId select_overload(Check *c, uint32_t at, SymId first, int argc)
 }
 
 // Types the arguments and, when the definition is known, checks each against its parameter.
+static int is_zero_literal(const Unit *u, NodeId e);
 static void check_args(Check *c, NodeId args, SymId fn)
 {
     Unit *u = c->u;
@@ -3593,6 +3594,12 @@ static void check_args(Check *c, NodeId args, SymId fn)
     c->pretyped = 0;
     for (NodeId a = args; a; a = NEXT(u, a), index++)
     {
+        if (!pretyped && param && is_zero_literal(u, a)) // `sum({})`: the parameter's zero value
+        {
+            const Spec *before = bind_for(fn);
+            c->expect = param_type(&cx.units[SYM(fn)->unit], param, SYM(fn)->owner, 0);
+            binding = before;
+        }
         TypeId at = pretyped ? u->types[a] : check_expr(c, a);
         if (at == T_VOID)
         {
@@ -9142,10 +9149,25 @@ static TypeId check_expr(Check *c, NodeId id)
         type = check_expr(c, n->a);
         break;
     case AST_STRUCT_LIT:
-        if (n->aux == 3) // `{}` where no declaration takes it
+        if (n->aux == 3) // `{}`: the zero value of the type of the place it goes (R57)
         {
-            diag_at(u, n->tok, "error", "`{}` is the zero value of a declaration's type: for now it is the value "
-                    "of a declaration only, `name: T = {}`, `T name = {}`");
+            if (type_is_int(want) || want == T_BOOL || type_kind(want) == T_STRUCT || type_is_slice(want))
+            {
+                type = want; // `p = {}`, `f({})`, `return {}`
+                break;
+            }
+            char w[64];
+            if (want == T_NONE)
+            {
+                diag_at(u, n->tok, "error", "`{}` is the zero value of the type of the place it goes, and no type is "
+                        "known here: give one, `T x = {}`");
+            }
+            else
+            {
+                diag_at(u, n->tok, "error", "`{}` is the zero value of a number, a bool, a struct or a slice; here it "
+                        "would be %s%s", type_str(want, w, sizeof(w)),
+                        type_kind(want) == T_ARRAY ? " (an array is not assigned whole: `T a = {}` declares one zero)" : "");
+            }
             type = T_NONE;
             break;
         }

@@ -1,6 +1,8 @@
--- `{}` is, for now, the value of a declaration only.
+-- `{}` is the zero value of the type of the place it goes (R57): not an array's (an array is not
+-- assigned whole), and not where no type is known.
 main(): u8 {
-    u32 n
-    n = {}
+    [3]u8 a
+    a = {}
+    x := {}
     return 0
 }

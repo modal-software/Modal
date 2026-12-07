@@ -1792,6 +1792,12 @@ static void dyn_into(NodeId id, MirSlot b)
         n = NODE(u, id);
     }
     TypeId at = u->types[id];
+    if (n->kind == AST_STRUCT_LIT && n->aux == 3) // `{}`: an empty slice
+    {
+        into(emit_const(0), b);
+        into(emit_const(0), b + 1);
+        return;
+    }
     if (n->kind == AST_UNARY_OP && TOK(u, n->tok)->kind == TOK_AMP && is_dyn(u->types[n->a]))
     {
         dyn_into(n->a, b); // `&x[1..]`: the same address and length, now one that writes
@@ -3143,6 +3149,13 @@ static void lower_struct_into(NodeId id, MirSlot dst)
     TypeId t = u->types[id];
     uint32_t k = slots_of(t);
     MirSlot base;
+    if (n->kind == AST_STRUCT_LIT && n->aux == 3) // `p = {}`: every field 0
+    {
+        MirInst *z = inst(MIR_ZERO);
+        z->a = dst;
+        z->imm = k;
+        return;
+    }
     if (typeof_into(id, dst, k))
     {
         return;

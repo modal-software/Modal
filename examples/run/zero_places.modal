@@ -1,0 +1,30 @@
+-- `{}` is the zero value of the type of the place it goes (R57): assigned (`p = {}`), given to a
+-- parameter (`sum({})`), returned (`return {}`); a number 0, a bool false, every field of a struct
+-- 0, an empty slice, an empty vec (its memory is not given back: `xs.free()` first).
+print := import("std").io.print
+vec := import("std").vec
+point: struct { u32 x, u32 y }
+box: struct { point p, u64 n }
+u32 sum(p: point): p.x + p.y
+point origin() {
+    return {}
+}
+u64 len_of(xs: [..]u32): xs.len
+main(): u8 {
+    point p = point{ x: 3, y: 4 }
+    print(sum(p))
+    p = {}
+    print(p.x, p.y, sum({}), origin().y, len_of({}))
+    u64 n = 9
+    n = {}
+    bool f = true
+    f = {}
+    box b = box{ p: point{ x: 1, y: 1 }, n: 2 }
+    b.p = {}
+    print(n, f, b.p.x, b.n)
+    vec(u8) xs = {}
+    xs.push(5)
+    xs = {}
+    print(xs.len)
+    return 0
+}
