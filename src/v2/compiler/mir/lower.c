@@ -1597,7 +1597,7 @@ static int const_value(NodeId id, uint64_t *out)
         return 1;
     }
     case AST_STRUCT_LIT: // `{}` given to a number or a bool: 0
-        if (n->aux == 1 && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
+        if (n->aux == 3 && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
         {
             *out = 0;
             return 1;

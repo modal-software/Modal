@@ -57,7 +57,7 @@ typedef enum
     AST_IF,      // 'if'         condition    branches (an AST_ARM: a = then, b = else or 0)
     // A struct literal `point{ x, y: e }`, and at module level alone on its line, the struct's
     // face: the members visible outside it (`point{ x, y, len: length }`).
-    AST_STRUCT_LIT, // type name   inits   (aux 1: `{}`, the zero value of the type it is given; tok its `{`)
+    AST_STRUCT_LIT, // type name   inits   (aux 1, 2: a fork; aux 3: `{}`, the zero value of the type it is given; tok its `{`)
     AST_FIELD_INIT, // member name value (`x` alone: an AST_IDENT of the same token; aux = 1 when written `x: v`)
     // An arm binds no name: inside it the subject keeps its own, known to be in the arm's values.
     // In an expression, an AST_IDENT's aux may hold IDENT_NONZERO: inside an arm, it names the

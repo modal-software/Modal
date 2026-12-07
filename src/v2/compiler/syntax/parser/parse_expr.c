@@ -63,12 +63,12 @@ static NodeId parse_precedence(Parser *p, int prec)
     if (p->current->kind == TOK_LBRACE && p->current[1].kind == TOK_RBRACE)
     {
         // `{}`: the zero value of the type it is given, `xs: vec(u8) = {}`, `c: [3]u16 = {}` (the
-        // owner, after R42). A struct literal with no type and no member: aux 1.
+        // owner, after R42). A struct literal with no type and no member: aux 3 (1 and 2: a fork).
         const Token *open = p->current;
         parser_advance(p);
         parser_advance(p);
         NodeId z = node_new(p->unit, AST_STRUCT_LIT, tok_idx(p, open), 0, 0);
-        NODE(p->unit, z)->aux = 1;
+        NODE(p->unit, z)->aux = 3;
         return z;
     }
     if (!rule->nud)

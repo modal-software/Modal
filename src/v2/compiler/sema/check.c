@@ -1611,7 +1611,7 @@ static int exact_value(const Unit *u, NodeId id, Exact *out)
     case AST_PAREN_GROUP:
         return exact_value(u, n->a, out);
     case AST_STRUCT_LIT: // `{}` given to a number: 0
-        if (n->aux == 1 && u->types && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
+        if (n->aux == 3 && u->types && (type_is_int(u->types[id]) || u->types[id] == T_BOOL))
         {
             *out = 0;
             return 1;
@@ -8137,7 +8137,7 @@ static int is_arena(TypeId t)
 // `{}`: the zero value of the type it is given (the owner, after R42)
 static int is_zero_literal(const Unit *u, NodeId e)
 {
-    return NODE(u, e)->kind == AST_STRUCT_LIT && NODE(u, e)->aux == 1;
+    return NODE(u, e)->kind == AST_STRUCT_LIT && NODE(u, e)->aux == 3;
 }
 
 // `[..]T` is, for now, the type of an immutable parameter only: a view of the caller's array,
@@ -8806,7 +8806,7 @@ static TypeId check_expr(Check *c, NodeId id)
         type = check_expr(c, n->a);
         break;
     case AST_STRUCT_LIT:
-        if (n->aux == 1) // `{}` where no declaration takes it
+        if (n->aux == 3) // `{}` where no declaration takes it
         {
             diag_at(u, n->tok, "error", "`{}` is the zero value of a declaration's type: for now it is the value "
                     "of a declaration only, `name: T = {}`, `T name = {}`");
