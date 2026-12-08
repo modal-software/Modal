@@ -1395,7 +1395,8 @@ def _(c):
        "É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só "
        "`&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo "
        "que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, "
-       "um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz "
+       "um arquivo vazio 0. `file.read(path, &buf, from)` lê a partir do byte `from` (pread64): do 6, o resto "
+       "a partir dali; perto do fim, só o que sobra; depois do fim, 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz "
        "`system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que "
        "não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` "
        "é constante para cada tipo, e falso para u32 (R27).")
@@ -1417,19 +1418,22 @@ def _(c):
                 "    z, e4 := file.read(\"%s\", &big)\n    show(e4)\n"
                 "    d, e5 := file.read(\"%s\", &big)\n    show(e5)\n"
                 "    l, e6 := file.read(\"%s\", &big)\n    show(e6)\n"
-                "    print(n, small[0], small[7], m, big[m - 1], k, z)\n    return 0\n}\n"
+                "    p, e7 := file.read(\"%s\", &small, 6)\n    show(e7)\n    q0 := small[0]\n"
+                "    r, e8 := file.read(\"%s\", &small, 18)\n    show(e8)\n"
+                "    f, e9 := file.read(\"%s\", &small, 500)\n    show(e9)\n"
+                "    print(n, small[0], small[7], m, big[m - 1], k, z, p, q0, r, f)\n    return 0\n}\n"
                 % (at("notes.txt"), at("notes.txt"), at("nothing-here.txt"), at("empty.txt"), at("adir"),
-                   at("b" * 300)))
+                   at("b" * 300), at("notes.txt"), at("notes.txt"), at("notes.txt")))
     if platform.system() != "Linux":
         c.skip("a mesma saída nos backends", "needs Linux")
     else:
-        c.outputs("8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo",
-                  "ok ok missing ok failed too_long 8 104 105 20 10 0 0", src, stencils=True)
+        c.outputs("8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo; do byte 6, do 18 e do 500",
+                  "ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0", src, stencils=True)
     st, log = sh([BIN, "--sig", "main.modal"], cwd=folder)
     lines = [l.strip() for l in log.splitlines()]
     mains = [i for i, l in enumerate(lines) if l.startswith("main()")]
     c.eq("a ficha de main", "effects: prints, stops, system", lines[mains[0] + 1] if mains else "")
-    c.has("alvo macOS", "file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos",
+    c.has("alvo macOS", "file.modal:36:11: std.sys.call makes a Linux system call, and the target is x86_64-macos",
           compiles(src, "--target", "x86_64-macos")[1])
     if platform.system() == "Linux":
         wide = write("fileread_wide/main.modal", head +

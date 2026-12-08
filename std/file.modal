@@ -5,6 +5,7 @@
 --   [4096]u8 buf
 --   n, e := file.read("notes.txt", &buf)   -- the file's first bytes are in buf: n of them
 --   if e { nil: ..., file.missing: ..., _: ... }
+--   m, e2 := file.read("notes.txt", &buf, 4096) -- the bytes from the 4096th on: one part after another
 type := import("./type").type
 B: type
 call := import("std").sys.call
@@ -16,15 +17,16 @@ too_long: error     -- a path of 4096 bytes or more, or a name in it over 255 (E
 failed: error       -- any other refusal of the system
 
 -- Linux's numbers for the calls made here: arm64's, or x86-64's.
-sys_read := if target.arch { "arm64": 63, _: 0 }
+sys_pread := if target.arch { "arm64": 67, _: 17 } -- pread64: from a place, not from the last read
 sys_openat := if target.arch { "arm64": 56, _: 257 }
 sys_close := if target.arch { "arm64": 57, _: 3 }
 here := -100        -- AT_FDCWD: a path from the program's folder
 read_only := 524288 -- O_RDONLY | O_CLOEXEC
 
--- The file at path, from its start, into buf (an array of bytes): as many as fit. Its value is
--- how many it put there, which is less than buf.len only at the file's end.
-read(path: []u8, buf: *[]B): u64, error {
+-- The file at path, from byte `from` (its start, if not given), into buf (an array of bytes): as
+-- many as fit. Its value is how many it put there, which is less than buf.len only at the file's
+-- end (0 when from is at the end or past it).
+read(path: []u8, buf: *[]B, u64 from = 0): u64, error {
     assert(sizeof(B) == 1)
     if path.len > 4095 {
         return too_long
@@ -35,7 +37,7 @@ read(path: []u8, buf: *[]B): u64, error {
     if fd < 0 {
         return refused(fd)
     }
-    got := fill(fd, buf, 0)
+    got := fill(fd, buf, from, 0)
     call(sys_close, fd)
     if got < 0 {
         return refused(got)
@@ -54,23 +56,23 @@ nil terminated(path: []u8, name: *[4096]u8, u64 i) {
     }
 }
 
--- read(2) until buf is full or the file ends: how many bytes, or -errno. A read the system
--- interrupted (EINTR) is made again.
-i64 fill(i64 fd, buf: *[]B, u64 at) {
+-- pread(2) from byte from + at until buf is full or the file ends: how many bytes, or -errno. A
+-- read the system interrupted (EINTR) is made again.
+i64 fill(i64 fd, buf: *[]B, u64 from, u64 at) {
     if at {
         buf.len: return i64(at)
         _: {
-            got := call(sys_read, fd, &buf[at], buf.len - at)
+            got := call(sys_pread, fd, &buf[at], buf.len - at, from + at)
             if got == 0 {
                 return i64(at)
             }
             if got == -4 {
-                return fill(fd, buf, at)
+                return fill(fd, buf, from, at)
             }
             if got < 0 {
                 return got
             }
-            return fill(fd, buf, at + u64(got))
+            return fill(fd, buf, from, at + u64(got))
         }
     }
 }
