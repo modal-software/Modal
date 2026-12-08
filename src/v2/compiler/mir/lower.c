@@ -3347,7 +3347,10 @@ static void struct_literal_at(NodeId id, MirSlot block)
         if (is_dyn(field_type(member))) // a slice held in it: its address and length
         {
             MirSlot from = dyn_slots(NODE(u, f)->a);
-            store_words(addr, (uint32_t)field_offset(member), from, 2);
+            if (field_stored(member)) // (one nothing reads has no bytes: its value is computed, not stored)
+            {
+                store_words(addr, (uint32_t)field_offset(member), from, 2);
+            }
             continue;
         }
         if (is_array(field_type(member))) // an array held in it: its elements, from where they are
