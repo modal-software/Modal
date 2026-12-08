@@ -3220,6 +3220,11 @@ static void copy_typed(MirSlot dst, uint32_t doff, MirSlot src, uint32_t soff, T
             copy_fields(dst, doff + e * w, src, soff + e * w, type_ref(et));
             continue;
         }
+        if (is_dyn(et)) // an array of []u8: two words each
+        {
+            copy_words(dst, doff + e * w, src, soff + e * w, 2);
+            continue;
+        }
         MirSlot v = temp();
         MirInst *ld = inst(MIR_LOAD);
         ld->var = (uint8_t)mem_variant(et);
@@ -5430,6 +5435,15 @@ static MirSlot lower_expr(NodeId id)
             MirSlot addr = element_addr(n->a, &off);
             copy_fields(addr, off, value, 0, type_ref(u->types[n->a]));
             return temp();
+        }
+        if (target->kind == AST_INDEX && is_dyn(u->types[n->a])) // names[i] = s: a []u8's two words
+        {
+            MirSlot value = temp_n(2);
+            dyn_into(n->b, value); // computed first: it may read the array
+            uint32_t off;
+            MirSlot addr = element_addr(n->a, &off);
+            store_words(addr, off, value, 2);
+            return value;
         }
         if (target->kind == AST_INDEX) // a[i] = v: the element, in its width
         {

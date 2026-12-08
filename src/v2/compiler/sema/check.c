@@ -1990,7 +1990,7 @@ static TypeId resolve_type(Unit *u, NodeId tn, SymId owner, int loud)
             return T_NONE;
         }
         int struct_elem = type_kind(elem) == T_STRUCT && !sema_is_register_block(type_ref(elem)); // (context.md §62)
-        if (!(type_is_int(elem) && elem != T_INT_LIT) && elem != T_BOOL && !struct_elem)
+        if (!(type_is_int(elem) && elem != T_INT_LIT) && elem != T_BOOL && !struct_elem && elem != T_STR)
         {
             if (loud)
             {
@@ -7340,10 +7340,11 @@ static Local *kept_view(Check *c, NodeId e, TypeId want, NodeId *at)
     TypeId t = u->types[e];
     NodeId root = e;
     const AstNode *r = n;
-    // through `&`, a slice `x[a..]`, and a field of a struct held by value (`h.b`)
+    // through `&`, a slice `x[a..]`, a field of a struct held by value (`h.b`) and an element of
+    // an array held by value (`names[0]`)
     while ((r->kind == AST_UNARY_OP && TOK(u, r->tok)->kind == TOK_AMP) ||
-           (r->kind == AST_INDEX && (r->aux & (INDEX_FROM | INDEX_TO))) || r->kind == AST_PAREN_GROUP ||
-           (r->kind == AST_SELECTOR && type_kind(u->types[r->a]) == T_STRUCT))
+           (r->kind == AST_INDEX && ((r->aux & (INDEX_FROM | INDEX_TO)) || type_kind(u->types[r->a]) == T_ARRAY)) ||
+           r->kind == AST_PAREN_GROUP || (r->kind == AST_SELECTOR && type_kind(u->types[r->a]) == T_STRUCT))
     {
         root = r->a;
         r = NODE(u, root);
@@ -7353,8 +7354,9 @@ static Local *kept_view(Check *c, NodeId e, TypeId want, NodeId *at)
     {
         return NULL;
     }
-    int holder = l->dies_tok != l->tok; // it views that memory (a view, or a struct holding one)
-    if (view_type(want) || view_type(t) || (holder && type_kind(t) == T_STRUCT))
+    // it views that memory (a view, or a struct or an array holding one: `r[0] = buf[..1]`)
+    int holder = l->dies_tok != l->tok;
+    if (view_type(want) || view_type(t) || (holder && (type_kind(t) == T_STRUCT || type_kind(t) == T_ARRAY)))
     {
         *at = e;
         return l;
@@ -7418,6 +7420,11 @@ static void dies_bind(Check *c, Local *l, TypeId want, NodeId e, int assigned)
     if (assigned && (uint32_t)(l - c->locals) < r->dies_base)
     {
         view_error(c, r, at, NULL, l);
+        return;
+    }
+    if (l->dies == DIES_LOCAL && type_kind(want) == T_ARRAY)
+    {
+        l->dies_tok = r->dies_tok; // an array of its own holding a view (`r2 = r`): it ends first
         return;
     }
     l->dies = r->dies;
@@ -11543,9 +11550,10 @@ static TypeId check_expr(Check *c, NodeId id)
         int view = viewed && viewed->dies == DIES_GIVEN;
         push_local(c, n->tok, type, 0); // immutable, as at module level; visible after its value
         c->locals[c->nlocals - 1].heap = (uint8_t)(view ? 2 : 0);
-        if (type_kind(type) == T_ARRAY) // `c := a`: a copy, this function's
+        if (type_kind(type) == T_ARRAY) // `c := a`: a copy, this function's (and what its elements view)
         {
             dies_mark(c, &c->locals[c->nlocals - 1], DIES_LOCAL);
+            dies_bind(c, &c->locals[c->nlocals - 1], type, n->a, 0);
         }
         else
         {
@@ -11621,6 +11629,7 @@ static TypeId check_expr(Check *c, NodeId id)
             if (type_kind(declared) == T_ARRAY) // `[3]u8 a = {}`: this function's memory
             {
                 dies_mark(c, &c->locals[c->nlocals - 1], DIES_LOCAL);
+                dies_bind(c, &c->locals[c->nlocals - 1], declared, n->b, 0); // (what its elements view)
             }
             else
             {
