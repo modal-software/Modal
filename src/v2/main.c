@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -411,7 +413,7 @@ static void release_output(int write)
     held_last = SIZE_MAX;
 }
 
-int main(int argc, char **argv)
+static int compiler_main(int argc, char **argv)
 {
     const char *entry = NULL;
     uint8_t show_ast = 0, show_syms = 0, show_stats = 0, show_sig = 0;
@@ -896,3 +898,115 @@ int main(int argc, char **argv)
     // space down at once, and the munmaps alone cost ~0.04 ms, a tenth of a small compile.
     return status;
 }
+
+// On Linux the compiler runs on a stack of its own, COMPILER_STACK bytes (or the system's limit
+// for the main thread, if larger): checking, the lowering and the backends recurse once per level
+// of a tree, and the parser's limits (PARSE_MAX_CHAIN, PARSE_MAX_DEPTH, PARSE_MAX_ELSE_IF) were set
+// for the 8 MB a main thread gets. The stack is reserved, not taken: only the pages a compilation
+// reaches become memory, in small pages (a huge page is 2 MB made zero for a few KB). Its lowest
+// page is a guard: running past it is a SIGSEGV, which the held-output handler reports on its
+// own stack. The switch is a few instructions on the main thread (call_on_stack): a second thread
+// cost ~100 us of a ~300 us process (it becomes multithreaded), and ASan warns at every
+// swapcontext. On another system or CPU, the main thread's stack, as before.
+#define COMPILER_STACK ((size_t)128 << 20)
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define COMPILER_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(COMPILER_ASAN)
+#define COMPILER_ASAN 1
+#endif
+#ifdef COMPILER_ASAN
+#include <sanitizer/common_interface_defs.h>
+#endif
+
+static struct
+{
+    int argc;
+    char **argv;
+    int status;
+#ifdef COMPILER_ASAN
+    const void *main_bottom; // ASan: the main thread's stack, to go back to
+    size_t main_size;
+#endif
+} compiler;
+
+static void compiler_entry(void)
+{
+#ifdef COMPILER_ASAN
+    __sanitizer_finish_switch_fiber(NULL, &compiler.main_bottom, &compiler.main_size);
+#endif
+    compiler.status = compiler_main(compiler.argc, compiler.argv);
+#ifdef COMPILER_ASAN
+    __sanitizer_start_switch_fiber(NULL, compiler.main_bottom, compiler.main_size); // (this stack ends)
+#endif
+}
+
+// fn on the stack whose top is top (16-byte aligned), then back on this one. Every register a
+// call may change is named, and the old stack pointer is kept in a register a call keeps.
+__attribute__((noinline)) static void call_on_stack(void *top, void (*fn)(void))
+{
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %%rbx\n\t"
+                     "mov %0, %%rsp\n\t"
+                     "call *%1\n\t"
+                     "mov %%rbx, %%rsp"
+                     :
+                     : "r"(top), "r"(fn)
+                     : "rbx", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1",
+                       "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+                       "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc");
+#else
+    __asm__ volatile("mov x19, sp\n\t"
+                     "mov sp, %0\n\t"
+                     "blr %1\n\t"
+                     "mov sp, x19"
+                     :
+                     : "r"(top), "r"(fn)
+                     : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x16", "x17", "x19", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
+                       "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                       "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+#endif
+}
+
+int main(int argc, char **argv)
+{
+    size_t size = COMPILER_STACK;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > size)
+    {
+        size = (size_t)rl.rlim_cur;
+    }
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size = (size + page - 1) & ~(page - 1);
+    void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (stack == MAP_FAILED)
+    {
+        return compiler_main(argc, argv); // (the main thread's stack, as before)
+    }
+#ifdef MADV_NOHUGEPAGE
+    madvise(stack, size, MADV_NOHUGEPAGE);
+#endif
+    mprotect(stack, page, PROT_NONE); // the guard
+    compiler.argc = argc;
+    compiler.argv = argv;
+#ifdef COMPILER_ASAN
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, (char *)stack + page, size - page);
+#endif
+    call_on_stack((char *)stack + size, compiler_entry);
+#ifdef COMPILER_ASAN
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
+    return compiler.status;
+}
+#else
+int main(int argc, char **argv)
+{
+    return compiler_main(argc, argv);
+}
+#endif
