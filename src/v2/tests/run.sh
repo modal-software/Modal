@@ -855,11 +855,14 @@ for backend in c native x86_64; do
         fail=1
     fi
 done
+# With no --target, the target is this machine: its CPU and its system.
+host_os=macos
+[ "$(uname -s)" = Linux ] && host_os=linux
 if [ "$(uname -m)" = arm64 ]; then
-    expect_output "target.arch is the machine compiled for (arm64)" "^arm64 macos arm$" $EX/run/target/arch.modal --backend native --run
+    expect_output "target.arch is the machine compiled for (arm64)" "^arm64 $host_os arm$" $EX/run/target/arch.modal --backend native --run
 fi
 if arch -x86_64 /usr/bin/true 2>/dev/null || [ "$(uname -m)" = x86_64 ]; then
-    expect_output "target.arch is the machine compiled for (x86-64)" "^x86_64 macos intel$" $EX/run/target/arch.modal --backend x86_64 --run
+    expect_output "target.arch is the machine compiled for (x86-64)" "^x86_64 $host_os intel$" $EX/run/target/arch.modal --backend x86_64 --run
 fi
 expect_output "a mod.modal function is compile time only" "compiled/main.modal:3:.*'square' is declared in mod.modal, so it runs only in the compiler" $EX/errors/compiled/main.modal
 expect_output "a mod.modal function is internal to its domain" "outside.modal:2:.*'twice' is a function of inner's mod.modal" $EX/errors/compiled/outside.modal

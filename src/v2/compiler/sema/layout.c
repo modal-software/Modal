@@ -43,15 +43,34 @@ void target_set(const MachineTarget *t)
     opt.target = t;
 }
 
+// The machine the compiler runs on: the target when none is named. A compiler built for a
+// system it has no target for (not macOS, not Linux) builds for macOS, as before.
+const MachineTarget *target_host(void)
+{
+#if defined(__linux__) && defined(__x86_64__)
+    return &target_x86_64_linux;
+#elif defined(__linux__)
+    return &target_arm64_linux;
+#elif defined(__x86_64__)
+    return &target_x86_64_macos;
+#else
+    return &target_arm64_macos;
+#endif
+}
+
+// The target for a CPU on this machine's system (`--backend x86_64` on Linux is x86_64-linux).
+const MachineTarget *target_host_for(TargetCpu cpu)
+{
+    int linux_host = target_host()->os == TOS_LINUX;
+    return cpu == TCPU_X86_64 ? (linux_host ? &target_x86_64_linux : &target_x86_64_macos)
+                              : (linux_host ? &target_arm64_linux : &target_arm64_macos);
+}
+
 const MachineTarget *target_get(void)
 {
     if (!opt.target)
     {
-#if defined(__x86_64__)
-        opt.target = &target_x86_64_macos;
-#else
-        opt.target = &target_arm64_macos;
-#endif
+        opt.target = target_host();
     }
     return opt.target;
 }

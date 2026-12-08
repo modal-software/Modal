@@ -3739,12 +3739,16 @@ static int native_end(const BackendJob *job)
         }
         return 0;
     }
-    if (target_get()->os != TOS_LINUX &&
+    // (a Linux executable is measured with its system layer, below; run in memory, without it)
+    if ((target_get()->os != TOS_LINUX || !job->out) &&
         memory_report(u, sn, slots, outbuf, entry_st, SYM(entry)->tok))
     {
         return 1;
     }
-
+    if (!job->out)
+    {
+        return 0; // `--run` in memory: the code stays in nat for native_run
+    }
     // An executable, written and signed here; or an object file when asked for one (x.o).
     if (target_get()->os == TOS_LINUX)
     {
@@ -3765,10 +3769,6 @@ static int native_end(const BackendJob *job)
             return 1;
         }
         return 0;
-    }
-    if (!job->out)
-    {
-        return 0; // `--run` in memory: the code stays in nat for native_run
     }
     const char *base = job->path ? strrchr(job->path, '/') : NULL;
     const char *ident = base ? base + 1 : job->path ? job->path : "a.out";
@@ -3807,11 +3807,12 @@ static int native_end(const BackendJob *job)
     return 0;
 }
 
-// `--run`: a macOS program for this CPU runs in the compiler's process (run.c).
+// `--run`: a program for this CPU and this system runs in the compiler's process (run.c). Its
+// calls to `write` and `exit` go to the compiler's own, on macOS and on Linux alike.
 static int native_can_run(void)
 {
     const MachineTarget *t = target_get();
-    return t->os == TOS_MACOS && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
+    return t->os == target_host()->os && t->os != TOS_NONE && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
 }
 
 static int native_run(const BackendJob *job)

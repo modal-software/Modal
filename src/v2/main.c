@@ -29,7 +29,7 @@ static int usage(const char *argv0)
             "  --backends       list the registered backends\n"
             "  --target NAME    machine and system to build for (native backend): arm64-macos,\n"
             "                   arm64-linux, x86_64-macos, x86_64-linux, and bare metal\n"
-            "                   arm64-none, x86_64-none (default: this Mac)\n"
+            "                   arm64-none, x86_64-none (default: this machine)\n"
             "  --ast            print the syntax tree of every loaded file\n"
             "  --syms           print the symbol table with visibility\n"
             "  --sig            print the derived contract of every domain\n"
@@ -547,11 +547,11 @@ int main(int argc, char **argv)
     }
     else if (backend->executable)
     {
-        target_set(target_find(strcmp(backend->name, "x86_64") == 0  ? "x86_64-macos"
-                               : strcmp(backend->name, "arm64") == 0 ? "arm64-macos"
-                                                                     : target_get()->name));
+        target_set(strcmp(backend->name, "x86_64") == 0  ? target_host_for(TCPU_X86_64)
+                   : strcmp(backend->name, "arm64") == 0 ? target_host_for(TCPU_ARM64)
+                                                         : target_get());
     }
-    if (run && target_get()->os != TOS_MACOS)
+    if (run && target_get()->os != target_host()->os)
     {
         fprintf(stderr, "%s: fatal: a %s executable cannot run on this machine; write it with -o\n",
                 argv[0], target_get()->name);

@@ -733,6 +733,8 @@ extern const MachineTarget *const targets[]; // NULL-terminated
 const MachineTarget *target_find(const char *name); // NULL if unknown
 void target_set(const MachineTarget *t);
 const MachineTarget *target_get(void);  // the target set, or the host's
+const MachineTarget *target_host(void);              // the machine the compiler runs on
+const MachineTarget *target_host_for(TargetCpu cpu); // that CPU on this machine's system
 Layout type_layout(TypeId t);    // C's layout on the target
 uint32_t field_offset_of(SymId field);
 uint32_t layout_member_offset(SymId strct, NodeId member); // a field declaration's offset
