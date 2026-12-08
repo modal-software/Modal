@@ -125,9 +125,14 @@ static int file_write(const char *path, const char *p, size_t len)
 // the system has to validate again (docs/p.md §2.2). A hit is exact: the kept source must be
 // byte-identical to this one, so a hash collision only costs a rebuild.
 // Returns the exit status of the program, or 1 if it could not be built.
+// `--run` builds with -O1 unless $CC says how: at -O0 a loop ran 5 to 6 times slower (183 against
+// 32 ms in the study's loop) for 9 to 31 ms less of cc, which the run cache below pays only once
+// per version of the program.
 static int build_and_run(const Backend *backend, const char *source, const char *tmp)
 {
-    const char *toolchain = getenv("CC") ? getenv("CC") : backend->toolchain;
+    char run_cc[256];
+    snprintf(run_cc, sizeof(run_cc), "%s -O1", backend->toolchain);
+    const char *toolchain = getenv("CC") ? getenv("CC") : run_cc;
     size_t len;
     char *text = file_read(source, &len);
     if (!text)
