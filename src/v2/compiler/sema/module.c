@@ -420,7 +420,9 @@ static Unit *unit_from_source(const char *path, const char *canon, size_t canon_
     // skipping it, and a body has fewer nodes than tokens. Bodies are tokenized and parsed
     // into that room one at a time, so neither array grows or moves again, and the next file's
     // arrays start right after. Nothing is copied.
-    size_t room = u->max_body ? u->max_body + 16 : 0;
+    // (and DEFAULT_TOKENS more, for the literals of another file's defaults: check.c, copy_default)
+    u->decl_tokens = (uint32_t)u->tokens.size;
+    size_t room = (u->max_body ? u->max_body + 16 : 0) + DEFAULT_TOKENS;
     u->tokens.cap = u->tokens.size + room;
     region_set_end(REGION_TOKENS, u->tokens.data + u->tokens.cap);
     u->nodes.cap = u->nodes.size + room;

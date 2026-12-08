@@ -1,0 +1,6 @@
+-- Functions with defaults, called from main.modal (another file): the literals come with them.
+print := import("std").io.print
+u64 count(u64 n, u64 step = 1, i32 sign = -1): n / step + u64(-sign)
+greet(name: []u8, sep: []u8 = ", ", loud: bool = false) {
+    print("hi", sep, name, loud)
+}

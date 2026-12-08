@@ -77,6 +77,7 @@ typedef struct
 // limit was 1024 files, then 16,384 with 16-bit ids).
 #define MAX_UNITS (1u << 20)
 #define MAX_REPORTED 20 // errors printed in full; the rest are only counted
+#define DEFAULT_TOKENS 64 // room per file for literals of other files' defaults (check.c, copy_default)
 #define MAX_DOMAINS MAX_UNITS // one per folder: at most one per file
 
 // A source file. The file is also a module: `example/john.modal` is module `john` in domain
@@ -101,6 +102,7 @@ struct Unit
     uint32_t domain;
     size_t max_body;     // bytes of the largest deferred body: a bound on its tokens and nodes
     uint32_t amp_tok;    // a `&` after the EOF, for an `&xs` the checker makes (`xs.(push: v)`)
+    uint32_t decl_tokens; // tokens that stay: the declarations', and defaults copied outside a body
     uint32_t nimports;   // import(...) expressions in this file
     uint32_t module_imports; // of them, those outside bodies (counted before any body is parsed)
     uint8_t is_manifest; // this file is a mod.modal

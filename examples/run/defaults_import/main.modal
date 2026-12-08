@@ -1,0 +1,12 @@
+-- A function of another file leaves its defaults to the call (study, I6): `util.count(10)` is
+-- count(10, 1, -1), in a body and at module level.
+print := import("std").io.print
+util := import("./util")
+at_start := util.count(20)
+main(): u8 {
+    print(util.count(10), util.count(10, 2), util.count(10, 5, -3), at_start)
+    util.greet("ana")
+    util.greet("bia", "; ")
+    util.greet("caio", "/ ", true)
+    return 0
+}

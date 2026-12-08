@@ -5698,10 +5698,45 @@ static SymId select_by_literals(Check *c, NodeId args, SymId first, int argc)
     return 0;
 }
 
+// A default of another file (`file.read(path, &buf)` with `u64 from = 0` in std/file.modal), for
+// a call in u: its token goes to u's tokens and still points at the text of its own file (a
+// token's offset is from token_base, which covers every file); a `-n` takes two. Its node is the
+// copy (a `-n`'s operand appended first). The tokens go where the nodes go: in a body being
+// checked, both are released with it; elsewhere both stay, and the room the largest body is read
+// into is kept free (module.c gives each file DEFAULT_TOKENS more). 0: no room, and the caller
+// says to pass the argument.
+static int copy_default(Unit *u, const Unit *home, NodeId d, AstNode *out)
+{
+    const AstNode *n = NODE(home, d);
+    int neg = n->kind == AST_UNARY_OP;
+    size_t need = neg ? 2 : 1;
+    int in_body = u->tokens.size > u->decl_tokens;
+    size_t keep = in_body || !u->max_body ? 1 : u->max_body + 17; // (the scanner wants one spare)
+    if (u->tokens.size + need + keep > u->tokens.cap)
+    {
+        return 0;
+    }
+    if (!in_body)
+    {
+        u->decl_tokens += (uint32_t)need;
+    }
+    *out = *n;
+    out->tok = (uint32_t)u->tokens.size;
+    u->tokens.data[u->tokens.size++] = *TOK(home, n->tok);
+    if (neg)
+    {
+        AstNode operand = *NODE(home, n->a);
+        operand.tok = (uint32_t)u->tokens.size;
+        operand.flags |= AST_F_LAST;
+        u->tokens.data[u->tokens.size++] = *TOK(home, NODE(home, n->a)->tok);
+        out->a = node_append(u, operand);
+    }
+    return 1;
+}
+
 // A call that leaves parameters out, when no definition takes that many arguments: the first
 // definition whose missing parameters all have defaults gets copies of them (study, I6). A
-// default is a literal of the definition's file, read by its token there, so a call from another
-// file is an error for now (a file's tokens do not grow once it is read).
+// default is a literal of the definition's file: from another file, copy_default brings it.
 static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc)
 {
     Unit *u = c->u;
@@ -5738,25 +5773,30 @@ static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc
         {
             continue;
         }
-        if (home != u)
-        {
-            int len;
-            const char *name = symbol_name(s, &len);
-            diag_at(u, at, "error",
-                    "'%.*s' fills the parameters left out with its defaults only when called from its own "
-                    "file, for now: pass them here",
-                    len, name);
-            return 1;
-        }
         AstNode args[257];
         int n = 0;
+        NodeId fresh = (NodeId)u->nodes.size; // (a `-n` from another file puts its operand first)
+        size_t tok_before = u->tokens.size;
         for (NodeId a = NODE(u, id)->b; a && n < 256; a = NEXT(u, a))
         {
             args[n++] = *NODE(u, a);
         }
-        for (NodeId q = p; q && n < 256; q = NEXT(u, q))
+        for (NodeId q = p; q && n < 256; q = NEXT(home, q))
         {
-            args[n++] = *NODE(u, NODE(u, q)->b); // the literal, by its own token
+            if (home == u)
+            {
+                args[n++] = *NODE(u, NODE(u, q)->b); // the literal, by its own token
+            }
+            else if (!copy_default(u, home, NODE(home, q)->b, &args[n++]))
+            {
+                u->tokens.size = tok_before;
+                u->nodes.size = fresh;
+                int len;
+                const char *name = symbol_name(s, &len);
+                diag_at(u, at, "error", "'%.*s' cannot fill the parameters left out here (this file has no room "
+                        "for their literals): pass them", len, name);
+                return 1;
+            }
         }
         NodeId head = (NodeId)u->nodes.size;
         for (int i = 0; i < n; i++)
@@ -5764,7 +5804,7 @@ static int fill_defaults(Check *c, NodeId id, uint32_t at, SymId first, int argc
             args[i].flags = (uint8_t)((args[i].flags & ~AST_F_LAST) | (i + 1 == n ? AST_F_LAST : 0));
             node_append(u, args[i]);
         }
-        side_tables(u, head);
+        side_tables(u, fresh);
         int i = 0;
         for (NodeId a = NODE(u, id)->b; a && i < argc; a = NEXT(u, a), i++)
         {

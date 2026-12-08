@@ -159,6 +159,16 @@ for prog in hello counter context patterns globals literals structs output local
         fail=1
     fi
 done
+# A function of another file fills the parameters a call leaves out with its own literals (I6).
+for b in c native x86_64; do
+    [ $b = x86_64 ] && [ "$(uname -m)" != x86_64 ] && continue
+    if $BIN --backend $b --run $EX/run/defaults_import/main.modal 2>&1 | cmp -s - $EX/run/defaults_import/main.expected; then
+        echo "ok    defaults of another file's function ($b)"
+    else
+        echo "FAIL  defaults of another file's function ($b)"
+        fail=1
+    fi
+done
 
 # --repeat: every compilation of the process checks the program as the first did (nothing of the
 # last one, its type functions' structs or std's units, is read again). What a compilation prints
