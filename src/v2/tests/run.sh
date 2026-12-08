@@ -743,6 +743,8 @@ VKL=$EX/errors/view_keeps_lent.modal
 expect_output "a view kept in a buffer a struct borrows, through a call" "view_keeps_lent.modal:12:15.*'keep' keeps its parameter 's' in" $VKL
 expect_output "nor stored directly in it" "view_keeps_lent.modal:18:21.*views 'a', an array local" $VKL
 expect_no_output "a vec of its own is legal" "view_keeps_lent.modal:\(2[0-9]\|3[0-9]\):" $VKL
+VKF=$EX/errors/view_keeps_literal.modal
+expect_output "a function literal that keeps a view is named as one" "view_keeps_literal.modal:6:8.*but the function literal keeps its parameter 's' in a module's variable" $VKF
 IF=$EX/errors/immutable_fields.modal
 expect_output "a field of a bound local is immutable" "immutable_fields.modal:7:.*'v' is immutable (bound with \`v := ...\`)" $IF
 expect_output "nor a field of a field" "immutable_fields.modal:9:.*'w' is immutable (bound with \`w := ...\`)" $IF

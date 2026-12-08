@@ -1,0 +1,9 @@
+-- A function literal has no name: the error says "the function literal", not ''.
+[]u8 kept = "x"
+u64 go() {
+    [3]u8 a = {}
+    k := (s: []u8) { kept = s }
+    k(a[0..])
+    return kept.len
+}
+main(): u8 { return u8(go()) }

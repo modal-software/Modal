@@ -13688,6 +13688,21 @@ static void vw_close(const uint8_t *unknown, size_t nunknown)
     free(queue);
 }
 
+// A function as a message names it: 'name', or "the function literal" for one that has no name.
+static void vw_fn_text(SymId fn, char *out, size_t cap)
+{
+    int len;
+    const char *name = symbol_name(fn, &len);
+    if (len)
+    {
+        snprintf(out, cap, "'%.*s'", len, name);
+    }
+    else
+    {
+        snprintf(out, cap, "the function literal");
+    }
+}
+
 // The error for a view given to a call that keeps it in what outlives the view's memory.
 static void vw_report_store(const VwEsc *e, const char *chain)
 {
@@ -13696,8 +13711,9 @@ static void vw_report_store(const VwEsc *e, const char *chain)
     {
         snprintf(via, sizeof(via), " (%s)", chain);
     }
-    int fl, pl, ql;
-    const char *callee = symbol_name(e->sfn, &fl);
+    int pl, ql;
+    char callee[120];
+    vw_fn_text(e->sfn, callee, sizeof(callee));
     const char *param = pw_param_name(e->sfn, e->sparam, &pl);
     const char *place = pw_param_name(e->sfn, e->sto, &ql);
     if (e->named)
@@ -13728,10 +13744,10 @@ static void vw_report_store(const VwEsc *e, const char *chain)
     char verb[40];
     snprintf(verb, sizeof(verb), itself ? "is" : "views '%.*s',", al, a);
     diag_tok(e->u, &e->at, "error",
-             "%s %s %s%s: its memory ends when the function returns, but '%.*s' keeps its parameter "
-             "'%.*s' %s, which outlives it. Give '%.*s' something declared after '%.*s' (it ends with it), or "
+             "%s %s %s%s: its memory ends when the function returns, but %s keeps its parameter "
+             "'%.*s' %s, which outlives it. Give %s something declared after '%.*s' (it ends with it), or "
              "memory that lives on (a copy, std's vec)",
-             head, verb, what, via, fl, callee, pl, param, keeps, fl, callee, al, a);
+             head, verb, what, via, callee, pl, param, keeps, callee, al, a);
 }
 
 // The error for a view kept past its memory through the calls of e.
@@ -13746,8 +13762,9 @@ static void vw_report(const VwEsc *e)
         {
             continue; // (the call that keeps it: said apart)
         }
-        int len, pl, ql;
-        const char *name = symbol_name(e->cond[i].fn, &len);
+        int pl, ql;
+        char name[120];
+        vw_fn_text(e->cond[i].fn, name, sizeof(name));
         const char *param = pw_param_name(e->cond[i].fn, e->cond[i].param, &pl);
         char which[120];
         if (e->cond[i].to) // a call that keeps what it is given in what another refers to
@@ -13758,15 +13775,15 @@ static void vw_report(const VwEsc *e)
                                                                       : "what its parameter '%.*s' refers to",
                      ql, place);
             int w = snprintf(chain + used, sizeof(chain) - (size_t)used,
-                             shown++ ? ", and '%.*s' keeps its parameter '%.*s' in %s"
-                                     : "'%.*s' keeps its parameter '%.*s' in %s",
-                             len, name, pl, param, which);
+                             shown++ ? ", and %s keeps its parameter '%.*s' in %s"
+                                     : "%s keeps its parameter '%.*s' in %s",
+                             name, pl, param, which);
             used += w > 0 ? w : 0;
             continue;
         }
         snprintf(which, sizeof(which), e->cond[i].param == PW_SELF ? "'self'" : "its parameter '%.*s'", pl, param);
         int w = snprintf(chain + used, sizeof(chain) - (size_t)used,
-                         shown++ ? ", and '%.*s' of %s" : "'%.*s' returns a view of %s", len, name, which);
+                         shown++ ? ", and %s of %s" : "%s returns a view of %s", name, which);
         used += w > 0 ? w : 0;
     }
     if (e->store)
