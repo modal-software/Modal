@@ -646,6 +646,8 @@ int layout_field_use(SymId field, uint64_t *value)
         F.state = realloc(F.state, n);
         F.field_value = realloc(F.field_value, n * sizeof(uint64_t));
         memset(F.state + F.nstate, 0, n - F.nstate);
+        // 0 for a field that is not a constant: what *value and a struct's digest read (F2)
+        memset(F.field_value + F.nstate, 0, (n - F.nstate) * sizeof(uint64_t));
         F.nstate = n;
     }
     if (!F.state[field])

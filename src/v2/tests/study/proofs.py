@@ -1253,6 +1253,16 @@ def _(c):
     sh([BIN, "--backend", "native", "-o", "c", "main.modal"], cwd=f)
     c.eq("dobra: corpo da chamada editado, o executável é o de um build sem cache", True,
          open(os.path.join(f, "b"), "rb").read() == open(os.path.join(f, "c"), "rb").read())
+    # A struct's layout facts are in the log of each function that reads its fields. A field that is
+    # not a constant was logged with whatever its slot held (memory never set), so the log never
+    # held again: module_structs.modal generated every function on every warm build.
+    m = os.path.join(d, "structs")
+    os.makedirs(m)
+    shutil.copy(os.path.join(ROOT, "examples", "run", "module_structs.modal"), os.path.join(m, "p.modal"))
+    menv = {"MODAL_CACHE": os.path.join(m, "cache")}
+    sh([BIN, "--backend", "native", "--cache", "-o", "a", "p.modal"], cwd=m, env=menv)
+    st, log = sh([BIN, "--backend", "native", "--cache", "--stats", "-o", "b", "p.modal"], cwd=m, env=menv)
+    c.has("structs: quente, nenhuma função gerada de novo", "0 generated and kept", log)
 
 
 
