@@ -433,32 +433,20 @@ static uint64_t unit_key(const Unit *u)
     return key ? key : 1;
 }
 
-// The cache's file of this program for one kind of product ("" for the checked files, ".code" for
-// the machine code, F2): <dir>/<hash of the entry's path><kind>.cache. Creates the directory.
-int cache_program_file(const char *entry, const char *kind, char *out, size_t n)
-{
-    const char *dir = getenv("MODAL_CACHE") ? getenv("MODAL_CACHE") : ".modal-cache";
-    mkdir(dir, 0777); // fails harmlessly when it exists
-    char abs[PATH_MAX];
-    const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
-    snprintf(cache_dir, sizeof(cache_dir), "%s", dir);
-    int len = snprintf(out, n, "%s/%016llx%s.cache", dir,
-                       (unsigned long long)relative_hash(name, 4), kind);
-    return len > 0 && (size_t)len < n;
-}
-
 void cache_open(const char *entry)
 {
     if (!opt.cache)
     {
         return;
     }
+    const char *dir = getenv("MODAL_CACHE") ? getenv("MODAL_CACHE") : ".modal-cache";
     dep_n = 0; // (the cache is opened once, before the compilation that uses it)
-    if (!cache_program_file(entry, "", cache_path, sizeof(cache_path)))
-    {
-        cache_path[0] = 0;
-        return;
-    }
+    mkdir(dir, 0777); // fails harmlessly when it exists
+    char abs[PATH_MAX];
+    const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
+    snprintf(cache_dir, sizeof(cache_dir), "%s", dir);
+    snprintf(cache_path, sizeof(cache_path), "%s/%016llx.cache", dir,
+             (unsigned long long)relative_hash(name, 4));
 
     nentries = indexed = 0;
     ld_nedges = ld_nreach = 0;
@@ -1227,9 +1215,8 @@ static int older_first(const void *a, const void *b)
     return x->used.tv_nsec < y->used.tv_nsec ? -1 : x->used.tv_nsec > y->used.tv_nsec;
 }
 
-// The cache's files over CACHE_MAX_BYTES: the ones used longest ago go, never this program's
-// (`mine`: the name of one of its files; they share the hash that starts it).
-void cache_evict(const char *mine_path)
+// The cache's files over CACHE_MAX_BYTES: the ones used longest ago go, never this program's.
+static void cache_evict(void)
 {
     DIR *d = opendir(cache_dir);
     if (!d)
@@ -1239,7 +1226,7 @@ void cache_evict(const char *mine_path)
     CacheFile *files = NULL;
     size_t n = 0, cap = 0;
     unsigned long long total = 0;
-    const char *mine = strrchr(mine_path, '/') ? strrchr(mine_path, '/') + 1 : mine_path;
+    const char *mine = strrchr(cache_path, '/') ? strrchr(cache_path, '/') + 1 : cache_path;
     struct dirent *de;
     while ((de = readdir(d)))
     {
@@ -1256,7 +1243,7 @@ void cache_evict(const char *mine_path)
             continue;
         }
         total += (unsigned long long)st.st_size;
-        if (strncmp(de->d_name, mine, 16) == 0)
+        if (strcmp(de->d_name, mine) == 0)
         {
             continue;
         }
@@ -1382,5 +1369,5 @@ void cache_save(void)
         remove(tmp);
         return;
     }
-    cache_evict(cache_path);
+    cache_evict();
 }

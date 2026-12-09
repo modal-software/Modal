@@ -6,7 +6,6 @@
 #define _XOPEN_SOURCE 700
 #endif
 #include "v2/compiler/backend/backend.h"
-#include "v2/compiler/backend/native/code_cache.h"
 #include "v2/compiler/cx.h"
 #include <limits.h>
 #include <signal.h>
@@ -44,8 +43,7 @@ static int usage(const char *argv0)
             "  --repeat N       compile N times in one process; --time shows the fastest run\n"
             "  --mir            print the MIR of every function generated (machine-code backends)\n"
             "  --cache          skip checking files that did not change (in .modal-cache, or\n"
-            "                   $MODAL_CACHE); with -o or --run and the native backend, keeps each\n"
-            "                   function's machine code\n",
+            "                   $MODAL_CACHE); check-only runs\n",
             MODAL_VERSION, argv0, backend_default()->name);
     return 1;
 }
@@ -667,11 +665,7 @@ static int compiler_main(int argc, char **argv)
 
     // Generating code needs every body checked in this run, so the cache is for checking.
     opt.cache = (uint8_t)(use_cache && !out_path && !run);
-    // What it can keep when it does generate: the machine code of each function (F2), by the
-    // function's MIR. Only a machine-code backend; the C backend's output is text for a compiler.
-    opt.code_cache = (uint8_t)(use_cache && (out_path || run) && backend->function_mir);
     cache_open(entry);
-    code_cache_open(entry);
 
     hold_output();
     if (!unit_load(entry))
@@ -787,19 +781,12 @@ static int compiler_main(int argc, char **argv)
             }
             printf("cache: %u of %u files skipped (unchanged, and so is what they reach)\n", cached, cx.nunits);
         }
-        if (opt.code_cache)
-        {
-            uint32_t hits, misses;
-            code_cache_counts(&hits, &misses);
-            printf("code cache: %u functions reused, %u generated\n", hits, misses);
-        }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);
         regions_print(stdout);
     }
 
     int status = cx.errors > 0;
-    code_cache_save(); // before the program runs in this process: it may not come back
 
     if (!status && in_memory == 1)
     {
