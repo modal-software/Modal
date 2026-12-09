@@ -1157,6 +1157,72 @@ def _(c):
 
 
 
+@proof("cache-code", "§6 (etapa F: F2)",
+       "Com `--cache` e `-o` no backend nativo, o código de máquina de cada função fica no cache, "
+       "com a chave sendo o MIR final da função (os corpos que ela inline e as constantes que ela "
+       "dobra já estão nele). Quente, nenhuma função é gerada de novo e o executável é idêntico, "
+       "byte a byte, ao de um build sem cache; editar o corpo de uma função gera de novo só ela e "
+       "quem a inline; um arquivo de cache danificado só custa gerar tudo de novo.")
+def _(c):
+    d = os.path.join(WORK, "cache-code")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    def lib(edit):
+        body = "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x%s }\n" %
+                       (i, i + 2, " + 7" if edit and i == 39 else "") for i in range(300))
+        with open(os.path.join(d, "lib.modal"), "w") as f:
+            f.write(body)
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write('print := import("std").io.print\nl := import("./lib")\n'
+                'u64 seed = 3\nmain(): u8 {\n    u64 t = 0\n' +
+                "".join("    t = t + l.f%d(seed + %d)\n" % (i, i) for i in range(0, 300, 3)) +
+                '    print("t", t)\n    return 0\n}\n')
+    def build(out, cache):
+        args = [BIN, "--backend", "native", "--stats"] + (["--cache"] if cache else []) + \
+               ["-o", out, "main.modal"]
+        st, log = sh(args, cwd=d, env=env)
+        m = re.search(r"^code cache: (\d+) functions reused, (\d+) generated", log, re.M)
+        return st, (int(m.group(1)), int(m.group(2))) if m else None
+    def same(a, b):
+        with open(os.path.join(d, a), "rb") as x, open(os.path.join(d, b), "rb") as y:
+            return x.read() == y.read()
+    lib(False)
+    st, cold = build("cold", True)
+    c.eq("frio: status", 0, st)
+    c.eq("frio: funções geradas (todas as que o main alcança)", True, bool(cold) and cold[1] > 100)
+    st, warm = build("warm", True)
+    c.eq("quente: nenhuma função gerada de novo", 0, warm[1] if warm else None)
+    c.eq("quente: funções reaproveitadas", cold[0] + cold[1] if cold else None, warm[0] if warm else None)
+    build("plain", False)
+    c.eq("quente: o executável é idêntico ao de um build sem cache", True, same("plain", "warm"))
+    c.eq("quente: a saída", sh([os.path.join(d, "plain")])[1], sh([os.path.join(d, "warm")])[1])
+    lib(True)
+    st, edited = build("edit", True)
+    c.eq("editado: status", 0, st)
+    c.eq("editado: só a função editada e quem a inline são geradas de novo", True,
+         bool(edited) and 1 <= edited[1] <= 3)
+    build("edit_plain", False)
+    c.eq("editado: o executável é idêntico ao de um build sem cache", True, same("edit_plain", "edit"))
+    c.eq("editado: a saída muda", True, sh([os.path.join(d, "edit")])[1] != sh([os.path.join(d, "warm")])[1])
+    cache = os.path.join(d, "cache")
+    code = [n for n in os.listdir(cache) if n.endswith(".code.cache")]
+    c.eq("um arquivo de código por programa", 1, len(code))
+    path = os.path.join(cache, code[0])
+    with open(path, "r+b") as f: # damage the middle: some blobs fail their check
+        f.seek(os.path.getsize(path) // 2)
+        f.write(b"\xff" * 64)
+    st, hurt = build("hurt", True)
+    c.eq("danificado: status", 0, st)
+    c.eq("danificado: o executável é idêntico ao de um build sem cache", True, same("edit_plain", "hurt"))
+    with open(path, "r+b") as f: # and a file cut short: none of it is used
+        f.truncate(os.path.getsize(path) // 3)
+    st, cut = build("cut", True)
+    c.eq("cortado: status", 0, st)
+    c.eq("cortado: o executável é idêntico ao de um build sem cache", True, same("edit_plain", "cut"))
+
+
+
 @proof("cache-measure", "§6 (etapa F: F5)",
        "Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. "
        "Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz "

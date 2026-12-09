@@ -19,6 +19,7 @@
 // Strings live in the code, right after the instruction that takes their address, so the code
 // holds no absolute address and needs no relocation when loaded.
 #include "v2/compiler/backend/backend.h"
+#include "v2/compiler/backend/native/code_cache.h"
 #include "v2/compiler/backend/native/elf.h"
 #include "v2/compiler/backend/native/macho.h"
 #include "v2/compiler/backend/native/regalloc.h"
@@ -2956,11 +2957,184 @@ static void note_const_main(const MirFunc *f)
     nat.const_status = status;
 }
 
+// ---- machine code kept between runs (study §6, F2)
+//
+// What emitting a function leaves in `nat` depends on its MIR and on nothing else: the stencils
+// of the target, whether registers are used, and the instructions, strings and frame sizes. The
+// MIR given here is the function after lowering and the optimizer, so the bodies it inlined and
+// the constants it folded are already in it; its key is the hash of all of that, and nothing the
+// function depends on can change without changing its key. The calls name callees by symbol,
+// which the function's own MIR names the same way, so a record is good for any run in which the
+// same MIR comes: the symbols are resolved when the program is linked (native_end), not here.
+// A record is the function's code and what it added to the lists the link reads.
+
+typedef struct
+{
+    uint32_t len, ncalls, nrt, next;
+    uint32_t frame, uses, saved, call_frame;
+    uint64_t out;
+    uint32_t regs, pad;
+} CodeHead;
+
+typedef struct
+{
+    uint32_t at, ref; // at: from the start of the function
+    int8_t addend;
+    uint8_t reloc;
+    uint16_t pad;
+} CodeFix;
+
+typedef struct
+{
+    uint32_t at, sym;
+} CodeExt;
+
+static uint64_t code_key(const MirFunc *f)
+{
+    // The compiler that made the record, and the code it makes: any rebuild of it is a new key.
+    uint64_t h = hash_bytes(__DATE__ " " __TIME__, sizeof(__DATE__ " " __TIME__), 0xc0de);
+    h = hash_bytes(nat.arch->name, strlen(nat.arch->name), h);
+    uint64_t shape[8] = {f->n,         f->nlabels,     f->frame_size, f->returns,
+                         f->ret_slots, f->param_slots, f->nstrings,   (uint64_t)regs_mode()};
+    h = hash_bytes(shape, sizeof(shape), h);
+    for (size_t k = 0; k < f->n; k++) // field by field: the padding of a MirInst is not defined
+    {
+        const MirInst *in = &f->code[k];
+        uint64_t w[3] = {in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16 |
+                             (uint64_t)in->d << 32,
+                         in->a | (uint64_t)in->b << 32, in->imm};
+        h = hash_bytes(w, sizeof(w), h);
+    }
+    for (size_t k = 0; k < f->nstrings; k++)
+    {
+        uint64_t w[2] = {f->strings[k].len, f->strings[k].panic};
+        h = hash_bytes(w, sizeof(w), h);
+        h = hash_bytes(f->strings[k].bytes, f->strings[k].len, h);
+    }
+    return h;
+}
+
+// The code of the function just emitted, from `start` on, with what it added after the marks.
+static void code_record(uint64_t key, size_t start, size_t calls, size_t rts, size_t exts,
+                        uint32_t regs)
+{
+    const struct FnRange *r = &nat.order[nat.norder - 1];
+    CodeHead h = {(uint32_t)(nat.len - start),
+                  (uint32_t)(nat.ncalls - calls),
+                  (uint32_t)(nat.nrtcalls - rts),
+                  (uint32_t)(nat.nexterns - exts),
+                  r->frame,
+                  r->uses,
+                  r->saved,
+                  r->call_frame,
+                  r->out,
+                  nat.regs_functions - regs,
+                  0};
+    size_t padded = ((size_t)h.len + 7) & ~(size_t)7;
+    size_t total = sizeof(h) + padded + (h.ncalls + h.nrt) * sizeof(CodeFix) + h.next * sizeof(CodeExt);
+    uint8_t *blob = (uint8_t *)calloc(1, total);
+    uint8_t *at = blob;
+    memcpy(at, &h, sizeof(h));
+    at += sizeof(h);
+    memcpy(at, nat.code + start, h.len);
+    at += padded;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        const Fixup *list = pass ? nat.rtcalls + rts : nat.calls + calls;
+        for (uint32_t k = 0; k < (pass ? h.nrt : h.ncalls); k++)
+        {
+            CodeFix x = {(uint32_t)(list[k].at - start), list[k].ref, list[k].addend, list[k].reloc, 0};
+            memcpy(at, &x, sizeof(x));
+            at += sizeof(x);
+        }
+    }
+    for (uint32_t k = 0; k < h.next; k++)
+    {
+        CodeExt x = {(uint32_t)(nat.externs[exts + k].at - start), nat.externs[exts + k].sym};
+        memcpy(at, &x, sizeof(x));
+        at += sizeof(x);
+    }
+    code_cache_put(key, blob, total);
+    free(blob);
+}
+
+// Puts a record where emitting `f` would have. 0: it does not fit what it says (not used).
+static int code_replay(const MirFunc *f, const uint8_t *blob, size_t size)
+{
+    CodeHead h;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, blob, sizeof(h));
+    size_t padded = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + padded + ((size_t)h.ncalls + h.nrt) * sizeof(CodeFix) +
+                    (size_t)h.next * sizeof(CodeExt))
+    {
+        return 0;
+    }
+    fn_at_fit();
+    nat.fn_at[f->sym] = nat.len;
+    begin_range(f->sym);
+    struct FnRange *r = &nat.order[nat.norder - 1];
+    r->frame = h.frame;
+    r->uses = h.uses;
+    r->saved = h.saved;
+    r->call_frame = h.call_frame;
+    r->out = h.out;
+    size_t start = nat.len;
+    const uint8_t *at = blob + sizeof(h);
+    put_bytes(at, h.len);
+    at += padded;
+    for (int pass = 0; pass < 2; pass++)
+    {
+        for (uint32_t k = 0; k < (pass ? h.nrt : h.ncalls); k++)
+        {
+            CodeFix x;
+            memcpy(&x, at, sizeof(x));
+            at += sizeof(x);
+            Fixup fx = {start + x.at, x.reloc, x.addend, x.ref};
+            if (pass)
+            {
+                push_fixup(REGION_RTCALLS, &nat.rtcalls, &nat.nrtcalls, &nat.rtcalls_cap, fx);
+            }
+            else
+            {
+                push_fixup(REGION_CALLS, &nat.calls, &nat.ncalls, &nat.calls_cap, fx);
+            }
+        }
+    }
+    for (uint32_t k = 0; k < h.next; k++)
+    {
+        CodeExt x;
+        memcpy(&x, at, sizeof(x));
+        at += sizeof(x);
+        push_extern(start + x.at, x.sym);
+    }
+    nat.regs_functions += h.regs;
+    return 1;
+}
+
 static void native_function(const BackendJob *job, const MirFunc *f)
 {
     (void)job;
     note_const_main(f);
+    if (!opt.code_cache)
+    {
+        emit_mir(f);
+        return;
+    }
+    uint64_t key = code_key(f);
+    size_t size;
+    const uint8_t *blob = code_cache_get(key, &size);
+    if (blob && code_replay(f, blob, size))
+    {
+        return;
+    }
+    size_t start = nat.len, calls = nat.ncalls, rts = nat.nrtcalls, exts = nat.nexterns;
+    uint32_t regs = nat.regs_functions;
     emit_mir(f);
+    code_record(key, start, calls, rts, exts, regs);
 }
 
 // The entry of a constant program: write(1, text, len), then return the status. No value stack,

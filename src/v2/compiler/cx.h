@@ -171,6 +171,7 @@ typedef struct
     uint8_t eager;  // parse every body up front and keep the whole tree (--eager, --ast)
     uint8_t timing; // --time: measure the per-function phases too
     uint8_t cache;  // --cache: skip checking the bodies of files that have not changed
+    uint8_t code_cache; // --cache with -o or --run, native backend: machine code kept per function (F2)
     uint8_t show_mir; // --mir: print each function's MIR as it is generated
     const char *std_dir; // where std's .modal files are ($MODAL_STD, or std/ next to the compiler); NULL: none
     uint8_t kinds;    // --sig: note what each function does, for its kind (sema/check.c)
@@ -438,6 +439,8 @@ void cache_note_begin(Unit *u);      // what checking sees from now on is u's do
 SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
+int cache_program_file(const char *entry, const char *kind, char *out, size_t n); // see cache.c
+void cache_evict(const char *mine_path); // the cache's files over 50 MB: the oldest go, not mine
 void cache_forget(const Unit *u);   // u had errors after its record: it is checked again next time
 // Does u's text say `import` more times than its declarations import (one in a body, or in a
 // block comment)? Its bodies may then depend on files its declarations do not name.
