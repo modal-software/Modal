@@ -1232,6 +1232,27 @@ def _(c):
     st, _, _ = build("cut", True)
     c.eq("cortado: status", 0, st)
     c.eq("cortado: o executável é idêntico ao de um build sem cache", True, same("moved_plain", "cut"))
+    # A callee too big to inline, whose call the optimizer computes (a fold): its body is in the
+    # caller's code as a number. Editing the callee's body must make the caller again. (Before the
+    # fix, a build with -o noted no call of any body, and the caller kept the old number.)
+    f = os.path.join(d, "fold")
+    os.makedirs(f)
+    def big(k):
+        body = ["    u64 a0 = x * %d" % k] + ["    u64 a%d = a%d * 3 + %d" % (i, i - 1, i) for i in range(1, 40)]
+        with open(os.path.join(f, "lib.modal"), "w") as h:
+            h.write("u64 g(u64 x) {\n" + "\n".join(body) + "\n    return a39 / 1000\n}\n")
+    with open(os.path.join(f, "main.modal"), "w") as h:
+        h.write('print := import("std").io.print\nl := import("./lib")\nf(): u64 { return l.g(3) }\n'
+                'main(): u8 {\n    print("f", f())\n    return 0\n}\n')
+    fenv = {"MODAL_CACHE": os.path.join(f, "cache")}
+    big(7)
+    st, log = sh([BIN, "--backend", "native", "--cache", "--stats", "-o", "a", "main.modal"], cwd=f, env=fenv)
+    c.has("dobra: a chamada é calculada pelo compilador", "1 calls computed by the compiler", log)
+    big(8)
+    sh([BIN, "--backend", "native", "--cache", "-o", "b", "main.modal"], cwd=f, env=fenv)
+    sh([BIN, "--backend", "native", "-o", "c", "main.modal"], cwd=f)
+    c.eq("dobra: corpo da chamada editado, o executável é o de um build sem cache", True,
+         open(os.path.join(f, "b"), "rb").read() == open(os.path.join(f, "c"), "rb").read())
 
 
 

@@ -10590,9 +10590,12 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // checked now, while the literal's nodes are here: once the body is released they are gone
         sema_drain_specs();
     }
-    if (opt.cache && sym && kind != AST_FN_LIT && body)
+    if ((opt.cache || opt.code_cache) && sym && kind != AST_FN_LIT && body)
     {
-        cache_note_body(u, body, sema_fn_origin(sym)); // the functions this body names (cache.c)
+        // the functions this body names (cache.c): the reach of a checked file, and the edges of
+        // the call graph a function's machine code is kept under (a callee's body can be in its
+        // code: inlined, or run by the optimizer for a call it folds)
+        cache_note_body(u, body, sema_fn_origin(sym));
     }
     if (flags & AST_F_LAZY)
     {
