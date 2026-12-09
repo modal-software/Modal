@@ -171,6 +171,7 @@ typedef struct
     uint8_t eager;  // parse every body up front and keep the whole tree (--eager, --ast)
     uint8_t timing; // --time: measure the per-function phases too
     uint8_t cache;  // --cache: skip checking the bodies of files that have not changed
+    uint8_t code_cache; // --cache with -o or --run (native): each function's machine code is a product (F2)
     uint8_t show_mir; // --mir: print each function's MIR as it is generated
     const char *std_dir; // where std's .modal files are ($MODAL_STD, or std/ next to the compiler); NULL: none
     uint8_t kinds;    // --sig: note what each function does, for its kind (sema/check.c)
@@ -442,6 +443,43 @@ void cache_forget(const Unit *u);   // u had errors after its record: it is chec
 // Does u's text say `import` more times than its declarations import (one in a body, or in a
 // block comment)? Its bodies may then depend on files its declarations do not name.
 int module_body_imports(const Unit *u);
+void cache_restart(void); // the program is compiled again in this process (main.c)
+uint64_t sema_error_set_hash(SymId fn); // check.c: the errors fn returns, hashed (F2)
+uint64_t sema_errors_hash(void);        // every error of the program, hashed (F2)
+// lower.c: the output routines the compiler makes, named for the cache (F2)
+int mir_routine_info(SymId h, SymId *put, int *kind); // 1: h is one, of that put method and kind
+SymId mir_routine(SymId put, int kind);              // the routine (made now if not yet)
+uint32_t mir_global_slot(SymId s);                   // a module-level variable's slot (given now if not yet)
+uint64_t mir_inline_hash(SymId fn);                  // the hash of fn's kept body (0: none)
+size_t mir_inline_export(SymId fn, uint8_t **out);   // fn's kept body as bytes (0: none; *out malloc'd)
+int mir_inline_import(SymId fn, const uint8_t *bytes, size_t len); // kept again, as when it was lowered
+
+// cache.c, products (study §5.3, F2): a function's machine code, kept under a key made of what
+// generating it read. The key is a Merkle hash over the graph of calls checking saw: the function's
+// own body, declarations and place, and the same of every function it reaches (a cycle: one node).
+// What generating it asked of the whole program (a global's slot, a trap's number, a constant's
+// value, a struct's layout, an inlined body) is logged with the answer and asked again before the
+// product is used (registry.c). Symbols are written as their file and declaration (CacheRef).
+typedef struct
+{
+    uint64_t path, id; // a declaration: its file (path hash) and node; a routine: its put's (0: none)
+    uint32_t kind;     // CREF_*
+    uint32_t aux;      // CREF_DECL: the symbol's kind; CREF_ROUTINE: the routine's kind
+} CacheRef;
+enum
+{
+    CREF_NONE,
+    CREF_DECL,    // a function, global, constant, field or struct, by its declaration
+    CREF_ROUTINE, // an output routine the compiler makes (lower.c), by its put method and kind
+};
+int cache_ref_of(SymId s, CacheRef *out);       // 0: s has no name that outlives this run
+SymId cache_ref_sym(const CacheRef *r);         // CREF_DECL only; 0: not in this program
+// fn's product, if one was kept under the key fn has now: its symbols and its bytes. 0: none.
+int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob,
+                       size_t *len);
+// Keeps fn's product, made in this run (symbols: as SymIds, written as CacheRefs at the save).
+void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8_t *blob, size_t len);
+void cache_product_used(SymId fn); // found and used: written back
 
 // resolve.c
 void sema_declare(Unit *u);
@@ -465,6 +503,28 @@ typedef struct
     const char *name; // the function's name, into the source
     int name_len;
 } CodegenFailure;
+// What generating a function read of the whole program (registry.c; F2): logged while a product
+// is being made, and asked again before it is used. Each query's own module logs it.
+enum
+{
+    PL_GLOBAL,    // sym: a module-level variable; a: its slot (lower.c, global_index)
+    PL_TRAP,      // text: a guard's place; a: its code (trap_place)
+    PL_ROUTINE,   // sym: a put method (0: the system); a: the routine's kind (lower.c)
+    PL_VALUE,     // sym: a constant; a: 1 if known, b: its value (sema_comptime_value)
+    PL_AGGREGATE, // sym: a constant aggregate; a: the hash of its bytes (0: none)
+    PL_FIELD,     // sym: a field; a: its use (layout_field_use), b: its value
+    PL_STRUCT,    // sym: a struct; a: the hash of its layout (layout_struct_digest)
+    PL_INLINE,    // sym: a function; a: the hash of its kept body (0: none: a call)
+    PL_ERRSET,    // sym: a function; a: the hash of the errors it returns (sema_error_set)
+    PL_ERRORS,    // a: the hash of every error of the program (sema_errors)
+};
+int product_recording(void);
+void product_log(int kind, SymId sym, uint64_t a, uint64_t b);
+void product_log_text(int kind, const char *text, size_t len, uint64_t a);
+void product_refuse(void); // it read something that cannot be asked again: no product
+void codegen_product_counts(uint32_t *reused, uint32_t *made, uint32_t *refused);
+uint32_t codegen_products_differ(void); // MODAL_CACHE_VERIFY: products unlike a fresh one
+uint64_t layout_struct_digest(SymId s); // a struct's size, alignment and members' places and uses
 const CodegenFailure *codegen_failure(SymId fn);
 void codegen_failure_clear(SymId fn);
 
@@ -578,6 +638,7 @@ typedef struct
     const uint32_t *len;
 } ComptimeAggregate;
 const ComptimeAggregate *sema_comptime_aggregate(SymId s); // NULL: none
+uint64_t sema_comptime_aggregate_hash(SymId s);           // 0: none (products, F2)
 // Checks fn's body again (quietly) and lowers it for the compiler to run; 0 if that failed.
 int sema_lower_for_comptime(SymId fn);
 void comptime_capture(Unit *u, SymId fn); // check.c hands it the function it just checked

@@ -481,8 +481,72 @@ static uint8_t *binding_bits;
 static uint32_t binding_bits_cap, binding_bits_upto = 1;
 
 // A new compilation: the caches were in the arena, emptied with it; the facts (malloc) are cleared.
+// ---- a struct's layout, for the products (F2) ---------------------------------------------------
+//
+// A function's code depends on the layouts it reads, and a layout on the program's field facts (a
+// field nothing reads has no bytes, one that always holds a constant neither): a product logs the
+// digest of each struct it reads, asked again before the product is used.
+static uint64_t *digests; // per struct symbol: its digest + 1 (0: not yet), this compilation
+static uint32_t ndigests;
+static int digesting;
+
+static SymId field_of(SymId s, const Unit *home, NodeId m);
+static Layout struct_layout_at(SymId s, NodeId want, uint32_t *want_off);
+
+uint64_t layout_struct_digest(SymId s)
+{
+    if (s < ndigests && digests[s])
+    {
+        return digests[s] - 1;
+    }
+    digesting++;
+    Layout l = struct_layout_at(s, 0, NULL);
+    uint64_t w[3] = {l.size, l.align, sema_is_register_block(s)};
+    uint64_t h = hash_bytes(w, sizeof(w), 0x5D);
+    const Unit *home = &cx.units[SYM(s)->unit];
+    for (NodeId m = NODE(home, SYM(s)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        {
+            continue;
+        }
+        SymId f = w[2] ? 0 : field_of(s, home, m);
+        uint64_t v = 0, use = f ? (uint64_t)layout_field_use(f, &v) : 9;
+        uint32_t off = 0;
+        struct_layout_at(s, m, &off);
+        uint64_t row[4] = {m, use, v, off};
+        h = hash_bytes(row, sizeof(row), h);
+    }
+    digesting--;
+    if (s >= ndigests)
+    {
+        uint32_t n = ndigests ? ndigests : 256;
+        while (n <= s)
+        {
+            n *= 2;
+        }
+        digests = realloc(digests, n * sizeof(uint64_t));
+        memset(digests + ndigests, 0, (n - ndigests) * sizeof(uint64_t));
+        ndigests = n;
+    }
+    digests[s] = h + 1;
+    return h;
+}
+
+static void log_struct(SymId s)
+{
+    if (product_recording() && !digesting && s)
+    {
+        product_log(PL_STRUCT, s, layout_struct_digest(s), 0);
+    }
+}
+
 void layout_reset(void)
 {
+    if (ndigests)
+    {
+        memset(digests, 0, ndigests * sizeof(uint64_t));
+    }
     structs = NULL;
     field_off = NULL;
     cache_cap = 0;
@@ -617,6 +681,10 @@ int layout_field_use(SymId field, uint64_t *value)
     if (value)
     {
         *value = F.field_value[field];
+    }
+    if (product_recording() && !digesting)
+    {
+        product_log(PL_FIELD, field, (uint64_t)(F.state[field] - 1), F.field_value[field]);
     }
     return F.state[field] - 1;
 }
@@ -761,6 +829,7 @@ Layout type_layout(TypeId t)
     case T_PTR:
         return (Layout){tg->ptr_size, tg->ptr_size};
     case T_STRUCT:
+        log_struct(type_ref(t));
         return struct_layout(type_ref(t));
     case T_STR: // `[]u8`: the address of its bytes, then how many (as a slice)
     case T_DYN: // `[..]T`: the elements' address, then how many
@@ -778,6 +847,7 @@ Layout type_layout(TypeId t)
 
 uint32_t field_offset_of(SymId field)
 {
+    log_struct(SYM(field)->owner);
     cache_fit();
     if (!field_off[field])
     {
@@ -790,6 +860,7 @@ uint32_t field_offset_of(SymId field)
 
 uint32_t layout_member_offset(SymId strct, NodeId member)
 {
+    log_struct(strct);
     uint32_t off = 0;
     struct_layout_at(strct, member, &off);
     return off;
@@ -797,6 +868,7 @@ uint32_t layout_member_offset(SymId strct, NodeId member)
 
 int layout_member_unread(SymId strct, NodeId member)
 {
+    log_struct(strct);
     const Unit *home = &cx.units[SYM(strct)->unit];
     SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
     return f && layout_field_use(f, NULL) == FIELD_UNREAD;
@@ -842,6 +914,7 @@ int layout_recompile(void)
 
 int layout_member_gone(SymId strct, NodeId member)
 {
+    log_struct(strct);
     const Unit *home = &cx.units[SYM(strct)->unit];
     SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
     return f && layout_field_use(f, NULL) != FIELD_KEPT;

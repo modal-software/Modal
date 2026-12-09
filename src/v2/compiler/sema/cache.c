@@ -34,7 +34,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CACHE_MAGIC 0x35454843444f4dull // "MODCHE5": reach by function bodies (F1)
+#define CACHE_MAGIC 0x36454843444f4dull // "MODCHE6": the products (F2) after the entries
 
 // Node ids are below 2^32: these name the other two kinds of node of the graph of calls.
 #define ID_MODULE (1ull << 40) // a file's module-level values and one-line bodies
@@ -74,6 +74,10 @@ static size_t nentries, entries_cap;
 static CacheEdge *ld_edges, *fr_edges;
 static CacheReach *ld_reach, *fr_reach;
 static size_t ld_nedges, ld_nreach, fr_nedges, fr_edges_cap, fr_nreach, fr_reach_cap;
+static CacheEdge *ld_graph; // the calls the last build's checking saw (its graph), as read
+static size_t ld_ngraph;
+static uint8_t *ld_products; // as read: per product its head, refs and bytes (padded to 8)
+static size_t ld_products_len;
 // The entries by path hash: open addressing, 1 + an index in entries (0: empty), a power of two at
 // least twice their count. A search per file walked them all: a warm build of U files did U²
 // compares (study §3.3).
@@ -85,6 +89,8 @@ static char cache_path[PATH_MAX], cache_dir[PATH_MAX];
 // The cache's size: when its files are over it, those used longest ago go (F4).
 #define CACHE_MAX_BYTES (50ull << 20)
 static void entries_room(size_t n);
+static void products_parse(void);
+static int products_write(FILE *f);
 static CacheEntry *find_entry(uint64_t path);
 
 // What this run's checking named: (file, node) -> function, in the order seen.
@@ -151,7 +157,7 @@ static uint64_t relative_hash(const char *canon, uint64_t seed)
 
 void cache_unit_loaded(Unit *u)
 {
-    if (!opt.cache)
+    if (!opt.cache && !opt.code_cache)
     {
         return;
     }
@@ -174,6 +180,12 @@ static uint8_t *dep_taint;
 static uint64_t *decl_hash; // the text without its deferred bodies
 static uint32_t *decl_nodes; // the nodes of its declarations: ids below are functions' identities
 static uint32_t dep_n, dep_cap;
+// Per unit, per declaration node: the hash of the deferred body of the function it declares (0:
+// none), found before any body is parsed. A parsed body has no TOK_BODY left to hash: a product is
+// looked up while its function's body is in memory (F2).
+static uint64_t **body_hashes;
+static size_t body_hashes_cap;
+static uint64_t deferred_body_hash(const Unit *u, NodeId id);
 
 // A file's text with its deferred bodies left out (each a TOK_BODY token): what its declarations
 // say. Hashed piece by piece between the bodies.
@@ -288,11 +300,26 @@ static void dep_keys(void)
         dep_taint = (uint8_t *)cache_grow(dep_taint, dep_cap);
         decl_hash = (uint64_t *)cache_grow(decl_hash, dep_cap * sizeof(uint64_t));
         decl_nodes = (uint32_t *)cache_grow(decl_nodes, dep_cap * sizeof(uint32_t));
+        size_t had = body_hashes_cap;
+        body_hashes = (uint64_t **)cache_grow(body_hashes, dep_cap * sizeof(uint64_t *));
+        memset(body_hashes + had, 0, (dep_cap - had) * sizeof(uint64_t *));
+        body_hashes_cap = dep_cap;
     }
     for (uint32_t i = lo; i < n; i++) // before any body of theirs is parsed
     {
         decl_hash[i] = text_without_bodies(&cx.units[i]);
         decl_nodes[i] = (uint32_t)cx.units[i].nodes.size;
+        free(body_hashes[i]); // (a program compiled again: cache_restart)
+        body_hashes[i] = NULL;
+        if (!opt.code_cache) // (only products need them)
+        {
+            continue;
+        }
+        body_hashes[i] = (uint64_t *)calloc((size_t)decl_nodes[i] + 1, sizeof(uint64_t));
+        for (NodeId id = 1; id < decl_nodes[i]; id++)
+        {
+            body_hashes[i][id] = deferred_body_hash(&cx.units[i], id);
+        }
     }
     uint32_t *at;
     uint32_t *deps = dep_edges(lo, n, &at);
@@ -435,7 +462,7 @@ static uint64_t unit_key(const Unit *u)
 
 void cache_open(const char *entry)
 {
-    if (!opt.cache)
+    if (!opt.cache && !opt.code_cache)
     {
         return;
     }
@@ -486,6 +513,23 @@ void cache_open(const char *entry)
         ok = read(fd, ld_edges, ne * sizeof(CacheEdge)) == (ssize_t)(ne * sizeof(CacheEdge)) &&
              read(fd, ld_reach, nr * sizeof(CacheReach)) == (ssize_t)(nr * sizeof(CacheReach));
     }
+    // then the products (F2): the last build's graph of calls and its products
+    uint64_t ng = 0, plen = 0;
+    ok = ok && read(fd, &ng, 8) == 8 && ng <= (uint64_t)st.st_size / sizeof(CacheEdge);
+    if (ok)
+    {
+        ld_graph = (CacheEdge *)cache_grow(ld_graph, (size_t)(ng + 1) * sizeof(CacheEdge));
+        ok = read(fd, ld_graph, (size_t)ng * sizeof(CacheEdge)) == (ssize_t)(ng * sizeof(CacheEdge)) &&
+             read(fd, &plen, 8) == 8 && plen <= (uint64_t)st.st_size;
+    }
+    if (ok)
+    {
+        ld_products = (uint8_t *)cache_grow(ld_products, (size_t)plen + 1);
+        ok = read(fd, ld_products, (size_t)plen) == (ssize_t)plen;
+    }
+    ld_ngraph = ok ? (size_t)ng : 0;
+    ld_products_len = ok ? (size_t)plen : 0;
+    products_parse();
     close(fd);
     if (!ok)
     {
@@ -649,6 +693,15 @@ static uint64_t body_hash(const Unit *u, uint64_t id)
     {
         return 2; // (a node that is not there: never the hash recorded)
     }
+    if (u->id < dep_n && id < decl_nodes[u->id] && body_hashes[u->id] && body_hashes[u->id][id])
+    {
+        return body_hashes[u->id][id]; // (found before the body was parsed)
+    }
+    return deferred_body_hash(u, (NodeId)id);
+}
+
+static uint64_t deferred_body_hash(const Unit *u, NodeId id)
+{
     const AstNode *d = NODE(u, (NodeId)id);
     NodeId callable = d->kind == AST_DEFINE ? d->a : (NodeId)id;
     if (!callable || (NODE(u, callable)->kind != AST_METHOD_DECL && NODE(u, callable)->kind != AST_FN_LIT))
@@ -701,7 +754,7 @@ void cache_note_begin(Unit *u)
 
 void cache_note_body(Unit *u, NodeId body, SymId fn)
 {
-    if (!opt.cache || !body || dep_n <= u->id)
+    if (!(opt.cache || opt.code_cache) || !body || dep_n <= u->id)
     {
         return;
     }
@@ -714,7 +767,7 @@ void cache_note_body(Unit *u, NodeId body, SymId fn)
 // fn calls `to` with no name in its text: a `[n]T` local's local_take and local_give (R58).
 void cache_note_call(SymId fn, SymId to)
 {
-    if (!opt.cache || !fn || !to)
+    if (!(opt.cache || opt.code_cache) || !fn || !to)
     {
         return;
     }
@@ -730,7 +783,7 @@ void cache_note_call(SymId fn, SymId to)
 
 void cache_note_unit(Unit *u)
 {
-    if (!opt.cache || dep_n <= u->id)
+    if (!(opt.cache || opt.code_cache) || dep_n <= u->id)
     {
         return;
     }
@@ -777,11 +830,15 @@ void cache_note_unit(Unit *u)
 
 int cache_lookup(Unit *u)
 {
-    if (!opt.cache)
+    if (!opt.cache && !opt.code_cache)
     {
         return 0;
     }
     dep_keys(); // before any body is parsed, for every file: the notes use their declarations
+    if (!opt.cache)
+    {
+        return 0; // generating code: every body is checked (the products are looked up instead)
+    }
     // A hit skips the bodies, and with them the facts --sig and --audit report (what a function
     // does, what it reaches): those runs check every body until the facts are kept in the cache.
     if (opt.kinds || opt.audit)
@@ -1198,6 +1255,914 @@ static void reach_of(uint32_t x, CacheEntry *e)
     e->h.nedges = (uint32_t)(fr_nedges - e->edge_at);
 }
 
+// ---- products: a function's machine code (study §5.3, F2) ---------------------------------------
+//
+// A function's product is what generating it left (registry.c makes the bytes): its key is a
+// Merkle hash over the graph of calls, so it changes when the function's own body, declarations or
+// place change, or those of any function it reaches. The graph is the one this run's checking saw
+// (the notes); the next run, before it has checked anything, has the one written here: the edges of
+// a node are fixed by its body and declarations, which its key covers, so an edge that no longer
+// holds sits under a node whose key changed already.
+//
+//   key(node)   = hash(ctx(node), the keys of the nodes it reaches; a cycle hashed as one)
+//   ctx(fn)     = hash(its file's path and declarations and what they import, its body, its place)
+//   ctx(module) = hash(its file's path and declarations and what they import)
+//
+// A function reaches its file's module-level values, and those reach the module-level values of
+// the files it imports: a constant's value is computed by the bodies its initializer calls.
+
+
+typedef struct
+{
+    uint64_t path, id, key;
+    uint64_t sum; // of its refs and bytes: machine code is run, so a damaged product is not used
+    uint32_t nrefs, len;
+} ProductHead; // as written
+
+static uint64_t product_sum(const void *refs, uint32_t nrefs, const uint8_t *blob, uint32_t len)
+{
+    return hash_bytes(blob, len, hash_bytes(refs, (size_t)nrefs * sizeof(CacheRef), 0x5D));
+}
+
+typedef struct
+{
+    ProductHead h;
+    const CacheRef *refs;
+    const uint8_t *blob;
+    uint8_t used;
+} LoadedProduct;
+static LoadedProduct *lprod;
+static size_t nlprod;
+static uint32_t *lprod_index; // 1 + an index in lprod, by (path, id)
+static size_t lprod_index_cap;
+
+typedef struct
+{
+    SymId fn;
+    SymId *syms;
+    uint32_t nsyms;
+    uint8_t *blob;
+    size_t len;
+} FreshProduct;
+static FreshProduct *fprod;
+static size_t nfprod, fprod_cap;
+
+static uint64_t pair_mix(uint64_t a, uint64_t b)
+{
+    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull));
+}
+
+static void products_parse(void)
+{
+    nlprod = 0;
+    size_t at = 0, cap = 0;
+    while (ld_products_len - at >= sizeof(ProductHead))
+    {
+        ProductHead h;
+        memcpy(&h, ld_products + at, sizeof(h));
+        size_t refs = (size_t)h.nrefs * sizeof(CacheRef), bytes = ((size_t)h.len + 7) & ~(size_t)7;
+        if (refs > ld_products_len - at - sizeof(h) || bytes > ld_products_len - at - sizeof(h) - refs)
+        {
+            nlprod = 0; // a damaged file: none of them
+            break;
+        }
+        if (nlprod == cap)
+        {
+            cap = cap ? cap * 2 : 1024;
+            lprod = (LoadedProduct *)cache_grow(lprod, cap * sizeof(LoadedProduct));
+        }
+        lprod[nlprod++] = (LoadedProduct){h, (const CacheRef *)(ld_products + at + sizeof(h)),
+                                          ld_products + at + sizeof(h) + refs, 0};
+        at += sizeof(h) + refs + bytes;
+    }
+    lprod_index_cap = 1024;
+    while (lprod_index_cap < 2 * nlprod + 2)
+    {
+        lprod_index_cap *= 2;
+    }
+    free(lprod_index);
+    lprod_index = (uint32_t *)calloc(lprod_index_cap, sizeof(uint32_t));
+    for (size_t k = 0; k < nlprod; k++)
+    {
+        size_t h = pair_mix(lprod[k].h.path, lprod[k].h.id) & (lprod_index_cap - 1);
+        while (lprod_index[h])
+        {
+            h = (h + 1) & (lprod_index_cap - 1);
+        }
+        lprod_index[h] = (uint32_t)(k + 1);
+    }
+}
+
+static LoadedProduct *loaded_product(uint64_t path, uint64_t id)
+{
+    if (!lprod_index_cap)
+    {
+        return NULL;
+    }
+    for (size_t h = pair_mix(path, id) & (lprod_index_cap - 1); lprod_index[h]; h = (h + 1) & (lprod_index_cap - 1))
+    {
+        LoadedProduct *p = &lprod[lprod_index[h] - 1];
+        if (p->h.path == path && p->h.id == id)
+        {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+// ---- symbols as declarations
+
+// (file, node, kind) -> the symbol declared there; SYM_AMBIGUOUS when two are (none is named so).
+#define SYM_AMBIGUOUS UINT32_MAX
+static uint64_t *dmap_keys;
+static SymId *dmap_vals;
+static size_t dmap_cap, dmap_n;
+static SymId dmap_upto = 1;
+
+static uint64_t decl_word(uint32_t unit, uint32_t kind, NodeId decl)
+{
+    return ((uint64_t)unit << 36) | ((uint64_t)kind << 32) | decl; // (decl >= 1: never 0)
+}
+
+// A symbol a declaration of its file makes, the same in every run with the same declarations.
+static int stable_decl(SymId s)
+{
+    const Symbol *y = SYM(s);
+    return y->decl && y->unit < dep_n && y->decl < decl_nodes[y->unit] && !(y->flags & SYM_F_SPEC) &&
+           !cx.units[y->unit].generated;
+}
+
+static void dmap_put(uint64_t k, SymId s)
+{
+    if (2 * (dmap_n + 1) > dmap_cap)
+    {
+        size_t cap = dmap_cap ? dmap_cap * 2 : 4096;
+        uint64_t *keys = (uint64_t *)calloc(cap, sizeof(uint64_t));
+        SymId *vals = (SymId *)calloc(cap, sizeof(SymId));
+        for (size_t i = 0; i < dmap_cap; i++)
+        {
+            if (dmap_keys[i])
+            {
+                size_t h = mix(dmap_keys[i]) & (cap - 1);
+                while (keys[h])
+                {
+                    h = (h + 1) & (cap - 1);
+                }
+                keys[h] = dmap_keys[i];
+                vals[h] = dmap_vals[i];
+            }
+        }
+        free(dmap_keys);
+        free(dmap_vals);
+        dmap_keys = keys;
+        dmap_vals = vals;
+        dmap_cap = cap;
+    }
+    size_t h = mix(k) & (dmap_cap - 1);
+    for (; dmap_keys[h]; h = (h + 1) & (dmap_cap - 1))
+    {
+        if (dmap_keys[h] == k)
+        {
+            dmap_vals[h] = dmap_vals[h] == s ? s : SYM_AMBIGUOUS;
+            return;
+        }
+    }
+    dmap_keys[h] = k;
+    dmap_vals[h] = s;
+    dmap_n++;
+}
+
+static SymId dmap_get(uint64_t k)
+{
+    for (; dmap_upto < cx.syms.size; dmap_upto++) // the symbols made since the last question
+    {
+        if (stable_decl(dmap_upto))
+        {
+            const Symbol *y = SYM(dmap_upto);
+            dmap_put(decl_word(y->unit, y->kind, y->decl), dmap_upto);
+        }
+    }
+    if (!dmap_cap)
+    {
+        return 0;
+    }
+    for (size_t h = mix(k) & (dmap_cap - 1); dmap_keys[h]; h = (h + 1) & (dmap_cap - 1))
+    {
+        if (dmap_keys[h] == k)
+        {
+            return dmap_vals[h] == SYM_AMBIGUOUS ? 0 : dmap_vals[h];
+        }
+    }
+    return 0;
+}
+
+int cache_ref_of(SymId s, CacheRef *out)
+{
+    SymId put;
+    int kind;
+    *out = (CacheRef){0, 0, CREF_NONE, 0};
+    if (!s)
+    {
+        return 0;
+    }
+    if (mir_routine_info(s, &put, &kind))
+    {
+        CacheRef p;
+        if (put && !cache_ref_of(put, &p))
+        {
+            return 0;
+        }
+        *out = (CacheRef){put ? p.path : 0, put ? p.id : 0, CREF_ROUTINE, (uint32_t)kind};
+        return 1;
+    }
+    const Symbol *y = SYM(s);
+    if (!stable_decl(s) || dmap_get(decl_word(y->unit, y->kind, y->decl)) != s)
+    {
+        return 0;
+    }
+    *out = (CacheRef){path_hash(&cx.units[y->unit]), y->decl, CREF_DECL, y->kind};
+    return 1;
+}
+
+SymId cache_ref_sym(const CacheRef *r)
+{
+    uint32_t u;
+    if (r->kind != CREF_DECL || r->id >= (1ull << 32) || r->aux > 15 || !unit_by_path(r->path, &u) ||
+        u >= dep_n)
+    {
+        return 0;
+    }
+    return dmap_get(decl_word(u, r->aux, (NodeId)r->id));
+}
+
+// ---- the keys
+
+// Where a declaration starts: its line and column (what a guard's message says moves with them).
+static uint32_t **line_starts; // per unit: the offsets where its lines start, found when first asked
+static uint32_t *nline_starts;
+static uint32_t line_units;
+
+static void place_of(const Unit *u, uint32_t off, uint32_t *line, uint32_t *col)
+{
+    if (u->id >= line_units)
+    {
+        uint32_t n = line_units ? line_units : 64;
+        while (n <= u->id)
+        {
+            n *= 2;
+        }
+        line_starts = (uint32_t **)cache_grow(line_starts, n * sizeof(uint32_t *));
+        nline_starts = (uint32_t *)cache_grow(nline_starts, n * sizeof(uint32_t));
+        memset(line_starts + line_units, 0, (n - line_units) * sizeof(uint32_t *));
+        memset(nline_starts + line_units, 0, (n - line_units) * sizeof(uint32_t));
+        line_units = n;
+    }
+    if (!line_starts[u->id])
+    {
+        size_t cap = 256, k = 0;
+        uint32_t *starts = (uint32_t *)cache_grow(NULL, cap * sizeof(uint32_t));
+        starts[k++] = 0;
+        for (const char *p = u->src, *end = u->src + u->len; (p = memchr(p, '\n', (size_t)(end - p))); p++)
+        {
+            if (k == cap)
+            {
+                cap *= 2;
+                starts = (uint32_t *)cache_grow(starts, cap * sizeof(uint32_t));
+            }
+            starts[k++] = (uint32_t)(p + 1 - u->src);
+        }
+        line_starts[u->id] = starts;
+        nline_starts[u->id] = (uint32_t)k;
+    }
+    const uint32_t *st = line_starts[u->id];
+    uint32_t lo = 0, hi = nline_starts[u->id];
+    while (hi - lo > 1)
+    {
+        uint32_t mid = (lo + hi) / 2;
+        if (st[mid] <= off)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    *line = lo + 1;
+    *col = off - st[lo] + 1;
+}
+
+// What every product depends on: the compiler (this build of it), the target, the options that
+// change the code, and build.modal.
+static uint64_t global_ctx(void)
+{
+    static const char stamp[] = MODAL_VERSION " " __DATE__ " " __TIME__;
+    uint64_t h = hash_bytes(stamp, sizeof(stamp) - 1, 0xF2);
+    const char *target = target_get()->name;
+    h = hash_bytes(target, strlen(target), h);
+    const char *regs = getenv("MODAL_REGS");
+    uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && regs[0] == '0'};
+    h = hash_bytes(flags, sizeof(flags), h);
+    for (uint32_t i = 0; i < cx.nunits; i++)
+    {
+        if (cx.units[i].is_build)
+        {
+            h = hash_bytes(&cx.units[i].src_hash, 8, h);
+            break;
+        }
+    }
+    return h;
+}
+
+// A file's declarations, those of what it imports, and what its embed(...) read. A file that may
+// import in a body: all of its text (what its bodies import is not in the declarations).
+static uint64_t decl_ctx(uint32_t x)
+{
+    const Unit *u = &cx.units[x];
+    uint64_t h = hash_bytes(&dep_key[x], 8, unit_term(u));
+    h = hash_bytes(&u->inputs_hash, 8, h);
+    h = hash_bytes(u->path, strlen(u->path), h); // as a message shows it
+    if (dep_taint[x])
+    {
+        h = hash_bytes(&u->src_hash, 8, h);
+    }
+    return h;
+}
+
+#define NO_UNIT UINT32_MAX // a node of a file this run did not load
+
+static uint64_t node_ctx(uint32_t x, uint64_t id)
+{
+    if (x == NO_UNIT || x >= dep_n)
+    {
+        return 0xBADull ^ id; // never the ctx it had when its file was there
+    }
+    const Unit *u = &cx.units[x];
+    if (id == ID_MODULE)
+    {
+        return hash_bytes("M", 1, decl_ctx(x));
+    }
+    if (id == ID_WHOLE)
+    {
+        return hash_bytes(&u->src_hash, 8, hash_bytes("W", 1, decl_ctx(x)));
+    }
+    uint64_t w[4] = {id, body_hash(u, id), 0, 0};
+    NodeId decl = (NodeId)(id & ~ID_GENERIC);
+    if (decl < u->nodes.size)
+    {
+        place_of(u, (uint32_t)(TSTART(TOK(u, NODE(u, decl)->tok)) - u->src), (uint32_t *)&w[2],
+                 (uint32_t *)&w[3]);
+    }
+    return hash_bytes(w, sizeof(w), hash_bytes("F", 1, decl_ctx(x)));
+}
+
+// A graph of nodes (unit, id) and the keys over it.
+typedef struct
+{
+    uint64_t *slots; // (unit + 1, id) pairs; 0: empty
+    uint32_t *at;    // the node's index
+    size_t cap;
+    GNode *nodes;
+    uint32_t n, ncap;
+    uint32_t *from, *to;
+    size_t ne, ecap;
+    uint64_t *key;
+} Graph;
+
+static uint32_t graph_node(Graph *g, uint32_t unit, uint64_t id)
+{
+    if (2 * (g->n + 1) > g->cap)
+    {
+        size_t cap = g->cap ? g->cap * 2 : 1024;
+        uint64_t *slots = (uint64_t *)calloc(cap * 2, sizeof(uint64_t));
+        uint32_t *at = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        for (uint32_t k = 0; k < g->n; k++)
+        {
+            size_t h = node_mix(g->nodes[k].unit, g->nodes[k].id) & (cap - 1);
+            while (slots[2 * h])
+            {
+                h = (h + 1) & (cap - 1);
+            }
+            slots[2 * h] = (uint64_t)g->nodes[k].unit + 1;
+            slots[2 * h + 1] = g->nodes[k].id;
+            at[h] = k;
+        }
+        free(g->slots);
+        free(g->at);
+        g->slots = slots;
+        g->at = at;
+        g->cap = cap;
+    }
+    size_t h = node_mix(unit, id) & (g->cap - 1);
+    for (; g->slots[2 * h]; h = (h + 1) & (g->cap - 1))
+    {
+        if (g->slots[2 * h] == (uint64_t)unit + 1 && g->slots[2 * h + 1] == id)
+        {
+            return g->at[h];
+        }
+    }
+    if (g->n == g->ncap)
+    {
+        g->ncap = g->ncap ? g->ncap * 2 : 1024;
+        g->nodes = (GNode *)cache_grow(g->nodes, g->ncap * sizeof(GNode));
+    }
+    g->slots[2 * h] = (uint64_t)unit + 1;
+    g->slots[2 * h + 1] = id;
+    g->at[h] = g->n;
+    g->nodes[g->n] = (GNode){unit, id};
+    return g->n++;
+}
+
+static void graph_edge(Graph *g, uint32_t a, uint32_t b)
+{
+    if (g->ne == g->ecap)
+    {
+        g->ecap = g->ecap ? g->ecap * 2 : 1024;
+        g->from = (uint32_t *)cache_grow(g->from, g->ecap * sizeof(uint32_t));
+        g->to = (uint32_t *)cache_grow(g->to, g->ecap * sizeof(uint32_t));
+    }
+    g->from[g->ne] = a;
+    g->to[g->ne++] = b;
+}
+
+static void graph_free(Graph *g)
+{
+    free(g->slots);
+    free(g->at);
+    free(g->nodes);
+    free(g->from);
+    free(g->to);
+    free(g->key);
+    *g = (Graph){0};
+}
+
+// The edges no note records: a function to its file's module-level values, and those to the
+// module-level values of the files the file imports (and of its domain's mod.modal).
+static void graph_implied(Graph *g)
+{
+    for (uint32_t k = 0; k < g->n; k++) // (the nodes added here are walked too)
+    {
+        GNode v = g->nodes[k];
+        if (v.unit == NO_UNIT)
+        {
+            continue;
+        }
+        if (v.id != ID_MODULE)
+        {
+            uint32_t m = graph_node(g, v.unit, ID_MODULE);
+            graph_edge(g, k, m);
+            continue;
+        }
+        const Unit *u = &cx.units[v.unit];
+        uint32_t manifest = cx.manifest_unit[u->domain];
+        if (manifest && manifest - 1 != v.unit && manifest - 1 < cx.nunits)
+        {
+            uint32_t m = graph_node(g, manifest - 1, ID_MODULE);
+            graph_edge(g, k, m);
+        }
+        uint32_t nn = v.unit < dep_n ? decl_nodes[v.unit] : (uint32_t)u->nodes.size;
+        for (NodeId id = 1; id < nn && id < u->nodes.size; id++)
+        {
+            const AstNode *nd = NODE(u, id);
+            if (nd->kind == AST_IMPORT && nd->a && nd->a - 1 < cx.nunits && nd->a - 1 != v.unit)
+            {
+                uint32_t m = graph_node(g, nd->a - 1, ID_MODULE);
+                graph_edge(g, k, m);
+            }
+        }
+    }
+}
+
+static int edge_cmp(const void *a, const void *b)
+{
+    const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return x < y ? -1 : x > y;
+}
+
+// The keys of every node: Tarjan's components, iterative (as dep_keys), each hashed after those
+// it reaches. Edges are made unique first: the same call noted twice is one edge.
+static void graph_keys(Graph *g)
+{
+    uint32_t n = g->n;
+    uint64_t *pairs = (uint64_t *)cache_grow(NULL, (g->ne + 1) * sizeof(uint64_t));
+    for (size_t e = 0; e < g->ne; e++)
+    {
+        pairs[e] = (uint64_t)g->from[e] << 32 | g->to[e];
+    }
+    qsort(pairs, g->ne, sizeof(uint64_t), edge_cmp);
+    size_t ne = 0;
+    for (size_t e = 0; e < g->ne; e++)
+    {
+        if (!ne || pairs[e] != pairs[ne - 1])
+        {
+            pairs[ne++] = pairs[e];
+        }
+    }
+    uint32_t *at = (uint32_t *)calloc((size_t)n + 1, sizeof(uint32_t));
+    uint32_t *to = (uint32_t *)cache_grow(NULL, (ne + 1) * sizeof(uint32_t));
+    for (size_t e = 0; e < ne; e++)
+    {
+        at[(pairs[e] >> 32) + 1]++;
+        to[e] = (uint32_t)pairs[e];
+    }
+    for (uint32_t v = 0; v < n; v++)
+    {
+        at[v + 1] += at[v];
+    }
+    free(pairs);
+    uint64_t *ctx = (uint64_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint64_t));
+    for (uint32_t v = 0; v < n; v++)
+    {
+        ctx[v] = node_ctx(g->nodes[v].unit, g->nodes[v].id);
+    }
+    g->key = (uint64_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint64_t));
+    uint32_t *index = (uint32_t *)calloc((size_t)n + 1, sizeof(uint32_t));
+    uint32_t *low = (uint32_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint32_t));
+    uint32_t *edge = (uint32_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint32_t));
+    uint32_t *calls = (uint32_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint32_t));
+    uint32_t *stack = (uint32_t *)cache_grow(NULL, ((size_t)n + 1) * sizeof(uint32_t));
+    uint8_t *on = (uint8_t *)calloc((size_t)n + 1, 1);
+    uint32_t next = 1, sp = 0;
+    for (uint32_t root = 0; root < n; root++)
+    {
+        if (index[root])
+        {
+            continue;
+        }
+        uint32_t depth = 0;
+        calls[depth++] = root;
+        index[root] = low[root] = next++;
+        edge[root] = at[root];
+        stack[sp++] = root;
+        on[root] = 1;
+        while (depth)
+        {
+            uint32_t v = calls[depth - 1];
+            if (edge[v] < at[v + 1])
+            {
+                uint32_t w = to[edge[v]++];
+                if (!index[w])
+                {
+                    index[w] = low[w] = next++;
+                    edge[w] = at[w];
+                    stack[sp++] = w;
+                    on[w] = 1;
+                    calls[depth++] = w;
+                }
+                else if (on[w] && index[w] < low[v])
+                {
+                    low[v] = index[w];
+                }
+                continue;
+            }
+            depth--;
+            if (depth && low[v] < low[calls[depth - 1]])
+            {
+                low[calls[depth - 1]] = low[v];
+            }
+            if (low[v] != index[v])
+            {
+                continue;
+            }
+            uint32_t first = sp;
+            do
+            {
+                first--;
+            } while (stack[first] != v);
+            uint64_t terms = 0, outs = 0, counts[2] = {0, 0};
+            for (uint32_t s = first; s < sp; s++)
+            {
+                uint32_t x = stack[s];
+                terms += mix(ctx[x]);
+                counts[0]++;
+                for (uint32_t e = at[x]; e < at[x + 1]; e++)
+                {
+                    uint32_t w = to[e];
+                    if (on[w] && index[w] >= index[v])
+                    {
+                        continue; // inside the component
+                    }
+                    outs += mix(g->key[w]);
+                    counts[1]++;
+                }
+            }
+            uint64_t key = hash_bytes(counts, sizeof(counts), 0xF2F2);
+            key = hash_bytes(&terms, 8, key);
+            key = hash_bytes(&outs, 8, key);
+            for (uint32_t s = first; s < sp; s++)
+            {
+                on[stack[s]] = 0;
+                g->key[stack[s]] = hash_bytes(&ctx[stack[s]], 8, key);
+            }
+            sp = first;
+        }
+    }
+    free(at);
+    free(to);
+    free(ctx);
+    free(index);
+    free(low);
+    free(edge);
+    free(calls);
+    free(stack);
+    free(on);
+}
+
+static int unit_of_path(uint64_t path, uint32_t *out)
+{
+    if (unit_by_path(path, out))
+    {
+        return 1;
+    }
+    // a std file checking loads when it meets an array's method, a []u8's stage or a `[n]T`
+    // local: loaded now, before checking meets it (as cache_lookup does for a reach)
+    static const char *const on_demand[] = {"array", "bytes", "local"};
+    for (int k = 0; k < 3; k++)
+    {
+        char rel[32];
+        int n = snprintf(rel, sizeof(rel), "/%s.modal", on_demand[k]);
+        if (path == hash_bytes(rel, (size_t)n, 3 ^ 0x5354))
+        {
+            module_std_file(on_demand[k]);
+            dep_keys();
+            return unit_by_path(path, out);
+        }
+    }
+    return 0;
+}
+
+// The graph the last build wrote, with a node for every product it kept: their keys now.
+static Graph ld_keys;
+static int ld_keys_ready;
+
+static uint32_t loaded_node(Graph *g, uint64_t path, uint64_t id)
+{
+    uint32_t x;
+    return unit_of_path(path, &x) ? graph_node(g, x, id) : graph_node(g, NO_UNIT, mix(path) ^ id);
+}
+
+static void loaded_keys(void)
+{
+    if (ld_keys_ready)
+    {
+        return;
+    }
+    ld_keys_ready = 1;
+    dep_keys();
+    for (size_t r = 0; r < ld_ngraph; r++)
+    {
+        const CacheEdge *e = &ld_graph[r];
+        uint32_t a = loaded_node(&ld_keys, e->from_path, e->from_id);
+        uint32_t b = loaded_node(&ld_keys, e->to_path, e->to_id);
+        graph_edge(&ld_keys, a, b);
+    }
+    for (size_t k = 0; k < nlprod; k++)
+    {
+        loaded_node(&ld_keys, lprod[k].h.path, lprod[k].h.id);
+    }
+    graph_implied(&ld_keys);
+    graph_keys(&ld_keys);
+}
+
+static uint64_t product_key(uint64_t node_key)
+{
+    static uint64_t g;
+    static int ready;
+    if (!ready)
+    {
+        g = global_ctx();
+        ready = 1;
+    }
+    return hash_bytes(&node_key, 8, g);
+}
+
+// fn as a node of the graph, when it is one a product can be kept for: its own declaration.
+static int product_node(SymId fn, uint32_t *unit, uint64_t *id)
+{
+    CacheRef r;
+    if (!cache_ref_of(fn, &r) || r.kind != CREF_DECL || SYM(fn)->kind != SYM_METHOD ||
+        dep_taint[SYM(fn)->unit])
+    {
+        return 0;
+    }
+    *unit = SYM(fn)->unit;
+    *id = SYM(fn)->decl;
+    return 1;
+}
+
+int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob, size_t *len)
+{
+    uint32_t unit;
+    uint64_t id;
+    if (!opt.code_cache || !nlprod || !product_node(fn, &unit, &id))
+    {
+        return 0;
+    }
+    LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
+    if (!p)
+    {
+        return 0;
+    }
+    loaded_keys();
+    // Every product has its node, unless its file was loaded after the keys were found (a stage's
+    // unit): then it gets a node now, and no key: a miss.
+    uint32_t keyed = ld_keys.n;
+    uint32_t v = graph_node(&ld_keys, unit, id);
+    if (v >= keyed || !ld_keys.key || product_key(ld_keys.key[v]) != p->h.key ||
+        product_sum(p->refs, p->h.nrefs, p->blob, p->h.len) != p->h.sum)
+    {
+        return 0;
+    }
+    *refs = p->refs;
+    *nrefs = p->h.nrefs;
+    *blob = p->blob;
+    *len = p->h.len;
+    return 1;
+}
+
+void cache_product_used(SymId fn)
+{
+    uint32_t unit;
+    uint64_t id;
+    if (product_node(fn, &unit, &id))
+    {
+        LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
+        if (p)
+        {
+            p->used = 1;
+            changed = 1; // (its graph is written again: the next build needs it)
+        }
+    }
+}
+
+void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8_t *blob, size_t len)
+{
+    if (!opt.code_cache)
+    {
+        return;
+    }
+    if (nfprod == fprod_cap)
+    {
+        fprod_cap = fprod_cap ? fprod_cap * 2 : 1024;
+        fprod = (FreshProduct *)cache_grow(fprod, fprod_cap * sizeof(FreshProduct));
+    }
+    FreshProduct *f = &fprod[nfprod++];
+    f->fn = fn;
+    f->nsyms = nsyms;
+    f->syms = (SymId *)cache_grow(NULL, (nsyms + 1) * sizeof(SymId));
+    if (nsyms)
+    {
+        memcpy(f->syms, syms, nsyms * sizeof(SymId));
+    }
+    f->blob = (uint8_t *)cache_grow(NULL, len + 1);
+    memcpy(f->blob, blob, len);
+    f->len = len;
+    changed = 1;
+}
+
+// A new compilation of the same program in this process (main.c: a field `==` reads): what the
+// first one noted and made named its symbols.
+void cache_restart(void)
+{
+    nnotes = 0;
+    if (unit_checked)
+    {
+        memset(unit_checked, 0, unit_checked_cap);
+    }
+    for (size_t k = 0; k < nfprod; k++)
+    {
+        free(fprod[k].syms);
+        free(fprod[k].blob);
+    }
+    nfprod = 0;
+    dep_n = 0;
+    dmap_upto = 1;
+    dmap_n = 0;
+    if (dmap_cap)
+    {
+        memset(dmap_keys, 0, dmap_cap * sizeof(uint64_t));
+    }
+    graph_free(&ld_keys);
+    ld_keys_ready = 0;
+    for (uint32_t i = 0; i < line_units; i++)
+    {
+        free(line_starts[i]);
+        line_starts[i] = NULL;
+    }
+    unit_indexed = 0;
+    if (unit_index)
+    {
+        memset(unit_index, 0, unit_index_cap * sizeof(uint32_t));
+    }
+}
+
+// The save: this build's graph and products. A product it used and did not make again is
+// written as it was read; one it neither used nor made is left out (its function changed, or the
+// program no longer has it).
+static int products_write(FILE *f)
+{
+    if (!opt.code_cache) // a run that only checks: the products go back as they came
+    {
+        uint64_t n = ld_ngraph;
+        int ok = fwrite(&n, 8, 1, f) == 1 && (!n || fwrite(ld_graph, sizeof(CacheEdge), n, f) == n);
+        n = ld_products_len;
+        return ok && fwrite(&n, 8, 1, f) == 1 && (!n || fwrite(ld_products, 1, n, f) == n);
+    }
+    Graph g = {0};
+    for (size_t k = 0; k < nnotes; k++)
+    {
+        if (!notes[k].to)
+        {
+            continue;
+        }
+        uint32_t w;
+        uint64_t to;
+        fn_ident(notes[k].to, &w, &to);
+        uint32_t a = graph_node(&g, notes[k].unit, notes[k].id);
+        graph_edge(&g, a, graph_node(&g, w, to));
+    }
+    size_t explicit_edges = g.ne;
+    uint32_t *fresh_node = (uint32_t *)cache_grow(NULL, (nfprod + 1) * sizeof(uint32_t));
+    for (size_t k = 0; k < nfprod; k++)
+    {
+        uint32_t unit;
+        uint64_t id;
+        fresh_node[k] = product_node(fprod[k].fn, &unit, &id) ? graph_node(&g, unit, id) : UINT32_MAX;
+    }
+    graph_implied(&g);
+    graph_keys(&g);
+    // the graph: the explicit edges (the implied ones are found again from the declarations)
+    uint64_t n = explicit_edges;
+    int ok = fwrite(&n, 8, 1, f) == 1;
+    for (size_t e = 0; ok && e < explicit_edges; e++)
+    {
+        const GNode *a = &g.nodes[g.from[e]], *b = &g.nodes[g.to[e]];
+        CacheEdge row = {cx.units[a->unit].path_hash, a->id, cx.units[b->unit].path_hash, b->id};
+        ok = fwrite(&row, sizeof(row), 1, f) == 1;
+    }
+    // the products: sizes first, as the region is read in one go
+    long len_at = ftell(f);
+    n = 0;
+    ok = ok && fwrite(&n, 8, 1, f) == 1;
+    uint64_t total = 0;
+    static const uint8_t zero[8] = {0};
+    uint8_t *written = (uint8_t *)calloc((size_t)g.n + 1, 1); // per node: its product is written
+    for (size_t k = nfprod; ok && k-- > 0;) // the last made of a function is the one kept
+    {
+        if (fresh_node[k] == UINT32_MAX)
+        {
+            continue;
+        }
+        int dup = written[fresh_node[k]];
+        CacheRef *refs = (CacheRef *)cache_grow(NULL, (fprod[k].nsyms + 1) * sizeof(CacheRef));
+        int named = !dup;
+        for (uint32_t i = 0; named && i < fprod[k].nsyms; i++)
+        {
+            named = cache_ref_of(fprod[k].syms[i], &refs[i]);
+        }
+        if (named)
+        {
+            const GNode *v = &g.nodes[fresh_node[k]];
+            ProductHead h = {cx.units[v->unit].path_hash, v->id, product_key(g.key[fresh_node[k]]),
+                             product_sum(refs, fprod[k].nsyms, fprod[k].blob, (uint32_t)fprod[k].len),
+                             fprod[k].nsyms, (uint32_t)fprod[k].len};
+            size_t pad = (size_t)(-(int64_t)fprod[k].len & 7);
+            ok = fwrite(&h, sizeof(h), 1, f) == 1 &&
+                 (!h.nrefs || fwrite(refs, sizeof(CacheRef), h.nrefs, f) == h.nrefs) &&
+                 (!h.len || fwrite(fprod[k].blob, 1, h.len, f) == h.len) && (!pad || fwrite(zero, 1, pad, f) == pad);
+            total += sizeof(h) + (uint64_t)h.nrefs * sizeof(CacheRef) + h.len + pad;
+            written[fresh_node[k]] = 1;
+            LoadedProduct *old = loaded_product(h.path, h.id);
+            if (old)
+            {
+                old->used = 0; // made again: this one replaces it
+            }
+        }
+        free(refs);
+    }
+    for (size_t k = 0; ok && k < nlprod; k++)
+    {
+        const LoadedProduct *p = &lprod[k];
+        if (!p->used)
+        {
+            continue;
+        }
+        size_t size = sizeof(ProductHead) + (size_t)p->h.nrefs * sizeof(CacheRef) + (((size_t)p->h.len + 7) & ~(size_t)7);
+        ok = fwrite(&p->h, sizeof(ProductHead), 1, f) == 1 &&
+             (!p->h.nrefs || fwrite(p->refs, sizeof(CacheRef), p->h.nrefs, f) == p->h.nrefs) &&
+             fwrite(p->blob, 1, size - sizeof(ProductHead) - (size_t)p->h.nrefs * sizeof(CacheRef), f) ==
+                 size - sizeof(ProductHead) - (size_t)p->h.nrefs * sizeof(CacheRef);
+        total += size;
+    }
+    free(written);
+    free(fresh_node);
+    graph_free(&g);
+    long end = ftell(f);
+    ok = ok && len_at >= 0 && end >= 0 && fseek(f, len_at, SEEK_SET) == 0 && fwrite(&total, 8, 1, f) == 1 &&
+         fseek(f, end, SEEK_SET) == 0;
+    return ok;
+}
+
 typedef struct
 {
     char name[64];
@@ -1276,7 +2241,15 @@ static void cache_evict(void)
 
 void cache_save(void)
 {
-    if (!opt.cache || !changed || !cache_path[0])
+    if (!(opt.cache || opt.code_cache) || !cache_path[0])
+    {
+        return;
+    }
+    for (size_t k = 0; opt.code_cache && k < nlprod && !changed; k++)
+    {
+        changed = !lprod[k].used; // one to leave out
+    }
+    if (!changed)
     {
         return;
     }
@@ -1363,6 +2336,7 @@ void cache_save(void)
         const CacheReach *rows = e->fresh ? fr_reach : ld_reach;
         ok = !e->h.nreach || fwrite(rows + e->reach_at, sizeof(CacheReach), e->h.nreach, f) == e->h.nreach;
     }
+    ok = ok && products_write(f);
     ok = fclose(f) == 0 && ok;
     if (!ok || rename(tmp, cache_path) != 0)
     {

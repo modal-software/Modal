@@ -1,5 +1,6 @@
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/mir/mir.h"
+#include "v2/compiler/ast/symbol.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -122,6 +123,12 @@ void codegen_failure_clear(SymId fn) // reported once
 }
 
 static void note_trap_codes(const MirFunc *f);
+static int product_try(Unit *u, SymId fn);
+static int productive(Unit *u, SymId fn);
+static void rec_begin(SymId fn);
+static void rec_end(SymId fn, const MirFunc *f, int whole);
+static uint32_t ntraps_all(void);
+static void trap_mark_used(uint32_t n);
 
 static void emit_mir(MirFunc *f)
 {
@@ -158,18 +165,39 @@ void codegen_function(Unit *u, SymId fn)
     if (codegen.backend->function_mir)
     {
         // After an error nothing is written: lowering more would only add follow-on reports.
+        // A function the cache kept, unchanged, is put back instead of generated (F2).
+        if (!cx.errors && product_try(u, fn))
+        {
+            if (opt.timing)
+            {
+                phase_end(PHASE_EMIT, t);
+            }
+            return;
+        }
+        int recording = !cx.errors && productive(u, fn);
+        if (recording)
+        {
+            rec_begin(fn);
+        }
         MirFunc f;
+        int whole = 0; // emitted alone: not held for the next clause, not joined with one
         if (!cx.errors && mir_lower(u, fn, &f))
         {
             if (!mir_clause_hold(&f)) // a clause that goes on to the next: joined with it below
             {
                 emit_mir(&f);
+                whole = 1;
             }
             MirFunc joined;
             for (const MirFunc *g = &f; mir_clause_merge(g, &joined); g = &joined)
             {
                 emit_mir(&joined);
+                whole = 0;
             }
+        }
+        if (recording)
+        {
+            rec_end(fn, &f, whole);
         }
         else if (!cx.errors && f.fail_what)
         {
@@ -275,6 +303,7 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
     {
         if (strlen(trap_texts[i]) == len && memcmp(trap_texts[i], text, len) == 0)
         {
+            product_log_text(PL_TRAP, text, len, i + 1);
             int k = snprintf(out, cap, "trap %u", i + 1);
             return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
         }
@@ -290,8 +319,22 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
     memcpy(copy, text, len);
     copy[len] = 0;
     trap_texts[ntraps++] = copy;
+    product_log_text(PL_TRAP, text, len, ntraps);
     int k = snprintf(out, cap, "trap %u", ntraps);
     return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
+}
+
+static uint32_t ntraps_all(void)
+{
+    return ntraps;
+}
+
+static void trap_mark_used(uint32_t n)
+{
+    if (n >= 1 && n <= ntraps)
+    {
+        trap_used[n - 1] = 1;
+    }
 }
 
 const char *trap_code_text(uint32_t n)
@@ -327,3 +370,605 @@ int trap_codes_write(const char *path)
     fclose(f);
     return 1;
 }
+
+// ---- products: a function's machine code kept by the cache (study §5.3, F2) ---------------------
+//
+// While a function is lowered and emitted, what it asks of the whole program is logged with the
+// answer (product_log): a global's slot and a trap's code, which are numbered as lowerings first
+// ask; a constant's value and an error's number; a struct's layout; whether a callee was kept to
+// be inlined, and its body; the output routines it makes. Its product is that log, the bytes the
+// backend emitted (callees named by an index into its symbols) and its kept body; the cache keeps
+// it under the key of what the function reaches (cache.c). Before a product is used, the log is
+// asked again in its order, which also does what the lowering did (a global gets its slot, a
+// routine is made, a trap its code): any other answer, and the function is lowered as usual.
+//
+// MODAL_CACHE_VERIFY=1: a product that would be used is not; the function is generated, and the
+// bytes are compared with the product's (a difference is reported: the key missed something).
+
+typedef struct
+{
+    uint8_t kind;
+    uint8_t pad[3];
+    uint32_t sym; // an index into the product's symbols; UINT32_MAX: none
+    uint64_t a, b; // PL_TRAP: b is the text's offset << 32 | its length
+} LogEntry;
+
+typedef struct
+{
+    uint32_t nlog, ntext, ntraps, nfragment, ninline, pad;
+} ProductBlob; // then the log, the text, the trap codes, the fragment, the kept body (each to 8)
+
+static struct
+{
+    int on, refused;
+    SymId fn;
+    LogEntry *log;
+    size_t nlog, logcap;
+    char *text;
+    size_t ntext, textcap;
+    SymId *syms;
+    uint32_t nsyms, symcap;
+    uint64_t *seen; // the entries logged (their hashes), so each is logged once
+    size_t seencap, nseen;
+    size_t *filled; // where in seen: emptied one by one when the next function starts
+    size_t nfilled, filledcap;
+} rec;
+
+static uint32_t products_reused, products_made, products_refused, products_differ;
+static int verify = -1;
+
+int product_recording(void)
+{
+    return rec.on;
+}
+
+void product_refuse(void)
+{
+    rec.refused |= rec.on;
+}
+
+static uint32_t rec_sym(SymId s)
+{
+    if (!s)
+    {
+        return UINT32_MAX;
+    }
+    for (uint32_t i = 0; i < rec.nsyms; i++)
+    {
+        if (rec.syms[i] == s)
+        {
+            return i;
+        }
+    }
+    if (rec.nsyms == rec.symcap)
+    {
+        rec.symcap = rec.symcap ? rec.symcap * 2 : 64;
+        rec.syms = (SymId *)realloc(rec.syms, rec.symcap * sizeof(SymId));
+    }
+    rec.syms[rec.nsyms] = s;
+    return rec.nsyms++;
+}
+
+static int rec_once(uint64_t h)
+{
+    if (2 * (rec.nseen + 1) > rec.seencap)
+    {
+        size_t cap = rec.seencap ? rec.seencap * 2 : 256;
+        uint64_t *grown = (uint64_t *)calloc(cap, sizeof(uint64_t));
+        for (size_t i = 0; i < rec.seencap; i++)
+        {
+            if (rec.seen[i])
+            {
+                size_t k = rec.seen[i] & (cap - 1);
+                while (grown[k])
+                {
+                    k = (k + 1) & (cap - 1);
+                }
+                grown[k] = rec.seen[i];
+            }
+        }
+        free(rec.seen);
+        rec.seen = grown;
+        rec.seencap = cap;
+        rec.nfilled = 0;
+        for (size_t i = 0; i < cap; i++)
+        {
+            if (grown[i])
+            {
+                if (rec.nfilled == rec.filledcap)
+                {
+                    rec.filledcap = rec.filledcap ? rec.filledcap * 2 : 256;
+                    rec.filled = (size_t *)realloc(rec.filled, rec.filledcap * sizeof(size_t));
+                }
+                rec.filled[rec.nfilled++] = i;
+            }
+        }
+    }
+    h |= 1;
+    size_t k = h & (rec.seencap - 1);
+    for (; rec.seen[k]; k = (k + 1) & (rec.seencap - 1))
+    {
+        if (rec.seen[k] == h)
+        {
+            return 0;
+        }
+    }
+    rec.seen[k] = h;
+    rec.nseen++;
+    if (rec.nfilled == rec.filledcap)
+    {
+        rec.filledcap = rec.filledcap ? rec.filledcap * 2 : 256;
+        rec.filled = (size_t *)realloc(rec.filled, rec.filledcap * sizeof(size_t));
+    }
+    rec.filled[rec.nfilled++] = k;
+    return 1;
+}
+
+static void rec_push(LogEntry e)
+{
+    if (rec.nlog == rec.logcap)
+    {
+        rec.logcap = rec.logcap ? rec.logcap * 2 : 256;
+        rec.log = (LogEntry *)realloc(rec.log, rec.logcap * sizeof(LogEntry));
+    }
+    rec.log[rec.nlog++] = e;
+}
+
+void product_log(int kind, SymId sym, uint64_t a, uint64_t b)
+{
+    if (!rec.on)
+    {
+        return;
+    }
+    uint64_t w[4] = {(uint64_t)kind, sym, a, b};
+    if (rec_once(hash_bytes(w, sizeof(w), 0x106)))
+    {
+        rec_push((LogEntry){(uint8_t)kind, {0}, rec_sym(sym), a, b});
+    }
+}
+
+void product_log_text(int kind, const char *text, size_t len, uint64_t a)
+{
+    if (!rec.on)
+    {
+        return;
+    }
+    if (!rec_once(hash_bytes(text, len, a ^ (uint64_t)kind << 40)))
+    {
+        return;
+    }
+    if (rec.ntext + len > rec.textcap)
+    {
+        rec.textcap = (rec.ntext + len) * 2 + 256;
+        rec.text = (char *)realloc(rec.text, rec.textcap);
+    }
+    memcpy(rec.text + rec.ntext, text, len);
+    rec_push((LogEntry){(uint8_t)kind, {0}, UINT32_MAX, a, (uint64_t)rec.ntext << 32 | len});
+    rec.ntext += len;
+}
+
+void codegen_product_counts(uint32_t *reused, uint32_t *made, uint32_t *refused)
+{
+    *reused = products_reused;
+    *made = products_made;
+    *refused = products_refused;
+}
+
+// May fn have a product? Only through a backend that can give back what it emitted, and not the
+// entry's main (it starts the program: its globals, a constant program's text).
+static int productive(Unit *u, SymId fn)
+{
+    CacheRef r;
+    return opt.code_cache && codegen.backend->fragment_take && codegen.backend->fragment_put &&
+           !(u->id == 0 && !SYM(fn)->owner && scope_find(u->scope, "main", 4) == fn) &&
+           cache_ref_of(fn, &r) && r.kind == CREF_DECL;
+}
+
+static void rec_begin(SymId fn)
+{
+    rec.on = 1;
+    rec.refused = 0;
+    rec.fn = fn;
+    rec.nlog = rec.ntext = rec.nseen = 0;
+    rec.nsyms = 0;
+    for (size_t i = 0; i < rec.nfilled; i++)
+    {
+        rec.seen[rec.filled[i]] = 0;
+    }
+    rec.nfilled = 0;
+}
+
+static uint32_t ref_index(SymId s)
+{
+    return rec_sym(s);
+}
+
+static void put_aligned(uint8_t **b, size_t *len, size_t *cap, const void *p, size_t n)
+{
+    size_t padded = (n + 7) & ~(size_t)7;
+    if (*len + padded > *cap)
+    {
+        *cap = (*len + padded) * 2 + 256;
+        *b = (uint8_t *)realloc(*b, *cap);
+    }
+    if (n)
+    {
+        memcpy(*b + *len, p, n);
+    }
+    memset(*b + *len + n, 0, padded - n);
+    *len += padded;
+}
+
+// The product of the function just emitted, as bytes (its symbols: rec.syms). 0: none.
+static size_t rec_blob(SymId fn, const MirFunc *f, uint8_t **out)
+{
+    *out = NULL;
+    uint8_t *frag = NULL, *kept = NULL;
+    size_t nfrag = codegen.backend->fragment_take(&codegen.job, &frag, ref_index);
+    if (!nfrag)
+    {
+        return 0;
+    }
+    size_t nkept = mir_inline_export(fn, &kept);
+    uint32_t traps[64];
+    uint32_t ntraps = 0;
+    for (size_t i = 0; opt.trap_codes && i < f->nstrings && ntraps < 64; i++)
+    {
+        unsigned n = 0;
+        if (f->strings[i].len > 5 && memcmp(f->strings[i].bytes, "trap ", 5) == 0 &&
+            sscanf((const char *)f->strings[i].bytes + 5, "%u", &n) == 1 && n >= 1 && n <= ntraps_all())
+        {
+            traps[ntraps++] = n;
+        }
+    }
+    ProductBlob h = {(uint32_t)rec.nlog, (uint32_t)rec.ntext, ntraps, (uint32_t)nfrag, (uint32_t)nkept, 0};
+    uint8_t *b = NULL;
+    size_t len = 0, cap = 0;
+    put_aligned(&b, &len, &cap, &h, sizeof(h));
+    put_aligned(&b, &len, &cap, rec.log, rec.nlog * sizeof(LogEntry));
+    put_aligned(&b, &len, &cap, rec.text, rec.ntext);
+    put_aligned(&b, &len, &cap, traps, ntraps * sizeof(uint32_t));
+    put_aligned(&b, &len, &cap, frag, nfrag);
+    put_aligned(&b, &len, &cap, kept, nkept);
+    free(frag);
+    free(kept);
+    *out = b;
+    return len;
+}
+
+// ---- using a product
+
+static SymId *use_syms; // the product's symbols, resolved in this run
+static uint32_t use_nsyms;
+
+static SymId use_sym(uint32_t i)
+{
+    return i < use_nsyms ? use_syms[i] : 0;
+}
+
+typedef struct
+{
+    ProductBlob h;
+    const LogEntry *log;
+    const char *text;
+    const uint32_t *traps;
+    const uint8_t *fragment, *kept;
+} ProductView;
+
+static int product_view(const uint8_t *b, size_t len, ProductView *v)
+{
+    if (len < sizeof(ProductBlob))
+    {
+        return 0;
+    }
+    memcpy(&v->h, b, sizeof(ProductBlob));
+    size_t at = (sizeof(ProductBlob) + 7) & ~(size_t)7;
+    size_t parts[5] = {(size_t)v->h.nlog * sizeof(LogEntry), v->h.ntext, (size_t)v->h.ntraps * 4, v->h.nfragment,
+                       v->h.ninline};
+    const uint8_t *where[5];
+    for (int k = 0; k < 5; k++)
+    {
+        size_t padded = (parts[k] + 7) & ~(size_t)7;
+        if (padded < parts[k] || padded > len - at)
+        {
+            return 0;
+        }
+        where[k] = b + at;
+        at += padded;
+    }
+    v->log = (const LogEntry *)(const void *)where[0];
+    v->text = (const char *)where[1];
+    v->traps = (const uint32_t *)(const void *)where[2];
+    v->fragment = where[3];
+    v->kept = where[4];
+    return at == len;
+}
+
+// The log asked again, in its order. 1: every answer is the one the product was made with.
+static int product_holds(const ProductView *v)
+{
+    for (uint32_t i = 0; i < v->h.nlog; i++)
+    {
+        const LogEntry *e = &v->log[i];
+        SymId s = e->sym == UINT32_MAX ? 0 : use_sym(e->sym);
+        if (e->sym != UINT32_MAX && !s)
+        {
+            return 0;
+        }
+        uint64_t x = 0;
+        switch (e->kind)
+        {
+        case PL_GLOBAL:
+            if (mir_global_slot(s) != e->a)
+            {
+                return 0;
+            }
+            break;
+        case PL_TRAP:
+        {
+            char shown[64];
+            unsigned n = 0;
+            size_t off = (size_t)(e->b >> 32), tl = (size_t)(e->b & 0xffffffffu);
+            if (off + tl > v->h.ntext)
+            {
+                return 0;
+            }
+            trap_place(v->text + off, tl, shown, sizeof(shown));
+            if (sscanf(shown, "trap %u", &n) != 1 || n != e->a)
+            {
+                return 0;
+            }
+            break;
+        }
+        case PL_ROUTINE:
+            if (!mir_routine(s, (int)e->a))
+            {
+                return 0;
+            }
+            break;
+        case PL_VALUE:
+            if ((uint64_t)sema_comptime_value(s, &x) != e->a || (e->a && x != e->b))
+            {
+                return 0;
+            }
+            break;
+        case PL_AGGREGATE:
+            if (sema_comptime_aggregate_hash(s) != e->a)
+            {
+                return 0;
+            }
+            break;
+        case PL_FIELD:
+            if ((uint64_t)layout_field_use(s, &x) != e->a || x != e->b)
+            {
+                return 0;
+            }
+            break;
+        case PL_STRUCT:
+            if (layout_struct_digest(s) != e->a)
+            {
+                return 0;
+            }
+            break;
+        case PL_INLINE:
+            if (mir_inline_hash(s) != e->a)
+            {
+                return 0;
+            }
+            break;
+        case PL_ERRSET:
+            if (sema_error_set_hash(s) != e->a)
+            {
+                return 0;
+            }
+            break;
+        case PL_ERRORS:
+            if (sema_errors_hash() != e->a)
+            {
+                return 0;
+            }
+            break;
+        default:
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// fn's product, when there is one under fn's key now and it holds: its symbols resolved in
+// use_syms. The routines it names are made by its log (asked first).
+static int product_ready(SymId fn, ProductView *v)
+{
+    const CacheRef *refs;
+    uint32_t nrefs;
+    const uint8_t *blob;
+    size_t len;
+    if (!cache_product_find(fn, &refs, &nrefs, &blob, &len) || !product_view(blob, len, v))
+    {
+        return 0;
+    }
+    if (nrefs > use_nsyms)
+    {
+        use_syms = (SymId *)realloc(use_syms, (nrefs + 1) * sizeof(SymId));
+    }
+    use_nsyms = nrefs;
+    for (uint32_t i = 0; i < nrefs; i++)
+    {
+        use_syms[i] = refs[i].kind == CREF_DECL ? cache_ref_sym(&refs[i]) : 0;
+    }
+    for (uint32_t i = 0; i < nrefs; i++) // a routine is made by the log, after: its put now
+    {
+        if (refs[i].kind == CREF_ROUTINE && refs[i].path)
+        {
+            CacheRef put = {refs[i].path, refs[i].id, CREF_DECL, SYM_METHOD};
+            if (!cache_ref_sym(&put))
+            {
+                return 0;
+            }
+        }
+        else if (refs[i].kind != CREF_ROUTINE && !use_syms[i])
+        {
+            return 0;
+        }
+    }
+    if (!product_holds(v))
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < nrefs; i++)
+    {
+        if (refs[i].kind == CREF_ROUTINE)
+        {
+            CacheRef put = {refs[i].path, refs[i].id, CREF_DECL, SYM_METHOD};
+            use_syms[i] = mir_routine(refs[i].path ? cache_ref_sym(&put) : 0, (int)refs[i].aux);
+            if (!use_syms[i])
+            {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static int product_use(SymId fn, const ProductView *v)
+{
+    if (!codegen.backend->fragment_put(&codegen.job, fn, v->fragment, v->h.nfragment, use_sym))
+    {
+        return 0;
+    }
+    if (v->h.ninline)
+    {
+        mir_inline_import(fn, v->kept, v->h.ninline);
+    }
+    for (uint32_t i = 0; i < v->h.ntraps; i++)
+    {
+        trap_mark_used(v->traps[i]);
+    }
+    cache_product_used(fn);
+    products_reused++;
+    return 1;
+}
+
+// MODAL_CACHE_VERIFY: the product found is compared with the one just made.
+static ProductView verify_view;
+static SymId *verify_syms;
+static uint32_t verify_nsyms;
+static int verify_pending;
+
+static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
+{
+    ProductView now;
+    const char *what = NULL;
+    if (!product_view(fresh, len, &now))
+    {
+        what = "its bytes";
+    }
+    else if (now.h.nfragment != verify_view.h.nfragment ||
+             memcmp(now.fragment, verify_view.fragment, now.h.nfragment) != 0)
+    {
+        what = "its machine code";
+    }
+    else if (now.h.ninline != verify_view.h.ninline || memcmp(now.kept, verify_view.kept, now.h.ninline) != 0)
+    {
+        what = "its kept body";
+    }
+    else if (now.h.ntraps != verify_view.h.ntraps ||
+             memcmp(now.traps, verify_view.traps, now.h.ntraps * sizeof(uint32_t)) != 0)
+    {
+        what = "its trap codes";
+    }
+    else
+    {
+        for (uint32_t i = 0; i < rec.nsyms && !what; i++)
+        {
+            what = i >= verify_nsyms || verify_syms[i] != rec.syms[i] ? "the functions it calls" : NULL;
+        }
+    }
+    if (what)
+    {
+        int nl;
+        const char *name = symbol_name(fn, &nl);
+        fprintf(stderr, "cache verify: %.*s (%s): the kept product differs from a fresh one in %s\n", nl,
+                name, cx.units[SYM(fn)->unit].path, what);
+        products_differ++;
+    }
+}
+
+// fn is about to be lowered: its product instead, when one holds. 1: used.
+static int product_try(Unit *u, SymId fn)
+{
+    verify_pending = 0;
+    if (!productive(u, fn))
+    {
+        return 0;
+    }
+    if (verify < 0)
+    {
+        const char *e = getenv("MODAL_CACHE_VERIFY");
+        verify = e && e[0] == '1';
+    }
+    ProductView v;
+    if (!product_ready(fn, &v))
+    {
+        return 0;
+    }
+    if (!verify)
+    {
+        return product_use(fn, &v);
+    }
+    verify_view = v; // (it points into the cache's bytes, which stay)
+    verify_nsyms = use_nsyms;
+    verify_syms = (SymId *)realloc(verify_syms, (use_nsyms + 1) * sizeof(SymId));
+    if (use_nsyms)
+    {
+        memcpy(verify_syms, use_syms, use_nsyms * sizeof(SymId));
+    }
+    verify_pending = 1;
+    return 0;
+}
+
+static void rec_end(SymId fn, const MirFunc *f, int whole)
+{
+    if (!rec.on)
+    {
+        return;
+    }
+    rec.on = 0;
+    uint8_t *blob = NULL;
+    size_t len = whole && !rec.refused && !cx.errors ? rec_blob(fn, f, &blob) : 0;
+    for (uint32_t i = 0; len && i < rec.nsyms; i++) // each symbol it names must outlive this run
+    {
+        CacheRef r;
+        if (!cache_ref_of(rec.syms[i], &r))
+        {
+            free(blob);
+            blob = NULL;
+            len = 0;
+        }
+    }
+    if (!len)
+    {
+        products_refused++;
+        verify_pending = 0;
+        return;
+    }
+    if (verify_pending)
+    {
+        verify_compare(fn, blob, len);
+        verify_pending = 0;
+        products_reused++; // (counted as it would have been)
+        cache_product_used(fn);
+    }
+    else
+    {
+        products_made++;
+    }
+    cache_product_keep(fn, rec.syms, rec.nsyms, blob, len);
+    free(blob);
+}
+
+uint32_t codegen_products_differ(void)
+{
+    return products_differ;
+}
+

@@ -166,7 +166,16 @@ static uint32_t global_index(SymId s)
         global_of[s] = nglobals + 1;
         nglobals += type_kind(t) == T_STRUCT || is_dyn(t) ? slots_of(t) : 1; // a struct: its block; a []u8: two
     }
+    if (product_recording()) // its slot is in the code: numbered as lowerings first ask (F2)
+    {
+        product_log(PL_GLOBAL, s, global_of[s] - 1, 0);
+    }
     return global_of[s] - 1;
+}
+
+uint32_t mir_global_slot(SymId s)
+{
+    return global_index(s);
 }
 
 // ---- inlining ---------------------------------------------------------------------------------
@@ -188,7 +197,26 @@ typedef struct
     MirString *strings;
     uint32_t nstrings;
     uint32_t nlabels;
+    uint64_t hash; // of all of the above: what a product that inlines it logs (F2)
 } Inlinable;
+
+static uint64_t inline_hash_of(const Inlinable *k)
+{
+    uint64_t h = hash_bytes(&k->nlabels, 4, k->n + 0x1A);
+    for (uint32_t i = 0; i < k->n; i++) // field by field: a MirInst's padding is not defined
+    {
+        const MirInst *in = &k->code[i];
+        uint64_t w[3] = {in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16 | (uint64_t)in->d << 32,
+                         in->a | (uint64_t)in->b << 32, in->imm};
+        h = hash_bytes(w, sizeof(w), h);
+    }
+    for (uint32_t i = 0; i < k->nstrings; i++)
+    {
+        uint64_t w[2] = {k->strings[i].len, k->strings[i].panic};
+        h = hash_bytes(k->strings[i].bytes, k->strings[i].len, hash_bytes(w, sizeof(w), h));
+    }
+    return h ? h : 1;
+}
 
 static Inlinable **inlinable; // per symbol; NULL: not small, or not lowered yet
 static size_t inlinable_cap;
@@ -237,6 +265,7 @@ static void keep_if_small(const MirFunc *f)
         }
     }
     k->nlabels = f->nlabels;
+    k->hash = inline_hash_of(k);
     inlinable[f->sym] = k;
 }
 
@@ -833,7 +862,116 @@ static int is_temp(MirSlot s);
 
 static const Inlinable *inlinable_for(SymId fn)
 {
-    return fn < inlinable_cap && inlinable[fn] ? inlinable[fn] : NULL;
+    const Inlinable *k = fn < inlinable_cap && inlinable[fn] ? inlinable[fn] : NULL;
+    if (product_recording()) // whether a callee was lowered before and kept is this run's order
+    {
+        product_log(PL_INLINE, fn, k ? k->hash : 0, 0);
+    }
+    return k;
+}
+
+uint64_t mir_inline_hash(SymId fn)
+{
+    return fn < inlinable_cap && inlinable[fn] ? inlinable[fn]->hash : 0;
+}
+
+// A kept body as bytes, for the cache (F2): its counts, its instructions field by field, then each
+// string's length, panic and bytes.
+size_t mir_inline_export(SymId fn, uint8_t **out)
+{
+    const Inlinable *k = fn < inlinable_cap ? inlinable[fn] : NULL;
+    *out = NULL;
+    if (!k)
+    {
+        return 0;
+    }
+    size_t len = 12 + (size_t)k->n * 24;
+    for (uint32_t i = 0; i < k->nstrings; i++)
+    {
+        len += 16 + k->strings[i].len;
+    }
+    uint8_t *b = (uint8_t *)malloc(len);
+    uint32_t head[3] = {k->n, k->nstrings, k->nlabels};
+    memcpy(b, head, 12);
+    size_t at = 12;
+    for (uint32_t i = 0; i < k->n; i++)
+    {
+        const MirInst *in = &k->code[i];
+        uint64_t w[3] = {in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16 | (uint64_t)in->d << 32,
+                         in->a | (uint64_t)in->b << 32, in->imm};
+        memcpy(b + at, w, 24);
+        at += 24;
+    }
+    for (uint32_t i = 0; i < k->nstrings; i++)
+    {
+        uint64_t w[2] = {k->strings[i].len, k->strings[i].panic};
+        memcpy(b + at, w, 16);
+        memcpy(b + at + 16, k->strings[i].bytes, k->strings[i].len);
+        at += 16 + k->strings[i].len;
+    }
+    *out = b;
+    return len;
+}
+
+int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
+{
+    uint32_t head[3];
+    if (len < 12)
+    {
+        return 0;
+    }
+    memcpy(head, b, 12);
+    if ((len - 12) / 24 < head[0]) // (0 instructions: a body that only returns, kept too)
+    {
+        return 0;
+    }
+    if (inlinable_cap < cx.syms.size)
+    {
+        size_t cap = inlinable_cap;
+        Inlinable **grown = (Inlinable **)arena_alloc(cx.syms.cap * sizeof(Inlinable *));
+        memset(grown, 0, cx.syms.cap * sizeof(Inlinable *));
+        if (cap)
+        {
+            memcpy(grown, inlinable, cap * sizeof(Inlinable *));
+        }
+        inlinable = grown;
+        inlinable_cap = cx.syms.cap;
+    }
+    Inlinable *k = (Inlinable *)arena_alloc(sizeof(Inlinable) + head[0] * sizeof(MirInst));
+    k->n = head[0];
+    k->code = (MirInst *)(k + 1);
+    k->nstrings = head[1];
+    k->nlabels = head[2];
+    size_t at = 12;
+    for (uint32_t i = 0; i < k->n; i++)
+    {
+        uint64_t w[3];
+        memcpy(w, b + at, 24);
+        at += 24;
+        k->code[i] = (MirInst){(uint8_t)w[0], (uint8_t)(w[0] >> 8), (uint8_t)(w[0] >> 16), (MirSlot)(w[0] >> 32),
+                               (MirSlot)w[1], (MirSlot)(w[1] >> 32), w[2]};
+    }
+    k->strings = k->nstrings ? (MirString *)arena_alloc(k->nstrings * sizeof(MirString)) : NULL;
+    for (uint32_t i = 0; i < k->nstrings; i++)
+    {
+        uint64_t w[2];
+        if (len - at < 16)
+        {
+            return 0;
+        }
+        memcpy(w, b + at, 16);
+        if (len - at - 16 < w[0])
+        {
+            return 0;
+        }
+        uint8_t *bytes = (uint8_t *)arena_alloc(w[0] + 1);
+        memcpy(bytes, b + at + 16, w[0]);
+        k->strings[i] = (MirString){bytes, (size_t)w[0], (uint8_t)w[1]};
+        at += 16 + w[0];
+    }
+    k->hash = inline_hash_of(k);
+    inlinable[fn] = k;
+    return 1;
 }
 
 static int body_has_labels(const Inlinable *k)
@@ -2154,6 +2292,7 @@ static MirSlot desc_address(TypeId t, uint32_t slot)
         }
         return d;
     }
+    product_refuse(); // a descriptor's slots and the entry routine are not named for the cache (F2)
     uint32_t base = desc_alloc(t);
     if (!desc_init)
     {
@@ -2576,7 +2715,39 @@ typedef struct
 static SinkHelper sink_helpers[MAX_SINK_HELPERS];
 static int nsink_helpers;
 
+static SymId routine_of(SymId put, int kind);
+
+// A routine is made by the first lowering that asks for it: a product logs it, and a product used
+// again asks for it at the same point (F2).
 static SymId routine(SymId put, int kind)
+{
+    if (product_recording())
+    {
+        product_log(PL_ROUTINE, put, (uint64_t)kind, 0);
+    }
+    return routine_of(put, kind);
+}
+
+SymId mir_routine(SymId put, int kind)
+{
+    return kind >= 0 && kind <= ROUTINE_EQUAL ? routine_of(put, kind) : 0;
+}
+
+int mir_routine_info(SymId h, SymId *put, int *kind)
+{
+    for (int i = 0; h && i < nsink_helpers; i++)
+    {
+        if (sink_helpers[i].helper == h)
+        {
+            *put = sink_helpers[i].put;
+            *kind = sink_helpers[i].kind;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static SymId routine_of(SymId put, int kind)
 {
     for (int i = 0; i < nsink_helpers; i++)
     {

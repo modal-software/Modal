@@ -43,7 +43,8 @@ static int usage(const char *argv0)
             "  --repeat N       compile N times in one process; --time shows the fastest run\n"
             "  --mir            print the MIR of every function generated (machine-code backends)\n"
             "  --cache          skip checking files that did not change (in .modal-cache, or\n"
-            "                   $MODAL_CACHE); check-only runs\n",
+            "                   $MODAL_CACHE); with -o or --run (native), keeps each function's\n"
+            "                   machine code instead\n",
             MODAL_VERSION, argv0, backend_default()->name);
     return 1;
 }
@@ -663,8 +664,13 @@ static int compiler_main(int argc, char **argv)
         codegen_restart(); // (--audit makes the code in memory: made again by the next run)
     }
 
-    // Generating code needs every body checked in this run, so the cache is for checking.
+    // Generating code needs every body checked in this run: the cache skips checking only when
+    // nothing is generated. When code is, it keeps each function's machine code instead (F2), on
+    // a backend that can give it back (the native one); --mir and --audit read every function's
+    // lowering, so they get it made.
     opt.cache = (uint8_t)(use_cache && !out_path && !run);
+    opt.code_cache = (uint8_t)(use_cache && (out_path || run) && backend->fragment_take &&
+                               !opt.show_mir && !opt.audit);
     cache_open(entry);
 
     hold_output();
@@ -697,6 +703,7 @@ static int compiler_main(int argc, char **argv)
             }
         }
         context_reset(); // (the command line's options are kept: `opt`)
+        cache_restart(); // (what the cache noted named the symbols just emptied)
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
         codegen_restart();
@@ -781,12 +788,24 @@ static int compiler_main(int argc, char **argv)
             }
             printf("cache: %u of %u files skipped (unchanged, and so is what they reach)\n", cached, cx.nunits);
         }
+        if (opt.code_cache)
+        {
+            uint32_t reused, made, refused;
+            codegen_product_counts(&reused, &made, &refused);
+            printf("code cache: %u functions reused, %u generated and kept, %u generated (not kept)\n",
+                   reused, made, refused);
+        }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);
         regions_print(stdout);
     }
 
     int status = cx.errors > 0;
+    if (codegen_products_differ())
+    {
+        fprintf(stderr, "cache verify: %u kept functions differ from fresh ones\n", codegen_products_differ());
+        status = status ? status : 3;
+    }
 
     if (!status && in_memory == 1)
     {

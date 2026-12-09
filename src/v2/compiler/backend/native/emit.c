@@ -2956,11 +2956,133 @@ static void note_const_main(const MirFunc *f)
     nat.const_status = status;
 }
 
+// What a function's emission left in `nat`, from where it started (the marks): its code, its
+// calls (to Modal functions, by symbol; into the runtime; to the C library), its range's facts
+// and whether it got registers. Emission reads the MIR and nothing else, and the code holds no
+// absolute address (strings live in it): the same bytes fit wherever the function starts.
+static struct
+{
+    size_t start, calls, rts, exts, order;
+    uint32_t regs;
+} mark;
+
 static void native_function(const BackendJob *job, const MirFunc *f)
 {
     (void)job;
     note_const_main(f);
+    mark.start = nat.len;
+    mark.calls = nat.ncalls;
+    mark.rts = nat.nrtcalls;
+    mark.exts = nat.nexterns;
+    mark.order = nat.norder;
+    mark.regs = nat.regs_functions;
     emit_mir(f);
+}
+
+typedef struct
+{
+    uint32_t len, ncalls, nrt, next;
+    uint32_t frame, uses, saved, call_frame;
+    uint64_t out;
+    uint32_t regs, pad;
+} FragmentHead;
+
+typedef struct
+{
+    uint32_t at, ref; // at: from the function's start; ref: the callee (ref()) or the runtime call
+    int8_t addend;
+    uint8_t reloc;
+    uint16_t pad;
+} FragmentFix;
+
+static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId))
+{
+    (void)job;
+    *out = NULL;
+    if (nat.norder != mark.order + 1)
+    {
+        return 0;
+    }
+    const struct FnRange *r = &nat.order[nat.norder - 1];
+    FragmentHead h = {(uint32_t)(nat.len - mark.start), (uint32_t)(nat.ncalls - mark.calls),
+                      (uint32_t)(nat.nrtcalls - mark.rts), (uint32_t)(nat.nexterns - mark.exts),
+                      r->frame, r->uses, r->saved, r->call_frame, r->out,
+                      nat.regs_functions - mark.regs, 0};
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    size_t total = sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix);
+    uint8_t *b = (uint8_t *)calloc(1, total);
+    memcpy(b, &h, sizeof(h));
+    memcpy(b + sizeof(h), nat.code + mark.start, h.len);
+    FragmentFix *x = (FragmentFix *)(void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        const Fixup *c = &nat.calls[mark.calls + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), ref(c->ref), c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        const Fixup *c = &nat.rtcalls[mark.rts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->ref, c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        const MachoImportCall *c = &nat.externs[mark.exts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->sym, 0, 0, 0};
+    }
+    *out = b;
+    return total;
+}
+
+static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b, size_t size,
+                               SymId (*sym)(uint32_t))
+{
+    (void)job;
+    FragmentHead h;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    const FragmentFix *x = (const FragmentFix *)(const void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        if (!sym(x[k].ref))
+        {
+            return 0;
+        }
+    }
+    fn_at_fit();
+    nat.fn_at[fn] = nat.len;
+    begin_range(fn);
+    struct FnRange *r = &nat.order[nat.norder - 1];
+    r->frame = h.frame;
+    r->uses = h.uses;
+    r->saved = h.saved;
+    r->call_frame = h.call_frame;
+    r->out = h.out;
+    size_t start = nat.len;
+    put_bytes(b + sizeof(h), h.len);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        push_fixup(REGION_CALLS, &nat.calls, &nat.ncalls, &nat.calls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, sym(x->ref)});
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        push_fixup(REGION_RTCALLS, &nat.rtcalls, &nat.nrtcalls, &nat.rtcalls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, x->ref});
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        push_extern(start + x->at, x->ref);
+    }
+    nat.regs_functions += h.regs;
+    return 1;
 }
 
 // The entry of a constant program: write(1, text, len), then return the status. No value stack,
@@ -3838,6 +3960,8 @@ void backend_native_init(Backend *b)
     b->begin = x86 ? begin_x86_64 : begin_arm64;
     b->function_mir = native_function;
     b->end = native_end;
+    b->fragment_take = native_fragment_take;
+    b->fragment_put = native_fragment_put;
     b->can_run = native_can_run;
     b->run = native_run;
 }

@@ -1157,6 +1157,84 @@ def _(c):
 
 
 
+@proof("cache-code", "§5.3, §6 (etapa F: F2)",
+       "Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um "
+       "produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: "
+       "a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que "
+       "a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, "
+       "número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. "
+       "Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é "
+       "idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só "
+       "ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável "
+       "de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo.")
+def _(c):
+    d = os.path.join(WORK, "cache-code")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    def lib(edit, top=""):
+        body = "".join("u64 f%d(u64 x) { u64 y = x * %d + 1\n    return y / 3 + x%s }\n" %
+                       (i, i + 2, " + 7" if edit and i == 39 else "") for i in range(300))
+        with open(os.path.join(d, "lib.modal"), "w") as f:
+            f.write(top + body)
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write('print := import("std").io.print\nl := import("./lib")\n'
+                'u64 seed = 3\nmain(): u8 {\n    u64 t = 0\n' +
+                "".join("    t = t + l.f%d(seed + %d)\n" % (i, i) for i in range(0, 300, 3)) +
+                '    print("t", t)\n    return 0\n}\n')
+    def build(out, cache, verify=False):
+        args = [BIN, "--backend", "native", "--stats"] + (["--cache"] if cache else []) + \
+               ["-o", out, "main.modal"]
+        st, log = sh(args, cwd=d, env=dict(env, MODAL_CACHE_VERIFY="1") if verify else env)
+        m = re.search(r"^code cache: (\d+) functions reused, (\d+) generated", log, re.M)
+        return st, (int(m.group(1)), int(m.group(2))) if m else None, log
+    def same(a, b):
+        with open(os.path.join(d, a), "rb") as x, open(os.path.join(d, b), "rb") as y:
+            return x.read() == y.read()
+    lib(False)
+    st, cold, _ = build("cold", True)
+    c.eq("frio: status", 0, st)
+    c.eq("frio: funções geradas e guardadas (as que o main alcança)", True, bool(cold) and cold[1] >= 100)
+    st, warm, _ = build("warm", True)
+    c.eq("quente: nenhuma função gerada de novo", 0, warm[1] if warm else None)
+    c.eq("quente: funções reaproveitadas", cold[0] + cold[1] if cold else None, warm[0] if warm else None)
+    build("plain", False)
+    c.eq("quente: o executável é idêntico ao de um build sem cache", True, same("plain", "warm"))
+    c.eq("quente: a saída", sh([os.path.join(d, "plain")])[1], sh([os.path.join(d, "warm")])[1])
+    st, _, log = build("verify", True, verify=True)
+    c.eq("MODAL_CACHE_VERIFY=1: cada produto igual ao gerado de novo (status)", 0, st)
+    c.eq("MODAL_CACHE_VERIFY=1: nenhuma diferença relatada", False, "cache verify" in log)
+    cache = os.path.join(d, "cache")
+    files = [n for n in os.listdir(cache) if n.endswith(".cache")]
+    c.eq("um arquivo de cache por programa (o mesmo do --cache sem -o)", 1, len(files))
+    lib(True)
+    st, edited, _ = build("edit", True)
+    c.eq("editado: status", 0, st)
+    c.eq("editado: só a função editada e quem a alcança são geradas de novo", True,
+         bool(edited) and 1 <= edited[1] <= 3)
+    build("edit_plain", False)
+    c.eq("editado: o executável é idêntico ao de um build sem cache", True, same("edit_plain", "edit"))
+    c.eq("editado: a saída muda", True, sh([os.path.join(d, "edit")])[1] != sh([os.path.join(d, "warm")])[1])
+    for desc, top in (("linhas deslocadas", "\n\n\n"), ("um erro novo no topo", "zz: error\n")):
+        lib(True, top)
+        st, _, _ = build("moved", True)
+        build("moved_plain", False)
+        c.eq("%s: o executável é idêntico ao de um build sem cache" % desc, True, same("moved_plain", "moved"))
+    path = os.path.join(cache, files[0])
+    with open(path, "r+b") as f: # damage the middle: the products there fail their sum
+        f.seek(os.path.getsize(path) // 2)
+        f.write(b"\xff" * 64)
+    st, _, _ = build("hurt", True)
+    c.eq("danificado: status", 0, st)
+    c.eq("danificado: o executável é idêntico ao de um build sem cache", True, same("moved_plain", "hurt"))
+    with open(path, "r+b") as f: # and a file cut short: none of it is used
+        f.truncate(os.path.getsize(path) // 3)
+    st, _, _ = build("cut", True)
+    c.eq("cortado: status", 0, st)
+    c.eq("cortado: o executável é idêntico ao de um build sem cache", True, same("moved_plain", "cut"))
+
+
+
 @proof("cache-measure", "§6 (etapa F: F5)",
        "Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. "
        "Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz "

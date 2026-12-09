@@ -172,7 +172,21 @@ static uint64_t error_number(const Unit *u, uint32_t name_tok, SymId s)
     return (uint64_t)s + ERROR_FIRST;
 }
 
+static int comptime_value(SymId s, uint64_t *out);
+
+// A product (F2) logs each value it reads: a constant's value, and an error's number (its symbol's,
+// which another file's new declaration can move).
 int sema_comptime_value(SymId s, uint64_t *out)
+{
+    int known = comptime_value(s, out);
+    if (product_recording())
+    {
+        product_log(PL_VALUE, s, (uint64_t)known, known ? *out : 0);
+    }
+    return known;
+}
+
+static int comptime_value(SymId s, uint64_t *out)
 {
     if ((s >= values_cap || known[s] != 1) && s && SYM(s)->kind == SYM_CONST && !SYM(s)->owner)
     {
@@ -194,8 +208,27 @@ int sema_comptime_value(SymId s, uint64_t *out)
     return 1;
 }
 
+uint64_t sema_comptime_aggregate_hash(SymId s)
+{
+    const ComptimeAggregate *a = s < values_cap && known[s] == 2 ? aggregates[s] : NULL;
+    if (!a)
+    {
+        return 0;
+    }
+    uint64_t h = hash_bytes(a->slots, a->n * sizeof(uint64_t), a->n + 1);
+    for (uint32_t j = 0; j < a->n; j++)
+    {
+        h = a->str && a->str[j] ? hash_bytes(a->str[j], a->len[j], h ^ j) : h;
+    }
+    return h;
+}
+
 const ComptimeAggregate *sema_comptime_aggregate(SymId s)
 {
+    if (product_recording())
+    {
+        product_log(PL_AGGREGATE, s, sema_comptime_aggregate_hash(s), 0);
+    }
     return s < values_cap && known[s] == 2 ? aggregates[s] : NULL;
 }
 

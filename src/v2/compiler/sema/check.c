@@ -958,7 +958,30 @@ static int uses_globals(SymId fn)
     return !fn || fn >= ef_cap || !(cl_flags[fn] & 4) || (cl_flags[fn] & EF_GLOBALS);
 }
 
+static int error_set_of(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n, int *any);
+
+// The errors fn returns, as one hash (a product logs it, F2: their numbers are their symbols').
+uint64_t sema_error_set_hash(SymId fn)
+{
+    uint8_t panics;
+    const uint64_t *ids;
+    uint32_t n;
+    int any;
+    int complete = error_set_of(fn, &panics, &ids, &n, &any);
+    uint64_t w[3] = {(uint64_t)complete, panics, (uint64_t)any};
+    return hash_bytes(ids, n * sizeof(uint64_t), hash_bytes(w, sizeof(w), n + 1));
+}
+
 int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n, int *any)
+{
+    if (product_recording())
+    {
+        product_log(PL_ERRSET, fn, sema_error_set_hash(fn), 0);
+    }
+    return error_set_of(fn, panics, ids, n, any);
+}
+
+static int error_set_of(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n, int *any)
 {
     static uint64_t buf[128];
     *panics = 0;
@@ -989,7 +1012,25 @@ static uint32_t cerror_ids;
 static uint32_t error_syms_known; // error_syms[0 .. this) had a value: their ids are error_ids[.. stable)
 static uint32_t error_ids_stable;
 
+static const uint64_t *errors_all(uint32_t *count);
+
+uint64_t sema_errors_hash(void)
+{
+    uint32_t n;
+    const uint64_t *ids = errors_all(&n);
+    return hash_bytes(ids, n * sizeof(uint64_t), n + 7);
+}
+
 const uint64_t *sema_errors(uint32_t *count)
+{
+    if (product_recording())
+    {
+        product_log(PL_ERRORS, 0, sema_errors_hash(), 0);
+    }
+    return errors_all(count);
+}
+
+static const uint64_t *errors_all(uint32_t *count)
 {
     for (; error_syms_upto < cx.syms.size; error_syms_upto++)
     {
