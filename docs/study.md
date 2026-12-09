@@ -9,7 +9,7 @@
 - [Provas executáveis](#provas-executáveis): cada afirmação sobre o Modal e o programa que a verifica
 - [Implementação](#implementação): o que já foi feito no branch `study/proofs`
   - [Estado por etapa](#estado-por-etapa)
-  - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão), [à espera do dono: o tipo array da std](#à-espera-do-dono-o-tipo-array-da-std) e [U2](#à-espera-do-dono-u2)
+  - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão), [à espera do dono: o tipo array da std](#à-espera-do-dono-o-tipo-array-da-std), [U2](#à-espera-do-dono-u2) e [obrigações lineares](#à-espera-do-dono-obrigações-lineares)
   - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
   - [Desempenho: diferenças medidas, a resolver depois](#desempenho-diferenças-medidas-a-resolver-depois)
 - [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
@@ -17,6 +17,7 @@
 - [2. Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
   - [2.4 Koru, conexões entre etapas e programação por efeitos](#24-koru-conexões-entre-etapas-e-programação-por-efeitos)
   - [2.5 Par e Koru por dentro](#25-par-e-koru-por-dentro-da-sintaxe-à-execução)
+  - [2.6 Linearidade no Modal: modos de uso, fatos e custos](#26-linearidade-no-modal-modos-de-uso-fatos-e-custos)
 - [3. Tipos, módulos e ABI](#3-tipos-módulos-e-abi)
 - [4. Metaprogramação, Lean e DSLs](#4-metaprogramação-em-estágios-e-a-lição-de-lean)
 - [5. Compilação em escala](#5-compilação-em-escala)
@@ -394,6 +395,8 @@ Sugestões de Claude, à espera do dono:
 3. *`[EXPR]T` ao rodar.* Proposta em dois passos: primeiro um array local de tamanho dado ao rodar, `[n]u8 buf` com n de uma variável, na pilha e fixo depois de criado; depois o que cresce (`N++`), que já é o `vec` e usa o alocador da std.
 4. *Struct genérica* (`vec(T: type): struct`): o passo grande seguinte, que os três itens acima pedem.
 
+**O que a posse custa nos arrays** ([§2.6](#o-que-a-linearidade-custa)). Tirar `xs[i]` de um lugar vivo é erro para o usuário e permitido à std (R60), para o `pop` de um `vec(vec(u8))`. Se um elemento tiver obrigação linear, nem a std pode deixar um buraco: a std precisa de `take`, `swap` e `replace`, escritos em Modal. Uma vista tirada de um `vec` vale até a próxima operação que muda a memória dele (`free`, `push` que cresce); hoje nada encerra a vista ([obrigações lineares](#à-espera-do-dono-obrigações-lineares), item 1).
+
 ### À espera do dono: U2
 
 U1 (`F, nil`) não precisou de forma nova. `A, B` quaisquer precisa de três escolhas que ficam na linguagem, e por isso esperam o aval do dono:
@@ -404,6 +407,17 @@ U1 (`F, nil`) não precisou de forma nova. `A, B` quaisquer precisa de três esc
 
 A representação proposta junta tudo: os slots de cada lado em ordem e uma palavra no fim, 0 para o primeiro lado. `T, error` e `F, nil` já são casos dela (um segundo lado sem slots, a palavra carregando o erro ou 1). Depois de U2 vêm a união guardada em local e campo e `field(v, i)` sobre os lados.
 
+U2 é também o pré-requisito das APIs com estado no tipo ([§2.6](#apis-com-estado-no-tipo-uniões-gerais-e-d)): um leitor que devolve `item, fim` só pode ler de novo no lado que traz o leitor de volta.
+
+### À espera do dono: obrigações lineares
+
+O Modal já é afim para donos (R60). Uma sondagem em `12283ed` mostrou o que isso ainda deixa passar: uma vista de um vec lida depois de `xs.free()` é aceita pelo checker, e o programa sai com código 1 no C e no ELF; um vec nunca liberado passa sem aviso. O desenho completo está em [§2.6](#26-linearidade-no-modal-modos-de-uso-fatos-e-custos). Quatro escolhas ficam na linguagem e esperam o dono:
+
+1. *A vista e a memória do dono.* (a) `free` passa a tomar o vec por valor e o nome morre; (b) `free` continua por referência, e toda operação que muda a memória do dono (`free`, um `push` que pode crescer) encerra as vistas tiradas antes. Recomendação: (b). O `push` que cresce tem o mesmo problema que o `free` (o `mremap` pode mover), e (a) não o resolve. As máscaras do R69/R72 já dizem de onde a vista vem.
+2. *O padrão para donos.* (a) Afim, como hoje: vazamento permitido (Explicit), listado pelo `--audit`; (b) linear: vazamento é erro. Recomendação: (a). A obrigação linear é opcional, só para tipos que a declaram: arquivo aberto, handle de tarefa, guarda de trava, token de DMA.
+3. *Pânico.* Um pânico volta ao `n, e := f()` de cima e pula os quadros do caminho, com as obrigações deles. (a) As obrigações dos quadros pulados se perdem, e o `n, e := f()` que recupera ganha um aviso listando os tipos com obrigação que podem ter ficado para trás (a ficha sabe quais); (b) cada quadro com obrigação viva registra uma limpeza, com custo em todo quadro. Recomendação: (a), porque recuperar de um pânico é raro e explícito.
+4. *Como um tipo declara a obrigação.* Pela forma não dá: um arquivo aberto é um inteiro. Recomendação: uma palavra no tipo, decidida pelo dono, e a operação que consome declarada pelo parâmetro por valor (como `sum_and_free(xs: vec(u32))` já move no `examples/run/vec_moves.modal`). Nenhuma sintaxe de símbolos.
+
 ### O que falta e o caminho proposto
 
 **F: F2 e o resto de F1.** O código de máquina por função no cache (F2) e os produtos valor de comptime e corpo inline (F1) pedem que a geração de código use o cache, que hoje vale só para checar. O código de uma função depende dos corpos que ela inline e das constantes que ela dobra, e essas dependências viram parte da chave.
@@ -411,6 +425,10 @@ A representação proposta junta tudo: os slots de cada lado em ordem e uma pala
 **E: `type.make`.** Um tipo com nomes vindos de dados, `type.make(embed("config.json"))`, pede que o compilador rode código Modal antes de checar os arquivos (o leitor de JSON, escrito em Modal, na std), e hoje a avaliação só acontece depois da checagem. O caminho proposto: uma função da std devolve o texto dos campos (`"u64 port, host: []u8"`), o compilador a roda primeiro, só com o que ela alcança na std, e escreve a struct como em `type.each`; cada campo guarda a origem (arquivo e posição no JSON) para o diagnóstico.
 
 **G: o executor e a segunda metade de G1.** O executor de green threads (G5) precisa de troca de contexto no runtime de cada backend (pilha por tarefa, ponto de troca na junção) e, para a biblioteca de threads do sistema, de `clone` e `futex` sobre `std.sys.call`, o pré-requisito de G5, que já existe (`9062ec1`). A primeira metade de G1 está feita (`fa7ab23`): o checker prova que os ramos só leem o que compartilham. A segunda, escrita em partes provadamente separadas, pede que a anotação diga *qual* parte um ramo escreve (um intervalo de um array, um campo), e não só por qual parâmetro: o caminho proposto é anotar, na escrita, o caminho a partir do parâmetro (`p[0..n/2]`, `p.x`) e aceitar o garfo quando os caminhos de dois ramos não se cruzam. Para as variáveis de módulo, o mesmo vale por variável.
+
+A ordem que o estudo do Par sugere para G ([§1.6](#modos-de-uso-e-segurança-dos-recursos-no-garfo-etapa-g)): (1) a segunda metade de G1, só no checker, com ambiente por ramo à maneira do `Context::capture`, a divisão `[0,n)` → `[0,k)` e `[k,n)` e a mensagem que mostra as duas cadeias de chamadas em conflito (o exemplo de `arena.used`); não depende de G5. (2) G5, com um teste de fila de capacidade 1 desde o início: um único trabalhador precisa alternar entre produtor e consumidor, porque rodar o produtor inteiro e depois o consumidor trava no segundo item. (3) Obrigações por caminho nos ramos, para G3: o ramo que falha entrega ou leva consigo o que recebeu. (4) Handle de tarefa e guarda de trava lineares, quando o executor deixar lançar tarefa fora do garfo. (5) A segunda forma de garfo, estágios encadeados com fila limitada e protocolo de dois ou três estados, só depois de 1 a 4.
+
+**Linearidade, atravessando C, D, E, F e G** ([§2.6](#26-linearidade-no-modal-modos-de-uso-fatos-e-custos); escolhas [à espera do dono](#à-espera-do-dono-obrigações-lineares)). Em ordem: (1) **C:** a vista morre quando a memória do dono muda (`free`, `push` que cresce), com as três linhas no diagnóstico; fecha o travamento da sondagem (prova `view-after-free`). (2) **C:** `--audit` lista os donos que chegam ao fim do escopo (`owner-leak-audit`). (3) **C e G:** obrigação linear opcional, seguida por caminho (`obligation-paths`). (4) **C e D:** capacidades e dispositivos como valores afins; o perfil de plataforma lista os dispositivos (`device-once`). (5) **F:** «consome o parâmetro» entra na interface e na chave; mover em vez de copiar no último uso (`move-not-copy`), medido contra a tabela «Desempenho». (6) **E:** valores presos ao scratch de comptime (`stage-bound`). (7) **U2 e D:** leitor e encoder com estado no tipo (`reader-states`). Os contadores que medem cada passo dizem a unidade: por função, por instância ou por compilação.
 
 **Uniões gerais: U2**, à espera do dono ([acima](#à-espera-do-dono-u2)).
 
@@ -442,6 +460,8 @@ O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu 
 **6. Custo fixo da checagem num arquivo pequeno.** `--time` no `euler.modal` (40 linhas): 4,4 ms no total, dos quais 2,75 ms (62%) são `scan`. Num arquivo pequeno, o custo fixo de ler e preparar domina. A razão "fase parse, cadeia, 4096/1024" das provas oscila entre execuções (4,1x e 7,0x em duas regenerações do mesmo dia; o limite é 8x): vale medir com mais repetições antes de confiar nela.
 
 **7. Já conhecido:** a formatação de números em Modal está atrás dos stencils do C (std.md §6, a porta de velocidade), e por isso `print` ainda é do compilador.
+
+**8. Ganhos que dependem de fatos de posse, ainda não medidos.** Os itens 2 e 3 pedem que o nativo saiba mais sobre os valores do laço. Parte disso vem da posse ([§2.6](#fatos-que-a-linearidade-dá-e-o-ganho-que-cada-um-pode-trazer-etapa-f-e-desempenho)): dono único permite atualizar no lugar; último uso permite mover um `[N]T` em vez de copiá-lo; sem alias, o C gerado pode levar `restrict` e a MIR pode reordenar loads. A medida usa os mesmos laços desta seção, com um array passado por valor e com dois acessos que o compilador hoje precisa supor que se sobrepõem.
 
 Para reproduzir os laços: os três programas `it_*.modal` estão descritos na tabela; compilar com `./modal --backend c -o x.c` e depois `gcc -O2 -x c x.c`, ou com `./modal --backend native --target x86_64-linux -o x`.
 
@@ -610,6 +630,36 @@ A mesma arena foi fornecida implicitamente às duas chamadas.
 
 O programador consegue então escolher entre dar scratch independente a cada tarefa ou reservar espaço antes de abrir o grupo. Se `arena.used` for apenas o primeiro conflito conhecido, o checker deve validar também a memória devolvida e a origem das duas subarenas. Resolver só o contador com uma operação atômica ainda deixaria por especificar a publicação da memória, a ordem das alocações e o comportamento de falha. [Arena usada pelo exemplo do Modal](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/examples/run/context.modal#L7-L36)
 
+#### Modos de uso e segurança dos recursos no garfo (etapa G)
+
+Os três modos do Par ([§2.6](#os-três-modos-de-uso)) dizem o que cada valor pode fazer ao atravessar um garfo em struct:
+
+| Modo do valor | Ao entrar nos ramos | Na junção |
+|---|---|---|
+| Compartilhável (escalar, vista imutável, struct sem dono) | Todos os ramos leem. É o que G1 já prova (`fa7ab23`). | Nada a devolver. |
+| Afim (dono do R60) | Vai para **um** ramo, que o move; o pai perde o nome até a junção. Dar o mesmo dono a dois ramos é erro: dois ramos rodam os dois, ao contrário de dois braços. Congelado, vira compartilhável e todos leem. | Volta ao pai, como campo do resultado ou pelo nome, ou foi liberado dentro do ramo. |
+| Linear (obrigação) | Como o afim, e o ramo tem de consumi-lo em todo caminho. | Uma obrigação que nenhum ramo consumiu continua com o pai e aparece no estado de saída da junção. |
+
+Cinco regras de segurança, nesta ordem de implementação:
+
+1. **Ambiente por ramo.** Cada ramo tem um ambiente próprio, como o `Context::capture` do Par: um nome entregue a um ramo sai do ambiente do pai e só volta se o tipo for compartilhável. O diagnóstico de mover duas vezes já existe (R60) e passa a dizer os dois campos do garfo.
+2. **Dividir para escrever.** A segunda metade de G1 é uma divisão de permissão: `[0,n)` exclusivo vira `[0,k)` e `[k,n)`, um por ramo, e se junta de novo na junção. Escrita em fatias sem divisão provada é erro; nunca há trava implícita (G1).
+3. **Obrigações por caminho.** O estado «disponível / transferido» de cada dono é seguido por caminho, inclusive retorno antecipado e erro. G3 diz que um ramo que falha não cancela o outro; o ramo que falhou ainda tem de entregar ou liberar o que recebeu, ou o erro leva a obrigação junto, de forma visível.
+4. **Progresso pela forma.** O Par prova ausência de deadlock porque a composição do CP forma uma árvore, não por causa da dualidade sozinha. O garfo em struct já é uma árvore, com junção e sem espera entre irmãos, então tem essa garantia sem custo. A regra para crescer: um canal ou fila futura só entra se mantiver a topologia de árvore; um ciclo de espera entre canais é erro de checagem.
+5. **Não determinismo separado.** O Par isola a escolha do primeiro pronto em `poll`/`submit`. O garfo nunca muda o resultado (G6), então essa escolha, se vier, é outra construção, com a ordem observável dita no tipo.
+
+#### O que o Par não cobre e o Modal precisa
+
+| Lacuna do Par | Por que o Modal precisa | Onde entra |
+|---|---|---|
+| Memória explícita: layout, ponteiros, arenas, fatias, mutação no lugar | É o modelo do Modal; no Par tudo é valor ou processo, e até lista é canal. | §2.6, etapa C |
+| Escrita em partes separadas de um array | O caso que dá ganho real de paralelismo; vem das regiões do DPJ, não do Par. | G1, segunda metade |
+| Falha dentro de um ramo, erro duplo, escrita parcial | O Par não tem pânico nem `T, error`. | G2, G3 e o item 5 de «Do checker ao código de máquina» |
+| Paralelismo físico: granularidade, custo de agendar, roubo de trabalho, linhas de cache compartilhadas | O redutor do Par conta interações, não núcleos ocupados (§2.5). | G5 e o ensaio «Execução física e custo» |
+| I/O, FFI, MMIO, DMA | Outros agentes escrevem na memória sem passar pelo sistema de tipos. | C (ficha de efeitos), D (perfil de plataforma), §2.6 |
+| Código nativo e ABI dos trabalhadores | O Par roda numa VM de rede de interação. | §6.1, prioridade 4 |
+| Orçamento com unidade | O `max_interactions` do Par é por chamada e admite uma redução com zero (§2.5). | E4 já diz onde estava o trabalho; manter a unidade explícita |
+
 #### Do checker ao código de máquina
 
 1. **Representação.** O parser pode reter um descritor do grupo, com `NodeId` do sujeito, origem e intervalo de filhos. Cada filho registra nome de campo, localização e referência à função. Ele expressa que ambos os filhos rodam. Reaproveitar diretamente `AST_MATCH` perderia essa informação nos consumidores que selecionam um braço. Guarde o plano por corpo e descarte-o com as demais tabelas depois da emissão.
@@ -636,6 +686,8 @@ Fiz uma sondagem serial na revisão indicada no início do documento. Um array c
 | Terminação invertida, dois erros e reutilização de worker | Em escalas variadas, o campo e o erro observados seguem o contrato. Uma tarefa nova jamais herda a fronteira de panic de outra. Auditar separadamente C e nativo. |
 | Um e dois trabalhadores, com grupo aninhado e com ramo não escolhido | Valor igual ao serial, sem espera circular, sem tarefa lançada no braço descartado. Testar ainda compilação fria e quente depois de um callee passar de leitura para escrita. |
 | Execução física e custo | Instrumentar início/fim e identidade dos trabalhadores externamente ao código Modal. Para tarefas longas, registrar sobreposição, tempo de CPU e tempo de parede em máquina com pelo menos dois núcleos disponíveis. Repetir com um trabalhador e com o código serial direto. |
+| Um dono dado a dois ramos; um dono dado a um ramo e lido pelo pai antes da junção; um dono congelado lido pelos dois | Os dois primeiros são erro e nomeiam os campos do garfo; o terceiro é aceito. O mesmo com o dono dentro de uma struct e capturado por um literal. |
+| Uma obrigação entregue a um ramo que falha (G3) | O erro do ramo leva a obrigação de forma visível, ou o ramo a consome antes de falhar; nunca some sem diagnóstico. Com um e com vários trabalhadores. |
 | Pipeline de blocos | Fila de capacidade um, consumidor lento, erro no primeiro e no último item, fechamento antecipado e um trabalhador. Medir ocupação máxima e verificar que cada buffer volta ou é destruído uma vez. |
 
 Meça separadamente **custo de compilar**, **custo de agendar** e **resultado do programa**. Para duas folhas de custos `A` e `B`, o trabalho útil é aproximadamente `A+B` e o caminho crítico ideal é ao menos `max(A,B)`, além de preparação e junção. Calcule o ganho contra a melhor versão serial razoável, inclusive uma passagem que calcula os dois resultados, pois duas varreduras do mesmo array podem saturar a memória. Registre mediana e dispersão por tamanho, alocações por grupo, pico de stack, bytes do binário e throughput. O ponto em que distribuir passa a compensar é uma medida do alvo. Antes de automatizar essa decisão, exija resultados corretos com um e vários trabalhadores e uma carga real que ganhe com a sobreposição. [Cilk, trabalho e caminho crítico](https://cilk.mit.edu/runtime/)
@@ -864,6 +916,123 @@ A implementação atual de Modal já passa capturas como argumentos, mas o conju
 | 66 | O C volta a falhar a partir da captura de índice 64. | A emissão volta a ser recusada. |
 
 `sema_captures(lit, out, cap)` para de copiar ao atingir a capacidade e devolve a contagem copiada. Assim, o chamador que oferece 64 posições recebe o mesmo número tanto para uma lista completa de 64 quanto para um prefixo de uma lista maior. Há limites também ao combinar as capturas de callbacks especializados. O primeiro passo que proponho é fazer assinatura, local de chamada e lowering consultarem **o mesmo intervalo completo de capturas por literal**, com ordem estável. Se a ABI interna de algum alvo impuser um limite real, a checagem deve identificar o limite no fonte antes de emitir C ou MIR. Para preservar a estratégia de um corpo por vez, use índices em um vetor por compilação e congele a lista quando o literal estiver resolvido. Uma especialização que injeta outros callbacks registra uma nova lista da instância. A validação compara as duas extremidades da chamada, inclusive em chamadas aninhadas. [Consulta que trunca](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/sema/check.c#L1916-L1927) · [Consumidor C](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/backend/c/emit.c#L1384-L1410) · [Consumidor MIR](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/mir/lower.c#L3323-L3354)
+
+### 2.6 Linearidade no Modal: modos de uso, fatos e custos
+
+**Por que esta seção.** O Par é isomorfo à lógica linear clássica (Curry–Howard): todo valor tem um destino definido, e o checker prova isso em cada caminho. A §1.6 e a §2.5 tiraram do Par o que serve ao garfo e aos protocolos. Esta seção junta o resto: o que a mesma disciplina dá à memória manual, ao desempenho, à autoridade, à concorrência, ao comptime e às APIs, e o que ela custa. Cada parte diz a etapa a que pertence. Nada aqui está implementado; o que já existe vem citado com o R ou o commit.
+
+**De onde o Modal parte (2026-12-09, `12283ed`).** O Modal já é **afim** para donos: uma struct com campo `*[..]T` é dona pela forma, e copiá-la move (R60). Ler o nome movido é erro, que diz para onde foi. Também já existem a prova de que os ramos de um garfo só leem o que compartilham (G1, `fa7ab23`), a análise de escape de vistas por máscara de parâmetros (R69, R72), a imutabilidade pelos campos (R68) e a ficha de efeitos (C1). Não há liberação automática (Explicit). Uma sondagem nesta revisão mostra o que falta:
+
+```modal
+main(): u8 {
+    vec(u32) xs = {}
+    for i: 1..2000 { xs.push(u32(i)) }
+    v := xs[0..4]      -- uma vista da memória do vec
+    xs.free()          -- a memória volta ao sistema (munmap)
+    print(v[1])        -- aceito pelo checker
+    return 0
+}
+```
+
+O checker aceita. No C e no ELF o programa sai com código 1 sem imprimir: a leitura cai em memória já devolvida. Sem o `free`, imprime `2`. Um segundo vec que nunca é liberado também passa sem aviso. `free(xs: *vec(T))` deixa o próprio vec vazio e seguro (`xs.free()` duas vezes não faz mal). O buraco é a vista que sobrevive ao dono.
+
+#### Os três modos de uso
+
+O Par separa três modos: linear (tem de ser consumido), descartável (pode ser encerrado conforme o protocolo) e compartilhável. No Modal, cada modo corresponde a algo que já existe ou a um passo pequeno a partir disso:
+
+| Modo | No Modal hoje | O que o checker garante | O que falta |
+|---|---|---|---|
+| **Compartilhável** (cópia livre) | Escalares, structs sem dono, `[N]T` de escalares (copiado por valor), vistas imutáveis. | Nada a seguir: copiar não cria obrigação. | Nada. |
+| **Afim** (no máximo uma vez) | O dono do R60: `vec(T)` e toda struct com `*[..]T`. | Usar depois de mover é erro; tirar de um lugar que continua vivo é erro; um braço que move conta como movido depois. | Invalidar as vistas tiradas do dono quando a memória dele muda (`free`, `push` que cresce). Hoje o vazamento é silencioso, por escolha (Explicit). |
+| **Linear** (exatamente uma vez) | Não existe. | — | Uma obrigação: o valor tem de chegar a uma operação nomeada (`free`, `close`, `join`, `unlock`, a conclusão de um DMA) em todo caminho, inclusive retorno antecipado, estágio de erro e pânico. |
+
+Há duas passagens entre modos. **Congelar**: um afim vira compartilhável imutável, num sentido só; é o que entrega um buffer recém-preenchido aos ramos de um garfo para leitura. **Dividir**: uma permissão exclusiva sobre `[0,n)` vira duas, `[0,k)` e `[k,n)`, que se juntam de volta na junção; é a segunda metade de G1.
+
+A escolha de qual modo é padrão e como uma obrigação é declarada espera o dono ([obrigações lineares](#à-espera-do-dono-obrigações-lineares)).
+
+#### Memória manual segura (etapa C: proveniência; array da std)
+
+O modelo manual do Modal fica seguro sem trocar para GC se cada operação que muda a memória de um dono tiver um destino conhecido:
+
+1. **Vista depois de liberar.** Uma vista de um dono vale até a próxima operação que muda a memória dele. `free` e um `push` que cresce (o `mremap` pode mover) são essas operações. As máscaras do R69/R72 já sabem de que parâmetro ou local uma vista vem. Falta a regra no tempo: a vista morre no ponto da operação. O diagnóstico aponta as três linhas: onde a vista nasceu, onde o dono mudou e onde a vista foi lida.
+2. **Dupla liberação.** Hoje é inofensiva para o próprio vec. Passa a importar quando um tipo do usuário liberar por outro caminho (arena, handle do sistema). Com obrigação linear, a segunda chamada não tem nome válido para receber.
+3. **Vazamento.** Um dono que chega ao fim do escopo sem ser movido nem liberado. No modo afim é permitido; com `--audit`, a lista desses pontos sai sem custo para quem não pede. No modo linear é erro, com o caminho que deixou o valor para trás.
+4. **Reset de arena.** `arena.start()` devolve uma arena nova sobre a mesma memória (`examples/run/context.modal`). Um reset que consome o token da arena impede reusar o token velho. Não impede, sozinho, que um valor tirado da arena sobreviva: para isso, cada valor carrega a arena de onde veio como origem, a mesma informação que a ficha de efeitos já começa a guardar para os parâmetros.
+
+#### Fatos que a linearidade dá e o ganho que cada um pode trazer (etapa F e «Desempenho»)
+
+Nenhum destes ganhos foi medido. O Par não serve de evidência: o ensaio da §2.5 contou reduções da VM, não tempo. O ganho para o Modal vem de o compilador **saber** algo que hoje precisa supor:
+
+| Fato | Onde o Modal ganha | Como medir |
+|---|---|---|
+| Ninguém mais alcança este dado durante o garfo | Garfo sem trava nem operação atômica: a junção basta (G1, G5). | Duas folhas com um e com vários trabalhadores, contra a passada serial (ensaio da §1.6). |
+| Dono único | Atualização no lugar: uma função que recebe uma struct por valor e devolve a mesma struct mudada (`b = grow(b)`) reescreve o mesmo armazenamento; um `push` sobre o único dono não precisa de cópia defensiva. | Bytes copiados e stores emitidos, com a transformação ligada e desligada; o resultado igual com um alias conservado. |
+| Último uso conhecido | Mover em vez de copiar um `[N]T` ou uma struct grande passada por valor ou devolvida; menos pressão de registradores no nativo. | `--mir` antes e depois; tamanho de `native-sizes`; o laço da tabela «Desempenho» com um array por valor. |
+| Sem alias | `restrict` no C gerado e loads reordenáveis na MIR. | O mesmo laço em C -O2 com e sem `restrict`; contagem de loads por volta no nativo. |
+| Vida limitada ao frame | Pilha em vez de heap para um vec que não escapa (a análise de escape do R69 já existe para vistas). | Chamadas a `mmap`/`munmap` por execução; pico de stack. |
+| Escolha estática de um protocolo | Um salto comum, sem tabela nem busca linear como em `lookup_case_branch` do Par. | `match_tree` já cobre inteiros; repetir com as tags de U2. |
+| Fila com créditos | Memória máxima conhecida para o tráfego; buffer duplo sem cópia. | Ocupação máxima e bytes copiados no ensaio de pipeline de blocos (§1.6). |
+
+#### Autoridade, embarcado e efeitos (etapas C e D)
+
+1. **Capacidades que não se duplicam.** Hoje a autoridade de um domínio é uma lista no `build.modal` (C2, C3), checada pela ficha (C1). Uma capacidade como valor afim vai além: quem a recebe não consegue copiá-la para outro domínio, e entregá-la a um ramo de garfo tira-a do pai até a junção. É a «autoridade que escala sem vazar» da §2.2 com prova no tipo.
+2. **Periférico único.** `uart0: uart @ 0x0900_0000` declara um dispositivo num endereço. Hoje dois drivers podem escrever nele. Se o dispositivo for um valor afim tomado uma vez (como o `take()` do Rust embarcado), só um driver o possui, e o perfil de plataforma (D) publica quais dispositivos existem.
+3. **DMA.** Entregar um buffer ao DMA consome o buffer; ele volta junto com o token de conclusão, que é linear (alguém tem de esperar pela conclusão). Fecha o caso «outro agente escreve na memória» que a §1.6 deixava fora do piloto.
+4. **Efeitos.** A ficha passa a dizer, por parâmetro, se a função lê, escreve, **move** ou **consome** o valor. Uma mudança de «lê» para «consome» numa rotina importada invalida o cliente, como já acontece com leitura e escrita (§6.1, prioridade 3).
+
+#### Concorrência além do garfo (etapa G)
+
+1. **Handle de tarefa linear.** Quando o executor de G5 deixar lançar uma tarefa fora do garfo em struct, o handle tem de chegar a um `join`: nenhuma tarefa órfã, e a pilha de cada tarefa é devolvida uma vez.
+2. **Guarda de trava linear.** Precisa chegar ao `unlock`, e não pode atravessar uma junção nem um ponto de troca de green thread (G5 troca só nesses pontos, então a regra é local).
+3. **Enviar um buffer a outra thread.** Quem envia perde o nome (move do R60), então não há corrida por construção, sem um trait como o `Send` do Rust.
+
+#### Comptime e cache (etapas E e F)
+
+1. **A fronteira de estágio.** Um valor que aponta para o scratch de uma avaliação de comptime (§4.4) vale só enquanto ela vive. Marcado como preso ao estágio, ele não chega ao artefato; o erro sai na linha que tentou guardá-lo, não como lixo no programa gerado.
+2. **Entradas consumidas uma vez.** `embed` e `build.read` já põem os bytes lidos na chave (E1, E3). Um handle de leitura linear no `build.modal` garante que toda leitura passou pelo porteiro e foi anotada: não há leitura escondida que o cache não veja.
+3. **Produtos do cache (F1, F2).** O fato «consome o parâmetro» entra na interface de uma função; o código de máquina de quem a chama depende dele (move em vez de copia) e o fato entra na chave do produto.
+
+#### APIs com estado no tipo (uniões gerais e D)
+
+Um leitor, um encoder ou um socket passam por estados. Hoje um estado antigo pode ser usado de novo, e o estado vive num campo que cada chamada reinterpreta. Com o estado no tipo, cada transição consome o anterior e devolve o seguinte:
+
+```text
+-- Proposta, em texto: depende de U2 (a união como resultado) e de obrigações lineares.
+ler(r: leitor): item, fim                   -- consome r
+item: struct { bytes: []u8, r: leitor }     -- o leitor volta só neste lado
+fim:  struct { }                            -- não há leitor: a sessão acabou
+```
+
+No braço `item:`, o leitor devolvido é o único que pode ler de novo, e a vista `bytes` vale até essa próxima leitura. No braço `fim:` não há leitor, então ler é erro de compilação, não um booleano «aberto» conferido ao rodar. O diagnóstico de referência é o do `par check` (§2.5): trocar `pop` por `flush` listou as operações válidas naquele estado. O codec de D é o primeiro cliente: um encoder com estados «cabeçalho», «corpo» e «fechado», em que fechar duas vezes ou escrever depois de fechar é erro de compilação. Um builder cujo `finish()` consome o builder é o caso mais simples.
+
+#### O que a linearidade custa
+
+| Custo | Onde aparece no Modal | Como reduzir |
+|---|---|---|
+| Devolver o valor a cada chamada (`x = f(x)`) | Toda API linear. | Empréstimos por escopo primeiro: `&xs` e o estágio não movem (R60), e cobrem a maior parte dos usos. |
+| Arrays de donos | Tirar `xs[i]` de um lugar vivo já é erro para o usuário (R60); a std pode (o `pop` de `vec(vec(u8))`). Com elementos lineares, nem a std pode deixar um buraco. | `take`, `swap` e `replace` na std, todos em Modal. |
+| Closures | Um literal que captura um dono move-o (R60); se capturar uma obrigação, só pode ser chamado uma vez. | A lista de capturas (A, prova `captures`) carrega o modo de cada uma; chamar duas vezes é erro na segunda. |
+| Genéricos | `xs.copy()` de um vec cujos elementos são donos já dá erro, mas **dentro de `vec.modal`** (R60). | Uma restrição «T copiável», lida da forma, para o erro sair na chamada do usuário. |
+| Pânico | Um pânico volta ao `n, e := f()` de cima (`std/panic.modal`) e pula os quadros no caminho, com as obrigações deles. | Decisão do dono ([obrigações lineares](#à-espera-do-dono-obrigações-lineares), item 3). |
+| Tempo de checagem | Estado por caminho para cada dono e obrigação. | Medir no `big` do bench, como G1 (+4%, de 47 para 49 ms). |
+
+#### Recomendação
+
+Manter o afim do R60 como padrão para donos e acrescentar, em ordem: (1) a invalidação das vistas quando a memória do dono muda, porque fecha um travamento real com o que o R69/R72 já sabem; (2) o `--audit` de donos que chegam ao fim do escopo; (3) obrigações lineares opcionais, só para tipos que as declaram (arquivo aberto, handle de tarefa, guarda de trava, token de DMA); (4) capacidades e dispositivos como valores afins. É a mesma divisão linear, descartável e compartilhável do Par, aplicada a memória e autoridade em vez de canais.
+
+#### Provas a criar
+
+Entram em [study-proofs.md](study-proofs.md) quando `proofs.py` as tiver, junto com o commit que implementa cada uma. Como as demais, cada uma falha com o compilador anterior.
+
+| Prova | Etapa | Afirmação |
+|---|---|---|
+| `view-after-free` | C | Ler uma vista de um vec depois de `free` ou de um `push` que pode crescer é erro, com as três linhas. Hoje: aceito, e o programa cai no C e no ELF. |
+| `owner-leak-audit` | C | `--audit` lista o dono que chega ao fim do escopo sem ser movido nem liberado, inclusive pelo estágio de erro. |
+| `obligation-paths` | C, G | Um tipo com obrigação que não chega ao consumo num caminho (retorno antecipado, braço, erro) é erro; dois braços que se excluem podem consumir uma vez cada. |
+| `move-not-copy` | F | Um `[N]T` grande passado por valor no último uso não é copiado: bytes copiados e `--mir` iguais aos da passagem por referência, saída igual. |
+| `device-once` | D | Tomar o mesmo dispositivo duas vezes é erro; o perfil de plataforma lista os dispositivos. |
+| `stage-bound` | E | Um valor preso ao scratch de uma avaliação de comptime guardado numa constante é erro na linha que o guarda. |
+| `reader-states` | U2, D | Ler de novo no lado `fim` é erro, e o diagnóstico lista as operações válidas naquele estado. |
 
 ## 3. Tipos, módulos e ABI
 
