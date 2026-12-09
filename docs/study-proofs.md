@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: d2baa55, Linux x86_64, backends: gcc, clang, elf.
+Execução: 1944a65, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -37,6 +37,7 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-body-product`](#cache-body-product) | §3.3, §6 (etapa F: F1) | confirmada | O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo. |
 | [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
 | [`cache-code`](#cache-code) | §5.3, §6 (etapa F: F2) | confirmada | Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo. |
+| [`cache-comptime`](#cache-comptime) | §5.3, §6 (etapa F: F1) | confirmada | Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de novo; um valor feito do número de um tipo (`typeof(T).id`) também não. |
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; `F: [N]F`, a prova `array-field`). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`array-field`](#array-field) | §4.3, §6 (etapa E: E2) | confirmada | Um campo array numa struct roda nos backends: ler e escrever `g.x[i]` (por `*grid`, por `self` e numa variável de módulo também), um array de structs como campo (`g.ps[i].y`), um campo array dentro de outro campo, o literal que recebe um array (de um local, de um parâmetro, de uma chamada, de outro campo), a struct passada e devolvida por valor e o campo como valor (ligado, devolvido, passado, `.len`). O exemplo da decisão E2, `type.each(point, F: [1024]F)`, roda. Mesma saída em GCC, Clang e ELF (registradores e stencils). Antes, ler o campo era recusado nos backends e escrever nele, na checagem; um campo imutável continua imutável. |
@@ -148,7 +149,7 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1055 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.1x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1119 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
 | fase parse, cadeia, 4096/1024 | <= 8x | 1.8x | ok |
@@ -246,13 +247,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-2l8jaduj/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-3ffgl51u/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.766 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 3.4x | ok |
+| fase link, 4.081 arquivos | — | 11.618 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -304,11 +305,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.451 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.618 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.430 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.9x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.696 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 5.3x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.6x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -336,7 +337,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 43.6x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 42.7x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -355,14 +356,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 8.750 ms | info |
+| check frio | — | 3.286 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.206 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 42.5x | ok |
-| light editado: o cache volta a acertar | >= 5x | 121.5x | ok |
+| check depois de editar light | — | 0.235 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.0x | ok |
+| light editado: o cache volta a acertar | >= 5x | 50.6x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 41.5x | ok |
-| y editado: o cache volta a acertar | >= 5x | 128.7x | ok |
+| y editado: check frio/depois da edição | >= 5x | 14.3x | ok |
+| y editado: o cache volta a acertar | >= 5x | 50.6x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -376,9 +377,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.351 ms | info |
-| check quente, 4401 arquivos | — | 1.727 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.9x | ok |
+| check quente, 1101 arquivos | — | 0.363 ms | info |
+| check quente, 4401 arquivos | — | 1.482 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.1x | ok |
 
 <a id="par-serial"></a>
 
@@ -663,14 +664,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 40.1x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 33.3x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.9x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.2x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.1x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.0x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -718,6 +719,35 @@ Reproduzir: `make study P=cache-code`
 | danificado: o executável é idêntico ao de um build sem cache | True | True | ok |
 | cortado: status | 0 | 0 | ok |
 | cortado: o executável é idêntico ao de um build sem cache | True | True | ok |
+| dobra: a chamada é calculada pelo compilador | 1 calls computed by the compiler | memory    code 74 B, ram 64 B: value stack 0 B (0 slots, exact), output 0 B, 0 nested calls 0 B, runtime 0 B, entry 64 B functions 3 with registers, 0 folded into an identical one, 1 calls computed by the compiler files 2  source 1211 B  tokens 39  nodes kept 19  symbols 5 code cache: 0 functions reused, 2 generated and kept, 0 generated (not kept) value cache: 0 module values reused, 0 computed and kept, 0 computed (not kept) memory: 93.8 KB in use, 100.0 KB taken from the system at peak   arena              43.9 KB peak       40.0 KB resident   tokens             15.3 KB peak        8.0 KB resident   nodes              20.1 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               2.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                1.0 KB peak  in the shared page   mir                 5.0 KB peak        8.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       12.0 KB resident ok: main.modal -> a (backend native)  | ok |
+| dobra: corpo da chamada editado, o executável é o de um build sem cache | True | True | ok |
+| structs: quente, nenhuma função gerada de novo | 0 generated and kept | memory    code 5434 B, ram 1024 B: value stack 184 B (23 slots, exact), output 488 B, 1 nested calls 32 B, runtime 224 B, entry 80 B functions 5 with registers, 0 folded into an identical one, 0 calls computed by the compiler files 1  source 1371 B  tokens 183  nodes kept 100  symbols 17 code cache: 4 functions reused, 0 generated and kept, 0 generated (not kept) value cache: 3 module values reused, 0 computed and kept, 0 computed (not kept) memory: 73.3 KB in use, 112.0 KB taken from the system at peak   arena              26.9 KB peak       28.0 KB resident   tokens              8.5 KB peak        8.0 KB resident   nodes              10.0 KB peak        4.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                8.3 KB peak        8.0 KB resident   mir                23.6 KB peak       24.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   calls               1.0 KB peak  in the shared page   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       16.0 KB resident ok: p.modal -> b (backend native)  | ok |
+
+<a id="cache-comptime"></a>
+
+## `cache-comptime` (§5.3, §6 (etapa F: F1)): confirmada
+
+Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de novo; um valor feito do número de um tipo (`typeof(T).id`) também não.
+
+Reproduzir: `make study P=cache-comptime`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: status | 0 | 0 | ok |
+| frio: limit calculado e guardado; o print não | (0, 1, 1) | (0, 1, 1) | ok |
+| quente: limit reaproveitado, o print calculado de novo | (1, 0, 1) | (1, 0, 1) | ok |
+| quente: o print de compile-time sai de novo | computing at compile time | computing at compile time memory    code 78 B, ram 64 B: value stack 0 B (0 slots, exact), output 0 B, 0 nested calls 0 B, runtime 0 B, entry 64 B functions 6 with registers, 0 folded into an identical one, 0 calls computed by the compiler files 2  source 404 B  tokens 96  nodes kept 59  symbols 10 code cache: 3 functions reused, 0 generated and kept, 2 generated (not kept) value cache: 1 module values reused, 0 computed and kept, 1 computed (not kept) memory: 45.3 KB in use, 72.0 KB taken from the system at peak   arena              21.1 KB peak       20.0 KB resident   tokens              4.2 KB peak        4.0 KB resident   nodes               5.0 KB peak        4.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                0.5 KB peak  in the shared page   mir                 3.2 KB peak        4.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   calls               1.0 KB peak  in the shared page   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   branches            1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       16.0 KB resident ok: main.modal -> warm (backend native)  | ok |
+| quente: nenhuma função gerada de novo | 0 | 0 | ok |
+| build frio | — | 10.6 ms | info |
+| build quente (a avaliação não roda) | — | 1.2 ms | info |
+| quente: o executável é idêntico ao de um build sem cache | True | True | ok |
+| MODAL_CACHE_VERIFY=1: nenhuma diferença | False | False | ok |
+| corpo editado, mesmo valor: limit calculado de novo | (0, 1, 1) | (0, 1, 1) | ok |
+| corpo editado, mesmo valor: só heavy é gerada de novo | 1 | 1 | ok |
+| corpo editado, mesmo valor: o executável é o de um build sem cache | True | True | ok |
+| valor novo: o executável é o de um build sem cache | True | True | ok |
+| valor novo: a saída muda | True | True | ok |
+| typeof(T).id: quente, o executável é o de um build sem cache | True | True | ok |
 
 <a id="cache-measure"></a>
 
@@ -731,12 +761,12 @@ Reproduzir: `make study P=cache-measure`
 |---|---|---|---|
 | programas medidos (checam e dizem o que o cache pulou) | 105 | 105 | ok |
 | programas que carregam a std | — | 42 | info |
-| frio: check somado | — | 14.5 ms | info |
+| frio: check somado | — | 16.2 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 1.7 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 42 (check 3.3 ms) | info |
+| quente: check somado | — | 1.6 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 42 (check 3.7 ms) | info |
 | corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 42 de 42 (check 7.8 ms) | info |
+| corpo de assert editado (type.at o chama): checados de novo | — | 42 de 42 (check 7.3 ms) | info |
 | declaração nova na std: todos os que a carregam checam de novo | 42 | 42 | ok |
 
 <a id="type-each"></a>
