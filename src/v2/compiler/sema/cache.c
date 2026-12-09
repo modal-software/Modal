@@ -1299,7 +1299,7 @@ static size_t lprod_index_cap;
 typedef struct
 {
     SymId fn;
-    SymId *syms;
+    CacheRef *refs; // its symbols, named when it was kept: the routines are gone at the save
     uint32_t nsyms;
     uint8_t *blob;
     size_t len;
@@ -2009,10 +2009,15 @@ void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8
     FreshProduct *f = &fprod[nfprod++];
     f->fn = fn;
     f->nsyms = nsyms;
-    f->syms = (SymId *)cache_grow(NULL, (nsyms + 1) * sizeof(SymId));
-    if (nsyms)
+    f->refs = (CacheRef *)cache_grow(NULL, (nsyms + 1) * sizeof(CacheRef));
+    for (uint32_t i = 0; i < nsyms; i++)
     {
-        memcpy(f->syms, syms, nsyms * sizeof(SymId));
+        if (!cache_ref_of(syms[i], &f->refs[i]))
+        {
+            free(f->refs);
+            nfprod--; // a symbol with no name across runs: nothing to keep
+            return;
+        }
     }
     f->blob = (uint8_t *)cache_grow(NULL, len + 1);
     memcpy(f->blob, blob, len);
@@ -2031,7 +2036,7 @@ void cache_restart(void)
     }
     for (size_t k = 0; k < nfprod; k++)
     {
-        free(fprod[k].syms);
+        free(fprod[k].refs);
         free(fprod[k].blob);
     }
     nfprod = 0;
@@ -2114,13 +2119,8 @@ static int products_write(FILE *f)
             continue;
         }
         int dup = written[fresh_node[k]];
-        CacheRef *refs = (CacheRef *)cache_grow(NULL, (fprod[k].nsyms + 1) * sizeof(CacheRef));
-        int named = !dup;
-        for (uint32_t i = 0; named && i < fprod[k].nsyms; i++)
-        {
-            named = cache_ref_of(fprod[k].syms[i], &refs[i]);
-        }
-        if (named)
+        const CacheRef *refs = fprod[k].refs;
+        if (!dup)
         {
             const GNode *v = &g.nodes[fresh_node[k]];
             ProductHead h = {cx.units[v->unit].path_hash, v->id, product_key(g.key[fresh_node[k]]),
@@ -2138,7 +2138,6 @@ static int products_write(FILE *f)
                 old->used = 0; // made again: this one replaces it
             }
         }
-        free(refs);
     }
     for (size_t k = 0; ok && k < nlprod; k++)
     {
