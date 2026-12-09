@@ -3033,6 +3033,31 @@ static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_
     return total;
 }
 
+static size_t native_fragment_named(const uint8_t *b, size_t size, SymId (*sym)(uint32_t), uint8_t **out)
+{
+    FragmentHead h;
+    *out = NULL;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    uint8_t *c = (uint8_t *)malloc(size);
+    memcpy(c, b, size);
+    FragmentFix *x = (FragmentFix *)(void *)(c + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        x[k].ref = sym(x[k].ref);
+    }
+    *out = c;
+    return size;
+}
+
 static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b, size_t size,
                                SymId (*sym)(uint32_t))
 {
@@ -3962,6 +3987,7 @@ void backend_native_init(Backend *b)
     b->end = native_end;
     b->fragment_take = native_fragment_take;
     b->fragment_put = native_fragment_put;
+    b->fragment_named = native_fragment_named;
     b->can_run = native_can_run;
     b->run = native_run;
 }

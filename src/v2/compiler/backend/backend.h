@@ -60,6 +60,9 @@ typedef struct Backend
     size_t (*fragment_take)(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId));
     int (*fragment_put)(const BackendJob *job, SymId fn, const uint8_t *bytes, size_t len,
                         SymId (*sym)(uint32_t));
+    // Such bytes with each callee's index replaced by its symbol, sym(index), into *out
+    // (malloc'd; 0: not such bytes): two of them compare by what they call (MODAL_CACHE_VERIFY).
+    size_t (*fragment_named)(const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t), uint8_t **out);
 
     // Optional, for `--run`: the program can be run in the compiler's own process, with no file
     // written. If can_run() says so for the selected target, the job is given no output

@@ -560,6 +560,7 @@ static int productive(Unit *u, SymId fn)
 {
     CacheRef r;
     return opt.code_cache && codegen.backend->fragment_take && codegen.backend->fragment_put &&
+           codegen.backend->fragment_named &&
            !(u->id == 0 && !SYM(fn)->owner && scope_find(u->scope, "main", 4) == fn) &&
            cache_ref_of(fn, &r) && r.kind == CREF_DECL;
 }
@@ -855,6 +856,28 @@ static SymId *verify_syms;
 static uint32_t verify_nsyms;
 static int verify_pending;
 
+// The symbols of each product (its index space is its own: what its log names comes first).
+static SymId fresh_sym(uint32_t i)
+{
+    return i < rec.nsyms ? rec.syms[i] : 0;
+}
+
+static SymId kept_sym(uint32_t i)
+{
+    return i < verify_nsyms ? verify_syms[i] : 0;
+}
+
+static int fragments_alike(const ProductView *now, const ProductView *kept)
+{
+    uint8_t *a = NULL, *b = NULL;
+    size_t na = codegen.backend->fragment_named(now->fragment, now->h.nfragment, fresh_sym, &a);
+    size_t nb = codegen.backend->fragment_named(kept->fragment, kept->h.nfragment, kept_sym, &b);
+    int same = na && na == nb && memcmp(a, b, na) == 0;
+    free(a);
+    free(b);
+    return same;
+}
+
 static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
 {
     ProductView now;
@@ -863,10 +886,9 @@ static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
     {
         what = "its bytes";
     }
-    else if (now.h.nfragment != verify_view.h.nfragment ||
-             memcmp(now.fragment, verify_view.fragment, now.h.nfragment) != 0)
+    else if (!fragments_alike(&now, &verify_view))
     {
-        what = "its machine code";
+        what = "its machine code or the functions it calls";
     }
     else if (now.h.ninline != verify_view.h.ninline || memcmp(now.kept, verify_view.kept, now.h.ninline) != 0)
     {
@@ -876,13 +898,6 @@ static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
              memcmp(now.traps, verify_view.traps, now.h.ntraps * sizeof(uint32_t)) != 0)
     {
         what = "its trap codes";
-    }
-    else
-    {
-        for (uint32_t i = 0; i < rec.nsyms && !what; i++)
-        {
-            what = i >= verify_nsyms || verify_syms[i] != rec.syms[i] ? "the functions it calls" : NULL;
-        }
     }
     if (what)
     {
