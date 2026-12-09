@@ -524,6 +524,9 @@ void product_log_text(int kind, const char *text, size_t len, uint64_t a);
 void product_refuse(void); // it read something that cannot be asked again: no product
 void codegen_product_counts(uint32_t *reused, uint32_t *made, uint32_t *refused);
 uint32_t codegen_products_differ(void); // MODAL_CACHE_VERIFY: products unlike a fresh one
+// The check of a function's body starts and ends: its product's log covers what it asks.
+void codegen_check_begin(Unit *u, SymId fn);
+void codegen_check_end(SymId fn);
 uint64_t layout_struct_digest(SymId s); // a struct's size, alignment and members' places and uses
 const CodegenFailure *codegen_failure(SymId fn);
 void codegen_failure_clear(SymId fn);

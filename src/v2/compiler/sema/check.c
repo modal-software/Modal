@@ -1397,6 +1397,7 @@ SymId sema_std_type(void)
 
 void sema_type_desc(TypeId t, uint64_t d[4])
 {
+    product_refuse(); // its id is the interned type's number: this run's (the cache keeps no product)
     if (type_kind(t) == T_TYPE)
     {
         t = type_make(T_STRUCT, type_ref(t));
@@ -10335,6 +10336,11 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     // Copies, not a pointer: parsing the body may move the node array.
     uint8_t flags = NODE(u, fn)->flags;
     uint8_t kind = NODE(u, fn)->kind;
+    int records = sym && kind != AST_FN_LIT && !capture_mir && !u->is_manifest && SYM(sym)->kind == SYM_METHOD;
+    if (records)
+    {
+        codegen_check_begin(u, sym); // its product's log, from its check (the cache, F2)
+    }
     NodeId params = NODE(u, fn)->a;
     NodeId ret_node = fn_ret_node(u, fn);
     NodeId body = fn_body(u, fn);
@@ -10582,6 +10588,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         {
             codegen_function(u, sym);
         }
+    }
+    if (records)
+    {
+        codegen_check_end(sym);
     }
     c->body_owner = saved_body_owner;
     if (kind != AST_FN_LIT && !capture_mir && literal_specs_waiting(sym))

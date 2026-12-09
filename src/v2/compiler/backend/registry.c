@@ -126,6 +126,7 @@ static void note_trap_codes(const MirFunc *f);
 static int product_try(Unit *u, SymId fn);
 static int productive(Unit *u, SymId fn);
 static void rec_begin(SymId fn);
+static int rec_free_for(SymId fn);
 static void rec_end(SymId fn, const MirFunc *f, int whole);
 static uint32_t ntraps_all(void);
 static void trap_mark_used(uint32_t n);
@@ -168,14 +169,17 @@ void codegen_function(Unit *u, SymId fn)
         // A function the cache kept, unchanged, is put back instead of generated (F2).
         if (!cx.errors && product_try(u, fn))
         {
+            codegen_check_end(fn); // (put back: nothing to record)
             if (opt.timing)
             {
                 phase_end(PHASE_EMIT, t);
             }
             return;
         }
-        int recording = !cx.errors && productive(u, fn);
-        if (recording)
+        // (the recording began with the check of its body: codegen_check_begin; one made inside
+        // another's is not recorded, and what it asks goes to that one's log)
+        int recording = !cx.errors && productive(u, fn) && rec_free_for(fn);
+        if (recording && !product_recording())
         {
             rec_begin(fn);
         }
@@ -987,3 +991,29 @@ uint32_t codegen_products_differ(void)
     return products_differ;
 }
 
+
+// No recording under way, or fn's own.
+static int rec_free_for(SymId fn)
+{
+    return !rec.on || rec.fn == fn;
+}
+
+// The check of fn's body is about to start: what it asks of the whole program (a constant's value,
+// a struct's layout) is in the code too, so the product's log starts here. Not in a quiet check
+// (the compiler running a function), nor inside another's recording.
+void codegen_check_begin(Unit *u, SymId fn)
+{
+    if (!rec.on && !cx.errors && !cx.quiet && codegen.backend && productive(u, fn))
+    {
+        rec_begin(fn);
+    }
+}
+
+// fn's check is over: a recording its generation did not end (no code made) is dropped.
+void codegen_check_end(SymId fn)
+{
+    if (rec.on && rec.fn == fn)
+    {
+        rec.on = 0;
+    }
+}

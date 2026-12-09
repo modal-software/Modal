@@ -896,6 +896,9 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         }
         case MIR_DESC:
         {
+            // a type's descriptor: its number and address are this run's (the order types are
+            // made in), so what is computed from it is not kept by the cache (F2)
+            product_refuse();
             int k = ct_desc_index((TypeId)in->imm);
             if (k < 0)
             {

@@ -2281,6 +2281,9 @@ static uint32_t desc_alloc(TypeId t)
 static MirSlot desc_address(TypeId t, uint32_t slot)
 {
     MirSlot d = temp();
+    // A descriptor is this run's: what names one (a function, a value computed from one, a body
+    // kept to inline with it) is not kept by the cache (F1, F2).
+    product_refuse();
     if (sema_capturing() || L.for_compiler)
     {
         MirInst *i = inst(MIR_DESC);
@@ -2292,7 +2295,6 @@ static MirSlot desc_address(TypeId t, uint32_t slot)
         }
         return d;
     }
-    product_refuse(); // a descriptor's slots and the entry routine are not named for the cache (F2)
     uint32_t base = desc_alloc(t);
     if (!desc_init)
     {
