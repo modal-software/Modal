@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: f571f6e, Linux x86_64, backends: gcc, clang, elf.
+Execução: d2baa55, Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -36,11 +36,12 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`optional-result`](#optional-result) | §6 (uniões gerais: U1) | confirmada | Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF (registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação. |
 | [`cache-body-product`](#cache-body-product) | §3.3, §6 (etapa F: F1) | confirmada | O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo. |
 | [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
+| [`cache-code`](#cache-code) | §5.3, §6 (etapa F: F2) | confirmada | Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo. |
 | [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; `F: [N]F`, a prova `array-field`). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`array-field`](#array-field) | §4.3, §6 (etapa E: E2) | confirmada | Um campo array numa struct roda nos backends: ler e escrever `g.x[i]` (por `*grid`, por `self` e numa variável de módulo também), um array de structs como campo (`g.ps[i].y`), um campo array dentro de outro campo, o literal que recebe um array (de um local, de um parâmetro, de uma chamada, de outro campo), a struct passada e devolvida por valor e o campo como valor (ligado, devolvido, passado, `.len`). O exemplo da decisão E2, `type.each(point, F: [1024]F)`, roda. Mesma saída em GCC, Clang e ELF (registradores e stencils). Antes, ler o campo era recusado nos backends e escrever nele, na checagem; um campo imutável continua imutável. |
 | [`sys-call`](#sys-call) | §2.1, §6 (etapa G: G5, o pré-requisito) | confirmada | Código Modal faz uma chamada de sistema do Linux: `call := import("std").sys.call`, `call(n, a, ...)` com até seis argumentos (números, referências, `[]u8`) e um i64 de volta (negativo: -errno). `write`, `getpid`, um `close` que falha, um `pipe` que o sistema escreve por `&fds` e um `read` para `&buf` dão a mesma saída em GCC, Clang, ELF e stencils, sem a biblioteca C; o que o programa imprimiu antes sai antes. A ficha diz `system`; um limite de domínio sem `allow("system")` a recusa. Não roda em compilação, nem num ramo de garfo, nem num alvo que não é Linux. |
-| [`file-read`](#file-read) | Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito) | confirmada | `file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` é constante para cada tipo, e falso para u32 (R27). |
+| [`file-read`](#file-read) | Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito) | confirmada | `file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. `file.read(path, &buf, from)` lê a partir do byte `from` (pread64): do 6, o resto a partir dali; perto do fim, só o que sobra; depois do fim, 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` é constante para cada tipo, e falso para u32 (R27). |
 | [`domain-face-call`](#domain-face-call) | §2.1, §6 (etapa C: C3) | confirmada | Uma função que o `mod.modal` de um domínio liga a um nome (`say := import("./say").say`), chamada pelo domínio (`io.say(3)`), é essa função: roda em GCC, Clang, ELF e stencils, entra na ficha de quem a chama e um limite de domínio a vê. Antes, a checagem aceitava a chamada sem olhar a função: a ficha de `main` dizia `none`, o limite não a via e os backends recusavam (`calling something that is not a Modal function`). |
 | [`struct-result`](#struct-result) | §1.3 (paridade entre backends) | confirmada | Uma função cujo resultado é uma struct de mais de um slot, copiada de memória a que um parâmetro leva (`return xs[1]`, `return b.corner` por valor ou por `*box`, e a genérica `T first(xs: []T): xs[0]` de examples/run/type_vars.modal), dá o mesmo valor em GCC, Clang, ELF e stencils. Antes, o nativo escrevia o primeiro campo por cima do endereço de onde lia os seguintes e caía (segfault); `type_vars` só escapava porque o `y` de `point` não era lido, e a struct ficava com um slot. |
 | [`imported-constants`](#imported-constants) | §1.3 (paridade entre backends), §6 (etapa E) | confirmada | Um arquivo importado tem constantes sem tipo (`limit := 5`, `neg := -100`), uma constante que um `if` em nível de módulo escolhe pelo alvo (`n := if target.arch { "arm64": 63, _: 7 }`) e erros que as suas funções devolvem (`return bad`): a mesma saída em GCC, Clang, ELF e stencils, e o erro chega a quem chama pelo nome (`util.bad:`). Antes, o C recusava qualquer valor de nível de módulo num arquivo importado e escrevia o erro como uma variável que não existe (`g_bad`), e a constante do `if` era recusada como `too large for any integer type`. |
@@ -145,12 +146,12 @@ Reproduzir: `make study P=arms-quadratic`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| pico de nós, lista, 4096 braços | — | 1054 KB | info |
+| pico de nós, lista, 4096 braços | — | 1055 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
-| pico de nós, cadeia, 4096 braços | — | 1118 KB | info |
+| fase parse, lista, 4096/1024 | <= 8x | 4.1x | ok |
+| pico de nós, cadeia, 4096 braços | — | 1119 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 1.5x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 1.8x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -245,13 +246,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-2lbd9gl5/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-2l8jaduj/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 9.443 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
+| fase link, 4.081 arquivos | — | 9.766 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 3.4x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -303,10 +304,10 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.347 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 1.8x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.501 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.5x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.451 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.7x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.618 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.7x | ok |
 | fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.4x | ok |
 
 <a id="cache-kinds"></a>
@@ -335,7 +336,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 17.1x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 43.6x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -354,14 +355,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 2.415 ms | info |
+| check frio | — | 8.750 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.195 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 12.4x | ok |
-| light editado: o cache volta a acertar | >= 5x | 39.0x | ok |
+| check depois de editar light | — | 0.206 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 42.5x | ok |
+| light editado: o cache volta a acertar | >= 5x | 121.5x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 8.7x | ok |
-| y editado: o cache volta a acertar | >= 5x | 36.6x | ok |
+| y editado: check frio/depois da edição | >= 5x | 41.5x | ok |
+| y editado: o cache volta a acertar | >= 5x | 128.7x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -375,9 +376,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.213 ms | info |
-| check quente, 4401 arquivos | — | 1.178 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 5.5x | ok |
+| check quente, 1101 arquivos | — | 0.351 ms | info |
+| check quente, 4401 arquivos | — | 1.727 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.9x | ok |
 
 <a id="par-serial"></a>
 
@@ -496,8 +497,8 @@ Reproduzir: `make study P=native-sizes`
 | map_fold, bytes C (gcc -O2, depende da toolchain) | — | 16400 | info |
 | map_fold, executáveis concordam | sim | sim | ok |
 | map_fold, saída igual à fixture | sim | sim | ok |
-| matching, bytes registradores | 5114 | 5114 | ok |
-| matching, bytes stencils | 8202 | 8202 | ok |
+| matching, bytes registradores | 4970 | 4970 | ok |
+| matching, bytes stencils | 8074 | 8074 | ok |
 | matching, bytes C (gcc -O2, depende da toolchain) | — | 20416 | info |
 | matching, executáveis concordam | sim | sim | ok |
 | matching, saída igual à fixture | sim | sim | ok |
@@ -586,7 +587,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 316.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 416.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -662,14 +663,14 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 16.8x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 40.1x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 10.2x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.9x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
 | corpo alcançado por um valor de módulo (k := calc()) editado: status | 0 | 0 | ok |
-| k := calc(): main é checado de novo (frio/depois) | <= 3x | 0.6x | ok |
+| k := calc(): main é checado de novo (frio/depois) | <= 3x | 1.1x | ok |
 
 <a id="cache-relocate-size"></a>
 
@@ -688,6 +689,36 @@ Reproduzir: `make study P=cache-relocate-size`
 | o arquivo do programa fica | True | True | ok |
 | os mais antigos saem primeiro | True | True | ok |
 
+<a id="cache-code"></a>
+
+## `cache-code` (§5.3, §6 (etapa F: F2)): confirmada
+
+Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo.
+
+Reproduzir: `make study P=cache-code`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: status | 0 | 0 | ok |
+| frio: funções geradas e guardadas (as que o main alcança) | True | True | ok |
+| quente: nenhuma função gerada de novo | 0 | 0 | ok |
+| quente: funções reaproveitadas | 300 | 300 | ok |
+| quente: o executável é idêntico ao de um build sem cache | True | True | ok |
+| quente: a saída | t 1025150  | t 1025150  | ok |
+| MODAL_CACHE_VERIFY=1: cada produto igual ao gerado de novo (status) | 0 | 0 | ok |
+| MODAL_CACHE_VERIFY=1: nenhuma diferença relatada | False | False | ok |
+| um arquivo de cache por programa (o mesmo do --cache sem -o) | 1 | 1 | ok |
+| editado: status | 0 | 0 | ok |
+| editado: só a função editada e quem a alcança são geradas de novo | True | True | ok |
+| editado: o executável é idêntico ao de um build sem cache | True | True | ok |
+| editado: a saída muda | True | True | ok |
+| linhas deslocadas: o executável é idêntico ao de um build sem cache | True | True | ok |
+| um erro novo no topo: o executável é idêntico ao de um build sem cache | True | True | ok |
+| danificado: status | 0 | 0 | ok |
+| danificado: o executável é idêntico ao de um build sem cache | True | True | ok |
+| cortado: status | 0 | 0 | ok |
+| cortado: o executável é idêntico ao de um build sem cache | True | True | ok |
+
 <a id="cache-measure"></a>
 
 ## `cache-measure` (§6 (etapa F: F5)): confirmada
@@ -698,15 +729,15 @@ Reproduzir: `make study P=cache-measure`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| programas medidos (checam e dizem o que o cache pulou) | 80 | 80 | ok |
-| programas que carregam a std | — | 28 | info |
-| frio: check somado | — | 17.1 ms | info |
+| programas medidos (checam e dizem o que o cache pulou) | 105 | 105 | ok |
+| programas que carregam a std | — | 42 | info |
+| frio: check somado | — | 14.5 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 2.2 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 28 (check 5.1 ms) | info |
-| corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.3 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 28 de 28 (check 7.7 ms) | info |
-| declaração nova na std: todos os que a carregam checam de novo | 28 | 28 | ok |
+| quente: check somado | — | 1.7 ms | info |
+| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 42 (check 3.3 ms) | info |
+| corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 42 de 42 (check 7.8 ms) | info |
+| declaração nova na std: todos os que a carregam checam de novo | 42 | 42 | ok |
 
 <a id="type-each"></a>
 
@@ -778,19 +809,19 @@ Reproduzir: `make study P=sys-call`
 
 ## `file-read` (Decisões do dono (Arquivos), §6 (etapa G: G5, o pré-requisito)): confirmada
 
-`file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` é constante para cada tipo, e falso para u32 (R27).
+`file := import("std").io.file` lê um arquivo enquanto o programa roda: `n, e := file.read(path, &buf)` põe em `buf` (um array de bytes) os primeiros bytes do arquivo, quantos couberem, e dá quantos. É Modal sobre `std.sys.call` (openat, read, close), sem a biblioteca C; do compilador, só `&buf[at]` no backend nativo. Os números das chamadas vêm de um `if target.arch` em nível de módulo. Um arquivo que não existe dá `file.missing`, um nome longo demais `file.too_long`, uma pasta `file.failed`, um arquivo vazio 0. `file.read(path, &buf, from)` lê a partir do byte `from` (pread64): do 6, o resto a partir dali; perto do fim, só o que sobra; depois do fim, 0. A mesma saída em GCC, Clang, ELF e stencils. A ficha de quem lê diz `system`, e um alvo que não é Linux é recusado na chamada de sistema do arquivo. Um buffer que não é de bytes (`[4]u32`) é erro de compilação na chamada: o `assert(sizeof(B) == 1)` de `read` é constante para cada tipo, e falso para u32 (R27).
 
 Reproduzir: `make study P=file-read`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, gcc | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
-| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, clang | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
-| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, elf | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
-| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo, elf stencils | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok ok missing ok failed too_long 8 104 105 20 10 0 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo; do byte 6, do 18 e do 500, gcc | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo; do byte 6, do 18 e do 500, clang | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo; do byte 6, do 18 e do 500, elf | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok |
+| 8 bytes, 64 bytes, nenhum arquivo, vazio, pasta, nome longo; do byte 6, do 18 e do 500, elf stencils | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok ok missing ok failed too_long ok ok ok 8 111 110 20 10 0 0 8 102 2 0 | ok |
 | a ficha de main | effects: prints, stops, system | effects: prints, stops, system | ok |
-| alvo macOS | file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos | /home/zero/Projects/Modal/std/file.modal:34:11: std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its system-call numbers private | ok |
-| um buffer de u32: erro de compilação na chamada | main.modal:5:18: 'read' asserts `sizeof(B) == 1`, which is false for this call: B is u32 | main.modal:5:18: 'read' asserts `sizeof(B) == 1`, which is false for this call: B is u32 (/home/zero/Projects/Modal/std/file.modal:28) | ok |
+| alvo macOS | file.modal:36:11: std.sys.call makes a Linux system call, and the target is x86_64-macos | /home/zero/Projects/Modal/std/file.modal:36:11: std.sys.call makes a Linux system call, and the target is x86_64-macos: macOS keeps its system-call numbers private | ok |
+| um buffer de u32: erro de compilação na chamada | main.modal:5:18: 'read' asserts `sizeof(B) == 1`, which is false for this call: B is u32 | main.modal:5:18: 'read' asserts `sizeof(B) == 1`, which is false for this call: B is u32 (/home/zero/Projects/Modal/std/file.modal:30) | ok |
 
 <a id="domain-face-call"></a>
 
@@ -870,9 +901,9 @@ Reproduzir: `make study P=comptime-inputs`
 | absoluto | not absolute, without `.` or `..` | main.modal:2:12: embed reads a file of the project: a path from the build.modal's folder, not absolute, without `.` or `..` | ok |
 | num-corpo | embed reads a file while compiling: bind it at module level | main.modal:3:10: embed reads a file while compiling: bind it at module level, `config := embed("data/config.json")`, and use `config` | ok |
 | sem build.modal | the build does not read 'a.txt' | main.modal:2:12: the build does not read 'a.txt': declare its folder or the file in build.modal, `data := build.read("a.txt")` | ok |
-| quente: só o build.modal checa de novo | 11 | 11 | ok |
-| b.txt (não lido) editado: os mesmos pulados | 11 | 11 | ok |
-| a.txt (lido) editado: main checa de novo | 10 | 10 | ok |
+| quente: só o build.modal checa de novo | 5 | 5 | ok |
+| b.txt (não lido) editado: os mesmos pulados | 5 | 5 | ok |
+| a.txt (lido) editado: main checa de novo | 4 | 4 | ok |
 | e o assert de módulo acha a mudança | assert(config.len == 25) is false (6 == 25) | assert(config.len == 25) is false (6 == 25) | ok |
 | build.modal editado: nada pulado | 0 | 0 | ok |
 
@@ -925,7 +956,7 @@ Reproduzir: `make study P=fork-reads`
 | ramos que leem, e um que escreve na própria cópia, elf | 1 7 1 1 | 1 7 1 1 | ok |
 | ramos que leem, e um que escreve na própria cópia, elf stencils | 1 7 1 1 | 1 7 1 1 | ok |
 | --cache, quente | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
-| --cache, main.modal editado: util.modal pulado | cache: 1 of 2 files skipped |  error [main.modal:26:22]: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork   26 \|     r := q.par{ a: u.escreve(q), b: u.le(q) }      \|                      ^  1 error files 2  source 741 B  tokens 145  nodes kept 90  symbols 19 cache: 1 of 2 files skipped (unchanged, and so is what they reach) memory: 20.4 KB in use, 48.0 KB taken from the system at peak   arena               6.1 KB peak        8.0 KB resident   tokens              4.7 KB peak        8.0 KB resident   nodes               5.5 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size        4.0 KB resident  | ok |
+| --cache, main.modal editado: util.modal pulado | cache: 1 of 2 files skipped |  error [main.modal:26:22]: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork   26 \|     r := q.par{ a: u.escreve(q), b: u.le(q) }      \|                      ^  1 error files 2  source 740 B  tokens 146  nodes kept 90  symbols 19 cache: 1 of 2 files skipped (unchanged, and so is what they reach) memory: 24.9 KB in use, 48.0 KB taken from the system at peak   arena               7.0 KB peak        8.0 KB resident   tokens              6.2 KB peak        8.0 KB resident   nodes               7.5 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size        4.0 KB resident  | ok |
 | --cache, main.modal editado: o mesmo erro | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
 
 <a id="cache-late-errors"></a>
