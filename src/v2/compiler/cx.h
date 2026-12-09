@@ -527,6 +527,27 @@ uint32_t codegen_products_differ(void); // MODAL_CACHE_VERIFY: products unlike a
 // The check of a function's body starts and ends: its product's log covers what it asks.
 void codegen_check_begin(Unit *u, SymId fn);
 void codegen_check_end(SymId fn);
+// Other products recorded the same way (a module-level value, F1): begin (0: not now), the index
+// of a symbol in the product, finish (keep 0: drop it; the blob is malloc'd), and a kept one
+// accepted (its log holds: its symbols by product_sym, its value and kept bodies returned).
+int product_begin(void);
+uint32_t product_sym_index(SymId s);
+size_t product_finish(int keep, const void *value, size_t nvalue, const void *kept, size_t nkept, uint8_t **out,
+                      const SymId **syms, uint32_t *nsyms);
+int product_accept(const CacheRef *refs, uint32_t nrefs, const uint8_t *blob, size_t len, const uint8_t **value,
+                   size_t *nvalue, const uint8_t **kept, size_t *nkept);
+SymId product_sym(uint32_t i);
+int product_verifying(void);
+void product_differs(void);
+void codegen_value_counts(uint32_t *reused, uint32_t *made, uint32_t *refused);
+int cache_comptime_find(const Unit *u, NodeId d, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob,
+                        size_t *len);
+void cache_comptime_used(const Unit *u, NodeId d);
+void cache_comptime_keep(const Unit *u, NodeId d, const SymId *syms, uint32_t nsyms, const uint8_t *blob,
+                         size_t len);
+// The values a file's module level computed, as a hash (0: not computed yet in this run).
+uint64_t comptime_unit_hash(uint32_t unit);
+uint32_t comptime_units_done(void); // how many files' module levels are computed so far
 uint64_t layout_struct_digest(SymId s); // a struct's size, alignment and members' places and uses
 const CodegenFailure *codegen_failure(SymId fn);
 void codegen_failure_clear(SymId fn);

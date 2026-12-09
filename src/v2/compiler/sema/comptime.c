@@ -63,6 +63,17 @@ static uint32_t ct_desc_hash_cap;
 static uint8_t *fold_notes;
 static size_t fold_notes_cap;
 
+// For the cache's products (F1): per unit, its module level computed (comptime_unit_hash); the
+// functions lowered to run while a value's product records (their kept bodies go with it); every
+// byte ever printed while compiling (an evaluation that prints is not kept: no replay yet, §5.3).
+static uint8_t *unit_done;
+static size_t unit_done_cap;
+static SymId *lowered;
+static uint32_t nlowered, lowered_cap;
+static int watching;
+static uint64_t printed;
+static uint32_t units_done;
+
 // A new compilation (modules_link): what the arena held is gone with it.
 void comptime_reset(void)
 {
@@ -75,6 +86,13 @@ void comptime_reset(void)
     }
     fold_notes = NULL;
     fold_notes_cap = 0;
+    if (unit_done)
+    {
+        memset(unit_done, 0, unit_done_cap);
+    }
+    units_done = 0;
+    nlowered = 0;
+    watching = 0;
     folds = NULL;
     fold_steps = 0;
     fold_count = 0;
@@ -173,6 +191,7 @@ static uint64_t error_number(const Unit *u, uint32_t name_tok, SymId s)
 }
 
 static int comptime_value(SymId s, uint64_t *out);
+static void comptime_unit_values(Unit *u);
 
 // A product (F2) logs each value it reads: a constant's value, and an error's number (its symbol's,
 // which another file's new declaration can move).
@@ -371,6 +390,15 @@ static const CtFunc *function(SymId fn)
             f->state = 2;
         }
         capture_into = NULL;
+        if (watching && f->state == 1) // lowered for the value being recorded: its kept body goes too
+        {
+            if (nlowered == lowered_cap)
+            {
+                lowered_cap = lowered_cap ? lowered_cap * 2 : 16;
+                lowered = (SymId *)realloc(lowered, lowered_cap * sizeof(SymId));
+            }
+            lowered[nlowered++] = fn;
+        }
     }
     return f;
 }
@@ -565,6 +593,7 @@ static int ct_journal_depth; // evaluations under way (one may start while anoth
 
 static void ct_out(const void *bytes, size_t n)
 {
+    printed += n;
     if (!ct_journal_depth)
     {
         fwrite(bytes, 1, n, COMPILE_OUT);
@@ -897,7 +926,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
         case MIR_DESC:
         {
             // a type's descriptor: its number and address are this run's (the order types are
-            // made in), so what is computed from it is not kept by the cache (F2)
+            // made in), so what is computed from it is not kept by the cache (F1, F2)
             product_refuse();
             int k = ct_desc_index((TypeId)in->imm);
             if (k < 0)
@@ -1194,7 +1223,7 @@ int comptime_type_value(Unit *u, NodeId expr, TypeId *out)
 // the asserts inside it). The compiler runs it (docs/comptime.md §1). When it traps with its own
 // place (std's assert takes a `site`), the trap's text is the error, and a comparison as its first
 // argument gets both sides' values. Nothing here knows assert by name.
-static void statement(Vm *vm, Unit *u, NodeId d)
+static int statement(Vm *vm, Unit *u, NodeId d)
 {
     const AstNode *n = NODE(u, d);
     uint32_t at = NODE(u, n->a)->tok;
@@ -1203,13 +1232,13 @@ static void statement(Vm *vm, Unit *u, NodeId d)
     type = type == T_BOOL || type_is_int(type) ? type : T_VOID;
     if (evaluate(vm, u, d, type == T_INT_LIT ? T_I64 : type, 0, &why))
     {
-        return;
+        return 1;
     }
     if (why || !vm->trapped)
     {
         diag_at(u, at, "error", "the compiler cannot run this statement: %s%s", why ? why : vm->why,
                 why ? " is not supported yet" : "");
-        return;
+        return 0;
     }
     char here[600];
     int line, col;
@@ -1218,7 +1247,7 @@ static void statement(Vm *vm, Unit *u, NodeId d)
     if (k <= 0 || strncmp(vm->trap_text, here, (size_t)k) != 0)
     {
         diag_at(u, at, "error", "the compiler cannot run this statement: %s", vm->why);
-        return;
+        return 0;
     }
     char text[400];
     snprintf(text, sizeof(text), "%s", vm->trap_text + k);
@@ -1249,17 +1278,320 @@ static void statement(Vm *vm, Unit *u, NodeId d)
         }
     }
     diag_at(u, at, "error", "%s%s", text, values);
+    return 0;
+}
+
+// ---- module-level values as products of the cache (study §5.3: comptime(declaration), F1) ------
+//
+// With --cache and code generated, a value the module level computes is kept: its value (a number,
+// a struct's slots and strings) or, for a statement, that it ran; the log of what the evaluation
+// asked of the whole program (registry.c); and the bodies its evaluation lowered and kept for
+// inlining, which a cold build would have. Its key is what the file's module level reaches
+// (cache.c). An evaluation that printed, made a symbol or failed is not kept.
+
+typedef struct
+{
+    uint32_t kind; // 1 a number, 2 a struct or string (its slots), 3 a statement that ran
+    uint32_t k;    // slots
+} ValueHead;
+
+typedef struct
+{
+    uint64_t printed;
+    uint32_t syms;
+    int on;
+} ValueWatch;
+
+static void value_watch(ValueWatch *w)
+{
+    w->on = product_begin();
+    w->printed = printed;
+    w->syms = (uint32_t)cx.syms.size;
+    nlowered = 0;
+    watching = w->on;
+}
+
+static void put_bytes(uint8_t **b, size_t *len, size_t *cap, const void *p, size_t n)
+{
+    size_t padded = (n + 7) & ~(size_t)7;
+    if (*len + padded > *cap)
+    {
+        *cap = (*len + padded) * 2 + 64;
+        *b = (uint8_t *)realloc(*b, *cap);
+    }
+    if (n)
+    {
+        memcpy(*b + *len, p, n);
+    }
+    memset(*b + *len + n, 0, padded - n);
+    *len += padded;
+}
+
+// The evaluation at d is done (ok: it gave its value, in values/aggregates for s): its product.
+static void value_done(ValueWatch *w, const Unit *u, NodeId d, SymId s, uint32_t kind, int ok)
+{
+    watching = 0;
+    if (!w->on)
+    {
+        return;
+    }
+    // A type it made (checking a function it ran) is made again by whoever needs it: a type's
+    // number is never in the program, as products of functions, which skip the lowering that made
+    // types, show. A symbol it made (a specialization) could be: none may be made.
+    int keep = ok && printed == w->printed && cx.syms.size == w->syms;
+    uint8_t *value = NULL, *kept = NULL;
+    size_t nvalue = 0, vcap = 0, nkept = 0, kcap = 0;
+    if (keep)
+    {
+        const ComptimeAggregate *a = kind == 2 ? aggregates[s] : NULL;
+        ValueHead h = {kind, a ? a->n : 1};
+        put_bytes(&value, &nvalue, &vcap, &h, sizeof(h));
+        if (kind == 1)
+        {
+            put_bytes(&value, &nvalue, &vcap, &values[s], 8);
+        }
+        else if (a)
+        {
+            put_bytes(&value, &nvalue, &vcap, a->slots, a->n * sizeof(uint64_t));
+            uint32_t *lens = (uint32_t *)calloc(a->n + 1, sizeof(uint32_t));
+            for (uint32_t j = 0; j < a->n; j++)
+            {
+                lens[j] = a->str && a->str[j] ? a->len[j] + 1 : 0; // +1: a string (it may be empty)
+            }
+            put_bytes(&value, &nvalue, &vcap, lens, a->n * sizeof(uint32_t));
+            free(lens);
+            for (uint32_t j = 0; j < a->n; j++)
+            {
+                if (a->str && a->str[j])
+                {
+                    put_bytes(&value, &nvalue, &vcap, a->str[j], a->len[j]);
+                }
+            }
+        }
+        for (uint32_t i = 0; i < nlowered; i++)
+        {
+            uint8_t *body;
+            size_t n = mir_inline_export(lowered[i], &body);
+            if (!n)
+            {
+                continue; // not small: not kept
+            }
+            uint32_t head[2] = {product_sym_index(lowered[i]), (uint32_t)n};
+            put_bytes(&kept, &nkept, &kcap, head, sizeof(head));
+            put_bytes(&kept, &nkept, &kcap, body, n);
+            free(body);
+        }
+    }
+    uint8_t *blob;
+    const SymId *syms;
+    uint32_t nsyms;
+    size_t len = product_finish(keep, value, nvalue, kept, nkept, &blob, &syms, &nsyms);
+    if (len)
+    {
+        cache_comptime_keep(u, d, syms, nsyms, blob, len);
+    }
+    free(blob);
+    free(value);
+    free(kept);
+}
+
+// The value at d, from its product, when one holds now: 1, and it is in values/aggregates for s.
+static int value_kept(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t k)
+{
+    const CacheRef *refs;
+    uint32_t nrefs;
+    const uint8_t *blob, *value, *kept;
+    size_t len, nvalue, nkept;
+    if (!cache_comptime_find(u, d, &refs, &nrefs, &blob, &len) ||
+        !product_accept(refs, nrefs, blob, len, &value, &nvalue, &kept, &nkept))
+    {
+        return 0;
+    }
+    ValueHead h;
+    if (nvalue < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, value, sizeof(h));
+    size_t at = sizeof(h);
+    if (h.kind != kind || (kind == 2 && h.k != k))
+    {
+        return 0;
+    }
+    if (kind == 1)
+    {
+        if (nvalue < at + 8)
+        {
+            return 0;
+        }
+        fit();
+        memcpy(&values[s], value + at, 8);
+        known[s] = 1;
+    }
+    else if (kind == 2)
+    {
+        size_t slots = (size_t)k * 8, lens = ((size_t)k * 4 + 7) & ~(size_t)7;
+        if (nvalue < at + slots + lens)
+        {
+            return 0;
+        }
+        ComptimeAggregate *agg = (ComptimeAggregate *)arena_alloc(sizeof(*agg));
+        uint64_t *sl = (uint64_t *)arena_alloc(k * sizeof(uint64_t));
+        const uint8_t **str = (const uint8_t **)arena_alloc(k * sizeof(*str));
+        uint32_t *ln = (uint32_t *)arena_alloc(k * sizeof(uint32_t));
+        memcpy(sl, value + at, slots);
+        const uint8_t *lp = value + at + slots;
+        at += slots + lens;
+        for (uint32_t j = 0; j < k; j++)
+        {
+            uint32_t n;
+            memcpy(&n, lp + 4 * j, 4);
+            str[j] = NULL;
+            ln[j] = 0;
+            if (!n)
+            {
+                continue;
+            }
+            n--;
+            if (nvalue - at < n)
+            {
+                return 0;
+            }
+            uint8_t *b = (uint8_t *)arena_alloc(n + 8);
+            memcpy(b, value + at, n);
+            str[j] = b;
+            ln[j] = n;
+            at += (n + 7) & ~(size_t)7;
+        }
+        *agg = (ComptimeAggregate){k, sl, str, ln};
+        fit();
+        aggregates[s] = agg;
+        known[s] = 2;
+    }
+    for (size_t at2 = 0; at2 + 8 <= nkept;) // the bodies its evaluation kept for inlining
+    {
+        uint32_t head[2];
+        memcpy(head, kept + at2, 8);
+        at2 += 8;
+        if (nkept - at2 < head[1])
+        {
+            break;
+        }
+        SymId fn = product_sym(head[0]);
+        if (fn)
+        {
+            mir_inline_import(fn, kept + at2, head[1]);
+        }
+        at2 += ((size_t)head[1] + 7) & ~(size_t)7;
+    }
+    cache_comptime_used(u, d);
+    return 1;
+}
+
+// A value's product used, or (MODAL_CACHE_VERIFY=1) found and then computed again: what it held,
+// to compare. 1: the evaluation is not needed.
+typedef struct
+{
+    int found;
+    uint8_t known;
+    uint64_t value;
+} ValueCheck;
+
+static int value_reuse(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t k, ValueCheck *c)
+{
+    c->found = value_kept(u, d, s, kind, k);
+    if (!c->found || !product_verifying())
+    {
+        return c->found;
+    }
+    c->known = s && s < values_cap ? known[s] : 0;
+    c->value = c->known == 1 ? values[s] : c->known == 2 ? sema_comptime_aggregate_hash(s) : 0;
+    return 0;
+}
+
+static void value_compare(const Unit *u, NodeId d, SymId s, const ValueCheck *c)
+{
+    if (!c->found)
+    {
+        return;
+    }
+    uint8_t k = s && s < values_cap ? known[s] : 0;
+    uint64_t v = k == 1 ? values[s] : k == 2 ? sema_comptime_aggregate_hash(s) : 0;
+    if (k != c->known || v != c->value)
+    {
+        int line, col;
+        source_pos(u->src, TSTART(TOK(u, NODE(u, d)->tok)), &line, &col);
+        fprintf(stderr, "cache verify: the value at %s:%d:%d: the kept product differs from a fresh one\n",
+                u->path, line, col);
+        product_differs();
+    }
+}
+
+uint64_t comptime_unit_hash(uint32_t unit)
+{
+    if (unit >= unit_done_cap || !unit_done[unit])
+    {
+        return 0;
+    }
+    Unit *u = &cx.units[unit];
+    uint64_t h = 0x7A1u;
+    for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+    {
+        const AstNode *n = NODE(u, d);
+        if (n->kind != AST_FIELD_DECL && n->kind != AST_DEFINE)
+        {
+            continue;
+        }
+        SymId s = scope_find_token(u->scope, TOK(u, n->tok));
+        if (!s || s >= values_cap || !known[s] || (known[s] == 1 && sema_value_type(u, s) == T_ERROR))
+        {
+            continue; // (an error's number is its symbol's: logged where it is read)
+        }
+        uint64_t w[3] = {d, known[s], known[s] == 1 ? values[s] : sema_comptime_aggregate_hash(s)};
+        h = hash_bytes(w, sizeof(w), h);
+    }
+    return h ? h : 1;
 }
 
 void comptime_unit(Unit *u)
+{
+    if (u->id >= unit_done_cap)
+    {
+        size_t cap = unit_done_cap ? unit_done_cap : 64;
+        while (cap <= u->id)
+        {
+            cap *= 2;
+        }
+        unit_done = (uint8_t *)realloc(unit_done, cap);
+        memset(unit_done + unit_done_cap, 0, cap - unit_done_cap);
+        unit_done_cap = cap;
+    }
+    comptime_unit_values(u);
+    unit_done[u->id] = 1;
+    units_done++;
+}
+
+uint32_t comptime_units_done(void)
+{
+    return units_done;
+}
+
+static void comptime_unit_values(Unit *u)
 {
     Vm vm = {0};
     for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
     {
         const AstNode *n = NODE(u, d);
+        ValueCheck vc;
+        ValueWatch w;
         if (n->kind == AST_CALL)
         {
-            statement(&vm, u, d);
+            if (value_reuse(u, d, 0, 3, 0, &vc))
+            {
+                continue;
+            }
+            value_watch(&w);
+            value_done(&w, u, d, 0, 3, statement(&vm, u, d));
             continue;
         }
         NodeId init = n->kind == AST_FIELD_DECL ? n->b : n->kind == AST_DEFINE ? n->a : 0;
@@ -1288,7 +1620,13 @@ void comptime_unit(Unit *u)
         const Token *name = TOK(u, n->tok);
         if (type == T_VOID && NODE(u, init)->kind == AST_CALL)
         {
-            statement(&vm, u, init); // no value: it runs here for what it does (its output, its asserts)
+            if (value_reuse(u, d, 0, 3, 0, &vc))
+            {
+                continue;
+            }
+            value_watch(&w);
+            // no value: it runs here for what it does (its output, its asserts)
+            value_done(&w, u, d, 0, 3, statement(&vm, u, init));
             continue;
         }
         if (type == T_INT_LIT)
@@ -1317,9 +1655,16 @@ void comptime_unit(Unit *u)
             }
             continue; // a function, a type, an import: nothing to compute
         }
+        uint32_t kind = type_kind(type) == T_STRUCT || type == T_STR ? 2 : 1;
+        if (value_reuse(u, d, s, kind, k, &vc))
+        {
+            continue;
+        }
+        value_watch(&w);
         const char *cannot;
         if (!evaluate(&vm, u, init, type, s, &cannot))
         {
+            value_done(&w, u, d, s, kind, 0);
             if (cannot)
             {
                 diag_at(u, n->tok, "error", "'%.*s' cannot be computed by the compiler: %s is not supported yet",
@@ -1371,6 +1716,7 @@ void comptime_unit(Unit *u)
             }
             if (lost)
             {
+                value_done(&w, u, d, s, kind, 0);
                 diag_at(u, n->tok, "error", "'%.*s' cannot be computed by the compiler: it holds a string "
                         "that was never made", name->len, TSTART(name));
                 continue;
@@ -1378,6 +1724,8 @@ void comptime_unit(Unit *u)
             *agg = (ComptimeAggregate){k, slots, str, len};
             aggregates[s] = agg;
             known[s] = 2;
+            value_done(&w, u, d, s, kind, 1);
+            value_compare(u, d, s, &vc);
             continue;
         }
         int v = type == T_BOOL ? MV_U8 : type_kind(type) == T_INT_LIT ? MV_I64 : -1;
@@ -1397,6 +1745,8 @@ void comptime_unit(Unit *u)
         }
         values[s] = v >= 0 ? mir_normalize(vm.stack[0], v) : vm.stack[0];
         known[s] = 1;
+        value_done(&w, u, d, s, kind, 1);
+        value_compare(u, d, s, &vc);
     }
 }
 

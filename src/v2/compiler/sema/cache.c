@@ -38,6 +38,10 @@
 
 // Node ids are below 2^32: these name the other two kinds of node of the graph of calls.
 #define ID_MODULE (1ull << 40) // a file's module-level values and one-line bodies
+// A product that is a module-level value (comptime(declaration), F1): its declaration's node with
+// this bit. Its key is its file's module node's (what the module level reaches) and the node.
+#define ID_COMPTIME (1ull << 43)
+static uint64_t key_node(uint64_t id);
 #define ID_WHOLE (1ull << 41)  // all of a file (a function with no stable identity is in it)
 #define ID_GENERIC (1ull << 42) // with a declaration's node: a generic function (see expand)
 
@@ -1298,7 +1302,10 @@ static size_t lprod_index_cap;
 
 typedef struct
 {
-    SymId fn;
+    SymId fn;      // a function's machine code; 0: a module-level value, at (unit, id)
+    uint32_t unit;
+    uint64_t id;
+    uint64_t values; // value_closure when it was made: the point of the checking it was asked at
     CacheRef *refs; // its symbols, named when it was kept: the routines are gone at the save
     uint32_t nsyms;
     uint8_t *blob;
@@ -1707,14 +1714,19 @@ static void graph_implied(Graph *g)
         {
             continue;
         }
-        if (v.id != ID_MODULE)
-        {
-            uint32_t m = graph_node(g, v.unit, ID_MODULE);
-            graph_edge(g, k, m);
-            continue;
-        }
         const Unit *u = &cx.units[v.unit];
         uint32_t manifest = cx.manifest_unit[u->domain];
+        if (v.id != ID_MODULE)
+        {
+            // A function does not reach its file's module level: what it reads there is a value,
+            // in its product's key by the value itself (value_closure: the early cutoff of §5.3).
+            // Its domain's settings it does reach.
+            if (manifest && manifest - 1 != v.unit && manifest - 1 < cx.nunits)
+            {
+                graph_edge(g, k, graph_node(g, manifest - 1, ID_MODULE));
+            }
+            continue;
+        }
         if (manifest && manifest - 1 != v.unit && manifest - 1 < cx.nunits)
         {
             uint32_t m = graph_node(g, manifest - 1, ID_MODULE);
@@ -1918,7 +1930,7 @@ static void loaded_keys(void)
     }
     for (size_t k = 0; k < nlprod; k++)
     {
-        loaded_node(&ld_keys, lprod[k].h.path, lprod[k].h.id);
+        loaded_node(&ld_keys, lprod[k].h.path, key_node(lprod[k].h.id));
     }
     graph_implied(&ld_keys);
     graph_keys(&ld_keys);
@@ -1950,14 +1962,105 @@ static int product_node(SymId fn, uint32_t *unit, uint64_t *id)
     return 1;
 }
 
-int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob, size_t *len)
+// The values the module levels a function can read computed (its file's, and those of every file
+// it imports, directly or not, and its domain's mod.modal), as one hash: in a function's product
+// key in place of what computed them. Kept per file once all of them are computed (their values
+// do not change after).
+static uint64_t *closure_memo;
+static uint32_t *closure_stamp; // the comptime_units_done() it was found at
+static uint32_t closure_cap;
+
+static void closure_add(uint32_t x, uint32_t **list, uint32_t *n, uint32_t *cap, uint8_t *seen)
 {
-    uint32_t unit;
-    uint64_t id;
-    if (!opt.code_cache || !nlprod || !product_node(fn, &unit, &id))
+    if (x >= cx.nunits || seen[x])
+    {
+        return;
+    }
+    seen[x] = 1;
+    if (*n == *cap)
+    {
+        *cap = *cap ? *cap * 2 : 32;
+        *list = (uint32_t *)cache_grow(*list, *cap * sizeof(uint32_t));
+    }
+    (*list)[(*n)++] = x;
+}
+
+static int path_order(const void *a, const void *b)
+{
+    uint64_t x = cx.units[*(const uint32_t *)a].path_hash, y = cx.units[*(const uint32_t *)b].path_hash;
+    return x < y ? -1 : x > y;
+}
+
+static uint64_t value_closure(uint32_t unit)
+{
+    if (unit >= cx.nunits)
     {
         return 0;
     }
+    if (closure_cap < cx.nunits)
+    {
+        uint32_t cap = cx.nunits * 2;
+        closure_memo = (uint64_t *)cache_grow(closure_memo, cap * sizeof(uint64_t));
+        closure_stamp = (uint32_t *)cache_grow(closure_stamp, cap * sizeof(uint32_t));
+        memset(closure_memo + closure_cap, 0, (cap - closure_cap) * sizeof(uint64_t));
+        closure_cap = cap;
+    }
+    uint32_t done = comptime_units_done(); // no module level computed since: the same hash
+    if (closure_memo[unit] && closure_stamp[unit] == done)
+    {
+        return closure_memo[unit];
+    }
+    uint8_t *seen = (uint8_t *)calloc(cx.nunits, 1);
+    uint32_t *list = NULL, n = 0, cap = 0;
+    closure_add(unit, &list, &n, &cap, seen);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const Unit *u = &cx.units[list[i]];
+        uint32_t manifest = cx.manifest_unit[u->domain];
+        if (manifest)
+        {
+            closure_add(manifest - 1, &list, &n, &cap, seen);
+        }
+        uint32_t nn = list[i] < dep_n ? decl_nodes[list[i]] : (uint32_t)u->nodes.size;
+        for (NodeId id = 1; id < nn && id < u->nodes.size; id++)
+        {
+            const AstNode *nd = NODE(u, id);
+            if (nd->kind == AST_IMPORT && nd->a)
+            {
+                closure_add(nd->a - 1, &list, &n, &cap, seen);
+            }
+        }
+    }
+    qsort(list, n, sizeof(uint32_t), path_order);
+    uint64_t h = 0xC105Eu;
+    for (uint32_t i = 0; i < n; i++) // (0 for one not computed yet: as at the same point before)
+    {
+        uint64_t w[2] = {cx.units[list[i]].path_hash, comptime_unit_hash(list[i])};
+        h = hash_bytes(w, sizeof(w), h);
+    }
+    free(seen);
+    free(list);
+    h = h ? h : 1;
+    closure_memo[unit] = h;
+    closure_stamp[unit] = done;
+    return h;
+}
+
+// The graph node a product's key is found at, and its key from that node's.
+static uint64_t key_node(uint64_t id)
+{
+    return id & ID_COMPTIME ? ID_MODULE : id;
+}
+
+static uint64_t head_key(uint64_t node_key, uint64_t values, uint64_t id)
+{
+    uint64_t k = product_key(node_key);
+    return id & ID_COMPTIME ? hash_bytes(&id, 8, k) : hash_bytes(&values, 8, k);
+}
+
+static int product_find_at(uint32_t unit, uint64_t id, const CacheRef **refs, uint32_t *nrefs,
+                           const uint8_t **blob, size_t *len)
+{
     LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
     if (!p)
     {
@@ -1967,8 +2070,8 @@ int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const u
     // Every product has its node, unless its file was loaded after the keys were found (a stage's
     // unit): then it gets a node now, and no key: a miss.
     uint32_t keyed = ld_keys.n;
-    uint32_t v = graph_node(&ld_keys, unit, id);
-    if (v >= keyed || !ld_keys.key || product_key(ld_keys.key[v]) != p->h.key ||
+    uint32_t v = graph_node(&ld_keys, unit, key_node(id));
+    if (v >= keyed || !ld_keys.key || head_key(ld_keys.key[v], id & ID_COMPTIME ? 0 : value_closure(unit), id) != p->h.key ||
         product_sum(p->refs, p->h.nrefs, p->blob, p->h.len) != p->h.sum)
     {
         return 0;
@@ -1980,27 +2083,19 @@ int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const u
     return 1;
 }
 
-void cache_product_used(SymId fn)
+static void product_used_at(uint32_t unit, uint64_t id)
 {
-    uint32_t unit;
-    uint64_t id;
-    if (product_node(fn, &unit, &id))
+    LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
+    if (p)
     {
-        LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
-        if (p)
-        {
-            p->used = 1;
-            changed = 1; // (its graph is written again: the next build needs it)
-        }
+        p->used = 1;
+        changed = 1; // (its graph is written again: the next build needs it)
     }
 }
 
-void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8_t *blob, size_t len)
+static void product_keep_at(SymId fn, uint32_t unit, uint64_t id, const SymId *syms, uint32_t nsyms,
+                            const uint8_t *blob, size_t len)
 {
-    if (!opt.code_cache)
-    {
-        return;
-    }
     if (nfprod == fprod_cap)
     {
         fprod_cap = fprod_cap ? fprod_cap * 2 : 1024;
@@ -2008,6 +2103,10 @@ void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8
     }
     FreshProduct *f = &fprod[nfprod++];
     f->fn = fn;
+    f->blob = NULL;
+    f->unit = unit;
+    f->id = id;
+    f->values = id & ID_COMPTIME ? 0 : value_closure(unit);
     f->nsyms = nsyms;
     f->refs = (CacheRef *)cache_grow(NULL, (nsyms + 1) * sizeof(CacheRef));
     for (uint32_t i = 0; i < nsyms; i++)
@@ -2023,6 +2122,73 @@ void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8
     memcpy(f->blob, blob, len);
     f->len = len;
     changed = 1;
+}
+
+int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob, size_t *len)
+{
+    uint32_t unit;
+    uint64_t id;
+    return opt.code_cache && nlprod && product_node(fn, &unit, &id) &&
+           product_find_at(unit, id, refs, nrefs, blob, len);
+}
+
+void cache_product_used(SymId fn)
+{
+    uint32_t unit;
+    uint64_t id;
+    if (product_node(fn, &unit, &id))
+    {
+        product_used_at(unit, id);
+    }
+}
+
+void cache_product_keep(SymId fn, const SymId *syms, uint32_t nsyms, const uint8_t *blob, size_t len)
+{
+    uint32_t unit;
+    uint64_t id;
+    if (opt.code_cache && product_node(fn, &unit, &id))
+    {
+        product_keep_at(fn, unit, id, syms, nsyms, blob, len);
+    }
+}
+
+// A module-level value of u, at its declaration d (or a module-level statement), as a product
+// comptime(declaration) (study §5.3, F1): only a declaration of its file's own text, in a file whose
+// key covers what it reads (not tainted by a body import).
+static int comptime_node(const Unit *u, NodeId d, uint64_t *id)
+{
+    if (!opt.code_cache || u->id >= dep_n || !d || d >= decl_nodes[u->id] || u->generated || dep_taint[u->id])
+    {
+        return 0;
+    }
+    *id = (uint64_t)d | ID_COMPTIME;
+    return 1;
+}
+
+int cache_comptime_find(const Unit *u, NodeId d, const CacheRef **refs, uint32_t *nrefs, const uint8_t **blob,
+                        size_t *len)
+{
+    uint64_t id;
+    return nlprod && comptime_node(u, d, &id) && product_find_at(u->id, id, refs, nrefs, blob, len);
+}
+
+void cache_comptime_used(const Unit *u, NodeId d)
+{
+    uint64_t id;
+    if (comptime_node(u, d, &id))
+    {
+        product_used_at(u->id, id);
+    }
+}
+
+void cache_comptime_keep(const Unit *u, NodeId d, const SymId *syms, uint32_t nsyms, const uint8_t *blob,
+                         size_t len)
+{
+    uint64_t id;
+    if (comptime_node(u, d, &id))
+    {
+        product_keep_at(0, u->id, id, syms, nsyms, blob, len);
+    }
 }
 
 // A new compilation of the same program in this process (main.c: a field `==` reads): what the
@@ -2049,6 +2215,10 @@ void cache_restart(void)
     }
     graph_free(&ld_keys);
     ld_keys_ready = 0;
+    if (closure_cap)
+    {
+        memset(closure_memo, 0, closure_cap * sizeof(uint64_t));
+    }
     for (uint32_t i = 0; i < line_units; i++)
     {
         free(line_starts[i]);
@@ -2092,7 +2262,9 @@ static int products_write(FILE *f)
     {
         uint32_t unit;
         uint64_t id;
-        fresh_node[k] = product_node(fprod[k].fn, &unit, &id) ? graph_node(&g, unit, id) : UINT32_MAX;
+        unit = fprod[k].unit;
+        id = fprod[k].id;
+        fresh_node[k] = graph_node(&g, unit, key_node(id));
     }
     graph_implied(&g);
     graph_keys(&g);
@@ -2118,12 +2290,12 @@ static int products_write(FILE *f)
         {
             continue;
         }
-        int dup = written[fresh_node[k]];
+        int dup = !(fprod[k].id & ID_COMPTIME) && written[fresh_node[k]]; // (a value is made once)
         const CacheRef *refs = fprod[k].refs;
         if (!dup)
         {
             const GNode *v = &g.nodes[fresh_node[k]];
-            ProductHead h = {cx.units[v->unit].path_hash, v->id, product_key(g.key[fresh_node[k]]),
+            ProductHead h = {cx.units[v->unit].path_hash, fprod[k].id, head_key(g.key[fresh_node[k]], fprod[k].values, fprod[k].id),
                              product_sum(refs, fprod[k].nsyms, fprod[k].blob, (uint32_t)fprod[k].len),
                              fprod[k].nsyms, (uint32_t)fprod[k].len};
             size_t pad = (size_t)(-(int64_t)fprod[k].len & 7);
@@ -2131,7 +2303,7 @@ static int products_write(FILE *f)
                  (!h.nrefs || fwrite(refs, sizeof(CacheRef), h.nrefs, f) == h.nrefs) &&
                  (!h.len || fwrite(fprod[k].blob, 1, h.len, f) == h.len) && (!pad || fwrite(zero, 1, pad, f) == pad);
             total += sizeof(h) + (uint64_t)h.nrefs * sizeof(CacheRef) + h.len + pad;
-            written[fresh_node[k]] = 1;
+            written[fresh_node[k]] |= !(fprod[k].id & ID_COMPTIME);
             LoadedProduct *old = loaded_product(h.path, h.id);
             if (old)
             {

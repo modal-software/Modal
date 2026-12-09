@@ -604,6 +604,24 @@ static void put_aligned(uint8_t **b, size_t *len, size_t *cap, const void *p, si
     *len += padded;
 }
 
+// A product as bytes: the log recorded, then what it gives back (a function's machine code and
+// kept body; a value and the bodies its evaluation kept).
+static size_t blob_make(const uint32_t *traps, uint32_t ntraps, const void *frag, size_t nfrag, const void *kept,
+                        size_t nkept, uint8_t **out)
+{
+    ProductBlob h = {(uint32_t)rec.nlog, (uint32_t)rec.ntext, ntraps, (uint32_t)nfrag, (uint32_t)nkept, 0};
+    uint8_t *b = NULL;
+    size_t len = 0, cap = 0;
+    put_aligned(&b, &len, &cap, &h, sizeof(h));
+    put_aligned(&b, &len, &cap, rec.log, rec.nlog * sizeof(LogEntry));
+    put_aligned(&b, &len, &cap, rec.text, rec.ntext);
+    put_aligned(&b, &len, &cap, traps, ntraps * sizeof(uint32_t));
+    put_aligned(&b, &len, &cap, frag, nfrag);
+    put_aligned(&b, &len, &cap, kept, nkept);
+    *out = b;
+    return len;
+}
+
 // The product of the function just emitted, as bytes (its symbols: rec.syms). 0: none.
 static size_t rec_blob(SymId fn, const MirFunc *f, uint8_t **out)
 {
@@ -626,18 +644,9 @@ static size_t rec_blob(SymId fn, const MirFunc *f, uint8_t **out)
             traps[ntraps++] = n;
         }
     }
-    ProductBlob h = {(uint32_t)rec.nlog, (uint32_t)rec.ntext, ntraps, (uint32_t)nfrag, (uint32_t)nkept, 0};
-    uint8_t *b = NULL;
-    size_t len = 0, cap = 0;
-    put_aligned(&b, &len, &cap, &h, sizeof(h));
-    put_aligned(&b, &len, &cap, rec.log, rec.nlog * sizeof(LogEntry));
-    put_aligned(&b, &len, &cap, rec.text, rec.ntext);
-    put_aligned(&b, &len, &cap, traps, ntraps * sizeof(uint32_t));
-    put_aligned(&b, &len, &cap, frag, nfrag);
-    put_aligned(&b, &len, &cap, kept, nkept);
+    size_t len = blob_make(traps, ntraps, frag, nfrag, kept, nkept, out);
     free(frag);
     free(kept);
-    *out = b;
     return len;
 }
 
@@ -780,18 +789,10 @@ static int product_holds(const ProductView *v)
     return 1;
 }
 
-// fn's product, when there is one under fn's key now and it holds: its symbols resolved in
-// use_syms. The routines it names are made by its log (asked first).
-static int product_ready(SymId fn, ProductView *v)
+// A product's symbols resolved in use_syms, and its log asked again. 1: it holds. The routines it
+// names are made by its log (asked first), and named after.
+static int product_resolve(const CacheRef *refs, uint32_t nrefs, ProductView *v)
 {
-    const CacheRef *refs;
-    uint32_t nrefs;
-    const uint8_t *blob;
-    size_t len;
-    if (!cache_product_find(fn, &refs, &nrefs, &blob, &len) || !product_view(blob, len, v))
-    {
-        return 0;
-    }
     if (nrefs > use_nsyms)
     {
         use_syms = (SymId *)realloc(use_syms, (nrefs + 1) * sizeof(SymId));
@@ -833,6 +834,18 @@ static int product_ready(SymId fn, ProductView *v)
         }
     }
     return 1;
+}
+
+// fn's product, when there is one under fn's key now and it holds: its symbols resolved in
+// use_syms.
+static int product_ready(SymId fn, ProductView *v)
+{
+    const CacheRef *refs;
+    uint32_t nrefs;
+    const uint8_t *blob;
+    size_t len;
+    return cache_product_find(fn, &refs, &nrefs, &blob, &len) && product_view(blob, len, v) &&
+           product_resolve(refs, nrefs, v);
 }
 
 static int product_use(SymId fn, const ProductView *v)
@@ -992,10 +1005,95 @@ uint32_t codegen_products_differ(void)
 }
 
 
-// No recording under way, or fn's own.
-static int rec_free_for(SymId fn)
+// ---- other products: a module-level value (comptime(declaration), F1) ---------------------------
+//
+// The same recording, around another piece of work (sema/comptime.c): what it asks of the whole
+// program is logged; what it gives back is its own (the value, the bodies its evaluation kept).
+
+static uint32_t values_reused, values_made, values_refused;
+
+int product_begin(void)
 {
-    return !rec.on || rec.fn == fn;
+    if (!opt.code_cache || rec.on)
+    {
+        return 0; // (inside a function's recording: what it asks goes to that function's log)
+    }
+    rec_begin(0);
+    return 1;
+}
+
+uint32_t product_sym_index(SymId s)
+{
+    return rec.on ? rec_sym(s) : UINT32_MAX;
+}
+
+size_t product_finish(int keep, const void *value, size_t nvalue, const void *kept, size_t nkept, uint8_t **out,
+                      const SymId **syms, uint32_t *nsyms)
+{
+    *out = NULL;
+    if (!rec.on)
+    {
+        return 0;
+    }
+    rec.on = 0;
+    int ok = keep && !rec.refused && !cx.errors;
+    for (uint32_t i = 0; ok && i < rec.nsyms; i++) // each symbol it names must outlive this run
+    {
+        CacheRef r;
+        ok = cache_ref_of(rec.syms[i], &r);
+    }
+    if (!ok)
+    {
+        values_refused++;
+        return 0;
+    }
+    values_made++;
+    *syms = rec.syms;
+    *nsyms = rec.nsyms;
+    return blob_make(NULL, 0, value, nvalue, kept, nkept, out);
+}
+
+int product_accept(const CacheRef *refs, uint32_t nrefs, const uint8_t *blob, size_t len, const uint8_t **value,
+                   size_t *nvalue, const uint8_t **kept, size_t *nkept)
+{
+    ProductView v;
+    if (rec.on || !product_view(blob, len, &v) || !product_resolve(refs, nrefs, &v))
+    {
+        return 0;
+    }
+    *value = v.fragment;
+    *nvalue = v.h.nfragment;
+    *kept = v.kept;
+    *nkept = v.h.ninline;
+    values_reused++;
+    return 1;
+}
+
+SymId product_sym(uint32_t i)
+{
+    return use_sym(i);
+}
+
+int product_verifying(void)
+{
+    if (verify < 0)
+    {
+        const char *e = getenv("MODAL_CACHE_VERIFY");
+        verify = e && e[0] == '1';
+    }
+    return verify;
+}
+
+void product_differs(void)
+{
+    products_differ++;
+}
+
+void codegen_value_counts(uint32_t *reused, uint32_t *made, uint32_t *refused)
+{
+    *reused = values_reused;
+    *made = values_made;
+    *refused = values_refused;
 }
 
 // The check of fn's body is about to start: what it asks of the whole program (a constant's value,
@@ -1016,4 +1114,10 @@ void codegen_check_end(SymId fn)
     {
         rec.on = 0;
     }
+}
+
+// No recording under way, or fn's own.
+static int rec_free_for(SymId fn)
+{
+    return !rec.on || rec.fn == fn;
 }

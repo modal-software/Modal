@@ -794,6 +794,9 @@ static int compiler_main(int argc, char **argv)
             codegen_product_counts(&reused, &made, &refused);
             printf("code cache: %u functions reused, %u generated and kept, %u generated (not kept)\n",
                    reused, made, refused);
+            codegen_value_counts(&reused, &made, &refused);
+            printf("value cache: %u module values reused, %u computed and kept, %u computed (not kept)\n",
+                   reused, made, refused);
         }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);

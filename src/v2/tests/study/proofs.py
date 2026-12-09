@@ -21,6 +21,7 @@ import string
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1263,6 +1264,80 @@ def _(c):
     sh([BIN, "--backend", "native", "--cache", "-o", "a", "p.modal"], cwd=m, env=menv)
     st, log = sh([BIN, "--backend", "native", "--cache", "--stats", "-o", "b", "p.modal"], cwd=m, env=menv)
     c.has("structs: quente, nenhuma função gerada de novo", "0 generated and kept", log)
+
+
+
+@proof("cache-comptime", "§5.3, §6 (etapa F: F1)",
+       "Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto "
+       "`comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao "
+       "programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do "
+       "código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou "
+       "(corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor "
+       "calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o "
+       "executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de "
+       "novo; um valor feito do número de um tipo (`typeof(T).id`) também não.")
+def _(c):
+    d = os.path.join(WORK, "cache-comptime")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    def lib(extra, result):
+        with open(os.path.join(d, "lib.modal"), "w") as f:
+            f.write("u64 sum(u64 0, u64 acc): acc\nu64 sum(u64 n, u64 acc): sum(n - 1, acc + n)\n"
+                    "u64 heavy(u64 n) {\n    u64 s = sum(n, 0)%s\n    return s / 2 + %d\n}\n" % (extra, result))
+    with open(os.path.join(d, "main.modal"), "w") as f:
+        f.write('print := import("std").io.print\nl := import("./lib")\nlimit: u64 = l.heavy(120000)\n'
+                'note := print("computing at compile time")\ntwice(u64 x): u64 { return x * 2 }\n'
+                'other(u64 x): u64 { return x + limit }\n'
+                'main(): u8 {\n    print("v", twice(limit), other(1))\n    return 0\n}\n')
+    def build(out, cache=True, verify=False):
+        args = [BIN, "--backend", "native", "--stats"] + (["--cache"] if cache else []) + ["-o", out, "main.modal"]
+        t = time.perf_counter()
+        st, log = sh(args, cwd=d, env=dict(env, MODAL_CACHE_VERIFY="1") if verify else env)
+        ms = (time.perf_counter() - t) * 1000
+        code = re.search(r"^code cache: (\d+) functions reused, (\d+) generated and kept", log, re.M)
+        val = re.search(r"^value cache: (\d+) module values reused, (\d+) computed and kept, (\d+) computed", log, re.M)
+        return st, log, ms, tuple(map(int, code.groups())) if code else None, tuple(map(int, val.groups())) if val else None
+    def same(a, b):
+        with open(os.path.join(d, a), "rb") as x, open(os.path.join(d, b), "rb") as y:
+            return x.read() == y.read()
+    lib("", 1)
+    st, log, cold_ms, code, val = build("cold")
+    c.eq("frio: status", 0, st)
+    c.eq("frio: limit calculado e guardado; o print não", (0, 1, 1), val)
+    st, log, warm_ms, code, val = build("warm")
+    c.eq("quente: limit reaproveitado, o print calculado de novo", (1, 0, 1), val)
+    c.has("quente: o print de compile-time sai de novo", "computing at compile time", log)
+    c.eq("quente: nenhuma função gerada de novo", 0, code[1] if code else None)
+    c.info("build frio", "%.1f ms" % cold_ms)
+    c.info("build quente (a avaliação não roda)", "%.1f ms" % warm_ms)
+    build("plain", cache=False)
+    c.eq("quente: o executável é idêntico ao de um build sem cache", True, same("plain", "warm"))
+    st, log, _, _, _ = build("verify", verify=True)
+    c.eq("MODAL_CACHE_VERIFY=1: nenhuma diferença", False, "cache verify" in log)
+    lib("\n    u64 unused = s * 0", 1) # heavy's body changes; limit does not
+    st, log, _, code, val = build("same")
+    c.eq("corpo editado, mesmo valor: limit calculado de novo", (0, 1, 1), val)
+    c.eq("corpo editado, mesmo valor: só heavy é gerada de novo", 1, code[1] if code else None)
+    build("same_plain", cache=False)
+    c.eq("corpo editado, mesmo valor: o executável é o de um build sem cache", True, same("same_plain", "same"))
+    lib("\n    u64 unused = s * 0", 2) # and now limit changes
+    st, log, _, code, val = build("new")
+    build("new_plain", cache=False)
+    c.eq("valor novo: o executável é o de um build sem cache", True, same("new_plain", "new"))
+    c.eq("valor novo: a saída muda", True, sh([os.path.join(d, "new")])[1] != sh([os.path.join(d, "warm")])[1])
+    # typeof(T).id is the interned type's number, which a warm build (functions put back skip the
+    # lowering that makes types) numbers otherwise: a value computed from it is not kept. (Kept, a
+    # warm examples/run/any.modal matched no arm: `7 7 0` became `0 0 0`.)
+    a = os.path.join(d, "any")
+    os.makedirs(a)
+    shutil.copy(os.path.join(ROOT, "examples", "run", "any.modal"), os.path.join(a, "any.modal"))
+    aenv = {"MODAL_CACHE": os.path.join(a, "cache")}
+    for out in ("a1", "a2"):
+        sh([BIN, "--backend", "native", "--cache", "-o", out, "any.modal"], cwd=a, env=aenv)
+    sh([BIN, "--backend", "native", "-o", "plain", "any.modal"], cwd=a)
+    c.eq("typeof(T).id: quente, o executável é o de um build sem cache", True,
+         open(os.path.join(a, "a2"), "rb").read() == open(os.path.join(a, "plain"), "rb").read())
 
 
 
