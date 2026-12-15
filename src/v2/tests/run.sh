@@ -1015,8 +1015,13 @@ printf 'used(a: u64): u64 { return helper(a) * 3 }\nhelper(a: u64): u64 { return
 printf 'print := import("std").io.print\nused := import("./lib").used\nu64 seed = 2\nmain(): u8 {\n    print(used(seed))\n    return 0\n}\n' > "$SC/unreached.modal"
 printf 'print := import("std").io.print\nlib := import("./lib")\nu64 seed = 2\nmain(): u8 {\n    print(lib.used(seed))\n    return 0\n}\n' > "$SC/whole.modal"
 scale_same "a file's function bound by name runs (and what it calls)" "$SC/unreached.modal" "9"
-expect_output "a function of another file main cannot reach is not generated" "^functions 3 " "$SC/unreached.modal" --backend native -o "$SC/unreached" --stats
-expect_output "a file imported as a module is generated whole" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+expect_no_output "a function of another file main cannot reach is not lowered" "^fn unused " "$SC/unreached.modal" --backend native -o "$SC/unreached" --mir
+expect_output "a file imported as a module is lowered whole" "^fn also_unused " "$SC/whole.modal" --backend native -o "$SC/whole" --mir
+expect_output "only what main reaches after inlining is generated (used and helper are in main)" "^functions 1 " "$SC/unreached.modal" --backend native -o "$SC/unreached" --stats
+expect_output "a whole module's functions main does not reach are not generated" "^functions 1 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+export MODAL_EMIT=eager
+expect_output "MODAL_EMIT=eager generates every function lowered, as before" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+unset MODAL_EMIT
 awk 'BEGIN { n = 100000
     for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1
     printf "[]u8 f%d(xs: []u8): xs[..1]\nmain(): u8 { [3]u8 a = {}\n v := f0(a)\n return u8(v.len) }\n", n }' > "$SC/chain.modal"

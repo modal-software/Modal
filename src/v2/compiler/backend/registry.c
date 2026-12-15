@@ -72,6 +72,340 @@ static struct
 static CodegenFailure *failures;
 static size_t failures_cap;
 
+// ---- generating what the entry reaches
+//
+// The backend gets a function only once the last one is lowered, and only if the entry reaches it
+// through the calls left in the optimized MIR. A call the optimizer inlined or folded is gone from
+// the MIR, so the body it called is never generated. Before, every function was generated as soon
+// as it was lowered and the backend's shake dropped the unreached code at the end: in bench.sh's
+// big, all 54,001 bodies (docs/study-reach.md). The functions keep their order, and emission reads
+// only the MIR, so the code generated for each is the same. Held only by the machine-code backend,
+// and not with --cache (F2 keeps each function's code as it is generated), MODAL_MERGE (it times
+// each body as it is generated) or MODAL_EMIT=eager (generate each function at once, as before).
+#define LATER_BLOCK (1u << 20)
+// A held function, in one piece: what the backend reads of its MirFunc, then the label of a
+// routine the compiler made, the functions it calls (with repeats, for choosing what is reached),
+// its strings and their bytes, and its instructions, each as op, sub, var and four LEB128 numbers
+// (d, a, b, and imm zigzagged): about 7 bytes against MirInst's 24. In bench.sh's big, 54,001
+// functions take 5.3 MB here instead of 15.1 MB as MirFuncs.
+typedef struct
+{
+    uint32_t unit; // its index in cx.units (UINT32_MAX: none)
+    uint32_t sym, ncalls, n, nstrings, nlabels, frame_size, ret_slots, param_slots;
+    uint8_t returns, has_label;
+} Held;
+
+static struct
+{
+    int on;
+    Held **fns; // in the order lowered
+    size_t n, cap;
+    uint8_t *block; // the block being filled (its first word: the previous block)
+    size_t used, size;
+    MirInst *code; // a held function's instructions, decoded for the backend
+    size_t code_cap;
+} later;
+
+static void later_oom(void)
+{
+    fprintf(stderr, "modal: out of memory holding the functions to generate\n");
+    exit(1);
+}
+
+static void *later_alloc(size_t n, size_t align)
+{
+    size_t at = (later.used + align - 1) & ~(align - 1);
+    if (!later.block || at + n > later.size)
+    {
+        size_t size = n + 16 > LATER_BLOCK ? n + 16 : LATER_BLOCK;
+        uint8_t *b = (uint8_t *)malloc(size);
+        if (!b)
+        {
+            later_oom();
+        }
+        memcpy(b, &later.block, sizeof(later.block));
+        later.block = b;
+        later.size = size;
+        at = 16;
+    }
+    later.used = at + n;
+    return later.block + at;
+}
+
+static uint8_t *leb_put(uint8_t *p, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        *p++ = (uint8_t)(v | 0x80);
+        v >>= 7;
+    }
+    *p++ = (uint8_t)v;
+    return p;
+}
+
+static const uint8_t *leb_get(const uint8_t *p, uint64_t *v)
+{
+    uint64_t x = 0;
+    for (unsigned shift = 0;; shift += 7)
+    {
+        uint8_t c = *p++;
+        x |= (uint64_t)(c & 0x7f) << shift;
+        if (!(c & 0x80))
+        {
+            break;
+        }
+    }
+    *v = x;
+    return p;
+}
+
+static void later_free(void);
+
+static size_t up8(size_t n)
+{
+    return (n + 7) & ~(size_t)7;
+}
+
+static int is_call(const MirInst *in)
+{
+    return in->op == MIR_CALL && in->sub != MIR_CALL_SYS && in->imm;
+}
+
+// (the MIR lives in the lowering's region until the next function, and a lazy body's tokens,
+// which its strings may point into, are released after its check: all copied)
+static void later_hold(const MirFunc *f)
+{
+    if (later.n == later.cap)
+    {
+        size_t cap = later.cap ? later.cap * 2 : 1024;
+        Held **grown = (Held **)realloc(later.fns, cap * sizeof(Held *));
+        if (!grown)
+        {
+            later_oom();
+        }
+        later.fns = grown;
+        later.cap = cap;
+    }
+    uint32_t ncalls = 0;
+    size_t bytes = 0;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        ncalls += (uint32_t)is_call(&f->code[i]);
+    }
+    for (size_t i = 0; i < f->nstrings; i++)
+    {
+        bytes += f->strings[i].len;
+    }
+    size_t at_strings =
+        up8(sizeof(Held) + (f->label ? sizeof(char *) : 0) + ncalls * sizeof(SymId));
+    size_t at_insts = at_strings + f->nstrings * sizeof(MirString) + bytes;
+    size_t most = at_insts + f->n * 28; // (3 + 3 * 5 + 10 bytes at most an instruction)
+    uint8_t *base = (uint8_t *)later_alloc(most, 8);
+    Held *h = (Held *)base;
+    *h = (Held){f->u ? f->u->id : UINT32_MAX,
+                f->sym,
+                ncalls,
+                (uint32_t)f->n,
+                (uint32_t)f->nstrings,
+                f->nlabels,
+                f->frame_size,
+                f->ret_slots,
+                f->param_slots,
+                f->returns,
+                f->label != NULL};
+    uint8_t *p = base + sizeof(Held);
+    if (f->label)
+    {
+        memcpy(p, &f->label, sizeof(char *));
+        p += sizeof(char *);
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        if (is_call(&f->code[i]))
+        {
+            SymId callee = (SymId)f->code[i].imm;
+            memcpy(p, &callee, sizeof(callee));
+            p += sizeof(callee);
+        }
+    }
+    MirString *strings = (MirString *)(void *)(base + at_strings);
+    uint8_t *text = (uint8_t *)(strings + f->nstrings);
+    for (size_t i = 0; i < f->nstrings; i++)
+    {
+        strings[i] = f->strings[i];
+        if (f->strings[i].len)
+        {
+            memcpy(text, f->strings[i].bytes, f->strings[i].len);
+            strings[i].bytes = text;
+            text += f->strings[i].len;
+        }
+    }
+    p = base + at_insts;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        *p++ = in->op;
+        *p++ = in->sub;
+        *p++ = in->var;
+        p = leb_put(p, in->d);
+        p = leb_put(p, in->a);
+        p = leb_put(p, in->b);
+        p = leb_put(p, in->imm << 1 ^ (uint64_t)((int64_t)in->imm >> 63));
+    }
+    later.used -= most - (size_t)(p - base); // (what was not used goes back to the block)
+    later.fns[later.n++] = h;
+}
+
+static const SymId *held_calls(const Held *h, SymId *buf, uint32_t k)
+{
+    const uint8_t *p = (const uint8_t *)(h + 1) + (h->has_label ? sizeof(char *) : 0);
+    memcpy(buf, p + k * sizeof(SymId), sizeof(SymId)); // (not aligned for SymId: copied)
+    return buf;
+}
+
+// A held function as the MirFunc the backend takes; its instructions in later.code until the next.
+static MirFunc later_func(const Held *h)
+{
+    if (later.code_cap < h->n)
+    {
+        free(later.code);
+        later.code_cap = h->n > 1024 ? h->n : 1024;
+        later.code = (MirInst *)malloc(later.code_cap * sizeof(MirInst));
+        if (!later.code)
+        {
+            later_oom();
+        }
+    }
+    const uint8_t *base = (const uint8_t *)h;
+    MirFunc f = {0};
+    if (h->has_label)
+    {
+        memcpy(&f.label, base + sizeof(Held), sizeof(char *));
+    }
+    size_t at_strings =
+        up8(sizeof(Held) + (h->has_label ? sizeof(char *) : 0) + h->ncalls * sizeof(SymId));
+    MirString *strings = (MirString *)(void *)(base + at_strings);
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < h->nstrings; i++)
+    {
+        bytes += strings[i].len;
+    }
+    const uint8_t *p = base + at_strings + h->nstrings * sizeof(MirString) + bytes;
+    for (uint32_t i = 0; i < h->n; i++)
+    {
+        MirInst *in = &later.code[i];
+        uint64_t d, a, b, imm;
+        in->op = p[0];
+        in->sub = p[1];
+        in->var = p[2];
+        p = leb_get(leb_get(leb_get(leb_get(p + 3, &d), &a), &b), &imm);
+        in->d = (MirSlot)d;
+        in->a = (MirSlot)a;
+        in->b = (MirSlot)b;
+        in->imm = imm >> 1 ^ ((uint64_t)0 - (imm & 1));
+    }
+    f.u = h->unit == UINT32_MAX ? NULL : &cx.units[h->unit];
+    f.sym = h->sym;
+    f.code = later.code;
+    f.n = f.cap = h->n;
+    f.strings = h->nstrings ? strings : NULL;
+    f.nstrings = f.strings_cap = h->nstrings;
+    f.nlabels = h->nlabels;
+    f.frame_size = h->frame_size;
+    f.returns = h->returns;
+    f.ret_slots = h->ret_slots;
+    f.param_slots = h->param_slots;
+    return f;
+}
+
+typedef struct
+{
+    uint8_t *reached; // per symbol
+    uint32_t *first;  // per symbol: its first held function (UINT32_MAX: none)
+    uint32_t *next;   // per held function: the next with the same symbol (clauses)
+    uint32_t *stack;  // held functions reached whose calls are not followed yet
+    size_t sp, nsym;
+} Reach;
+
+static void reach_sym(Reach *r, SymId s)
+{
+    if (s && s < r->nsym && !r->reached[s])
+    {
+        r->reached[s] = 1;
+        for (uint32_t j = r->first[s]; j != UINT32_MAX; j = r->next[j])
+        {
+            r->stack[r->sp++] = j;
+        }
+    }
+}
+
+static void later_emit(void)
+{
+    size_t n = later.n;
+    Reach r = {0};
+    r.nsym = cx.syms.cap;
+    r.reached = (uint8_t *)calloc(r.nsym + 1, 1);
+    r.first = (uint32_t *)malloc((r.nsym + 1) * sizeof(uint32_t));
+    r.next = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    r.stack = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    if (!r.reached || !r.first || !r.next || !r.stack)
+    {
+        later_oom();
+    }
+    memset(r.first, 0xff, r.nsym * sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++)
+    {
+        SymId s = later.fns[i]->sym;
+        if (!s || s >= r.nsym)
+        {
+            r.stack[r.sp++] = (uint32_t)i; // (no symbol: generated, and so is what it calls)
+            continue;
+        }
+        r.next[i] = r.first[s];
+        r.first[s] = (uint32_t)i;
+    }
+    reach_sym(&r, scope_find(codegen.job.entry->scope, "main", 4));
+    reach_sym(&r, mir_entry_routine());
+    while (r.sp)
+    {
+        const Held *h = later.fns[r.stack[--r.sp]];
+        SymId callee;
+        for (uint32_t k = 0; k < h->ncalls; k++)
+        {
+            reach_sym(&r, *held_calls(h, &callee, k));
+        }
+    }
+    for (size_t i = 0; i < n; i++)
+    {
+        SymId s = later.fns[i]->sym;
+        if (!s || s >= r.nsym || r.reached[s])
+        {
+            MirFunc f = later_func(later.fns[i]);
+            codegen.backend->function_mir(&codegen.job, &f);
+        }
+    }
+    free(r.reached);
+    free(r.first);
+    free(r.next);
+    free(r.stack);
+    later_free();
+}
+
+static void later_free(void)
+{
+    while (later.block)
+    {
+        uint8_t *b = later.block;
+        memcpy(&later.block, b, sizeof(later.block));
+        free(b);
+    }
+    free(later.fns);
+    free(later.code);
+    later.fns = NULL;
+    later.code = NULL;
+    later.n = later.cap = later.used = later.size = later.code_cap = 0;
+}
+
 void codegen_start(const struct Backend *backend, void *out_file, const char *path)
 {
     codegen.backend = backend;
@@ -81,6 +415,7 @@ void codegen_start(const struct Backend *backend, void *out_file, const char *pa
     module_reachable_reset(); // found again for this program
     failures = NULL; // (in the arena: a program compiled again starts a new one, main.c)
     failures_cap = 0;
+    later_free(); // (compiled again: what the stopped compilation held is not this program's)
 }
 
 void codegen_restart(void) // the program is compiled again (main.c): the same output, from its start
@@ -101,6 +436,9 @@ void codegen_begin(Unit *u)
         module_reachable_prepare(); // what main can reach, before the first body is generated
         codegen.backend->begin(&codegen.job);
         codegen.begun = 1;
+        const char *e = getenv("MODAL_EMIT");
+        later.on = codegen.backend->function_mir && !opt.cache && !opt.code_cache &&
+                   !mir_merge_on() && !(e && strcmp(e, "eager") == 0);
         if (opt.timing)
         {
             phase_end(PHASE_EMIT, t);
@@ -140,6 +478,11 @@ static void emit_mir(MirFunc *f)
     audit_function(f);
     note_trap_codes(f);
     mir_merge_observe(f);
+    if (later.on)
+    {
+        later_hold(f);
+        return;
+    }
     uint64_t t = mir_merge_on() ? clock_ns() : 0;
     codegen.backend->function_mir(&codegen.job, f);
     if (t)
@@ -259,6 +602,11 @@ int codegen_finish(void)
                 mir_print(&f, COMPILE_OUT);
             }
             mir_merge_observe(&f);
+            if (later.on)
+            {
+                later_hold(&f);
+                continue;
+            }
             uint64_t tf = mir_merge_on() ? clock_ns() : 0;
             codegen.backend->function_mir(&codegen.job, &f);
             if (tf)
@@ -266,7 +614,15 @@ int codegen_finish(void)
                 mir_merge_generated(clock_ns() - tf);
             }
         }
+        if (later.on)
+        {
+            later_emit();
+        }
         mir_merge_report();
+    }
+    else if (later.on)
+    {
+        later_free(); // an error: nothing is generated
     }
     int errors = codegen.backend->end(&codegen.job);
     phase_end(PHASE_EMIT, t);
