@@ -205,13 +205,13 @@ void mir_optimize(MirFunc *f);
 
 void mir_print(const MirFunc *f, FILE *out); // --mir
 
-// Families of functions that differ only in their constants (mir/family.c), counted and never
-// changed: MODAL_FAMILIES=1 (2: with the largest by name). observe takes each function the
+// Function merging (mir/merge.c): functions that differ only in their constants, counted and
+// never changed: MODAL_MERGE=1 (2: with the largest by name). observe takes each function the
 // backend gets; report writes the counts to the error output at the end of code generation.
-void mir_family_observe(const MirFunc *f);
-void mir_family_report(void);
-int mir_family_on(void);                 // MODAL_FAMILIES is set
-void mir_family_generated(uint64_t ns);  // the backend's time on the function observed last
+void mir_merge_observe(const MirFunc *f);
+void mir_merge_report(void);
+int mir_merge_on(void);                 // MODAL_MERGE is set
+void mir_merge_generated(uint64_t ns);  // the backend's time on the function observed last
 
 // The output routines the program's calls need (one per `put` method and kind of value, made
 // when a call first needs it): lowers the next one into *out. Returns 0 when none is left.

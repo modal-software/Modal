@@ -1,11 +1,12 @@
-// mir/family.c (v2): families of functions, counted and never changed (observation only).
+// mir/merge.c (v2): function merging, counted and never done (observation only).
 //
-// A family is a set of generated functions whose MIR is the same in everything but the integer
-// constants they compute with (docs/study.md, "Compilar uma família de funções uma vez"). One
-// native body with those constants as parameters could serve them all. Before writing such a
-// transformation, this counts how much code admits it: MODAL_FAMILIES=1 reports at the end of
+// Function merging (LLVM's MergeFunctions and GlobalMergeFunctions): generated functions whose
+// MIR is the same in everything but the integer constants they compute with (docs/study.md,
+// "Compilar uma família de funções uma vez") could share one native body, with those constants
+// as parameters. Before writing such a
+// transformation, this counts how much code admits it: MODAL_MERGE=1 reports at the end of
 // code generation, on the error output, what the emitted functions would give. Nothing here
-// changes what is generated; with MODAL_FAMILIES unset the only cost is one getenv.
+// changes what is generated; with MODAL_MERGE unset the only cost is one getenv.
 //
 // Three groupings, each a hash first and then a full comparison of the instructions (a collision
 // only starts the comparison):
@@ -17,8 +18,8 @@
 //           call window, the result). A constant that is a multiplier, a divisor, a comparison
 //           operand, a branch condition, an address, an offset, a count or a size is structure.
 //   loose   every MIR_CONST and MIR_BINI imm abstracted: an upper bound, not a proposal.
-// A group with two or more distinct constant vectors is a family; its distinct vectors beyond the
-// first are the bodies a shared implementation would not generate. The positions whose value
+// A group with two or more distinct constant vectors is mergeable; its distinct vectors beyond
+// the first are the bodies a shared implementation would not generate. The positions whose value
 // varies are the parameters it would need.
 //
 // Leaf: the study starts with bodies without calls, output, traps, memory, globals or addresses
@@ -29,7 +30,7 @@
 typedef struct
 {
     SymId sym;
-    SymId generic; // the generic it specializes, or 0
+    SymId generic;  // the generic it specializes, or 0
     uint8_t helper; // made by the compiler (an output routine)
     uint8_t leaf;
     uint32_t n;
@@ -39,25 +40,25 @@ typedef struct
     uint64_t strhash;  // its strings' bytes
     uint32_t frame_size, ret_slots, param_slots;
     uint8_t returns;
-    uint64_t backend_ns; // what the backend took to generate it (mir_family_generated)
-} FamFn;
+    uint64_t backend_ns; // what the backend took to generate it (mir_merge_generated)
+} MergeFn;
 
 static struct
 {
     int on;      // -1: not asked yet
-    int verbose; // MODAL_FAMILIES=2: the largest families by name
-    FamFn *fns;
+    int verbose; // MODAL_MERGE=2: the largest merge groups by name
+    MergeFn *fns;
     size_t n, cap;
     size_t insts;
     size_t bytes; // kept for the comparison
     uint64_t ns;  // spent observing (the report's own time apart)
-} fam = {.on = -1};
+} mg = {.on = -1};
 
 // Copies go in blocks of their own, one allocation per megabyte, not two per function.
 static uint8_t *block;
 static size_t block_left;
 
-static void *fam_alloc(size_t size)
+static void *merge_alloc(size_t size)
 {
     size = (size + 7) & ~(size_t)7;
     if (size > block_left)
@@ -72,15 +73,15 @@ static void *fam_alloc(size_t size)
     return p;
 }
 
-static int fam_enabled(void)
+static int merge_enabled(void)
 {
-    if (fam.on < 0)
+    if (mg.on < 0)
     {
-        const char *e = getenv("MODAL_FAMILIES");
-        fam.on = e && e[0] && e[0] != '0';
-        fam.verbose = e && e[0] == '2';
+        const char *e = getenv("MODAL_MERGE");
+        mg.on = e && e[0] && e[0] != '0';
+        mg.verbose = e && e[0] == '2';
     }
-    return fam.on;
+    return mg.on;
 }
 
 static uint64_t mix(uint64_t h, uint64_t v)
@@ -174,32 +175,32 @@ static int is_leaf_op(uint8_t op)
 // The time the backend took for the function observed last (registry.c, around function_mir):
 // what not generating it would have saved, as an upper bound (the call it would need is not
 // counted).
-void mir_family_generated(uint64_t ns)
+void mir_merge_generated(uint64_t ns)
 {
-    if (fam.on > 0 && fam.n)
+    if (mg.on > 0 && mg.n)
     {
-        fam.fns[fam.n - 1].backend_ns = ns;
+        mg.fns[mg.n - 1].backend_ns = ns;
     }
 }
 
-int mir_family_on(void)
+int mir_merge_on(void)
 {
-    return fam_enabled();
+    return merge_enabled();
 }
 
-void mir_family_observe(const MirFunc *f)
+void mir_merge_observe(const MirFunc *f)
 {
-    if (!fam_enabled() || !f->n)
+    if (!merge_enabled() || !f->n)
     {
         return;
     }
     uint64_t t = clock_ns();
-    if (fam.n == fam.cap)
+    if (mg.n == mg.cap)
     {
-        fam.cap = fam.cap ? fam.cap * 2 : 256;
-        fam.fns = realloc(fam.fns, fam.cap * sizeof(FamFn));
+        mg.cap = mg.cap ? mg.cap * 2 : 256;
+        mg.fns = realloc(mg.fns, mg.cap * sizeof(MergeFn));
     }
-    FamFn *r = &fam.fns[fam.n++];
+    MergeFn *r = &mg.fns[mg.n++];
     memset(r, 0, sizeof(*r));
     r->sym = f->sym;
     r->helper = f->label != NULL || !f->sym;
@@ -209,12 +210,12 @@ void mir_family_observe(const MirFunc *f)
     r->ret_slots = f->ret_slots;
     r->param_slots = f->param_slots;
     r->returns = f->returns;
-    r->code = fam_alloc(f->n * sizeof(MirInst));
+    r->code = merge_alloc(f->n * sizeof(MirInst));
     memcpy(r->code, f->code, f->n * sizeof(MirInst));
-    r->strict = fam_alloc(f->n);
+    r->strict = merge_alloc(f->n);
     memset(r->strict, 0, f->n);
-    fam.bytes += f->n * (sizeof(MirInst) + 1) + sizeof(FamFn);
-    fam.insts += f->n;
+    mg.bytes += f->n * (sizeof(MirInst) + 1) + sizeof(MergeFn);
+    mg.insts += f->n;
 
     uint64_t sh = 1469598103934665603ull;
     for (size_t i = 0; i < f->nstrings; i++)
@@ -262,19 +263,20 @@ void mir_family_observe(const MirFunc *f)
     for (size_t i = 0; i < f->n; i++)
     {
         const MirInst *in = &f->code[i];
-        uint64_t x = mix(mix(mix(0, (uint64_t)in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16),
-                             (uint64_t)in->d | (uint64_t)in->a << 32),
-                         in->b);
+        uint64_t x =
+            mix(mix(mix(0, (uint64_t)in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16),
+                    (uint64_t)in->d | (uint64_t)in->a << 32),
+                in->b);
         h[0] = mix(h[0] ^ x, in->imm);
         h[1] = mix(h[1] ^ x, r->strict[i] ? 0x5eed : in->imm);
         h[2] = mix(h[2] ^ x, imm_is_constant(in) ? 0x5eed : in->imm);
     }
     memcpy(r->shape, h, sizeof(h));
-    fam.ns += clock_ns() - t;
+    mg.ns += clock_ns() - t;
 }
 
 // The same function in grouping g, compared in full.
-static int same_shape(const FamFn *x, const FamFn *y, int g)
+static int same_shape(const MergeFn *x, const MergeFn *y, int g)
 {
     if (x->shape[g] != y->shape[g] || x->n != y->n || x->strhash != y->strhash ||
         x->frame_size != y->frame_size || x->ret_slots != y->ret_slots ||
@@ -304,7 +306,7 @@ static int same_shape(const FamFn *x, const FamFn *y, int g)
 }
 
 // Do x and y compute with the same constants in the abstracted places of grouping g?
-static int same_data(const FamFn *x, const FamFn *y, int g)
+static int same_data(const MergeFn *x, const MergeFn *y, int g)
 {
     for (uint32_t i = 0; i < x->n; i++)
     {
@@ -319,25 +321,25 @@ static int same_data(const FamFn *x, const FamFn *y, int g)
 
 typedef struct
 {
-    uint32_t groups, members, variants;   // groups of 2+ functions; their functions; distinct vectors
-    uint32_t families, fam_members;       // groups with 2+ distinct vectors
-    uint64_t saved_bodies, saved_insts;   // distinct vectors beyond the first, and their instructions
-    uint32_t params_max;                  // most varying positions in one family
+    uint32_t groups, members, variants; // groups of 2+ functions; their functions; distinct vectors
+    uint32_t mergeable, merge_members;  // groups with 2+ distinct vectors
+    uint64_t saved_bodies, saved_insts; // distinct vectors beyond the first, and their instructions
+    uint32_t params_max;                // most varying positions in one merge group
     uint64_t params_sum;
-    uint32_t generic, hand, mixed, helper; // families by origin of their members
-    uint32_t leaf_families;
+    uint32_t generic, hand, mixed, helper; // merge groups by origin of their members
+    uint32_t leaf_mergeable;
     uint64_t leaf_saved;
     uint64_t saved_ns; // the backend's time on the bodies not generated
-} FamStats;
+} MergeStats;
 
 typedef struct
 {
     uint32_t first, members, variants, params, n;
-} FamTop;
+} MergeTop;
 
-static void group(int g, FamStats *s, FamTop *top, int ntop)
+static void group(int g, MergeStats *s, MergeTop *top, int ntop)
 {
-    size_t n = fam.n;
+    size_t n = mg.n;
     uint32_t *head = malloc(n * sizeof(uint32_t)); // per function: the first of its group
     uint32_t *vrep = malloc(n * sizeof(uint32_t)); // per function: the first with its constants
     size_t nb = 1;
@@ -352,10 +354,10 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
     }
     for (size_t i = 0; i < n; i++)
     {
-        size_t b = (size_t)(fam.fns[i].shape[g] ^ (fam.fns[i].shape[g] >> 31)) & (nb - 1);
+        size_t b = (size_t)(mg.fns[i].shape[g] ^ (mg.fns[i].shape[g] >> 31)) & (nb - 1);
         for (; bucket[b] != UINT32_MAX; b = (b + 1) & (nb - 1))
         {
-            if (same_shape(&fam.fns[bucket[b]], &fam.fns[i], g))
+            if (same_shape(&mg.fns[bucket[b]], &mg.fns[i], g))
             {
                 break;
             }
@@ -378,7 +380,7 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
     for (size_t i = 0; i < n; i++)
     {
         uint32_t h = head[i];
-        const FamFn *x = &fam.fns[i];
+        const MergeFn *x = &mg.fns[i];
         next[i] = UINT32_MAX;
         if (members[h]++)
         {
@@ -399,7 +401,7 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
         for (; bucket[b] != UINT32_MAX; b = (b + 1) & (nb - 1))
         {
             uint32_t j = bucket[b];
-            if (head[j] == h && same_data(&fam.fns[j], x, g))
+            if (head[j] == h && same_data(&mg.fns[j], x, g))
             {
                 break;
             }
@@ -417,15 +419,16 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
         {
             continue;
         }
-        const FamFn *x = &fam.fns[h];
+        const MergeFn *x = &mg.fns[h];
         s->groups++;
         s->members += members[h];
         s->variants += variants[h];
-        for (uint32_t j = h; j != UINT32_MAX; j = next[j]) // the bodies beyond the first of their kind
+        for (uint32_t j = h; j != UINT32_MAX;
+             j = next[j]) // the bodies beyond the first of their kind
         {
             if (g == 0 ? j != h : vrep[j] == j && j != h)
             {
-                s->saved_ns += fam.fns[j].backend_ns;
+                s->saved_ns += mg.fns[j].backend_ns;
             }
         }
         if (variants[h] < 2 && g != 0)
@@ -446,15 +449,15 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
             }
             for (uint32_t j = next[h]; j != UINT32_MAX; j = next[j])
             {
-                if (fam.fns[j].code[k].imm != x->code[k].imm)
+                if (mg.fns[j].code[k].imm != x->code[k].imm)
                 {
                     params++;
                     break;
                 }
             }
         }
-        s->families++;
-        s->fam_members += members[h];
+        s->mergeable++;
+        s->merge_members += members[h];
         s->saved_bodies += variants[h] - 1;
         s->saved_insts += (uint64_t)(variants[h] - 1) * x->n;
         s->params_sum += params;
@@ -478,7 +481,7 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
         }
         if (x->leaf)
         {
-            s->leaf_families++;
+            s->leaf_mergeable++;
             s->leaf_saved += variants[h] - 1;
         }
         for (int t = 0; t < ntop; t++) // the largest, by instructions saved
@@ -486,8 +489,8 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
             uint64_t saved = (uint64_t)(variants[h] - 1) * x->n;
             if (!top[t].members || saved > (uint64_t)(top[t].variants - 1) * top[t].n)
             {
-                memmove(&top[t + 1], &top[t], (size_t)(ntop - t - 1) * sizeof(FamTop));
-                top[t] = (FamTop){(uint32_t)h, members[h], variants[h], params, x->n};
+                memmove(&top[t + 1], &top[t], (size_t)(ntop - t - 1) * sizeof(MergeTop));
+                top[t] = (MergeTop){(uint32_t)h, members[h], variants[h], params, x->n};
                 break;
             }
         }
@@ -502,17 +505,20 @@ static void group(int g, FamStats *s, FamTop *top, int ntop)
     free(last);
 }
 
-void mir_family_report(void)
+void mir_merge_report(void)
 {
-    if (!fam_enabled() || !fam.n)
+    if (!merge_enabled() || !mg.n)
     {
         return;
     }
     uint64_t t = clock_ns();
     static const char *names[3] = {"exact", "strict", "loose"};
-    FamStats st[3];
-    enum { NTOP = 5 };
-    FamTop top[3][NTOP];
+    MergeStats st[3];
+    enum
+    {
+        NTOP = 5
+    };
+    MergeTop top[3][NTOP];
     memset(st, 0, sizeof(st));
     memset(top, 0, sizeof(top));
     for (int g = 0; g < 3; g++)
@@ -522,50 +528,55 @@ void mir_family_report(void)
     uint64_t group_ns = clock_ns() - t;
     uint32_t spec = 0, helpers = 0, leaves = 0;
     uint64_t backend = 0;
-    for (size_t i = 0; i < fam.n; i++)
+    for (size_t i = 0; i < mg.n; i++)
     {
-        backend += fam.fns[i].backend_ns;
-        spec += fam.fns[i].generic != 0;
-        helpers += fam.fns[i].helper;
-        leaves += fam.fns[i].leaf;
+        backend += mg.fns[i].backend_ns;
+        spec += mg.fns[i].generic != 0;
+        helpers += mg.fns[i].helper;
+        leaves += mg.fns[i].leaf;
     }
     FILE *o = stderr;
-    fprintf(o, "families: %zu functions (%u specializations, %u made by the compiler, %u leaves), "
-               "%zu instructions\n",
-            fam.n, spec, helpers, leaves, fam.insts);
-    fprintf(o, "families: exact   %u groups of %u functions (%u bodies beyond the first: what "
-               "identical-code folding can already drop)\n",
+    fprintf(o,
+            "merge: %zu functions (%u specializations, %u made by the compiler, %u leaves), "
+            "%zu instructions\n",
+            mg.n, spec, helpers, leaves, mg.insts);
+    fprintf(o,
+            "merge: exact   %u groups of %u functions (%u bodies beyond the first: what "
+            "identical-code folding can already drop)\n",
             st[0].groups, st[0].members, st[0].members - st[0].groups);
-    fprintf(o, "families: backend %.3f ms generating them all; on bodies beyond the first: exact "
-               "%.3f ms, strict %.3f ms, loose %.3f ms\n",
+    fprintf(o,
+            "merge: backend %.3f ms generating them all; on bodies beyond the first: exact "
+            "%.3f ms, strict %.3f ms, loose %.3f ms\n",
             (double)backend / 1e6, (double)st[0].saved_ns / 1e6, (double)st[1].saved_ns / 1e6,
             (double)st[2].saved_ns / 1e6);
     for (int g = 1; g < 3; g++)
     {
-        const FamStats *s = &st[g];
-        fprintf(o,
-                "families: %-7s %u families of %u functions, %llu bodies and %llu instructions "
-                "not generated; parameters %.1f mean, %u max; by origin %u generic, %u hand-written, "
-                "%u mixed, %u compiler-made; leaves %u families, %llu bodies\n",
-                names[g], s->families, s->fam_members, (unsigned long long)s->saved_bodies,
-                (unsigned long long)s->saved_insts,
-                s->families ? (double)s->params_sum / s->families : 0.0, s->params_max, s->generic,
-                s->hand, s->mixed, s->helper, s->leaf_families, (unsigned long long)s->leaf_saved);
+        const MergeStats *s = &st[g];
+        fprintf(
+            o,
+            "merge: %-7s %u mergeable groups of %u functions, %llu bodies and %llu instructions "
+            "not generated; parameters %.1f mean, %u max; by origin %u generic, %u hand-written, "
+            "%u mixed, %u compiler-made; leaves %u groups, %llu bodies\n",
+            names[g], s->mergeable, s->merge_members, (unsigned long long)s->saved_bodies,
+            (unsigned long long)s->saved_insts,
+            s->mergeable ? (double)s->params_sum / s->mergeable : 0.0, s->params_max, s->generic,
+            s->hand, s->mixed, s->helper, s->leaf_mergeable, (unsigned long long)s->leaf_saved);
     }
-    fprintf(o, "families: cost %.3f ms observing, %.3f ms grouping, %zu B kept\n",
-            (double)fam.ns / 1e6, (double)group_ns / 1e6, fam.bytes);
-    for (int g = 1; fam.verbose && g < 3; g++)
+    fprintf(o, "merge: cost %.3f ms observing, %.3f ms grouping, %zu B kept\n", (double)mg.ns / 1e6,
+            (double)group_ns / 1e6, mg.bytes);
+    for (int g = 1; mg.verbose && g < 3; g++)
     {
         for (int k = 0; k < NTOP && top[g][k].members; k++)
         {
-            const FamFn *x = &fam.fns[top[g][k].first];
+            const MergeFn *x = &mg.fns[top[g][k].first];
             int len = 0;
             const char *name = x->sym && !x->helper ? symbol_name(x->sym, &len) : "(compiler-made)";
             if (!len)
             {
                 len = (int)strlen(name);
             }
-            fprintf(o, "families: %-7s %.*s: %u functions, %u variants, %u parameters, %u instructions\n",
+            fprintf(o,
+                    "merge: %-7s %.*s: %u functions, %u variants, %u parameters, %u instructions\n",
                     names[g], len, name, top[g][k].members, top[g][k].variants, top[g][k].params,
                     top[g][k].n);
         }

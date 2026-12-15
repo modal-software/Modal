@@ -139,12 +139,12 @@ static void emit_mir(MirFunc *f)
     }
     audit_function(f);
     note_trap_codes(f);
-    mir_family_observe(f);
-    uint64_t t = mir_family_on() ? clock_ns() : 0;
+    mir_merge_observe(f);
+    uint64_t t = mir_merge_on() ? clock_ns() : 0;
     codegen.backend->function_mir(&codegen.job, f);
     if (t)
     {
-        mir_family_generated(clock_ns() - t);
+        mir_merge_generated(clock_ns() - t);
     }
 }
 
@@ -258,15 +258,15 @@ int codegen_finish(void)
             {
                 mir_print(&f, COMPILE_OUT);
             }
-            mir_family_observe(&f);
-            uint64_t tf = mir_family_on() ? clock_ns() : 0;
+            mir_merge_observe(&f);
+            uint64_t tf = mir_merge_on() ? clock_ns() : 0;
             codegen.backend->function_mir(&codegen.job, &f);
             if (tf)
             {
-                mir_family_generated(clock_ns() - tf);
+                mir_merge_generated(clock_ns() - tf);
             }
         }
-        mir_family_report();
+        mir_merge_report();
     }
     int errors = codegen.backend->end(&codegen.job);
     phase_end(PHASE_EMIT, t);
