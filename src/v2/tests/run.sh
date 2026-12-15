@@ -1022,6 +1022,27 @@ expect_output "a whole module's functions main does not reach are not generated"
 export MODAL_EMIT=eager
 expect_output "MODAL_EMIT=eager generates every function lowered, as before" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
 unset MODAL_EMIT
+awk 'BEGIN { print "print := import(\"std\").io.print\nu64 seed = 3"
+    split("cold hot", names, " ")
+    for (k = 1; k <= 2; k++) { printf "%s(a: u64, b: u64): u64 {\n    return 0", names[k]
+        for (j = 0; j < 12; j++) printf " + (a + %d) * (b + %d)", j + k, j + 1
+        print "\n}" }
+    print "run(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, acc + hot(acc, i)) }\n}"
+    print "main(): u8 {\n    print(run(5, cold(seed, seed)))\n    return 0\n}" }' > "$SC/order.modal"
+got=$(MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
+if [ "$got" = "order main order cold order run order hot " ]; then
+    echo "ok    the functions main reaches are generated callers first, each callee after its caller"
+else
+    echo "FAIL  the functions main reaches are generated callers first, each callee after its caller (got: $got)"
+    fail=1
+fi
+got=$(MODAL_ORDER=lowered,print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
+if [ "$got" = "order cold order hot order run order main " ]; then
+    echo "ok    MODAL_ORDER=lowered generates them in the order lowered, as before"
+else
+    echo "FAIL  MODAL_ORDER=lowered generates them in the order lowered, as before (got: $got)"
+    fail=1
+fi
 awk 'BEGIN { n = 100000
     for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1
     printf "[]u8 f%d(xs: []u8): xs[..1]\nmain(): u8 { [3]u8 a = {}\n v := f0(a)\n return u8(v.len) }\n", n }' > "$SC/chain.modal"
