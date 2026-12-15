@@ -156,7 +156,7 @@ pronta, sem LLVM IR e sem segunda passada de otimização.
 ## Próximos passos
 
 1. Ordenar as funções alcançadas pelo grafo de chamadas antes de emitir: quem chama perto de quem
-   é chamado, e o código frio no fim. Agora o conjunto é conhecido antes da emissão.
+   é chamado, e o código frio no fim. Feito em [study-order.md](study-order.md).
 2. Reduzir o custo de memória em programas onde quase tudo é alcançado, como `reached`. As opções
    são começar a emitir assim que `main` for baixada, para o que ela já alcança, ou guardar menos
    por função.
