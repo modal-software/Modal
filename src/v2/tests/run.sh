@@ -1030,10 +1030,10 @@ awk 'BEGIN { print "print := import(\"std\").io.print\nu64 seed = 3"
     print "run(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, acc + hot(acc, i)) }\n}"
     print "main(): u8 {\n    print(run(5, cold(seed, seed)))\n    return 0\n}" }' > "$SC/order.modal"
 got=$(MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
-if [ "$got" = "order main order cold order run order hot " ]; then
-    echo "ok    the functions main reaches are generated callers first, each callee after its caller"
+if [ "$got" = "order main order run order hot order cold " ]; then
+    echo "ok    the functions main reaches are generated callers first, the loop and what it calls before the rest"
 else
-    echo "FAIL  the functions main reaches are generated callers first, each callee after its caller (got: $got)"
+    echo "FAIL  the functions main reaches are generated callers first, the loop and what it calls before the rest (got: $got)"
     fail=1
 fi
 got=$(MODAL_ORDER=lowered,print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
@@ -1042,6 +1042,25 @@ if [ "$got" = "order cold order hot order run order main " ]; then
 else
     echo "FAIL  MODAL_ORDER=lowered generates them in the order lowered, as before (got: $got)"
     fail=1
+fi
+if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's system calls)
+    rm -f "$SC/order.prof" "$SC/order.prof.keys"
+    MODAL_PROFILE_GEN="$SC/order.prof" $BIN --backend native -o "$SC/order.gen" "$SC/order.modal" >/dev/null 2>&1
+    out=$("$SC/order.gen" 2>&1)
+    got="$(sed 's/.*://' "$SC/order.prof.keys" 2>/dev/null | tr '\n' ' ')$(od -An -tu8 -w16 "$SC/order.prof" 2>/dev/null | tr -s ' \n' ' ')"
+    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0  1 0 5 0 1 5 1 0 " ]; then
+        echo "ok    MODAL_PROFILE_GEN: the program counts each function's entries and loop turns, and writes them when main returns"
+    else
+        echo "FAIL  MODAL_PROFILE_GEN: the program counts each function's entries and loop turns, and writes them when main returns (got: $out / $got)"
+        fail=1
+    fi
+    got=$(MODAL_PROFILE_PRINT=1 MODAL_PROFILE_USE="$SC/order.prof" MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order\|^profile' | tr '\n' ' ')
+    if [ "$got" = "profile 4 of 4 functions measured order main order run order hot order cold " ]; then
+        echo "ok    MODAL_PROFILE_USE: the next compilation finds every function in the profile"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: the next compilation finds every function in the profile (got: $got)"
+        fail=1
+    fi
 fi
 awk 'BEGIN { n = 100000
     for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1

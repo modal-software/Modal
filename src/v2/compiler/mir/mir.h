@@ -224,9 +224,14 @@ int mir_next_helper(MirFunc *out);
 int mir_clause_hold(const MirFunc *f);
 int mir_clause_merge(const MirFunc *g, MirFunc *out);
 int mir_clause_release(MirFunc *out);
+// The slots of an instruction from slot `from` up moved to `to` (a frame grown or shrunk: its
+// window moves with it).
+void mir_reframe(MirInst *in, uint32_t from, uint32_t to);
 
 // Module-level variables live at the bottom of the value stack: how many there are (for the
 // entry, which puts main's frame after them).
 uint32_t mir_global_count(void);
+// n more slots after them (the profile's counters, registry.c): the first one's index.
+uint32_t mir_global_reserve(uint32_t n);
 
 #endif // MODAL_V2_MIR_H

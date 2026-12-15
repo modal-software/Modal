@@ -120,7 +120,10 @@ O fluxo pede layout global no estilo do Propeller, a partir de contagens. Este p
 funções desse layout: decide a ordem antes de emitir, sem passar por um linker nem por uma
 ferramenta externa, e sem nada do LLVM. O que falta para o layout completo:
 
-1. **Contagens medidas.** O PGO próprio troca as estimativas dos passos 1 e 2.
+1. **Contagens medidas.** Feito em [study-pgo.md](study-pgo.md): o PGO próprio troca as
+   estimativas pelas entradas e voltas medidas. Esse passo também acrescentou o "calor" de cada
+   função (as voltas dos seus laços) à ordem por estimativa, o que muda a ordem de programas com
+   laços; os números desta página são de antes dessa mudança.
 2. **Blocos dentro da função e divisão quente/fria.** O Propeller também ordena os blocos de cada
    função e separa as partes frias. Isso pede que o backend saiba emitir uma função em mais de um
    pedaço.

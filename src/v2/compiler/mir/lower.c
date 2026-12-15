@@ -91,6 +91,13 @@ uint32_t mir_global_count(void)
     return nglobals;
 }
 
+uint32_t mir_global_reserve(uint32_t n)
+{
+    uint32_t at = nglobals;
+    nglobals += n;
+    return at;
+}
+
 // Is this symbol a module-level variable (and not a constant that folds)? Its initializer, if
 // any, goes to *init (a node of its own file).
 static int is_global(SymId s, NodeId *init)
@@ -770,6 +777,11 @@ static void reframe_inst(MirInst *in, uint32_t from, uint32_t to)
     default: // LABEL, CALL, RET, JUMP: no slot
         break;
     }
+}
+
+void mir_reframe(MirInst *in, uint32_t from, uint32_t to)
+{
+    reframe_inst(in, from, to);
 }
 
 int mir_clause_merge(const MirFunc *g, MirFunc *out)
