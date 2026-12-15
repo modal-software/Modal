@@ -1,0 +1,17 @@
+-- std/array.modal's functions as stages (study, I1): `xs.(each(f))` is `each(xs, f)`, its value given first.
+-- A `.(nil: ...)` after the stage takes find's nil.
+print := import("std").io.print
+u64 twice(x: u32): u64(x) * 2
+main(): u8 {
+    [4]u32 xs
+    xs[2] = 5
+    xs[3] = 1
+    xs.(each(v: print(v)))
+    t := xs.(fold(u64(0), (acc, v): acc + u64(v)))
+    print(t)
+    ys := xs.(map(twice))
+    ys.(each((i, v): print(i, v)))
+    f := xs.(find(v: v > 3)).(nil: 99)
+    print(f)
+    return 0
+}

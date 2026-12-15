@@ -1,0 +1,37 @@
+-- `==` reads every field of the structs it compares, so a field nothing else reads keeps its
+-- bytes when its struct is compared (std.md §10): aside, kind and code are only written here,
+-- and `==` tells two values apart by them. A field every write gives the same constant needs no
+-- bytes even then: every value holds it (tagged.mark). make and swap are generated before main,
+-- which compares: the structs were laid out without aside by then, and the program is compiled
+-- again with it.
+print := import("std").io.print
+quiet: struct { u8 seen, u8 aside, u16 kind }
+inner: struct { u32 code, u8 tag }
+outer: struct { u8 id, inner in, [2]inner more }
+tagged: struct { u8 v, u8 mark }
+make(u8 a): quiet { return quiet{ seen: 1, aside: a, kind: 7 } }
+swap(o: *outer, u32 c) {
+    o.more[1].code = c
+}
+differs(): bool { return make(1) != make(2) }
+seen := differs()   -- run by the compiler
+main(): u8 {
+    quiet q = make(2)
+    quiet r = make(3)
+    print(q == r, q != r, q.seen)
+    r.aside = 2
+    print(q == r, q != r)
+    outer a = {}
+    a.in.code = 5
+    a.in.tag = 1
+    outer b = a
+    print(a == b, a.id, a.in.tag)
+    swap(&b, 9)
+    print(a == b)
+    swap(&a, 9)
+    print(a == b, seen)
+    t := tagged{ v: 1, mark: 7 }
+    w := tagged{ v: 2, mark: 7 }
+    print(t == w, t != w, t.mark)
+    return 0
+}

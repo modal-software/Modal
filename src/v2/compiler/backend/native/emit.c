@@ -343,9 +343,9 @@ static void a64_imm(int d, uint64_t v);
 
 // A string: its length and bytes are placed in the code, right after the instructions that
 // store their address in slot d; the code jumps over them. No absolute address is written.
-static void emit_string(uint32_t d, const MirString *str)
+static void emit_string(uint32_t d, const MirString *str, int bytes)
 {
-    size_t data = 8 + str->len;
+    size_t data = (bytes ? 0 : 8) + str->len; // (MIR_STR_BYTES: a []u8's, no length word)
     size_t padded = (data + 3) & ~(size_t)3;
     if (nat.arch->cpu == CPU_ARM64)
     {
@@ -374,7 +374,7 @@ static void emit_string(uint32_t d, const MirString *str)
         put32((uint32_t)padded);
     }
     uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
+    put_bytes(&len, bytes ? 0 : 8);
     put_bytes(str->bytes, str->len);
     static const uint8_t zero[4] = {0};
     put_bytes(zero, padded - data);
@@ -1986,7 +1986,8 @@ static void regs_restore(void)
 // A string: its length and bytes in the code, after the instruction that takes its address.
 static void regs_string(const MirInst *in, const MirString *str)
 {
-    size_t data = 8 + str->len;
+    int bytes = in->sub == MIR_STR_BYTES; // a []u8's: no length word
+    size_t data = (bytes ? 0 : 8) + str->len;
     size_t padded = (data + 3) & ~(size_t)3;
     int r = R(in->d);
     if (nat.arch->cpu == CPU_ARM64)
@@ -2011,7 +2012,7 @@ static void regs_string(const MirInst *in, const MirString *str)
         set32(disp_at, (uint32_t)(nat.len - (disp_at + 4)));
     }
     uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
+    put_bytes(&len, bytes ? 0 : 8);
     put_bytes(str->bytes, str->len);
     static const uint8_t zero[4] = {0};
     put_bytes(zero, padded - data);
@@ -2414,6 +2415,11 @@ static void emit_regs(const MirFunc *f)
                 emit(ST_guarded_call, H(f->frame_size), in->var, 0, (SymId)in->imm, 0);
                 break;
             }
+            if (in->sub == MIR_CALL_SYS) // a system call: its values in the window, as a call's
+            {
+                emit(ST_sys, H(f->frame_size), 0, 0, 0, 0);
+                break;
+            }
             regs_call(f, (SymId)in->imm);
             break;
         case MIR_RET:
@@ -2647,6 +2653,11 @@ static void emit_stencils(const MirFunc *f)
                 emit(ST_tail, 0, 0, 0, (SymId)in->imm, 0);
                 break;
             }
+            if (in->sub == MIR_CALL_SYS)
+            {
+                emit(ST_sys, f->frame_size, 0, 0, 0, 0);
+                break;
+            }
             emit(in->sub == MIR_CALL_GUARD ? ST_guarded_call : ST_call, f->frame_size,
                  in->sub == MIR_CALL_GUARD ? in->var : 0, 0, (SymId)in->imm, 0);
             break;
@@ -2654,7 +2665,7 @@ static void emit_stencils(const MirFunc *f)
             emit(ST_ret, 0, 0, 0, 0, 0);
             break;
         case MIR_STR:
-            emit_string(in->d, &f->strings[in->imm]);
+            emit_string(in->d, &f->strings[in->imm], in->sub == MIR_STR_BYTES);
             break;
         case MIR_WRITE:
             emit(st_write[in->sub] + (in_acc && acc_operand(in) ? 1 : 0), in->a, 0, 0, 0, 0);
@@ -2945,11 +2956,158 @@ static void note_const_main(const MirFunc *f)
     nat.const_status = status;
 }
 
+// What a function's emission left in `nat`, from where it started (the marks): its code, its
+// calls (to Modal functions, by symbol; into the runtime; to the C library), its range's facts
+// and whether it got registers. Emission reads the MIR and nothing else, and the code holds no
+// absolute address (strings live in it): the same bytes fit wherever the function starts.
+static struct
+{
+    size_t start, calls, rts, exts, order;
+    uint32_t regs;
+} mark;
+
 static void native_function(const BackendJob *job, const MirFunc *f)
 {
     (void)job;
     note_const_main(f);
+    mark.start = nat.len;
+    mark.calls = nat.ncalls;
+    mark.rts = nat.nrtcalls;
+    mark.exts = nat.nexterns;
+    mark.order = nat.norder;
+    mark.regs = nat.regs_functions;
     emit_mir(f);
+}
+
+typedef struct
+{
+    uint32_t len, ncalls, nrt, next;
+    uint32_t frame, uses, saved, call_frame;
+    uint64_t out;
+    uint32_t regs, pad;
+} FragmentHead;
+
+typedef struct
+{
+    uint32_t at, ref; // at: from the function's start; ref: the callee (ref()) or the runtime call
+    int8_t addend;
+    uint8_t reloc;
+    uint16_t pad;
+} FragmentFix;
+
+static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId))
+{
+    (void)job;
+    *out = NULL;
+    if (nat.norder != mark.order + 1)
+    {
+        return 0;
+    }
+    const struct FnRange *r = &nat.order[nat.norder - 1];
+    FragmentHead h = {(uint32_t)(nat.len - mark.start), (uint32_t)(nat.ncalls - mark.calls),
+                      (uint32_t)(nat.nrtcalls - mark.rts), (uint32_t)(nat.nexterns - mark.exts),
+                      r->frame, r->uses, r->saved, r->call_frame, r->out,
+                      nat.regs_functions - mark.regs, 0};
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    size_t total = sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix);
+    uint8_t *b = (uint8_t *)calloc(1, total);
+    memcpy(b, &h, sizeof(h));
+    memcpy(b + sizeof(h), nat.code + mark.start, h.len);
+    FragmentFix *x = (FragmentFix *)(void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        const Fixup *c = &nat.calls[mark.calls + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), ref(c->ref), c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        const Fixup *c = &nat.rtcalls[mark.rts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->ref, c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        const MachoImportCall *c = &nat.externs[mark.exts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->sym, 0, 0, 0};
+    }
+    *out = b;
+    return total;
+}
+
+static size_t native_fragment_named(const uint8_t *b, size_t size, SymId (*sym)(uint32_t), uint8_t **out)
+{
+    FragmentHead h;
+    *out = NULL;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    uint8_t *c = (uint8_t *)malloc(size);
+    memcpy(c, b, size);
+    FragmentFix *x = (FragmentFix *)(void *)(c + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        x[k].ref = sym(x[k].ref);
+    }
+    *out = c;
+    return size;
+}
+
+static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b, size_t size,
+                               SymId (*sym)(uint32_t))
+{
+    (void)job;
+    FragmentHead h;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    const FragmentFix *x = (const FragmentFix *)(const void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        if (!sym(x[k].ref))
+        {
+            return 0;
+        }
+    }
+    fn_at_fit();
+    nat.fn_at[fn] = nat.len;
+    begin_range(fn);
+    struct FnRange *r = &nat.order[nat.norder - 1];
+    r->frame = h.frame;
+    r->uses = h.uses;
+    r->saved = h.saved;
+    r->call_frame = h.call_frame;
+    r->out = h.out;
+    size_t start = nat.len;
+    put_bytes(b + sizeof(h), h.len);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        push_fixup(REGION_CALLS, &nat.calls, &nat.ncalls, &nat.calls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, sym(x->ref)});
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        push_fixup(REGION_RTCALLS, &nat.rtcalls, &nat.nrtcalls, &nat.rtcalls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, x->ref});
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        push_extern(start + x->at, x->ref);
+    }
+    nat.regs_functions += h.regs;
+    return 1;
 }
 
 // The entry of a constant program: write(1, text, len), then return the status. No value stack,
@@ -3018,8 +3176,8 @@ static size_t const_entry(void)
 //   - the runtime context and its output buffer, in the entry's frame;
 //   - the runtime functions at the bottom of the deepest chain.
 // So the value stack is sized exactly instead of a fixed 512 KB, and a program over the budgets
-// its mod.modal sets (max_code, max_ram) is an error now, not a crash on the device.
-// A program that calls itself has no known depth: it gets `stack` bytes (mod.modal, 512 KB if
+// its build.modal sets (max_code, max_ram) is an error now, not a crash on the device.
+// A program that calls itself has no known depth: it gets `stack` bytes (build.modal, 512 KB if
 // not set), and the report names a function of the cycle.
 
 typedef struct
@@ -3228,15 +3386,13 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
     }
     uint64_t ram = entry + calls + runtime;
     uint64_t code = nat.len;
-    // On bare metal the memory map is the budget unless mod.modal asks for less.
+    // On bare metal the memory map is the budget unless build.modal asks for less.
     int bare = target_get()->os == TOS_NONE;
-    uint64_t max_code = domain_config_int(u->domain, "max_code",
-                                          bare ? domain_config_int(u->domain, "flash_size", 0) : 0);
-    uint64_t max_ram = domain_config_int(u->domain, "max_ram",
-                                         bare ? domain_config_int(u->domain, "ram_size", 0) : 0);
+    uint64_t max_code = build_config_int("max_code", bare ? build_config_int("flash_size", 0) : 0);
+    uint64_t max_ram = build_config_int("max_ram", bare ? build_config_int("ram_size", 0) : 0);
     int len = 0;
     const char *rec = sn.recursive ? symbol_name(sn.recursive, &len) : "";
-    if (cx.stats)
+    if (opt.stats)
     {
         printf("memory    code %llu B, ram %llu B: value stack %llu B (%llu slots, %s), output "
                "%llu B, %u nested calls %llu B, runtime %llu B, entry %llu B\n",
@@ -3258,24 +3414,24 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
     if (max_code && code > max_code)
     {
         diag_at(u, at, "error",
-                "the program's code is %llu bytes, over max_code = %llu (mod.modal)",
+                "the program's code is %llu bytes, over max_code = %llu (build.modal)",
                 (unsigned long long)code, (unsigned long long)max_code);
         errors++;
     }
     if (max_ram && ram > max_ram)
     {
         diag_at(u, at, "error",
-                "the program needs %llu bytes of memory, over max_ram = %llu (mod.modal): value "
+                "the program needs %llu bytes of memory, over max_ram = %llu (build.modal): value "
                 "stack %llu, output buffer %llu, %u nested calls %llu, runtime %llu, entry "
                 "%llu%s%.*s%s",
                 (unsigned long long)ram, (unsigned long long)max_ram,
                 (unsigned long long)(slots * 8), (unsigned long long)outbuf, sn.levels,
                 (unsigned long long)calls, (unsigned long long)runtime,
                 (unsigned long long)(entry - round16(slots * 8) - round16(outbuf)),
-                sn.recursive ? ". The value stack is `stack` from mod.modal, because '" : "", len,
+                sn.recursive ? ". The value stack is `stack` from build.modal, because '" : "", len,
                 rec,
                 sn.recursive
-                    ? "' calls itself: set `stack` in mod.modal to the bytes its calls may take"
+                    ? "' calls itself: set `stack` in build.modal to the bytes its calls may take"
                     : "");
         errors++;
     }
@@ -3481,13 +3637,13 @@ static int memory_map(Unit *u, MemoryMap *map, uint32_t at)
     int missing = 0;
     for (int i = 0; i < 4; i++)
     {
-        *v[i] = domain_config_int(u->domain, keys[i], UINT64_MAX);
+        *v[i] = build_config_int(keys[i], UINT64_MAX);
         missing |= *v[i] == UINT64_MAX;
     }
     if (missing)
     {
         diag_at(u, at, "error",
-                "target %s runs without a system: its mod.modal gives the memory map "
+                "target %s runs without a system: its build.modal gives the memory map "
                 "(flash_origin, flash_size, ram_origin, ram_size)",
                 target_get()->name);
         return 0;
@@ -3524,7 +3680,7 @@ static int native_end(const BackendJob *job)
     uint64_t slots = mir_global_count() + (sn.slots ? sn.slots : 1);
     if (sn.recursive)
     {
-        slots = mir_global_count() + domain_config_int(u->domain, "stack", 512 * 1024) / 8;
+        slots = mir_global_count() + build_config_int("stack", 512 * 1024) / 8;
     }
     int writes_out =
         0; // a stencil writes to the system output (a trap only flushes what they wrote)
@@ -3555,7 +3711,7 @@ static int native_end(const BackendJob *job)
         }
         writes_out = 0;
     }
-    uint64_t outbuf = writes_out ? domain_config_int(u->domain, "output_buffer", 4096)
+    uint64_t outbuf = writes_out ? build_config_int("output_buffer", 4096)
                       : direct   ? 0
                                  : 16;
     if (writes_out && sn.out != OUT_UNKNOWN && sn.out < outbuf)
@@ -3730,12 +3886,16 @@ static int native_end(const BackendJob *job)
         }
         return 0;
     }
-    if (target_get()->os != TOS_LINUX &&
+    // (a Linux executable is measured with its system layer, below; run in memory, without it)
+    if ((target_get()->os != TOS_LINUX || !job->out) &&
         memory_report(u, sn, slots, outbuf, entry_st, SYM(entry)->tok))
     {
         return 1;
     }
-
+    if (!job->out)
+    {
+        return 0; // `--run` in memory: the code stays in nat for native_run
+    }
     // An executable, written and signed here; or an object file when asked for one (x.o).
     if (target_get()->os == TOS_LINUX)
     {
@@ -3756,10 +3916,6 @@ static int native_end(const BackendJob *job)
             return 1;
         }
         return 0;
-    }
-    if (!job->out)
-    {
-        return 0; // `--run` in memory: the code stays in nat for native_run
     }
     const char *base = job->path ? strrchr(job->path, '/') : NULL;
     const char *ident = base ? base + 1 : job->path ? job->path : "a.out";
@@ -3798,11 +3954,12 @@ static int native_end(const BackendJob *job)
     return 0;
 }
 
-// `--run`: a macOS program for this CPU runs in the compiler's process (run.c).
+// `--run`: a program for this CPU and this system runs in the compiler's process (run.c). Its
+// calls to `write` and `exit` go to the compiler's own, on macOS and on Linux alike.
 static int native_can_run(void)
 {
     const MachineTarget *t = target_get();
-    return t->os == TOS_MACOS && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
+    return t->os == target_host()->os && t->os != TOS_NONE && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
 }
 
 static int native_run(const BackendJob *job)
@@ -3828,6 +3985,9 @@ void backend_native_init(Backend *b)
     b->begin = x86 ? begin_x86_64 : begin_arm64;
     b->function_mir = native_function;
     b->end = native_end;
+    b->fragment_take = native_fragment_take;
+    b->fragment_put = native_fragment_put;
+    b->fragment_named = native_fragment_named;
     b->can_run = native_can_run;
     b->run = native_run;
 }

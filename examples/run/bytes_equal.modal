@@ -1,0 +1,41 @@
+-- `==` and `!=` of two views: equal lengths and equal bytes. A []u8 against a short literal is
+-- compared in place, word by word; two values the run makes, by one routine per program.
+-- `[..]T` of numbers or bools compares the same way; a match takes a []u8 by its text, or a name.
+print := import("std").io.print
+
+bool same(a: [..]u32, b: [..]u32): a == b
+bool differ([]u8 a, []u8 b): a != b
+u8 answer([]u8 s): if s { "yes": 1, "no": 2, _: 0 }
+[]u8 key = "key"
+u8 named([]u8 s): if s { key: 1, _: 0 }
+
+-- how many times w is in s
+u64 count([]u8 s, []u8 w, u64 i, u64 n) {
+    if i + w.len > s.len { return n }
+    if s[i..][..w.len - 1] == w { return count(s, w, i + 1, n + 1) }
+    return count(s, w, i + 1, n)
+}
+
+-- run by the compiler: the same answers
+found := count("one two one two one, and some text past the inline limit", "one", 0, 0)
+long_differ := differ("some text longer than the inline limit of thirty-two", "some text longer than the inline limit of thirty-twO")
+
+main(): u8 {
+    s := "hello"
+    t := "hello"
+    print(s == t, s != t, s == "help", s[2..] == "llo", s[..1] == "he", "" == s[5..])
+    print(answer("yes"), answer("no"), answer(s), named("key"), named(s[..2]), named("kez"))
+    [3]u32 a = {}
+    [3]u32 b = {}
+    print(same(a, b), a == b)
+    b[2] = 7
+    print(same(a, b), a == b, a[..1] == b[..1], &a[1..] == b[1..])
+    long := "a text longer than thirty-two bytes, compared by the routine"
+    print(long == "a text longer than thirty-two bytes, compared by the routine", long == s, long[2..][..3] == "text")
+    print(differ(long, long[..4]), key == "key", key != "kez", count("abcabcab", "ab", 0, 0))
+    [4]u8 c = {}
+    c[0] = 104
+    print(c[..0] == "h", c == "h", c[1..] == "\0\0\0", c == "h\0\0\0")
+    print(found, long_differ)
+    return 0
+}

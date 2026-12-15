@@ -1,0 +1,17 @@
+-- `[.]T` results that give no length, two lengths, or another element type (study, I3).
+[.]u32 none(u32 n) {
+    return none(n)
+}
+[.]u32 two(u32 n) {
+    [4]u32 a
+    [5]u32 b
+    if n { 0: return a, _: return b }
+}
+[.]u8 elem() {
+    [4]u32 a
+    return a
+}
+[.]u8 x
+main(): u8 {
+    return 0
+}

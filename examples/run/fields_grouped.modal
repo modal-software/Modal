@@ -8,7 +8,7 @@ p: struct {
     w: u32
 }
 main(): u8 {
-    q := p{ x: 1, y: 2, z: 3, tag: 4, b: 5, w: 6 }
+    p q = p{ x: 1, y: 2, z: 3, tag: 4, b: 5, w: 6 }
     q.y = 20
     total = q.x + q.y
     count = 2

@@ -46,7 +46,7 @@ main(): u8 {
     k = 100
     print(s(), s(), s)
 
-    sp := span{ lo: 2, hi: 9 }
+    span sp = span{ lo: 2, hi: 9 }
     w := sp.width()
     g := sp.grow(1)
     print(w(), g(), g(), w(), w, g)

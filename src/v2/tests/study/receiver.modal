@@ -1,0 +1,31 @@
+-- A method on a module-level struct, on a struct field of a local, and with an argument that
+-- changes the module-level receiver first. Found while consolidating the study: the native
+-- backend gave the method a copy, so its writes were lost (17 12; 7 1 2; 154).
+
+print := import("std").io.print
+
+counter: struct {
+    u64 n,
+}
+add(self: counter, a: u64): u64 {
+    self.n = self.n + a
+    return self.n
+}
+pair: struct {
+    counter left,
+    counter right,
+}
+
+counter c = counter{ n: 12 }
+
+u64 bump(u64 k) { c.n = c.n + 100; return k }
+
+main(): u8 {
+    u64 r = c.add(5)
+    print(r, c.n)
+    pair p = pair{ left: counter{ n: 1 }, right: counter{ n: 2 } }
+    u64 s = p.right.add(5)
+    print(s, p.left.n, p.right.n)
+    print(c.add(bump(3) + c.n))
+    return 0
+}

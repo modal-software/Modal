@@ -1,0 +1,124 @@
+-- A field or an element of a variable bound with `:=`, declared name-first, or a parameter name-first, is as immutable as it (R73);
+-- writing through a reference, and a type-first variable, are legal.
+holder: struct { []u8 b, u8 k }
+inner: struct { holder h }
+u64 loc() {
+    v := holder{ b: "x", k: 1 }
+    v.k = 7
+    w := inner{ h: holder{ b: "x", k: 1 } }
+    w.h.k = 7
+    [2]holder a = {}
+    c := a
+    c[0].k = 7
+    return 0
+}
+u64 p1(h: holder) {
+    h.k = 7
+    return 0
+}
+u64 p2(hs: [2]holder) {
+    hs[0].k = 7
+    return 0
+}
+u64 p3(w: inner) {
+    w.h.k = 7
+    return 0
+}
+g := holder{ b: "x", k: 1 }
+u64 m1() {
+    g.k = 7
+    return 0
+}
+-- the chain below has 70 fields: no depth lets a write through
+t0: struct { u8 k }
+t1: struct { t0 f }
+t2: struct { t1 f }
+t3: struct { t2 f }
+t4: struct { t3 f }
+t5: struct { t4 f }
+t6: struct { t5 f }
+t7: struct { t6 f }
+t8: struct { t7 f }
+t9: struct { t8 f }
+t10: struct { t9 f }
+t11: struct { t10 f }
+t12: struct { t11 f }
+t13: struct { t12 f }
+t14: struct { t13 f }
+t15: struct { t14 f }
+t16: struct { t15 f }
+t17: struct { t16 f }
+t18: struct { t17 f }
+t19: struct { t18 f }
+t20: struct { t19 f }
+t21: struct { t20 f }
+t22: struct { t21 f }
+t23: struct { t22 f }
+t24: struct { t23 f }
+t25: struct { t24 f }
+t26: struct { t25 f }
+t27: struct { t26 f }
+t28: struct { t27 f }
+t29: struct { t28 f }
+t30: struct { t29 f }
+t31: struct { t30 f }
+t32: struct { t31 f }
+t33: struct { t32 f }
+t34: struct { t33 f }
+t35: struct { t34 f }
+t36: struct { t35 f }
+t37: struct { t36 f }
+t38: struct { t37 f }
+t39: struct { t38 f }
+t40: struct { t39 f }
+t41: struct { t40 f }
+t42: struct { t41 f }
+t43: struct { t42 f }
+t44: struct { t43 f }
+t45: struct { t44 f }
+t46: struct { t45 f }
+t47: struct { t46 f }
+t48: struct { t47 f }
+t49: struct { t48 f }
+t50: struct { t49 f }
+t51: struct { t50 f }
+t52: struct { t51 f }
+t53: struct { t52 f }
+t54: struct { t53 f }
+t55: struct { t54 f }
+t56: struct { t55 f }
+t57: struct { t56 f }
+t58: struct { t57 f }
+t59: struct { t58 f }
+t60: struct { t59 f }
+t61: struct { t60 f }
+t62: struct { t61 f }
+t63: struct { t62 f }
+t64: struct { t63 f }
+t65: struct { t64 f }
+t66: struct { t65 f }
+t67: struct { t66 f }
+t68: struct { t67 f }
+t69: struct { t68 f }
+t70: struct { t69 f }
+u64 deep(d: t70) {
+    d.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.f.k = 7
+    return 0
+}
+-- legal:
+u64 loc2() {
+    holder v = holder{ b: "x", k: 1 }
+    v.k = 7
+    [2]holder a = {}
+    a[0].k = 7
+    return 0
+}
+u64 q(holder h) {
+    h.k = 7
+    return 0
+}
+u64 r(h: *holder) {
+    h.k = 7
+    return 0
+}
+main(): u8 { return 0 }

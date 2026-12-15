@@ -2,14 +2,19 @@
 //
 //   modal-v2 [options] file.modal
 #include <stdint.h>
+#ifndef _XOPEN_SOURCE // _GNU_SOURCE (the makefile, on glibc) already gives it
 #define _XOPEN_SOURCE 700
+#endif
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/cx.h"
 #include <limits.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -26,7 +31,7 @@ static int usage(const char *argv0)
             "  --backends       list the registered backends\n"
             "  --target NAME    machine and system to build for (native backend): arm64-macos,\n"
             "                   arm64-linux, x86_64-macos, x86_64-linux, and bare metal\n"
-            "                   arm64-none, x86_64-none (default: this Mac)\n"
+            "                   arm64-none, x86_64-none (default: this machine)\n"
             "  --ast            print the syntax tree of every loaded file\n"
             "  --syms           print the symbol table with visibility\n"
             "  --sig            print the derived contract of every domain\n"
@@ -38,7 +43,8 @@ static int usage(const char *argv0)
             "  --repeat N       compile N times in one process; --time shows the fastest run\n"
             "  --mir            print the MIR of every function generated (machine-code backends)\n"
             "  --cache          skip checking files that did not change (in .modal-cache, or\n"
-            "                   $MODAL_CACHE); check-only runs\n",
+            "                   $MODAL_CACHE); with -o or --run (native), keeps each function's\n"
+            "                   machine code instead\n",
             MODAL_VERSION, argv0, backend_default()->name);
     return 1;
 }
@@ -120,9 +126,14 @@ static int file_write(const char *path, const char *p, size_t len)
 // the system has to validate again (docs/p.md §2.2). A hit is exact: the kept source must be
 // byte-identical to this one, so a hash collision only costs a rebuild.
 // Returns the exit status of the program, or 1 if it could not be built.
+// `--run` builds with -O1 unless $CC says how: at -O0 a loop ran 5 to 6 times slower (183 against
+// 32 ms in the study's loop) for 9 to 31 ms less of cc, which the run cache below pays only once
+// per version of the program.
 static int build_and_run(const Backend *backend, const char *source, const char *tmp)
 {
-    const char *toolchain = getenv("CC") ? getenv("CC") : backend->toolchain;
+    char run_cc[256];
+    snprintf(run_cc, sizeof(run_cc), "%s -O1", backend->toolchain);
+    const char *toolchain = getenv("CC") ? getenv("CC") : run_cc;
     size_t len;
     char *text = file_read(source, &len);
     if (!text)
@@ -214,11 +225,201 @@ static void find_std(const char *argv0)
     snprintf(probe, sizeof(probe), "%s/mod.modal", dir);
     if (access(probe, R_OK) == 0)
     {
-        cx.std_dir = dir;
+        opt.std_dir = dir;
     }
 }
 
-int main(int argc, char **argv)
+// Held output: what a compilation prints to stdout while it runs (a print run while compiling,
+// --mir), kept in memory while the compilation may still be done again (`==` read a field the
+// structs were laid out without, below), so that nothing is printed twice. Its reports are not
+// held: they go to stderr when found (a second compilation happens only after none). Records of
+// one stream's bytes, [stream][length][bytes] (the stream is stdout's, 1).
+// (held and held_len are read by held_signal: a write is complete in them before held_len counts it)
+static char *volatile held;
+static volatile size_t held_len;
+static size_t held_cap, held_last = SIZE_MAX; // the record the next write extends
+
+static void held_add(char to, const char *buf, size_t n)
+{
+    size_t need = held_len + 1 + sizeof(size_t) + n;
+    if (need > held_cap)
+    {
+        held_cap = need > 2 * held_cap ? need : 2 * held_cap;
+        held = realloc(held, held_cap);
+        if (!held)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(1);
+        }
+    }
+    size_t len;
+    if (held_last == SIZE_MAX || held[held_last] != to)
+    {
+        held_last = held_len;
+        held[held_len] = to;
+        len = 0;
+        memcpy(held + held_len + 1, &len, sizeof(len));
+        held_len += 1 + sizeof(size_t);
+    }
+    memcpy(held + held_len, buf, n);
+    memcpy(&len, held + held_last + 1, sizeof(len));
+    len += n;
+    memcpy(held + held_last + 1, &len, sizeof(len));
+    held_len += n;
+}
+
+// The compiler stopped by a signal (a fault, an assert) while its output is held: what it printed
+// is written as it would have been without holding (stderr is unbuffered), with write(2) only, and
+// the signal is raised again with its default action, so the exit status is the signal's. The
+// handler runs on its own stack, so a stack overflow writes it too.
+static const int held_signals[] = {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL, SIGINT, SIGTERM, SIGHUP};
+#define HELD_SIGNALS (sizeof(held_signals) / sizeof(held_signals[0]))
+static struct sigaction held_old[HELD_SIGNALS];
+static stack_t held_old_stack;
+static char held_stack[64 * 1024];
+
+static volatile sig_atomic_t held_written; // (a later, different signal does not write it again)
+
+static void held_signal(int sig)
+{
+    int first = !held_written;
+    held_written = 1;
+    const char *h = first ? held : NULL;
+    size_t end = held_len;
+    for (size_t i = 0; h && i + 1 + sizeof(size_t) <= end;)
+    {
+        size_t len = 0, at = i + 1 + sizeof(size_t);
+        for (size_t k = 0; k < sizeof(size_t); k++) // (no memcpy: only what is safe in a handler)
+        {
+            ((char *)&len)[k] = h[i + 1 + k];
+        }
+        if (len > end - at)
+        {
+            len = end - at;
+        }
+        for (size_t off = 0; off < len;)
+        {
+            ssize_t w = write(h[i] == 1 ? 1 : 2, h + at + off, len - off);
+            if (w <= 0)
+            {
+                break;
+            }
+            off += (size_t)w;
+        }
+        i = at + len;
+    }
+    const char *j = first ? ct_journal : NULL; // (a compile-time evaluation under way: what it printed so far)
+    for (size_t off = 0, end_j = ct_journal_len; j && off < end_j;)
+    {
+        ssize_t w = write(1, j + off, end_j - off);
+        if (w <= 0)
+        {
+            break;
+        }
+        off += (size_t)w;
+    }
+    raise(sig); // (SA_RESETHAND: the default action, when the handler returns and unblocks it)
+}
+
+static void held_signals_set(int on)
+{
+    if (on)
+    {
+        stack_t st = {.ss_sp = held_stack, .ss_size = sizeof(held_stack)};
+        sigaltstack(&st, &held_old_stack);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = held_signal;
+        // No SA_NODEFER, and every held signal blocked while it runs: a second signal (`timeout`
+        // sends SIGTERM to the process and to its group) waits instead of ending the writes.
+        sa.sa_flags = SA_ONSTACK | SA_RESETHAND;
+        sigemptyset(&sa.sa_mask);
+        for (size_t i = 0; i < HELD_SIGNALS; i++)
+        {
+            sigaddset(&sa.sa_mask, held_signals[i]);
+        }
+        for (size_t i = 0; i < HELD_SIGNALS; i++)
+        {
+            sigaction(held_signals[i], &sa, &held_old[i]);
+        }
+        return;
+    }
+    for (size_t i = 0; i < HELD_SIGNALS; i++)
+    {
+        sigaction(held_signals[i], &held_old[i], NULL);
+    }
+    sigaltstack(&held_old_stack, NULL);
+}
+
+#if defined(__APPLE__)
+static int held_write_out(void *c, const char *buf, int n)
+{
+    (void)c;
+    held_add(1, buf, (size_t)n);
+    return n;
+}
+static FILE *held_stream(void)
+{
+    return funopen(NULL, NULL, held_write_out, NULL, NULL);
+}
+#else
+static ssize_t held_write_out(void *c, const char *buf, size_t n)
+{
+    (void)c;
+    held_add(1, buf, n);
+    return (ssize_t)n;
+}
+static FILE *held_stream(void)
+{
+    cookie_io_functions_t io = {.write = held_write_out};
+    return fopencookie(NULL, "w", io);
+}
+#endif
+
+static void release_output(int write);
+static void release_at_exit(void) // a fatal error ends the compilation: what it reported is kept
+{
+    release_output(1);
+}
+
+static void hold_output(void)
+{
+    atexit(release_at_exit);
+    compile_out = held_stream();
+    compile_err = NULL; // errors are not held: they reach stderr when they are found
+    if (!compile_out)
+    {
+        fprintf(stderr, "fatal: cannot hold the compiler's output\n");
+        exit(1);
+    }
+    setvbuf(compile_out, NULL, _IONBF, 0); // each write a record now
+    held_signals_set(1);
+}
+
+// write: what was held goes to stdout and stderr, in its order; otherwise it is dropped.
+static void release_output(int write)
+{
+    if (!compile_out)
+    {
+        return;
+    }
+    held_signals_set(0);
+    fclose(compile_out);
+    compile_out = NULL;
+    for (size_t i = 0; write && i < held_len;)
+    {
+        size_t len;
+        memcpy(&len, held + i + 1, sizeof(len));
+        fwrite(held + i + 1 + sizeof(len), 1, len, held[i] == 1 ? stdout : stderr);
+        i += 1 + sizeof(len) + len;
+    }
+    free(held);
+    held = NULL;
+    held_len = held_cap = 0;
+    held_last = SIZE_MAX;
+}
+
+static int compiler_main(int argc, char **argv)
 {
     const char *entry = NULL;
     uint8_t show_ast = 0, show_syms = 0, show_stats = 0, show_sig = 0;
@@ -228,8 +429,6 @@ int main(int argc, char **argv)
     const char *out_path = NULL;
     const Backend *backend = backend_default();
     int backend_given = 0;
-    find_std(argv[0]);
-
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--ast") == 0)
@@ -271,7 +470,7 @@ int main(int argc, char **argv)
                 return 2;
             }
             target_set(t);
-            cx.target_given = 1;
+            opt.target_given = 1;
         }
         else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc)
         {
@@ -295,7 +494,7 @@ int main(int argc, char **argv)
         }
         else if (strcmp(argv[i], "--mir") == 0)
         {
-            cx.show_mir = 1;
+            opt.show_mir = 1;
         }
         else if (strcmp(argv[i], "--cache") == 0)
         {
@@ -308,20 +507,20 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--sig") == 0)
         {
             show_sig = 1;
-            cx.kinds = 1;
+            opt.kinds = 1;
         }
         else if (strcmp(argv[i], "--warn") == 0)
         {
-            cx.warn = 1;
+            opt.warn = 1;
         }
         else if (strcmp(argv[i], "--audit") == 0)
         {
-            cx.audit = 1;
+            opt.audit = 1;
         }
         else if (strcmp(argv[i], "--stats") == 0)
         {
             show_stats = 1;
-            cx.stats = 1;
+            opt.stats = 1;
         }
         else if (argv[i][0] == '-' || entry)
         {
@@ -337,11 +536,12 @@ int main(int argc, char **argv)
         fprintf(stderr, "%s: fatal: no input files\n", argv[0]);
         return usage(argv[0]);
     }
+    find_std(argv[0]); // only a compilation needs it: not --help, --backends or a usage error
     // A target is built by the native backend for its CPU; a native backend without a target
     // builds for this system.
-    if (cx.target_given)
+    if (opt.target_given)
     {
-        const char *cpu = cx.target->cpu == TCPU_X86_64 ? "x86_64" : "arm64";
+        const char *cpu = opt.target->cpu == TCPU_X86_64 ? "x86_64" : "arm64";
         if (!backend_given || strcmp(backend->name, "native") == 0)
         {
             backend = backend_find(cpu);
@@ -349,17 +549,17 @@ int main(int argc, char **argv)
         else if (strcmp(backend->name, cpu) != 0)
         {
             fprintf(stderr, "%s: fatal: target '%s' is built by the native backend, not '%s'\n",
-                    argv[0], cx.target->name, backend->name);
+                    argv[0], opt.target->name, backend->name);
             return 2;
         }
     }
     else if (backend->executable)
     {
-        target_set(target_find(strcmp(backend->name, "x86_64") == 0  ? "x86_64-macos"
-                               : strcmp(backend->name, "arm64") == 0 ? "arm64-macos"
-                                                                     : target_get()->name));
+        target_set(strcmp(backend->name, "x86_64") == 0  ? target_host_for(TCPU_X86_64)
+                   : strcmp(backend->name, "arm64") == 0 ? target_host_for(TCPU_ARM64)
+                                                         : target_get());
     }
-    if (run && target_get()->os != TOS_MACOS)
+    if (run && target_get()->os != target_host()->os)
     {
         fprintf(stderr, "%s: fatal: a %s executable cannot run on this machine; write it with -o\n",
                 argv[0], target_get()->name);
@@ -372,12 +572,13 @@ int main(int argc, char **argv)
     static char diag_buffer[1 << 16];
     setvbuf(stderr, diag_buffer, _IOFBF, sizeof(diag_buffer));
 
+    context_init();
     symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0); // slot 0 = "no symbol"
     types_init();
 
     // Printing the tree needs all of it, so --ast implies --eager.
-    cx.eager = (uint8_t)(eager || show_ast);
-    cx.timing = (uint8_t)show_time;
+    opt.eager = (uint8_t)(eager || show_ast);
+    opt.timing = (uint8_t)show_time;
 
     // Code generation is streamed while the program is checked, so the output is opened
     // before the first file is read. `--run` with a backend that can run the program in this
@@ -385,8 +586,8 @@ int main(int argc, char **argv)
     const char *tmp = getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp";
     int in_memory = run && !out_path && backend->can_run && backend->can_run();
     // A binary that leaves this machine carries no source: its guards say `trap N` (std.md §11).
-    cx.trap_codes = (uint8_t)(out_path && backend->function_mir);
-    if (cx.audit && !out_path && !run) // the code is made in memory, to be read, and not run
+    opt.trap_codes = (uint8_t)(out_path && backend->function_mir);
+    if (opt.audit && !out_path && !run) // the code is made in memory, to be read, and not run
     {
         const Backend *native = backend_find("native");
         if (native && native->can_run && native->can_run())
@@ -458,28 +659,62 @@ int main(int argc, char **argv)
             memcpy(best, cx.phase_ns, sizeof(best));
         }
         context_reset();
-        cx.eager = (uint8_t)(eager || show_ast);
-        cx.timing = (uint8_t)show_time;
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
+        codegen_restart(); // (--audit makes the code in memory: made again by the next run)
     }
 
-    // Generating code needs every body checked in this run, so the cache is for checking.
-    cx.cache = (uint8_t)(use_cache && !out_path && !run);
+    // Generating code needs every body checked in this run: the cache skips checking only when
+    // nothing is generated. When code is, it keeps each function's machine code instead (F2), on
+    // a backend that can give it back (the native one); --mir and --audit read every function's
+    // lowering, so they get it made.
+    opt.cache = (uint8_t)(use_cache && !out_path && !run);
+    opt.code_cache = (uint8_t)(use_cache && (out_path || run) && backend->fragment_take &&
+                               !opt.show_mir && !opt.audit);
     cache_open(entry);
 
+    hold_output();
     if (!unit_load(entry))
     {
+        release_output(1);
         fprintf(stderr, "%s: fatal: cannot read '%s'\n", argv[0], entry);
         if (gen)
         {
             fclose(gen);
             remove(gen_path);
         }
-        arena_drop();
         return 1;
     }
     modules_link();
+    if (layout_recompile() && !cx.errors)
+    {
+        // `==` read a field the structs were laid out without (nothing else reads it: layout.c).
+        // What this compilation printed (held) and generated is dropped, and the program is
+        // compiled again with the field kept from the start: what `==` reads is known only once
+        // the bodies are checked, and code is generated while they are.
+        release_output(0);
+        if (gen)
+        {
+            rewind(gen);
+            if (ftruncate(fileno(gen), 0) != 0)
+            {
+                fprintf(stderr, "fatal: cannot write '%s'\n", gen_path);
+                return 1;
+            }
+        }
+        context_reset(); // (the command line's options are kept: `opt`)
+        cache_restart(); // (what the cache noted named the symbols just emptied)
+        symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
+        types_init();
+        codegen_restart();
+        diag_quiet_warnings = 1; // the first compilation printed them
+        if (unit_load(entry))
+        {
+            modules_link();
+        }
+        diag_quiet_warnings = 0;
+    }
+    release_output(1); // the last compilation: what it printed is written
 
     if (in_memory)
     {
@@ -495,7 +730,7 @@ int main(int argc, char **argv)
         {
             remove(gen_path); // never leave a half-translated file behind
         }
-        else if (cx.trap_codes)
+        else if (opt.trap_codes)
         {
             char map[PATH_MAX + 8];
             snprintf(map, sizeof(map), "%s.traps", out_path);
@@ -507,7 +742,7 @@ int main(int argc, char **argv)
     }
     fflush(stderr); // the reports come before any listing or summary on stdout
 
-    for (uint16_t i = 0; i < cx.nunits; i++)
+    for (uint32_t i = 0; i < cx.nunits; i++)
     {
         Unit *u = &cx.units[i];
         if (show_ast)
@@ -528,7 +763,7 @@ int main(int argc, char **argv)
     {
         contract_print();
     }
-    if (cx.audit && !cx.errors)
+    if (opt.audit && !cx.errors)
     {
         audit_print();
     }
@@ -536,7 +771,7 @@ int main(int argc, char **argv)
     if (show_stats)
     {
         size_t source = 0, tokens = 0, nodes = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
             tokens += cx.units[i].tokens.size;
@@ -544,12 +779,36 @@ int main(int argc, char **argv)
         }
         printf("files %u  source %zu B  tokens %zu  nodes kept %zu  symbols %zu\n", cx.nunits,
                source, tokens, nodes, cx.syms.size - 1);
+        if (opt.cache)
+        {
+            uint32_t cached = 0;
+            for (uint32_t i = 0; i < cx.nunits; i++)
+            {
+                cached += cx.units[i].cached;
+            }
+            printf("cache: %u of %u files skipped (unchanged, and so is what they reach)\n", cached, cx.nunits);
+        }
+        if (opt.code_cache)
+        {
+            uint32_t reused, made, refused;
+            codegen_product_counts(&reused, &made, &refused);
+            printf("code cache: %u functions reused, %u generated and kept, %u generated (not kept)\n",
+                   reused, made, refused);
+            codegen_value_counts(&reused, &made, &refused);
+            printf("value cache: %u module values reused, %u computed and kept, %u computed (not kept)\n",
+                   reused, made, refused);
+        }
         printf("memory: %.1f KB in use, %.1f KB taken from the system at peak\n",
                (double)regions_used() / 1024.0, (double)regions_touched() / 1024.0);
         regions_print(stdout);
     }
 
     int status = cx.errors > 0;
+    if (codegen_products_differ())
+    {
+        fprintf(stderr, "cache verify: %u kept functions differ from fresh ones\n", codegen_products_differ());
+        status = status ? status : 3;
+    }
 
     if (!status && in_memory == 1)
     {
@@ -633,7 +892,7 @@ int main(int argc, char **argv)
                                                         "link", "check", "emit"};
         uint64_t total = 0;
         size_t source = 0;
-        for (uint16_t i = 0; i < cx.nunits; i++)
+        for (uint32_t i = 0; i < cx.nunits; i++)
         {
             source += cx.units[i].len;
         }
@@ -662,6 +921,119 @@ int main(int argc, char **argv)
         }
     }
     cache_save();
-    arena_drop();
+    // The regions are not unmapped one by one (arena_drop): the exit takes the whole address
+    // space down at once, and the munmaps alone cost ~0.04 ms, a tenth of a small compile.
     return status;
 }
+
+// On Linux the compiler runs on a stack of its own, COMPILER_STACK bytes (or the system's limit
+// for the main thread, if larger): checking, the lowering and the backends recurse once per level
+// of a tree, and the parser's limits (PARSE_MAX_CHAIN, PARSE_MAX_DEPTH, PARSE_MAX_ELSE_IF) were set
+// for the 8 MB a main thread gets. The stack is reserved, not taken: only the pages a compilation
+// reaches become memory, in small pages (a huge page is 2 MB made zero for a few KB). Its lowest
+// page is a guard: running past it is a SIGSEGV, which the held-output handler reports on its
+// own stack. The switch is a few instructions on the main thread (call_on_stack): a second thread
+// cost ~100 us of a ~300 us process (it becomes multithreaded), and ASan warns at every
+// swapcontext. On another system or CPU, the main thread's stack, as before.
+#define COMPILER_STACK ((size_t)128 << 20)
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define COMPILER_ASAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(COMPILER_ASAN)
+#define COMPILER_ASAN 1
+#endif
+#ifdef COMPILER_ASAN
+#include <sanitizer/common_interface_defs.h>
+#endif
+
+static struct
+{
+    int argc;
+    char **argv;
+    int status;
+#ifdef COMPILER_ASAN
+    const void *main_bottom; // ASan: the main thread's stack, to go back to
+    size_t main_size;
+#endif
+} compiler;
+
+static void compiler_entry(void)
+{
+#ifdef COMPILER_ASAN
+    __sanitizer_finish_switch_fiber(NULL, &compiler.main_bottom, &compiler.main_size);
+#endif
+    compiler.status = compiler_main(compiler.argc, compiler.argv);
+#ifdef COMPILER_ASAN
+    __sanitizer_start_switch_fiber(NULL, compiler.main_bottom, compiler.main_size); // (this stack ends)
+#endif
+}
+
+// fn on the stack whose top is top (16-byte aligned), then back on this one. Every register a
+// call may change is named, and the old stack pointer is kept in a register a call keeps.
+__attribute__((noinline)) static void call_on_stack(void *top, void (*fn)(void))
+{
+#if defined(__x86_64__)
+    __asm__ volatile("mov %%rsp, %%rbx\n\t"
+                     "mov %0, %%rsp\n\t"
+                     "call *%1\n\t"
+                     "mov %%rbx, %%rsp"
+                     :
+                     : "r"(top), "r"(fn)
+                     : "rbx", "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "xmm0", "xmm1",
+                       "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11",
+                       "xmm12", "xmm13", "xmm14", "xmm15", "memory", "cc");
+#else
+    __asm__ volatile("mov x19, sp\n\t"
+                     "mov sp, %0\n\t"
+                     "blr %1\n\t"
+                     "mov sp, x19"
+                     :
+                     : "r"(top), "r"(fn)
+                     : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x16", "x17", "x19", "x30", "v0", "v1", "v2", "v3", "v4", "v5",
+                       "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25",
+                       "v26", "v27", "v28", "v29", "v30", "v31", "memory", "cc");
+#endif
+}
+
+int main(int argc, char **argv)
+{
+    size_t size = COMPILER_STACK;
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur > size)
+    {
+        size = (size_t)rl.rlim_cur;
+    }
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size = (size + page - 1) & ~(page - 1);
+    void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (stack == MAP_FAILED)
+    {
+        return compiler_main(argc, argv); // (the main thread's stack, as before)
+    }
+#ifdef MADV_NOHUGEPAGE
+    madvise(stack, size, MADV_NOHUGEPAGE);
+#endif
+    mprotect(stack, page, PROT_NONE); // the guard
+    compiler.argc = argc;
+    compiler.argv = argv;
+#ifdef COMPILER_ASAN
+    void *fake = NULL;
+    __sanitizer_start_switch_fiber(&fake, (char *)stack + page, size - page);
+#endif
+    call_on_stack((char *)stack + size, compiler_entry);
+#ifdef COMPILER_ASAN
+    __sanitizer_finish_switch_fiber(fake, NULL, NULL);
+#endif
+    return compiler.status;
+}
+#else
+int main(int argc, char **argv)
+{
+    return compiler_main(argc, argv);
+}
+#endif

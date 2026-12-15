@@ -1,0 +1,23 @@
+-- `{}` where a type is known, without std's vec (which the copy-and-patch backend, with no system, cannot run).
+print := import("std").io.print
+point: struct { u32 x, u32 y }
+box: struct { point p, u64 n }
+u32 sum(p: point): p.x + p.y
+point origin() {
+    return {}
+}
+u64 len_of(xs: [..]u32): xs.len
+main(): u8 {
+    point p = point{ x: 3, y: 4 }
+    print(sum(p))
+    p = {}
+    print(p.x, p.y, sum({}), origin().y, len_of({}))
+    u64 n = 9
+    n = {}
+    bool f = true
+    f = {}
+    box b = box{ p: point{ x: 1, y: 1 }, n: 2 }
+    b.p = {}
+    print(n, f, b.p.x, b.n)
+    return 0
+}

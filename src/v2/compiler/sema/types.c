@@ -3,19 +3,28 @@
 #include <stdio.h>
 #include <string.h>
 
-// Interning table: open addressing over (kind, ref), holding TypeIds. 0 = empty slot.
+// Interning table: open addressing over (kind, ref, len), holding TypeIds. 0 = empty slot. The
+// hash mixes every field equality compares: with (kind, ref) alone, every length of an array of
+// one element type started in the same bucket, and N distinct lengths cost N² probes (study,
+// appendix: superlinear work).
 static uint32_t *type_map;
 static size_t type_map_cap;
 
-static size_t type_slot(uint8_t kind, uint32_t ref, size_t cap)
+static size_t type_slot(uint8_t kind, uint32_t ref, uint32_t len, size_t cap)
 {
-    return (size_t)((ref * 2654435761u) ^ ((uint32_t)kind * 40503u)) & (cap - 1);
+    uint64_t h = (uint64_t)ref * 0x9E3779B97F4A7C15ull;
+    h ^= ((uint64_t)len + 0x632BE59BD9B4E019ull) * 0xC2B2AE3D27D4EB4Full;
+    h ^= (uint64_t)kind * 0x165667B19E3779F9ull;
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 32;
+    return (size_t)h & (cap - 1);
 }
 
 static void type_map_put(TypeId id)
 {
     const Type *t = &cx.types.data[id];
-    size_t i = type_slot(t->kind, t->ref, type_map_cap);
+    size_t i = type_slot(t->kind, t->ref, t->len, type_map_cap);
     while (type_map[i])
     {
         i = (i + 1) & (type_map_cap - 1);
@@ -40,9 +49,12 @@ void types_init(void)
     {
         type_push(k, 0, 0); // a primitive's id is its kind
     }
+    // []u8 is [..]u8, the slice of bytes: a fixed id, interned as that slice
+    cx.types.data[T_STR] = (Type){T_DYN, T_U8, 0};
     type_map_cap = 64;
     type_map = (uint32_t *)arena_alloc(type_map_cap * sizeof(uint32_t));
     memset(type_map, 0, type_map_cap * sizeof(uint32_t));
+    type_map_put(T_STR);
 }
 
 static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
@@ -51,7 +63,7 @@ static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
     {
         return (TypeId)kind;
     }
-    for (size_t i = type_slot((uint8_t)kind, ref, type_map_cap); type_map[i];
+    for (size_t i = type_slot((uint8_t)kind, ref, len, type_map_cap); type_map[i];
          i = (i + 1) & (type_map_cap - 1))
     {
         const Type *t = &cx.types.data[type_map[i]];
@@ -62,11 +74,12 @@ static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
     }
 
     TypeId id = type_push((uint8_t)kind, ref, len);
-    if ((cx.types.size - T__PRIM_COUNT) * 2 > type_map_cap) // keep the table under half full
+    if ((cx.types.size - T__PRIM_COUNT + 1) * 2 > type_map_cap) // keep the table under half full (and []u8)
     {
         type_map_cap *= 2;
         type_map = (uint32_t *)arena_alloc(type_map_cap * sizeof(uint32_t));
         memset(type_map, 0, type_map_cap * sizeof(uint32_t));
+        type_map_put(T_STR);
         for (TypeId t = T__PRIM_COUNT; t < cx.types.size; t++)
         {
             type_map_put(t);
@@ -123,7 +136,7 @@ char *type_str(TypeId t, char *buf, size_t cap)
     buf[0] = '\0';
     for (;;)
     {
-        TypeKind k = type_kind(t);
+        TypeKind k = t == T_STR ? T_STR : type_kind(t); // ([..]u8 is spelled []u8)
         if (k < T__PRIM_COUNT)
         {
             snprintf(buf + n, cap - n, "%s", prims[k]);
@@ -139,9 +152,10 @@ char *type_str(TypeId t, char *buf, size_t cap)
             t = type_ref(t);
             continue;
         }
-        if (k == T_PTR || k == T_SLICE)
+        if (k == T_PTR || k == T_SLICE || k == T_DYN || k == T_DYN_MUT)
         {
-            n += (size_t)snprintf(buf + n, cap - n, "%s", k == T_PTR ? "*" : "[]");
+            n += (size_t)snprintf(buf + n, cap - n, "%s",
+                                  k == T_PTR ? "*" : k == T_DYN ? "[..]" : k == T_DYN_MUT ? "*[..]" : "[]");
             if (n >= cap)
             {
                 return buf;

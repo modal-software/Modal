@@ -1,0 +1,9 @@
+-- domain net: send prints, half can stop (100 / 0); --sig shows each function's effect card
+print := import("std").io.print
+
+u64 send(u64 n) {
+    print("send", n)
+    return n
+}
+
+u64 half(u64 n): 100 / n

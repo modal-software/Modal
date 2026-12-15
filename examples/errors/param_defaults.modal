@@ -1,0 +1,7 @@
+-- Parameter defaults: the ones after a default need one; a default is a literal (study, I6).
+u8 small(u8 x = 300): x
+u64 gap(u64 a = 1, u64 b): a + b
+u64 computed(u64 a = small()): a
+main(): u8 {
+    return 0
+}

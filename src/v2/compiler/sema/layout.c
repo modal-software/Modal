@@ -40,20 +40,39 @@ const MachineTarget *target_find(const char *name)
 
 void target_set(const MachineTarget *t)
 {
-    cx.target = t;
+    opt.target = t;
+}
+
+// The machine the compiler runs on: the target when none is named. A compiler built for a
+// system it has no target for (not macOS, not Linux) builds for macOS, as before.
+const MachineTarget *target_host(void)
+{
+#if defined(__linux__) && defined(__x86_64__)
+    return &target_x86_64_linux;
+#elif defined(__linux__)
+    return &target_arm64_linux;
+#elif defined(__x86_64__)
+    return &target_x86_64_macos;
+#else
+    return &target_arm64_macos;
+#endif
+}
+
+// The target for a CPU on this machine's system (`--backend x86_64` on Linux is x86_64-linux).
+const MachineTarget *target_host_for(TargetCpu cpu)
+{
+    int linux_host = target_host()->os == TOS_LINUX;
+    return cpu == TCPU_X86_64 ? (linux_host ? &target_x86_64_linux : &target_x86_64_macos)
+                              : (linux_host ? &target_arm64_linux : &target_arm64_macos);
 }
 
 const MachineTarget *target_get(void)
 {
-    if (!cx.target)
+    if (!opt.target)
     {
-#if defined(__x86_64__)
-        cx.target = &target_x86_64_macos;
-#else
-        cx.target = &target_arm64_macos;
-#endif
+        opt.target = target_host();
     }
-    return cx.target;
+    return opt.target;
 }
 
 // ---- per-struct cache ------------------------------------------------------------------------------
@@ -113,6 +132,7 @@ enum { FN_READ = 1, FN_WRITTEN = 2, FN_VARIES = 4, FN_PINNED = 8, FN_ZEROED = 16
 static struct
 {
     uint8_t done, off, pin_all;
+    uint8_t zero_any; // a `{}` whose type the line does not say: any struct may be made at zero
     uint8_t *bits;
     uint64_t *value;
     uint32_t n;
@@ -228,11 +248,83 @@ static int is_query(const Token *k)
     return 0;
 }
 
+// `true: {}` in a body of arms of a function with no result (std's assert): an empty block, a
+// statement, not a struct made at zero. The body is the brace around the arm, right after the
+// parameters of a function declared first on its line, or after `nil` (a result is written
+// before the name or after a `:`). Read before, every program that loaded std/debug.modal took
+// any struct as made at zero, so no field was a constant but 0.
+static int nil_body_arm(const Token *t, size_t i) // t[i] is the `{` of `{}`, after a `:`
+{
+    size_t j = i - 1;
+    while (j > 0)
+    {
+        j--;
+        TokenKind kk = (TokenKind)t[j].kind;
+        if ((kk == TOK_RBRACE || kk == TOK_RPAREN || kk == TOK_RBRACKET) && t[j].match < j)
+        {
+            j = t[j].match; // a group before it, whole
+        }
+        else if (kk == TOK_LBRACE)
+        {
+            break;
+        }
+    }
+    if (t[j].kind != TOK_LBRACE || j < 2 || t[j - 1].kind != TOK_RPAREN || t[j - 1].match >= j - 1)
+    {
+        return 0;
+    }
+    size_t p = t[j - 1].match; // the parameters' `(`
+    if (p == 0 || t[p - 1].kind != TOK_IDENTIFIER)
+    {
+        return 0;
+    }
+    const Token *before = p >= 2 ? &t[p - 2] : NULL;
+    return t[p - 1].nl || (before && before->nl && before->kind == TOK_IDENTIFIER && before->len == 3 &&
+                           memcmp(TSTART(before), "nil", 3) == 0);
+}
+
 static void scan_facts(const Token *t, size_t n)
 {
     for (size_t i = 0; i + 1 < n; i++)
     {
         const Token *k = &t[i];
+        if (k->kind == TOK_LBRACE && k->match == i + 1 && i > 0 &&
+            (t[i - 1].kind == TOK_EQ || t[i - 1].kind == TOK_RETURN || t[i - 1].kind == TOK_LPAREN ||
+             t[i - 1].kind == TOK_COMMA || t[i - 1].kind == TOK_COLON || t[i - 1].kind == TOK_DEFINE) &&
+            !(t[i - 1].kind == TOK_COLON && nil_body_arm(t, i)))
+        {
+            // `{}`, a value at zero: `p: point = {}` and `p: pair(u8) = {}` make the type after
+            // the `:`. Where the line does not say the type (`p = {}`, `return {}`, `f({})`), any
+            // struct may be made at zero.
+            size_t ls = i - 1;
+            while (ls > 0 && !t[ls].nl)
+            {
+                ls--;
+            }
+            size_t colon = 0;
+            for (size_t j = ls; t[i - 1].kind == TOK_EQ && j + 1 < i && !colon; j++)
+            {
+                colon = t[j].kind == TOK_COLON ? j : 0;
+            }
+            int typed = t[ls].kind == TOK_IDENTIFIER && ls + 1 < i - 1 &&
+                        (t[ls + 1].kind == TOK_IDENTIFIER || t[ls + 1].kind == TOK_LPAREN); // `point p`, `pair(u8) p`
+            for (size_t j = colon + 1; colon && j + 1 < i; j++)
+            {
+                if (t[j].kind == TOK_IDENTIFIER)
+                {
+                    fact_fit(t[j].match);
+                    F.bits[t[j].match] |= FN_ZEROED;
+                }
+            }
+            F.zero_any |= !colon && !(t[i - 1].kind == TOK_EQ && typed);
+        }
+        if (k->kind == TOK_IDENTIFIER && k->nl && t[i + 1].kind == TOK_LPAREN && t[i + 1].match > i + 1 &&
+            t[i + 1].match + 1 < n && t[t[i + 1].match + 1].kind == TOK_IDENTIFIER && !t[t[i + 1].match + 1].nl)
+        {
+            // `pair(u8) p`, a type function's struct first on its line: made at zero
+            fact_fit(k->match);
+            F.bits[k->match] |= FN_ZEROED;
+        }
         if (k->kind == TOK_DOT && t[i + 1].kind == TOK_IDENTIFIER)
         {
             NameId name = t[i + 1].match;
@@ -263,9 +355,11 @@ static void scan_facts(const Token *t, size_t n)
             fact_fit(k->match);
             F.bits[k->match] |= FN_ZEROED;
         }
-        else if (k->kind == TOK_IDENTIFIER && t[i + 1].kind == TOK_LBRACE && t[i + 1].off == k->off + k->len &&
-                 t[i + 1].match > i + 1) // `T{ ... }`, the brace right after the name: a literal
+        else if ((k->kind == TOK_IDENTIFIER || k->kind == TOK_DOT) && t[i + 1].kind == TOK_LBRACE &&
+                 t[i + 1].off == k->off + k->len && t[i + 1].match > i + 1)
         {
+            // `T{ ... }`, the brace right after the name: a literal; `v.{ ... }`, a fork without its
+            // type, makes one too (of the struct of the place it goes: its names are fields)
             size_t close = t[i + 1].match;
             for (size_t j = i + 2; j < close;)
             {
@@ -331,14 +425,14 @@ static void gather_facts(void)
         return;
     }
     F.done = 1;
-    for (uint16_t d = 0; d < cx.ndomains; d++)
+    for (uint32_t d = 0; d < cx.ndomains; d++)
     {
         if (domain_config_bool(d, "implicit_self", 0))
         {
             F.off = 1; // a bare name may be a field: the tokens cannot tell
         }
     }
-    for (uint16_t i = 0; i < cx.nunits && !F.off; i++)
+    for (uint32_t i = 0; i < cx.nunits && !F.off; i++)
     {
         Unit *u = &cx.units[i];
         if (u->broken || u->provided || !u->src)
@@ -346,7 +440,7 @@ static void gather_facts(void)
             F.off |= u->broken;
             continue;
         }
-        if (cx.eager)
+        if (opt.eager)
         {
             scan_facts(u->tokens.data, u->tokens.size);
             continue;
@@ -387,12 +481,76 @@ static uint8_t *binding_bits;
 static uint32_t binding_bits_cap, binding_bits_upto = 1;
 
 // A new compilation: the caches were in the arena, emptied with it; the facts (malloc) are cleared.
+// ---- a struct's layout, for the products (F2) ---------------------------------------------------
+//
+// A function's code depends on the layouts it reads, and a layout on the program's field facts (a
+// field nothing reads has no bytes, one that always holds a constant neither): a product logs the
+// digest of each struct it reads, asked again before the product is used.
+static uint64_t *digests; // per struct symbol: its digest + 1 (0: not yet), this compilation
+static uint32_t ndigests;
+static int digesting;
+
+static SymId field_of(SymId s, const Unit *home, NodeId m);
+static Layout struct_layout_at(SymId s, NodeId want, uint32_t *want_off);
+
+uint64_t layout_struct_digest(SymId s)
+{
+    if (s < ndigests && digests[s])
+    {
+        return digests[s] - 1;
+    }
+    digesting++;
+    Layout l = struct_layout_at(s, 0, NULL);
+    uint64_t w[3] = {l.size, l.align, sema_is_register_block(s)};
+    uint64_t h = hash_bytes(w, sizeof(w), 0x5D);
+    const Unit *home = &cx.units[SYM(s)->unit];
+    for (NodeId m = NODE(home, SYM(s)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL)
+        {
+            continue;
+        }
+        SymId f = w[2] ? 0 : field_of(s, home, m);
+        uint64_t v = 0, use = f ? (uint64_t)layout_field_use(f, &v) : 9;
+        uint32_t off = 0;
+        struct_layout_at(s, m, &off);
+        uint64_t row[4] = {m, use, v, off};
+        h = hash_bytes(row, sizeof(row), h);
+    }
+    digesting--;
+    if (s >= ndigests)
+    {
+        uint32_t n = ndigests ? ndigests : 256;
+        while (n <= s)
+        {
+            n *= 2;
+        }
+        digests = realloc(digests, n * sizeof(uint64_t));
+        memset(digests + ndigests, 0, (n - ndigests) * sizeof(uint64_t));
+        ndigests = n;
+    }
+    digests[s] = h + 1;
+    return h;
+}
+
+static void log_struct(SymId s)
+{
+    if (product_recording() && !digesting && s)
+    {
+        product_log(PL_STRUCT, s, layout_struct_digest(s), 0);
+    }
+}
+
 void layout_reset(void)
 {
+    if (ndigests)
+    {
+        memset(digests, 0, ndigests * sizeof(uint64_t));
+    }
     structs = NULL;
     field_off = NULL;
     cache_cap = 0;
-    F.done = F.off = F.pin_all = 0;
+    F.done = F.off = F.pin_all = F.zero_any = 0;
     if (F.n)
     {
         memset(F.bits, 0, F.n);
@@ -446,6 +604,36 @@ static int struct_marked(SymId s, uint8_t bit)
     return s < binding_bits_cap && (binding_bits[s] & bit);
 }
 
+// ---- the fields `==` reads -------------------------------------------------------------------
+//
+// `==` of two structs reads every field (check.c), which the tokens cannot tell: it is known once
+// the bodies are checked. A field `==` reads is kept whatever the tokens say. Found while checking,
+// it may come after its struct was laid out without it (C writes the structs before the first
+// body, and a callee is generated before its caller): then the program is compiled again
+// (layout_recompile), with the field kept from the start. A field is named by its file and its
+// declaration's node, which a compilation of the same program makes again: the set is the
+// program's, kept from one compilation to the next.
+typedef struct
+{
+    uint32_t unit;
+    NodeId decl;
+} Compared;
+static Compared *compared;
+static uint32_t ncompared, compared_cap;
+static int compared_late; // one was laid out without its bytes before `==` read it
+
+static int field_compared(SymId field)
+{
+    for (uint32_t i = 0; i < ncompared; i++)
+    {
+        if (compared[i].unit == SYM(field)->unit && compared[i].decl == SYM(field)->decl)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int layout_field_use(SymId field, uint64_t *value)
 {
     if (field >= F.nstate)
@@ -458,6 +646,8 @@ int layout_field_use(SymId field, uint64_t *value)
         F.state = realloc(F.state, n);
         F.field_value = realloc(F.field_value, n * sizeof(uint64_t));
         memset(F.state + F.nstate, 0, n - F.nstate);
+        // 0 for a field that is not a constant: what *value and a struct's digest read (F2)
+        memset(F.field_value + F.nstate, 0, (n - F.nstate) * sizeof(uint64_t));
         F.nstate = n;
     }
     if (!F.state[field])
@@ -465,9 +655,12 @@ int layout_field_use(SymId field, uint64_t *value)
         int use = FIELD_KEPT;
         SymId s = SYM(field)->owner;
         gather_facts();
-        if (!F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
+        // a struct's nameless field (its body) is read and written without its name: always kept
+        int body = SYM(field)->kind == SYM_FIELD && NODE(&cx.units[SYM(field)->unit], SYM(field)->decl)->aux == FIELD_BODY;
+        if (!body && !F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
             !sema_is_any(s) && !(sema_std_type() && SYM(s)->unit == SYM(sema_std_type())->unit) &&
-            !struct_marked(s, FN_PINNED)) // std's any, type and member: read by the compiler
+            !module_build_struct(s) &&
+            !struct_marked(s, FN_PINNED)) // std's any, type and member, build's limit: read by the compiler
         {
             NameId name = cx.sym_names[field];
             uint8_t bits = name < F.n ? F.bits[name] : 0;
@@ -475,11 +668,11 @@ int layout_field_use(SymId field, uint64_t *value)
             TypeKind k = type_kind(t);
             int scalar = type_is_int(t) || k == T_BOOL;
             uint64_t v = (bits & FN_WRITTEN) ? F.value[name] : 0;
-            if (!(bits & FN_READ) && k != T_STRUCT)
+            if (!(bits & FN_READ) && k != T_STRUCT && !field_compared(field))
             {
                 use = FIELD_UNREAD;
             }
-            else if (scalar && !(bits & FN_VARIES) && (v == 0 || !struct_marked(s, FN_ZEROED)))
+            else if (scalar && !(bits & FN_VARIES) && (v == 0 || (!F.zero_any && !struct_marked(s, FN_ZEROED))))
             {
                 use = FIELD_CONSTANT;
                 F.field_value[field] = v;
@@ -490,6 +683,10 @@ int layout_field_use(SymId field, uint64_t *value)
     if (value)
     {
         *value = F.field_value[field];
+    }
+    if (product_recording() && !digesting)
+    {
+        product_log(PL_FIELD, field, (uint64_t)(F.state[field] - 1), F.field_value[field]);
     }
     return F.state[field] - 1;
 }
@@ -631,11 +828,15 @@ Layout type_layout(TypeId t)
     case T_I64:
     case T_ERROR:
         return (Layout){8, tg->align_i64};
-    case T_STR: // the native string: one pointer to its length and bytes
     case T_PTR:
         return (Layout){tg->ptr_size, tg->ptr_size};
     case T_STRUCT:
+        log_struct(type_ref(t));
         return struct_layout(type_ref(t));
+    case T_STR: // `[]u8`: the address of its bytes, then how many (as a slice)
+    case T_DYN: // `[..]T`: the elements' address, then how many
+    case T_DYN_MUT:
+        return (Layout){16, 8};
     case T_ARRAY: // its elements, one after another
     {
         Layout e = type_layout(type_ref(t));
@@ -648,6 +849,7 @@ Layout type_layout(TypeId t)
 
 uint32_t field_offset_of(SymId field)
 {
+    log_struct(SYM(field)->owner);
     cache_fit();
     if (!field_off[field])
     {
@@ -660,13 +862,61 @@ uint32_t field_offset_of(SymId field)
 
 uint32_t layout_member_offset(SymId strct, NodeId member)
 {
+    log_struct(strct);
     uint32_t off = 0;
     struct_layout_at(strct, member, &off);
     return off;
 }
 
+int layout_member_unread(SymId strct, NodeId member)
+{
+    log_struct(strct);
+    const Unit *home = &cx.units[SYM(strct)->unit];
+    SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
+    return f && layout_field_use(f, NULL) == FIELD_UNREAD;
+}
+
+// `==` reads this field declaration of strct: it keeps its bytes (a constant needs none: every
+// value of the struct holds it). 1 when the struct was laid out without it already.
+int layout_member_compared(SymId strct, NodeId member)
+{
+    const Unit *home = &cx.units[SYM(strct)->unit];
+    SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
+    if (!f || field_compared(f))
+    {
+        return 0;
+    }
+    int decided = f < F.nstate && F.state[f];
+    if (decided && F.state[f] != 1 + FIELD_UNREAD)
+    {
+        return 0;
+    }
+    if (ncompared == compared_cap)
+    {
+        compared_cap = compared_cap ? compared_cap * 2 : 16;
+        compared = realloc(compared, compared_cap * sizeof(Compared));
+        if (!compared)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+    }
+    compared[ncompared++] = (Compared){SYM(f)->unit, SYM(f)->decl};
+    compared_late |= decided;
+    return decided;
+}
+
+// Was a field `==` reads laid out without its bytes in this compilation? (Asked once, at its end.)
+int layout_recompile(void)
+{
+    int late = compared_late;
+    compared_late = 0;
+    return late;
+}
+
 int layout_member_gone(SymId strct, NodeId member)
 {
+    log_struct(strct);
     const Unit *home = &cx.units[SYM(strct)->unit];
     SymId f = sema_is_register_block(strct) ? 0 : field_of(strct, home, member);
     return f && layout_field_use(f, NULL) != FIELD_KEPT;

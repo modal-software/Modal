@@ -1,0 +1,17 @@
+-- An error returned beside a struct value reaches the caller: on native its slot was among the
+-- value's, zeroed first, and the caller saw no error.
+print := import("std").io.print
+point: struct { u64 x, u64 y }
+bad: error
+corner(u64 k): point, error {
+    if k > 10 {
+        return bad
+    }
+    return point{ x: k, y: k + 1 }
+}
+main(): u8 {
+    n, e := corner(20)
+    e.(bad: print("bad"), nil: print("no error"))
+    print(n.x, n.y)
+    return 0
+}

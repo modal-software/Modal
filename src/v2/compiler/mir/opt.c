@@ -383,6 +383,11 @@ static int fold(Opt *o)
         {
             // Every argument known: the compiler runs the callee, and the call is its result
             // (p.md B5; sema/comptime.c says when it does not).
+            if (in->sub == MIR_CALL_SYS) // the system's: never run while compiling
+            {
+                forget_block(o);
+                break;
+            }
             SymId callee = (SymId)in->imm;
             uint32_t nargs = callee != f->sym && SYM(callee)->kind == SYM_METHOD ? mir_param_slots(callee) : 9;
             uint64_t args[8], result;

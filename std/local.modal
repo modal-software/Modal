@@ -1,0 +1,31 @@
+-- The memory of a `[n]T` local (R58): an array whose length n is known when it runs. The
+-- compiler loads this file when a body declares one (no import names it): local_take gives
+-- n * sizeof(T) bytes, zeroed, from the system (mmap, as std/vec.modal's), and local_give takes
+-- them back at every return of the function and at the end of the block. Linux only.
+call := import("std").sys.call
+target := import("target")
+
+sys_mmap := if target.arch { "arm64": 222, _: 9 }
+sys_munmap := if target.arch { "arm64": 215, _: 11 }
+read_write := 3     -- PROT_READ | PROT_WRITE
+private := 34       -- MAP_PRIVATE | MAP_ANONYMOUS
+
+-- n = 0 asks nothing, and gives back 0
+u64 local_take(u64 bytes) {
+    if bytes {
+        0: return 0
+    }
+    i64 at = call(sys_mmap, 0, bytes, read_write, private, -1, 0)
+    if at < 0 {
+        panic("[n]T: the system gave no memory")
+    }
+    return u64(at)
+}
+
+-- at = 0: nothing was taken (an n of 0, or a block already left)
+nil local_give(u64 at, u64 bytes) {
+    if at {
+        0: return
+        _: call(sys_munmap, at, bytes)
+    }
+}

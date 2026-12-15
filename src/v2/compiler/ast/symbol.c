@@ -189,6 +189,22 @@ void scope_insert(Scope *s, SymId id)
     s->buckets[b] = id;
 }
 
+// `old`'s place in s, given to `id` (a name bound to one declaration now names another).
+void scope_replace(Scope *s, SymId old, SymId id)
+{
+    SymId *at = &s->buckets[cx.names[cx.sym_names[old]].hash & (s->nbuckets - 1)];
+    while (*at && *at != old)
+    {
+        at = &SYM(*at)->next;
+    }
+    if (*at)
+    {
+        SYM(id)->next = SYM(old)->next;
+        *at = id;
+        SYM(old)->next = 0;
+    }
+}
+
 SymId scope_find_name(const Scope *s, NameId name)
 {
     if (!name)

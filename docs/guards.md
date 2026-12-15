@@ -16,7 +16,7 @@ Companions: `docs/comptime.md` (compile-time guards are the same functions, by p
 - **Capabilities:** a program that needs what its target lacks (system output on a board) is
   an error at that line.
 - **Memory budgets:** the value stack is sized from the call graph, and `max_code` /
-  `max_ram` come from `mod.modal`. A program that does not fit the chip does not compile.
+  `max_ram` come from `build.modal`. A program that does not fit the chip does not compile.
 - **Devices and register blocks:** offsets, widths, alignment, overlap, address space.
 - **Every body with a return type must reach a `return`.**
 

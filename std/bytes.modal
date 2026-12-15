@@ -1,0 +1,63 @@
+-- Bytes: std/array.modal's functions for a []u8, whose length is known only when the program
+-- runs (a string, a buffer read). A []u8 has no methods: it reaches these through a stage,
+-- `s.(each(c: ...))`, as an array reaches array.modal's with `xs.each(...)` (study, I1). Each is
+-- one function for every []u8, not one per length. A is a type variable (context.md §67).
+type := import("./type").type
+A: type
+
+-- fold: one value from all the bytes, f(acc, c) from the first to the last.
+fold(s: []u8, acc: A, f: function(A, u8): A): A {
+    return fold_from(s, 0, acc, f)
+}
+
+fold_from(s: []u8, u64 i, acc: A, f: function(A, u8): A): A {
+    return if i {
+        s.len: acc
+        _: fold_from(s, i + 1, f(acc, s[i]), f)
+    }
+}
+
+-- each: f of each byte, in order; with two parameters f also gets the index.
+nil each(s: []u8, f: function(u8)) {
+    for c: s {
+        f(c)
+    }
+}
+
+nil each(s: []u8, f: function(u64, u8)) {
+    for i, c: s {
+        f(i, c)
+    }
+}
+
+-- find: the first byte f takes, or nil. `s.(find(c: c == 32)).(nil: 0)`
+find(s: []u8, f: function(u8): bool): u8, nil {
+    return find_from(s, 0, f)
+}
+
+find_from(s: []u8, u64 i, f: function(u8): bool): u8, nil {
+    if i >= s.len {
+        return nil
+    }
+    if f(s[i]) {
+        return s[i]
+    }
+    return find_from(s, i + 1, f)
+}
+
+-- walk: a cursor over s (a token, a line): step(i, c) says how many bytes to move on from i;
+-- 0 stops, and so does the end.
+nil walk(s: []u8, step: function(u64, u8): u64) {
+    walk_from(s, 0, step)
+}
+
+nil walk_from(s: []u8, u64 i, step: function(u64, u8): u64) {
+    if i >= s.len {
+        return
+    }
+    n := step(i, s[i])
+    if n {
+        0: return,
+        _: walk_from(s, i + n, step)
+    }
+}

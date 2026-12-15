@@ -1,0 +1,10 @@
+-- study §1.2: an arm after `else:` never runs; the error names the line of the `else:`.
+print := import("std").io.print
+u8 v(u8 x) {
+    return x.(
+        else: 9,
+        2: 7
+    )
+}
+main(): u8 { print(v(2))
+ return 0 }

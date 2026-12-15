@@ -513,6 +513,41 @@ STENCIL(call) // CALLEE with its frame at slot A of this one
     NEXT_FRESH;
 }
 
+// A Linux system call (MIR_CALL_SYS, std.sys.call): its number and six arguments in slots A to
+// A + 6, its result back in slot A. The output written so far goes first, so what the program
+// prints and what it writes itself come out in its order. The instruction itself is here: no C
+// library is called.
+STENCIL(sys)
+{
+    u64 *w = f + A;
+    if (c->len)
+    {
+        rt_flush(c);
+    }
+#if defined(__aarch64__)
+    register u64 x8 __asm__("x8") = w[0];
+    register u64 x0 __asm__("x0") = w[1];
+    register u64 x1 __asm__("x1") = w[2];
+    register u64 x2 __asm__("x2") = w[3];
+    register u64 x3 __asm__("x3") = w[4];
+    register u64 x4 __asm__("x4") = w[5];
+    register u64 x5 __asm__("x5") = w[6];
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    w[0] = x0;
+#else
+    register u64 r10 __asm__("r10") = w[4];
+    register u64 r8 __asm__("r8") = w[5];
+    register u64 r9 __asm__("r9") = w[6];
+    u64 r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(w[0]), "D"(w[1]), "S"(w[2]), "d"(w[3]), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    w[0] = r;
+#endif
+    NEXT_FRESH;
+}
+
 // A boundary (MIR_CALL_GUARD, `n, e := f()`): CALLEE with its frame at slot A. B >> 1: its value's
 // slots; B & 1: it says `, error`. A panic below comes back here: the value is zero and the error
 // slot (after the value) holds the panic's number; a callee that cannot fail leaves it 0. The

@@ -1,0 +1,22 @@
+-- What a type function's struct does as any struct does (R56): a literal, `pair(u8){ a: 1, b: 2 }`;
+-- the type queries, `sizeof(pair(u8))`; and the names of the file that declares the function,
+-- `point at` in holder.
+print := import("std").io.print
+type := import("std").type
+point: struct { u32 x, u32 y }
+pair(T: type): struct {
+    T a
+    T b
+}
+holder(T: type): struct {
+    T v
+    point at
+}
+main(): u8 {
+    s := pair(u8){ a: 1, b: 2 }
+    print(s.a, s.b, sizeof(pair(u8)), sizeof(pair(u64)), sizeof(holder(u16)), fieldsof(pair(point)))
+    holder(u16) h = {}
+    h.at.y = 4
+    print(h.at.y)
+    return 0
+}

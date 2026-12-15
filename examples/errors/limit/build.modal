@@ -1,0 +1,4 @@
+-- the limit allows prints only: half can stop the program, so this build is refused, here
+build := import("std").build
+
+net := build.domain("net").allow("prints")

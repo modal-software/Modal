@@ -1,0 +1,69 @@
+-- A type function's struct written type-first, as any type: a field `vec(u8) items`, a parameter
+-- `vec(u32) xs` (mutable, as type-first parameters are), a result `vec(u32) made(u32 n)`, and a
+-- local. What is between the parentheses reads as types: `get(self) u8 { }` stays a function.
+print := import("std").io.print
+vec := import("std").vec
+pair(T: type): struct { T a, T b }
+
+bag: struct {
+    vec(u8) items
+    pair(u32) lo, hi
+    u32 tag
+
+    width(self) u32 {
+        return self.hi.a - self.lo.a
+    }
+}
+
+vec(u32) made(u32 n) {
+    vec(u32) xs = {}
+    for i: 1..n {
+        xs.push(i)
+    }
+    return xs
+}
+
+-- By value: the vec moves in, and the parameter, mutable, gives its memory back.
+u64 sum_and_free(vec(u32) xs) {
+    u64 s = 0
+    for x: xs {
+        s = s + u64(x)
+    }
+    xs.free()
+    return s
+}
+
+pair(u64) twice(pair(u64) p) {
+    p.a = p.a * 2
+    p.b = p.b * 2
+    return p
+}
+
+u64 total(b: *bag) {
+    u64 s = 0
+    for c: b.items {
+        s = s + u64(c)
+    }
+    return s
+}
+
+main(): u8 {
+    vec(u32) xs = made(4)
+    print(xs.len, xs[3])
+    print(sum_and_free(xs))
+    pair(u64) v = {}
+    v.a = 2
+    v.b = 5
+    pair(u64) w = twice(v)
+    print(w.a, w.b)
+    vec(u8) cs = {}
+    cs.push(97)
+    cs.push(98)
+    bag b = {}
+    b.items = cs
+    b.lo.a = 3
+    b.hi.a = 10
+    b.tag = 7
+    print(b.items.len, b.items[1], b.tag, b.width(), total(&b))
+    return 0
+}

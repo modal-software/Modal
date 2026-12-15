@@ -60,6 +60,26 @@ static void set32(uint8_t *p, uint32_t w)
     memcpy(p, &w, 4);
 }
 
+// The C library functions the stencils call (stencil_externs) are taken from this table: a
+// statically linked compiler (Linux) has no dynamic symbols for dlsym to find. Any other name
+// is looked up with dlsym.
+static void *host_function(const char *name)
+{
+    static const struct
+    {
+        const char *name;
+        void *fn;
+    } known[] = {{"write", (void *)write}, {"exit", (void *)exit}};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+    {
+        if (strcmp(known[i].name, name) == 0)
+        {
+            return known[i].fn;
+        }
+    }
+    return dlsym(RTLD_DEFAULT, name);
+}
+
 static void fault(int sig)
 {
     (void)sig;
@@ -127,7 +147,7 @@ int run_in_memory(MachoCpu cpu, const uint8_t *code, size_t len, size_t entry,
 
     for (size_t i = 0; i < nimports; i++)
     {
-        void *fn = dlsym(RTLD_DEFAULT, imports[i]);
+        void *fn = host_function(imports[i]);
         if (!fn)
         {
             munmap(mem, size);

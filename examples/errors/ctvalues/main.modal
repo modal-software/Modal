@@ -1,6 +1,6 @@
 target := import("target")
-half(): u64 {
-    return max_ram / 2
+release(): []u8 {
+    return version
 }
 bits(): u64 {
     return target.ptr_size * 8

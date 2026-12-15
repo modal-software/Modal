@@ -1,0 +1,35 @@
+-- A value or nothing (study, general unions): `, nil` in the result, `return nil` its nil side.
+-- Where it is called, a stage takes the sides: `u64:` the value, `nil:` nothing. The nil must be
+-- taken (an arm, or `_`); a value no arm takes goes on. `return find(k)` passes both sides on.
+print := import("std").io.print
+find(u64 k): u64, nil {
+    if k {
+        0: return nil
+        7: return 70
+        _: return k * 2
+    }
+}
+twice(u64 k): u64, nil {
+    return find(k)
+}
+pick(u64 k): u64, nil {
+    if k > 100 {
+        return nil
+    }
+    return find(k)
+}
+u64 double(u64 n) { return n * 2 }
+nil show(u64 n) { print("value", n) }
+main(): u8 {
+    print(find(3).(u64: double, nil: 0))      -- 12
+    print(find(0).(u64: double, nil: 99))     -- 99
+    print(find(7).(70: 1, nil: 2))            -- 1
+    print(find(5).(nil: 5))                   -- 10 goes on
+    print(twice(0).(nil: 42))                 -- 42
+    print(twice(4).(nil: 42))                 -- 8
+    print(pick(500).(_: 1))                   -- 1
+    print(pick(9).(u64: double, nil: 0))      -- 36
+    find(0).(nil: print("nothing"), u64: show)
+    find(6).(nil: print("nothing"), u64: show)
+    return 0
+}

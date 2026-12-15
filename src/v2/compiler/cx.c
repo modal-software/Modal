@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 context cx = {.ok = 1};
+Options opt;
+FILE *compile_out, *compile_err;
+int diag_quiet_warnings; // the program is compiled again (main.c): its warnings were reported by the first
 
 // ---- regions ---------------------------------------------------------------------------------
 
@@ -68,6 +71,63 @@ static const uint16_t region_share[REGION__COUNT] = {
 
 static char *shared_page;
 
+// The size of the table of files and domains (context_init), in whole 64 KB: it starts on a
+// page boundary wherever it is placed.
+static size_t files_table_size(void)
+{
+    size_t size = (size_t)MAX_UNITS * sizeof(Unit) +
+                  (size_t)MAX_DOMAINS * (2 * sizeof(const char *) + sizeof(uint32_t) + 1);
+    return (size + 0xffff) & ~(size_t)0xffff;
+}
+
+// Every region's reservation, the shared page and the table of files are laid out in one
+// reservation, made the first time any of them is needed: one mmap and one madvise, where each
+// took a pair of its own (~1.5 us a region, ~10 in the smallest compile). Where the system
+// refuses it (a strict overcommit policy), each is reserved on its own as before.
+static char *space;
+static size_t space_size;
+static uint8_t space_refused, space_dropped; // dropped: arena_drop gave its regions back
+static size_t space_at[REGION__COUNT];        // where each region starts in it
+#define SPACE_SHARED (space_size - files_table_size() - SHARED_PAGE)
+#define SPACE_FILES (space_size - files_table_size())
+
+static int space_reserve(void)
+{
+    if (space || space_refused)
+    {
+        return space != NULL;
+    }
+    size_t at = 0;
+    for (int i = 0; i < REGION__COUNT; i++)
+    {
+        space_at[i] = at;
+        at += region_reserve[i];
+    }
+    at += SHARED_PAGE + files_table_size();
+    void *p = mmap(NULL, at, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                   -1, 0);
+    if (p == MAP_FAILED)
+    {
+        space_refused = 1;
+        return 0;
+    }
+#ifdef MADV_NOHUGEPAGE
+    // Small pages: with transparent huge pages on (`always`, the default of several systems),
+    // the first write to a region is a 2 MB page made zero, ~0.4 ms each, where a program uses
+    // a few KB of most regions. That was most of a small compile.
+    madvise(p, at, MADV_NOHUGEPAGE);
+#endif
+    space = (char *)p;
+    space_size = at;
+    return 1;
+}
+
+// The space, for the regions and the shared page: not once arena_drop gave them back.
+static int space_for_regions(void)
+{
+    return !space_dropped && space_reserve();
+}
+
 static int region_take_share(Region *r, RegionId id)
 {
     if (!region_share[id])
@@ -84,7 +144,11 @@ static int region_take_share(Region *r, RegionId id)
     }
     r->base = (char *)p;
 #else
-    if (!shared_page)
+    if (!shared_page && space_for_regions())
+    {
+        shared_page = space + SPACE_SHARED;
+    }
+    else if (!shared_page)
     {
         void *p = mmap(NULL, SHARED_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED)
@@ -118,12 +182,22 @@ static void region_reserve_space(Region *r, RegionId id)
 
 static void region_reserve_own(Region *r, RegionId id)
 {
+    if (space_for_regions())
+    {
+        r->base = space + space_at[id];
+        r->reserved = region_reserve[id];
+        r->shared = 0;
+        return;
+    }
     for (size_t size = region_reserve[id]; size >= REGION_MIN; size /= 2)
     {
         void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
                        -1, 0);
         if (p != MAP_FAILED)
         {
+#ifdef MADV_NOHUGEPAGE
+            madvise(p, size, MADV_NOHUGEPAGE); // small pages: see space_reserve
+#endif
             r->base = (char *)p;
             r->reserved = size;
             r->shared = 0;
@@ -388,13 +462,65 @@ void *arena_grow(void *data, size_t elem, size_t *cap)
     return grown;
 }
 
+void context_init(void)
+{
+    if (cx.units)
+    {
+        return;
+    }
+    size_t units = (size_t)MAX_UNITS * sizeof(Unit);
+    char *p = space_reserve() ? space + SPACE_FILES : NULL;
+    if (!p)
+    {
+        p = (char *)mmap(NULL, files_table_size(), PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED)
+        {
+            fprintf(stderr, "fatal: cannot reserve the table of files\n");
+            exit(2);
+        }
+#ifdef MADV_NOHUGEPAGE
+        // a page at a time: with transparent huge pages, the first touch of each table zeroed
+        // 2 MB (startup went from 1.3 to 2.1 ms)
+        madvise(p, files_table_size(), MADV_NOHUGEPAGE);
+#endif
+    }
+    cx.units = (Unit *)p;
+    p += units;
+    cx.domains = (const char **)p;
+    p += (size_t)MAX_DOMAINS * sizeof(const char *);
+    cx.domain_names = (const char **)p;
+    p += (size_t)MAX_DOMAINS * sizeof(const char *);
+    cx.manifest_unit = (uint32_t *)p;
+    p += (size_t)MAX_DOMAINS * sizeof(uint32_t);
+    cx.domain_manifest = (uint8_t *)p;
+}
+
 void context_reset(void)
 {
     Region regions[REGION__COUNT];
     memcpy(regions, cx.regions, sizeof(regions));
-    const char *std_dir = cx.std_dir; // found once, by the driver
-    memset(&cx, 0, sizeof(cx));
-    cx.std_dir = std_dir;
+    // the tables stay; what the last compilation wrote in them is emptied
+    Unit *units = cx.units;
+    const char **domains = cx.domains, **domain_names = cx.domain_names;
+    uint8_t *domain_manifest = cx.domain_manifest;
+    uint32_t *manifest_unit = cx.manifest_unit;
+    if (units)
+    {
+        memset(units, 0, (size_t)cx.nunits * sizeof(Unit));
+        memset(domains, 0, (size_t)cx.ndomains * sizeof(const char *));
+        memset(domain_names, 0, (size_t)cx.ndomains * sizeof(const char *));
+        memset(domain_manifest, 0, cx.ndomains);
+        memset(manifest_unit, 0, (size_t)cx.ndomains * sizeof(uint32_t));
+    }
+    module_tables_reset(); // (module.c's tables name the units and symbols emptied here)
+    audit_reset();         // (--audit's records, of those symbols)
+    memset(&cx, 0, sizeof(cx)); // (the command line's options are `opt`, kept)
+    cx.units = units;
+    cx.domains = domains;
+    cx.domain_names = domain_names;
+    cx.domain_manifest = domain_manifest;
+    cx.manifest_unit = manifest_unit;
     cx.ok = 1;
     for (int i = 0; i < REGION__COUNT; i++)
     {
@@ -419,6 +545,7 @@ void arena_drop(void)
         munmap(shared_page, SHARED_PAGE);
         shared_page = NULL;
     }
+    space_dropped = space != NULL; // its regions are gone: later ones are reserved on their own
 }
 
 uint64_t clock_ns(void)
@@ -450,7 +577,7 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
         cx.quiet_errors += level[0] == 'e';
         return;
     }
-    if (level[0] == 'w' && !cx.warn) // kept for --warn (and, later, the build's setting)
+    if (level[0] == 'w' && (!opt.warn || diag_quiet_warnings)) // kept for --warn (and, later, the build's setting)
     {
         cx.warnings++;
         return;
@@ -469,9 +596,9 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     int line, col;
     source_pos(u->src, TSTART(t), &line, &col);
 
-    fprintf(stderr, "\n%s [%s:%d:%d]: ", level, u->path, line, col);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    fprintf(COMPILE_ERR, "\n%s [%s:%d:%d]: ", level, u->path, line, col);
+    vfprintf(COMPILE_ERR, fmt, ap);
+    fputc('\n', COMPILE_ERR);
 
     // Whole source line for context: the token points straight into the source buffer.
     const char *line_start = TSTART(t);
@@ -487,19 +614,19 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     // The caret line is built in memory and written once: tabs stay tabs so it lines up.
     char caret[256];
     size_t n = 0;
-    fprintf(stderr, "%4d | %.*s\n     | ", line, (int)(line_end - line_start), line_start);
+    fprintf(COMPILE_ERR, "%4d | %.*s\n     | ", line, (int)(line_end - line_start), line_start);
     for (const char *c = line_start; c < TSTART(t); c++)
     {
         if (n == sizeof(caret) - 2) // a very long line: write what is built and go on
         {
-            fwrite(caret, 1, n, stderr);
+            fwrite(caret, 1, n, COMPILE_ERR);
             n = 0;
         }
         caret[n++] = *c == '\t' ? '\t' : ' ';
     }
     caret[n++] = '^';
     caret[n++] = '\n';
-    fwrite(caret, 1, n, stderr);
+    fwrite(caret, 1, n, COMPILE_ERR);
 
     if (level[0] == 'e')
     {
