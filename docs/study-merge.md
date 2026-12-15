@@ -189,6 +189,9 @@ manda recusar.
 Manter o contador, desligado por padrão, para repetir a contagem quando houver uma aplicação real
 ou mais código genérico na std.
 
+O passo seguinte, gerar só o que a entrada alcança depois da otimização, está em
+[study-reach.md](study-reach.md).
+
 Próximo passo sugerido, ainda dentro do fluxo de referência (emissão rápida e especialização
 incremental via F2): medir quanto do tempo de `function_mir` vai para corpos que o `shake` descarta,
 por inalcançáveis ou por já terem sido incorporados pelo inlining. Em `specs` e `big`, a geração
