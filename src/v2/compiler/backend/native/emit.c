@@ -3690,8 +3690,8 @@ static int native_end(const BackendJob *job)
     }
     // Output that is only constant text, a few times, with no recursion: each string goes straight
     // to the system. No buffer (RAM), no rt_put / rt_flush (code); the same bytes, in the same
-    // order.
-    int direct = writes_out && !sn.recursive;
+    // order. A program that writes nothing (its traps aside) is direct too: no buffer to flush.
+    int direct = !sn.recursive;
     size_t sites = 0;
     for (size_t i = 0; i < nat.nrtcalls && direct; i++)
     {
