@@ -12,6 +12,7 @@
   - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão), [à espera do dono: o tipo array da std](#à-espera-do-dono-o-tipo-array-da-std), [U2](#à-espera-do-dono-u2) e [obrigações lineares](#à-espera-do-dono-obrigações-lineares)
   - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
   - [Desempenho: diferenças medidas, a resolver depois](#desempenho-diferenças-medidas-a-resolver-depois)
+  - [Modelos de execução além de AOT e JIT](#modelos-de-execução-além-de-aot-e-jit): medidas, decisão e o roadmap da vx-lang
 - [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
   - [1.6 Pipes paralelas, tipos lineares e junção](#16-pipes-com-execução-paralela-e-junção)
 - [2. Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
@@ -454,7 +455,7 @@ O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu 
 
 `--run` do backend C, de ponta a ponta: 227 ms (`for`) e 491 ms (`fold`); do nativo, 77 ms e 136 ms. Caminho proposto: `--run` com `-O1` ou `-O2` quando o programa é grande ou roda muito, ou o nativo como padrão do `--run`, que não chama toolchain.
 
-**2. O nativo é de 8 a 12 vezes mais lento que o C -O2 em laços.** Nos três laços da tabela, o C -O2 vetoriza e desenrola, e o nativo (cópia e remendo de stencils) faz uma volta por elemento, com o índice e a soma em slots. O índice de um array no `for` já não tem checagem de limite (R33). O que falta está na MIR: promover o índice e o acumulador a registradores ao longo do laço, tirar do laço a carga do endereço-base, e um stencil de soma de array.
+**2. O nativo é de 8 a 12 vezes mais lento que o C -O2 em laços.** Nos três laços da tabela, o C -O2 vetoriza e desenrola, e o nativo (cópia e remendo de stencils) faz uma volta por elemento, com o índice e a soma em slots. O índice de um array no `for` já não tem checagem de limite (R33). Medido de novo em 2026-12-16 (`f84b22c`): com um `[..]u32` recebido como parâmetro, a checagem ainda aparece na MIR do nativo ([Modelos de execução](#modelos-de-execução-além-de-aot-e-jit)). O que falta está na MIR: promover o índice e o acumulador a registradores ao longo do laço, tirar do laço a carga do endereço-base, e um stencil de soma de array.
 
 **3. No nativo, `fold` e a recursão custam 1,5 vez o `for`** (131 e 133 ms contra 89 ms). O literal passado a `fold` não é inlinado no laço do nativo, e cada volta da recursão em cauda ainda move os argumentos pelos slots da janela de chamada. No C -O2 os três empatam: o GCC inlina e transforma a cauda em laço.
 
@@ -469,6 +470,105 @@ O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu 
 **8. Ganhos que dependem de fatos de posse, ainda não medidos.** Os itens 2 e 3 pedem que o nativo saiba mais sobre os valores do laço. Parte disso vem da posse ([§2.6](#fatos-que-a-linearidade-dá-e-o-ganho-que-cada-um-pode-trazer-etapa-f-e-desempenho)): dono único permite atualizar no lugar; último uso permite mover um `[N]T` em vez de copiá-lo; sem alias, o C gerado pode levar `restrict` e a MIR pode reordenar loads. A medida usa os mesmos laços desta seção, com um array passado por valor e com dois acessos que o compilador hoje precisa supor que se sobrepõem.
 
 Para reproduzir os laços: os três programas `it_*.modal` estão descritos na tabela; compilar com `./modal --backend c -o x.c` e depois `gcc -O2 -x c x.c`, ou com `./modal --backend native --target x86_64-linux -o x`.
+
+### Modelos de execução além de AOT e JIT
+
+O dono pediu (2026-12-15) um estudo de modelos de execução que reduzam memória, tirem o custo de partida e deem o máximo de vazão, com uma tecnologia de compilação própria e sem LLVM. Esta seção registra o que foi medido, o que a literatura mede e a decisão proposta. Inclui o roadmap da [vx-lang](#5829-vx), que o dono trouxe para a comparação.
+
+**Conclusão.** O executável nativo já parte no piso do sistema e usa o mínimo de memória. Snapshots, checkpoint e restauração, imagens mapeadas e JITs em camadas resolvem custos que ele não tem. O que sobra é vazão, e a maior diferença está nos laços sobre arrays: no laço medido, o nativo leva 4 vezes o tempo do `gcc -O2`, e o GCC sem vetorização dá o mesmo tempo. A proposta é otimizar os laços escalares na MIR antes de qualquer outro modelo.
+
+#### Medidas
+
+Base `f84b22c` (`study/proofs`), Linux x86-64, máquina virtual com 4 núcleos (Xeon a 2,30 GHz), GCC 13.3. Partida: o processo é criado com `fork` + `execv` 2.000 vezes, e vale o melhor tempo e o pico de RSS do filho (`wait4`). Vazão: melhor de 3 a 5 execuções.
+
+| programa | tamanho | até sair (melhor) | pico de RSS | faltas de página |
+|---|---|---|---|---|
+| assembly que só chama `exit` (o piso) | 4,7 KB | 147 µs | 304 KiB | 22 |
+| hello do Modal, nativo | 234 B | 144 µs | 304 KiB | 22 |
+| hello em C, `gcc -O2 -static` | 785 KB | 737 µs | 516 KiB | 48 |
+| 54.000 funções, todas chamadas uma vez | 3,0 MB | 2,1 ms | 2.988 KiB | 32 |
+
+O hello do Modal não se distingue do piso: não tem relocação, libc nem segmento de dados (um `PT_LOAD`). No programa de 3 MB, o RSS é quase todo página de arquivo compartilhada e descartável, e as faltas de página são as mesmas do piso mais 10. O tempo a mais é execução fria espalhada pelo código, que a ordem pelo grafo de chamadas (`study-order.md`, no PR 7) já ataca.
+
+| laço | nativo | `gcc -O2` | razão |
+|---|---|---|---|
+| somar 4.096 `u32` × 20.000 com `for x: xs` | 95 ms | 24 ms | 4,0x |
+| o mesmo, `gcc -O2 -fno-tree-vectorize` | | 24 ms | 4,0x |
+| 400 milhões de voltas com `*` e `/` de 64 bits | 1.372 ms | 1.369 ms | 1,0x |
+
+O C é a saída do backend C do mesmo programa. Num ensaio anterior, em outra máquina virtual (commit `dd80725`), o laço aritmético deu 2,12 s contra 1,64 s (1,29x), com 14 `mov` entre registradores num corpo de 22 instruções. Nesta máquina ele empata, provavelmente porque a divisão domina; a diferença do laço sobre array se repetiu nas duas (95 contra 25 ms lá).
+
+#### O que a MIR do laço mostra
+
+`./modal --mir --backend native --target x86_64-linux` no `sum(xs: [..]u32)` com `for x: xs { s = s + u64(x) }`:
+
+```
+    copy d=s4 a=s1          ; o for guarda uma cópia do comprimento
+    s5 = ge.u64 s3, s4
+    jnz a=s5 imm=1
+  L0:
+    s6 = lt.u64 s3, s1      ; checagem de limite do índice
+    jnz a=s6 imm=2
+    trap imm=2
+  L2:
+    s8 = mul.u64 s3, 4      ; endereço recalculado a cada volta
+    s9 = add.u64 s0, s8
+    load d=s5 a=s9 .u32
+    norm d=s6 a=s5 .u64
+    s2 = add.u64 s2, s6
+    s3 = add.u64 s3, 1
+    s5 = lt.u64 s3, s4
+    jnz a=s5 imm=0
+```
+
+São oito instruções por elemento. A R33 diz que o índice de um array no `for` dispensa a checagem de limite, e o item 2 de [Desempenho](#desempenho-diferenças-medidas-a-resolver-depois) repete isso. Neste caso, um `[..]u32` recebido como parâmetro, a checagem continua na MIR do nativo. O laço compara com a cópia `s4`, a guarda compara com `s1`, e `known_bounds` não liga uma à outra no rótulo `L0`. A multiplicação por 4 e a soma ao endereço-base são o que um ponteiro que avança, ou um modo de endereçamento escalado, faria de graça.
+
+#### Os modelos e o que cada um daria ao Modal
+
+Os números externos foram medidos pelos autores, em outras máquinas e linguagens; servem para ordem de grandeza.
+
+| modelo | o que as referências medem | custo | para o Modal |
+|---|---|---|---|
+| Pré-inicialização em build (Wizer, image heap do GraalVM) | instanciação mais inicialização 1,35x a 6,0x mais rápida no Wizer | imagem maior; no GraalVM o heap vira memória privada | já é regra: `docs/comptime.md`. Falta só o primeiro valor de uma variável mutável, ainda escrito por instruções no começo do `main` |
+| Checkpoint e restauração (CRaC, CRIU) | Spring Boot de ~4 s para 40 ms até a primeira operação | arquivo do processo; fechar e reabrir recursos | não compensa: não há partida cara nem aquecimento |
+| Avaliação parcial (weval) | 2,17x sobre o interpretador do SpiderMonkey no Octane | build de 44 s em 12 núcleos; módulo de 8 para 52 MiB | o interpretador de MIR do comptime já é isso no build; o que falta é especializar por valor com guarda (experimento 2) |
+| Copy-and-patch (Xu e Kjolstad, Deegen) | compilação duas ordens de grandeza mais rápida que LLVM `-O0` | código limitado pelas fronteiras entre stencils (2,38x mais lento que `-O0`, medido no artigo do TPDE) | já existe: é o backend nativo |
+| Imagem mapeada (JEP 483) | partida 42% menor no JDK | cache de 11 a 130 MB | já existe, sem cache: o ELF é mapeado como está |
+| Perfil e código persistentes (JEP 515, HHVM Jump-Start) | 90 para 73 ms; 54,9% menos aquecimento e +5,4% em regime no HHVM | perfil precisa representar a produção | F2 já guarda `codegen(função, alvo, perfil)`; falta o perfil dentro do F2 (PR 7 já usa o perfil na ordem e no inlining) |
+| Superinstruções e quickening (Ertl e Gregg, PEP 659) | até 4x num interpretador | mais memória por instrução | não se aplica: o programa não roda num interpretador |
+
+#### O roadmap da vx-lang, item a item
+
+Pelo relatório técnico da Vx, o compilador baixa um fluxo plano para um dialeto MLIR próprio e dele para o LLVM. Na CPU, chama `mlir-translate`, `opt`, `llc` e `clang` como processos separados, sem JIT no processo; o código de GPU sai na compilação. O relatório não traz medidas de partida, memória ou vazão.
+
+| item | vx-lang | no Modal | decisão |
+|---|---|---|---|
+| baixar direto para a IR | feito | feito: a AST vira MIR, a única IR | já existe |
+| JIT heterogêneo | marcado como feito | não há, por decisão | não se aplica; um alvo de GPU seria gerado no build |
+| dialeto para topologia de hardware | feito | `--target` e bare metal; o perfil de plataforma (D) não começou | junto com D e os dispositivos afins (§2.6) |
+| LICM e desenrolamento | por fazer | não há em `opt.c` | primeiro passo (A) |
+| vetorização automática | por fazer | não há; stencils escalares | depois de A: o GCC escalar já é 4x mais rápido no laço medido |
+| eliminação de código morto | por fazer | `dce` na MIR, o shake e gerar só o que a entrada alcança (PR 7) | já existe |
+
+A vx-lang chega a essas otimizações pelo LLVM. O que se aproveita dela é a ordem: primeiro o laço escalar, depois SIMD.
+
+#### Decisão proposta
+
+| opção | ganho esperado | evidência | risco | onde mexe |
+|---|---|---|---|---|
+| **A.** laços escalares na MIR: limite repetido, LICM do endereço-base, variável de indução, acumulador em registrador | até 4x em laços sobre arrays (teto: o GCC sem vetorização) | a tabela acima; Desempenho 2 e 3 | médio; não toca em `registry.c` | `opt.c`, `emit.c` |
+| **B.** coalescer cópias e vivacidade numa passada | parte do 1,29x do ensaio anterior; compilação mais rápida | 14 `mov` em 22 instruções; `study-tpde.md` (PR 7) | médio | `regalloc.c`, `emit.c` |
+| **C.** perfil no F2 e especialização por valor com guarda | desconhecido; o perfil já deu -11% (ordem) e -7% (inlining) | `study-pgo.md` (PR 7) | alto; mesmos arquivos do PR 7 | `registry.c`, `sema/cache.c` |
+| **D.** vetorização | só depois de A | GCC com e sem vetorização empatam aqui | alto; stencils SIMD e fatos de alias da §2.6 | stencils, `opt.c` |
+| **E.** desenrolamento | pequeno depois de A | nenhuma medida | baixo; código maior | `opt.c` |
+
+Não entram: checkpoint e restauração, JIT residente e interpretador especializado. Os três resolvem partida e aquecimento, que o Modal não tem, e trariam memória privada ou runtime ao executável. O rumo continua um AOT em estágios: o que um JIT aprenderia em execução vem de análise no build e, depois, de uma execução de treino guardada no F2.
+
+**Experimento 1, o laço do `for` sem trabalho repetido.** Num passo de `opt.c` que reconheça o laço pelo salto para trás: (1) tirar a checagem `i < len` quando o próprio `for` já testou `i <` uma cópia de `len` que não muda no laço; (2) trocar `mul i, 4` + `add base` por uma variável de indução que soma 4 por volta. Cada um num commit, medido à parte, nos três laços de [Desempenho](#desempenho-diferenças-medidas-a-resolver-depois) e no laço desta seção, com `examples/run` e o fuzzer para a igualdade de saída. Critério proposto: o laço do `for` cai ao menos 25% (de 95 para 71 ms ou menos), sem mudar saída nenhuma e sem custo de compilação mensurável no programa de 54.000 funções. Não depende do PR 7.
+
+**Experimento 2, perfil de valores só observando** (depois da revisão do PR 7, porque mexe em `registry.c` e no perfil). Estender `MODAL_PROFILE_GEN` para gravar, por função, o valor mais visto dos quatro primeiros parâmetros inteiros e quantas chamadas o repetiram; num passo à parte, rodar `opt.c` com o parâmetro fixo e contar as instruções de MIR que somem. Critério proposto: funções com ao menos 20% das entradas têm um parâmetro estável em 90% das chamadas, e o clone perde ao menos 15% das instruções. Se der negativo, a especialização por valor sai da lista. Os limites dos dois experimentos são propostas para decidir com os números na mão.
+
+**Fontes.** [Copy-and-Patch Compilation](https://arxiv.org/abs/2011.13127) · [weval](https://arxiv.org/html/2411.10559v1) · [Deegen](https://arxiv.org/html/2411.11469v2) · [Wizer](https://github.com/bytecodealliance/wizer) · [GraalVM Native Image](https://docs.oracle.com/en/graalvm/jdk/25/docs/reference-manual/native-image/basics) · [JEP 483](https://openjdk.org/jeps/483) · [JEP 515](https://openjdk.org/jeps/515) · [HHVM Jump-Start](https://engineering.fb.com/2021/03/03/developer-tools/hhvm-jump-start/) · [Java on CRaC](https://www.azul.com/blog/superfast-application-startup-java-on-crac/) · [PEP 659](https://peps.python.org/pep-0659/) · [PEP 744](https://peps.python.org/pep-0744/) · [Ertl e Gregg](https://www.complang.tuwien.ac.at/andi/papers/dotnet_06.html) · [Vx, relatório técnico](https://arxiv.org/pdf/2611.32217). Os artigos foram lidos pelo resumo e pelos resultados, não por inteiro.
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
