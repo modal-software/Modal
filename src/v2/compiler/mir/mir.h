@@ -202,6 +202,13 @@ uint64_t mir_normalize(uint64_t v, int variant);
 int mir_compute(int op, int v, uint64_t a, uint64_t b, uint64_t *out);
 // The optimizer (mir/opt.c): run by mir_lower on every function before it is kept or emitted.
 void mir_optimize(MirFunc *f);
+// Orders the blocks so the hot path falls through and cold code goes last (layout.c). f's code
+// moves to the pass's buffer, valid until its next call.
+void mir_layout(MirFunc *f);
+#define MIR_BLOCK_STARTS 1
+#define MIR_BLOCK_FALLS 2
+long mir_layout_marks(const MirFunc *f, uint8_t *mark); // layout.c: where block counters go
+int mir_layout_profile(MirFunc *f, const uint64_t *cnt, size_t n); // the blocks by those counts
 
 void mir_print(const MirFunc *f, FILE *out); // --mir
 

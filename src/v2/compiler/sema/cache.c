@@ -1569,7 +1569,9 @@ static uint64_t global_ctx(void)
     const char *target = target_get()->name;
     h = hash_bytes(target, strlen(target), h);
     const char *regs = getenv("MODAL_REGS");
-    uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && regs[0] == '0'};
+    const char *lay = getenv("MODAL_LAYOUT"), *align = getenv("MODAL_ALIGN"); // (mir/layout.c, emit.c)
+    uint32_t flags[5] = {opt.eager, opt.trap_codes, regs && regs[0] == '0', lay && lay[0] == '0',
+                         align ? (uint32_t)atoi(align) : 0};
     h = hash_bytes(flags, sizeof(flags), h);
     uint64_t profile = mir_profile_hash(); // the profile decides what is inlined (lower.c)
     if (profile)

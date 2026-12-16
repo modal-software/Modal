@@ -380,6 +380,39 @@ static void emit_string(uint32_t d, const MirString *str, int bytes)
     put_bytes(zero, padded - data);
 }
 
+// ---- alignment (an experiment, x86-64 only: docs/study-layout.md). MODAL_ALIGN=16 (or 8, 4): each
+// function starts on a 16-byte boundary and so does each loop head (a label a later branch goes
+// back to), padded with int3 between functions and nop before a head. The image's code starts on
+// a 16-byte boundary on every system (ELF 0xb0, Mach-O and memory a page), so no bias is needed.
+// Without it a function starts wherever the one before ended, and the same loop can run 18% slower
+// or faster from one build to the next only because of where it falls.
+static size_t code_align;
+
+static void put_fill(size_t n, uint8_t byte)
+{
+    while (n--)
+    {
+        put_bytes(&byte, 1);
+    }
+}
+
+static void align_loop_head(const MirFunc *f, const MirInst *in)
+{
+    if (!code_align || !nat.norder)
+    {
+        return;
+    }
+    for (size_t q = (size_t)(in - f->code) + 1; q < f->n; q++)
+    {
+        if (MIR_BRANCHES(&f->code[q]) && f->code[q].imm == in->imm)
+        {
+            size_t rel = nat.len - nat.order[nat.norder - 1].at;
+            put_fill((code_align - rel % code_align) % code_align, 0x90);
+            return;
+        }
+    }
+}
+
 // ---- keeping only what is reached
 // ----------------------------------------------------------------
 
@@ -598,15 +631,38 @@ static void shake(void)
     uint32_t *alias = fold_identical(keep);
 
     size_t to = nat.order[0].at;
+    uint8_t *from = nat.code;
+    if (code_align)
+    {
+        size_t at0 = nat.order[0].at;
+        from = (uint8_t *)malloc(nat.len - at0 + 1);
+        memcpy(from, nat.code + at0, nat.len - at0);
+        from -= at0;
+        size_t need = nat.len + nf * code_align;
+        if (need > nat.cap)
+        {
+            nat.code = (uint8_t *)region_grow_array(REGION_CODE, nat.code, 1, &nat.cap, need);
+        }
+    }
     for (size_t i = 0; i < nf; i++)
     {
         size_t end = i + 1 < nf ? nat.order[i + 1].at : nat.len;
+        if (keep[i] && code_align)
+        {
+            size_t pad = (code_align - to % code_align) % code_align;
+            memset(nat.code + to, 0xcc, pad);
+            to += pad;
+        }
         start[i] = to;
         if (keep[i])
         {
-            memmove(nat.code + to, nat.code + nat.order[i].at, end - nat.order[i].at);
+            memmove(nat.code + to, from + nat.order[i].at, end - nat.order[i].at);
             to += end - nat.order[i].at;
         }
+    }
+    if (code_align)
+    {
+        free(from + nat.order[0].at);
     }
     nat.ncalls = remap(nat.calls, nat.ncalls, sizeof(Fixup), keep, start);
     nat.nrtcalls = remap(nat.rtcalls, nat.nrtcalls, sizeof(Fixup), keep, start);
@@ -2362,6 +2418,7 @@ static void emit_regs(const MirFunc *f)
             }
             break;
         case MIR_LABEL:
+            align_loop_head(f, in);
             nat.labels[in->imm] = nat.len;
             break;
         case MIR_JZ:
@@ -2633,6 +2690,7 @@ static void emit_stencils(const MirFunc *f)
             emit(st_norm[in->var] + v, in->d, in->a, 0, 0, 0);
             break;
         case MIR_LABEL:
+            align_loop_head(f, in);
             nat.labels[in->imm] = nat.len;
             break;
         case MIR_JZ:
@@ -2886,6 +2944,11 @@ static void native_begin(const BackendJob *job, const NativeArch *arch)
     Unit *u = job->entry;
     size_t *labels = nat.labels, labels_cap = nat.labels_cap; // kept from the last program
     nat = (Native){.arch = arch, .u = u, .labels = labels, .labels_cap = labels_cap};
+    {
+        const char *al = getenv("MODAL_ALIGN");
+        size_t a = al && arch->cpu != CPU_ARM64 ? (size_t)atoi(al) : 0;
+        code_align = a == 4 || a == 8 || a == 16 ? a : 0;
+    }
     if (arch->set_hash != STENCIL_SET_HASH)
     {
         fatal("its stencils are out of date: run `make stencils`");

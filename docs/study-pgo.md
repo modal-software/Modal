@@ -280,9 +280,9 @@ direto à tabela grande e custava cerca de 9 ms em `reached`; a tabela só das q
 1. **Inlining guiado pelo perfil, além de um corpo.** Feito com orçamento de um corpo por
    chamador (acima). Entender por que vários corpos não aceleram pede contadores da CPU, que este
    ambiente não tem.
-2. **Contagens por chamada e por bloco.** Hoje cada função tem entradas e voltas. A escolha de
-   quem chama mais, no C3, ainda usa o peso estático da chamada; contar por chamada (arestas) e por
-   bloco é o que o Propeller usa para ordenar blocos e separar a parte fria.
+2. **Contagens por chamada e por bloco.** As contagens por bloco, a ordem dos blocos e a parte
+   fria no fim de cada função estão feitas em [study-layout.md](study-layout.md). A escolha de
+   quem chama mais, no C3, ainda usa o peso estático da chamada.
 3. **Saídas pelo meio.** O perfil é gravado quando a raiz retorna. Um programa que termina por
    `trap` ou por uma chamada de sistema de saída não grava.
 4. **Persistência com o F2.** O perfil é um arquivo à parte; guardá-lo junto dos fragmentos da cache

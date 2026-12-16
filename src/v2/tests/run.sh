@@ -1048,10 +1048,12 @@ if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's syst
     MODAL_PROFILE_GEN="$SC/order.prof" $BIN --backend native -o "$SC/order.gen" "$SC/order.modal" >/dev/null 2>&1
     out=$("$SC/order.gen" 2>&1)
     got="$(sed 's/.*://' "$SC/order.prof.keys" 2>/dev/null | tr '\n' ' ')$(od -An -tu8 -w16 "$SC/order.prof" 2>/dev/null | tr -s ' \n' ' ')"
-    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0  1 0 5 0 1 5 1 0 " ]; then
-        echo "ok    MODAL_PROFILE_GEN: the program counts each function's entries and loop turns, and writes them when main returns"
+    # (then the blocks of each function with more than one: run's loop test entered 6 times, its
+    # body 5, its exit once, its trailing return never; the test fell into the body 5 times)
+    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0 run#0  1 0 5 0 1 5 1 0 6 5 1 0 5 " ]; then
+        echo "ok    MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns"
     else
-        echo "FAIL  MODAL_PROFILE_GEN: the program counts each function's entries and loop turns, and writes them when main returns (got: $out / $got)"
+        echo "FAIL  MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns (got: $out / $got)"
         fail=1
     fi
     got=$(MODAL_PROFILE_PRINT=1 MODAL_PROFILE_USE="$SC/order.prof" MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order\|^profile' | tr '\n' ' ')
@@ -1077,6 +1079,21 @@ if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's syst
         echo "ok    MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it"
     else
         echo "FAIL  MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it (got: $plain / $used / $out)"
+        fail=1
+    fi
+    # step's last arm is taken 4,092 turns in 4,096 and is tested last: with the profile its blocks
+    # come first, so every test before it falls through (the first branch goes to arm 0, now a jz)
+    printf 'print := import("std").io.print\nstep(i: u64, acc: u64): u64 {\n    if i - i / 1024 * 1024 { 0: return acc * 3 + 1, 1: return acc / 2 + 9, 2: return acc * 5 + i, 3: return acc + i * i, _: return acc + i }\n}\nrun(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, step(i, acc)) }\n}\nmain(): u8 {\n    print(run(4096, 7))\n    return 0\n}\n' > "$SC/arms.modal"
+    rm -f "$SC/arms.prof" "$SC/arms.prof.keys"
+    MODAL_PROFILE_GEN="$SC/arms.prof" $BIN --backend native -o "$SC/arms.gen" "$SC/arms.modal" >/dev/null 2>&1
+    "$SC/arms.gen" >/dev/null 2>&1
+    first=$(MODAL_PROFILE_PRINT=1 MODAL_PROFILE_INLINE=0 MODAL_PROFILE_USE="$SC/arms.prof" $BIN --backend native -o "$SC/arms2" "$SC/arms.modal" 2>&1 | sed -n '/^blocks by the profile/,$p' | grep -m1 -o '^    j[a-z]*')
+    plain=$($BIN --backend native -o "$SC/arms" "$SC/arms.modal" >/dev/null 2>&1 && "$SC/arms" 2>&1)
+    out=$("$SC/arms2" 2>&1)
+    if [ "$first" = "    jz" ] && [ "$out" = "$plain" ] && [ -n "$out" ]; then
+        echo "ok    MODAL_PROFILE_USE: the blocks a run took fall through, in the order measured"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: the blocks a run took fall through, in the order measured (got: $first / $plain / $out)"
         fail=1
     fi
 fi

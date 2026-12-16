@@ -95,7 +95,8 @@ def gen_inline(hot=8, cold=200, k=1000000, terms=16):
 def env_for(mode, prof):
     env = dict(os.environ)
     for k in ("MODAL_CACHE", "MODAL_MERGE", "MODAL_EMIT", "MODAL_ORDER", "MODAL_PROFILE_GEN",
-              "MODAL_PROFILE_USE", "MODAL_PROFILE_PRINT", "MODAL_PROFILE_INLINE"):
+              "MODAL_PROFILE_USE", "MODAL_PROFILE_PRINT", "MODAL_PROFILE_INLINE", "MODAL_PROFILE_BLOCKS",
+              "MODAL_LAYOUT", "MODAL_ALIGN"):
         env.pop(k, None)
     if mode == "lowered":
         env["MODAL_ORDER"] = "lowered"
