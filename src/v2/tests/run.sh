@@ -1015,8 +1015,88 @@ printf 'used(a: u64): u64 { return helper(a) * 3 }\nhelper(a: u64): u64 { return
 printf 'print := import("std").io.print\nused := import("./lib").used\nu64 seed = 2\nmain(): u8 {\n    print(used(seed))\n    return 0\n}\n' > "$SC/unreached.modal"
 printf 'print := import("std").io.print\nlib := import("./lib")\nu64 seed = 2\nmain(): u8 {\n    print(lib.used(seed))\n    return 0\n}\n' > "$SC/whole.modal"
 scale_same "a file's function bound by name runs (and what it calls)" "$SC/unreached.modal" "9"
-expect_output "a function of another file main cannot reach is not generated" "^functions 3 " "$SC/unreached.modal" --backend native -o "$SC/unreached" --stats
-expect_output "a file imported as a module is generated whole" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+expect_no_output "a function of another file main cannot reach is not lowered" "^fn unused " "$SC/unreached.modal" --backend native -o "$SC/unreached" --mir
+expect_output "a file imported as a module is lowered whole" "^fn also_unused " "$SC/whole.modal" --backend native -o "$SC/whole" --mir
+expect_output "only what main reaches after inlining is generated (used and helper are in main)" "^functions 1 " "$SC/unreached.modal" --backend native -o "$SC/unreached" --stats
+expect_output "a whole module's functions main does not reach are not generated" "^functions 1 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+export MODAL_EMIT=eager
+expect_output "MODAL_EMIT=eager generates every function lowered, as before" "^functions 5 " "$SC/whole.modal" --backend native -o "$SC/whole" --stats
+unset MODAL_EMIT
+awk 'BEGIN { print "print := import(\"std\").io.print\nu64 seed = 3"
+    split("cold hot", names, " ")
+    for (k = 1; k <= 2; k++) { printf "%s(a: u64, b: u64): u64 {\n    return 0", names[k]
+        for (j = 0; j < 12; j++) printf " + (a + %d) * (b + %d)", j + k, j + 1
+        print "\n}" }
+    print "run(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, acc + hot(acc, i)) }\n}"
+    print "main(): u8 {\n    print(run(5, cold(seed, seed)))\n    return 0\n}" }' > "$SC/order.modal"
+got=$(MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
+if [ "$got" = "order main order run order hot order cold " ]; then
+    echo "ok    the functions main reaches are generated callers first, the loop and what it calls before the rest"
+else
+    echo "FAIL  the functions main reaches are generated callers first, the loop and what it calls before the rest (got: $got)"
+    fail=1
+fi
+got=$(MODAL_ORDER=lowered,print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order' | tr '\n' ' ')
+if [ "$got" = "order cold order hot order run order main " ]; then
+    echo "ok    MODAL_ORDER=lowered generates them in the order lowered, as before"
+else
+    echo "FAIL  MODAL_ORDER=lowered generates them in the order lowered, as before (got: $got)"
+    fail=1
+fi
+if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's system calls)
+    rm -f "$SC/order.prof" "$SC/order.prof.keys"
+    MODAL_PROFILE_GEN="$SC/order.prof" $BIN --backend native -o "$SC/order.gen" "$SC/order.modal" >/dev/null 2>&1
+    out=$("$SC/order.gen" 2>&1)
+    got="$(sed 's/.*://' "$SC/order.prof.keys" 2>/dev/null | tr '\n' ' ')$(od -An -tu8 -w16 "$SC/order.prof" 2>/dev/null | tr -s ' \n' ' ')"
+    # (then the blocks of each function with more than one: run's loop test entered 6 times, its
+    # body 5, its exit once, its trailing return never; the test fell into the body 5 times)
+    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0 run#0  1 0 5 0 1 5 1 0 6 5 1 0 5 " ]; then
+        echo "ok    MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns"
+    else
+        echo "FAIL  MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns (got: $out / $got)"
+        fail=1
+    fi
+    got=$(MODAL_PROFILE_PRINT=1 MODAL_PROFILE_USE="$SC/order.prof" MODAL_ORDER=print $BIN --backend native -o "$SC/order" "$SC/order.modal" 2>&1 | grep '^order\|^profile' | tr '\n' ' ')
+    if [ "$got" = "profile 4 of 4 functions measured order main order run order hot order cold " ]; then
+        echo "ok    MODAL_PROFILE_USE: the next compilation finds every function in the profile"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: the next compilation finds every function in the profile (got: $got)"
+        fail=1
+    fi
+    # mid has 65 instructions, past what the lowering incorporates without a profile; the profile
+    # shows run calling it 2,000 times, so it goes into run
+    awk 'BEGIN { printf "print := import(\"std\").io.print\nu64 seed = 3\nmid(a: u64, b: u64): u64 {\n    return 0"
+        for (j = 0; j < 16; j++) printf " + (a + %d) * (b + %d)", j, j + 1
+        print "\n}\nrun(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, acc + mid(acc, i)) }\n}"
+        print "main(): u8 {\n    print(run(2000, seed))\n    return 0\n}" }' > "$SC/hot.modal"
+    rm -f "$SC/hot.prof" "$SC/hot.prof.keys"
+    MODAL_PROFILE_GEN="$SC/hot.prof" $BIN --backend native -o "$SC/hot.gen" "$SC/hot.modal" >/dev/null 2>&1
+    "$SC/hot.gen" >/dev/null 2>&1
+    plain=$($BIN --backend native -o "$SC/hot" "$SC/hot.modal" --stats 2>&1 | grep -o '^functions [0-9]*')
+    used=$(MODAL_PROFILE_USE="$SC/hot.prof" $BIN --backend native -o "$SC/hot2" "$SC/hot.modal" --stats 2>&1 | grep -o '^functions [0-9]*')
+    out=$("$SC/hot2" 2>&1)
+    if [ "$plain" = "functions 3" ] && [ "$used" = "functions 2" ] && [ "$out" = "2852779844379889859" ]; then
+        echo "ok    MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it (got: $plain / $used / $out)"
+        fail=1
+    fi
+    # step's last arm is taken 4,092 turns in 4,096 and is tested last: with the profile its blocks
+    # come first, so every test before it falls through (the first branch goes to arm 0, now a jz)
+    printf 'print := import("std").io.print\nstep(i: u64, acc: u64): u64 {\n    if i - i / 1024 * 1024 { 0: return acc * 3 + 1, 1: return acc / 2 + 9, 2: return acc * 5 + i, 3: return acc + i * i, _: return acc + i }\n}\nrun(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, step(i, acc)) }\n}\nmain(): u8 {\n    print(run(4096, 7))\n    return 0\n}\n' > "$SC/arms.modal"
+    rm -f "$SC/arms.prof" "$SC/arms.prof.keys"
+    MODAL_PROFILE_GEN="$SC/arms.prof" $BIN --backend native -o "$SC/arms.gen" "$SC/arms.modal" >/dev/null 2>&1
+    "$SC/arms.gen" >/dev/null 2>&1
+    first=$(MODAL_PROFILE_PRINT=1 MODAL_PROFILE_INLINE=0 MODAL_PROFILE_USE="$SC/arms.prof" $BIN --backend native -o "$SC/arms2" "$SC/arms.modal" 2>&1 | sed -n '/^blocks by the profile/,$p' | grep -m1 -o '^    j[a-z]*')
+    plain=$($BIN --backend native -o "$SC/arms" "$SC/arms.modal" >/dev/null 2>&1 && "$SC/arms" 2>&1)
+    out=$("$SC/arms2" 2>&1)
+    if [ "$first" = "    jz" ] && [ "$out" = "$plain" ] && [ -n "$out" ]; then
+        echo "ok    MODAL_PROFILE_USE: the blocks a run took fall through, in the order measured"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: the blocks a run took fall through, in the order measured (got: $first / $plain / $out)"
+        fail=1
+    fi
+fi
 awk 'BEGIN { n = 100000
     for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1
     printf "[]u8 f%d(xs: []u8): xs[..1]\nmain(): u8 { [3]u8 a = {}\n v := f0(a)\n return u8(v.len) }\n", n }' > "$SC/chain.modal"

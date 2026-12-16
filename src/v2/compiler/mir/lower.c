@@ -65,6 +65,11 @@ typedef struct
     NodeId guard_call;    // and the call that is a boundary (a panic below comes back to it)
     MirSlot handled_error; // and that error, once the call is lowered
     int loops;      // the function calls itself (a loop): larger bodies are inlined into it
+    int hot;        // the program's own profile measured it hot: hot callees' bodies go in whole
+                    // (-1: not looked up yet; only a hot callee's body asks)
+    const Unit *hot_unit;
+    SymId hot_fn;
+    uint32_t hot_budget; // the instructions hot bodies may still add to it
     int for_compiler; // lowered for the compiler to run (comptime.c): descriptors are its own
     TypeId ret;
     uint8_t is_local[MAX_TRACKED];
@@ -89,6 +94,13 @@ static uint32_t nglobals;
 uint32_t mir_global_count(void)
 {
     return nglobals;
+}
+
+uint32_t mir_global_reserve(uint32_t n)
+{
+    uint32_t at = nglobals;
+    nglobals += n;
+    return at;
 }
 
 // Is this symbol a module-level variable (and not a constant that folds)? Its initializer, if
@@ -189,6 +201,28 @@ uint32_t mir_global_slot(SymId s)
 // paid on every turn there, and its code is written once. Elsewhere the larger limit grew code
 // (structs 3,016 -> 7,228 B) and the compiler's time (big emit +19%) for nothing measurable.
 #define INLINE_LOOP_MAX 32
+// With the program's own profile (MODAL_PROFILE_USE): a function measured hot (MIR_PROFILE_HOT
+// entries and loop turns) takes the bodies of the hot functions it calls up to INLINE_HOT_MAX
+// instructions, INLINE_HOT_BUDGET at most in all; the callee is kept to be inlined only when it
+// was measured hot too. Code grows only where the program spends its time. The budget is one
+// such body: one 65-instruction function into a loop runs 6 to 7% faster, but two to eight of them,
+// or 52 into the loop of docs/study-order.md's program, ran as fast or up to 5% slower
+// (docs/study-pgo.md). (-D sets it, for experiments.)
+#define INLINE_HOT_MAX 128
+#ifndef INLINE_HOT_BUDGET
+#define INLINE_HOT_BUDGET 128
+#endif
+
+static int profile_hot(const Unit *u, SymId fn, int with_turns)
+{
+    static int off = -1; // MODAL_PROFILE_INLINE=0: the profile orders, and inlines nothing more
+    if (off < 0)
+    {
+        const char *v = getenv("MODAL_PROFILE_INLINE");
+        off = v && v[0] == '0';
+    }
+    return !off && fn && mir_profile_hot(u, fn, with_turns);
+}
 
 typedef struct
 {
@@ -198,6 +232,7 @@ typedef struct
     uint32_t nstrings;
     uint32_t nlabels;
     uint64_t hash; // of all of the above: what a product that inlines it logs (F2)
+    uint8_t hot;   // the profile measured it hot: inlined up to INLINE_HOT_MAX into hot callers
 } Inlinable;
 
 static uint64_t inline_hash_of(const Inlinable *k)
@@ -223,7 +258,12 @@ static size_t inlinable_cap;
 
 static void keep_if_small(const MirFunc *f)
 {
-    if (f->n > INLINE_LOOP_MAX || L.errors || L.struct_abi)
+    if (f->n > INLINE_HOT_MAX || L.errors || L.struct_abi)
+    {
+        return;
+    }
+    int hot = profile_hot(f->u, f->sym, 0);
+    if (f->n > INLINE_LOOP_MAX && !hot)
     {
         return;
     }
@@ -265,6 +305,7 @@ static void keep_if_small(const MirFunc *f)
         }
     }
     k->nlabels = f->nlabels;
+    k->hot = (uint8_t)hot;
     k->hash = inline_hash_of(k);
     inlinable[f->sym] = k;
 }
@@ -772,6 +813,11 @@ static void reframe_inst(MirInst *in, uint32_t from, uint32_t to)
     }
 }
 
+void mir_reframe(MirInst *in, uint32_t from, uint32_t to)
+{
+    reframe_inst(in, from, to);
+}
+
 int mir_clause_merge(const MirFunc *g, MirFunc *out)
 {
     int i = 0;
@@ -860,6 +906,25 @@ static MirSlot into(MirSlot r, MirSlot dst);
 static MirSlot temp(void);
 static int is_temp(MirSlot s);
 
+// Whether a call may take this kept body: small, or larger in a loop, or hot into hot.
+static int inline_fits(const Inlinable *k)
+{
+    if (k->n <= INLINE_MAX || (L.loops && k->n <= INLINE_LOOP_MAX))
+    {
+        return 1;
+    }
+    if (k->hot && L.hot < 0)
+    {
+        L.hot = profile_hot(L.hot_unit, L.hot_fn, 1);
+    }
+    if (k->hot && L.hot && k->n <= L.hot_budget)
+    {
+        L.hot_budget -= k->n;
+        return 1;
+    }
+    return 0;
+}
+
 static const Inlinable *inlinable_for(SymId fn)
 {
     const Inlinable *k = fn < inlinable_cap && inlinable[fn] ? inlinable[fn] : NULL;
@@ -891,7 +956,7 @@ size_t mir_inline_export(SymId fn, uint8_t **out)
         len += 16 + k->strings[i].len;
     }
     uint8_t *b = (uint8_t *)malloc(len);
-    uint32_t head[3] = {k->n, k->nstrings, k->nlabels};
+    uint32_t head[3] = {k->n, k->nstrings, k->nlabels | (uint32_t)k->hot << 31}; // (hot: the top bit)
     memcpy(b, head, 12);
     size_t at = 12;
     for (uint32_t i = 0; i < k->n; i++)
@@ -941,7 +1006,7 @@ int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
     k->n = head[0];
     k->code = (MirInst *)(k + 1);
     k->nstrings = head[1];
-    k->nlabels = head[2];
+    k->nlabels = head[2] & 0x7FFFFFFFu;
     size_t at = 12;
     for (uint32_t i = 0; i < k->n; i++)
     {
@@ -969,6 +1034,7 @@ int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
         k->strings[i] = (MirString){bytes, (size_t)w[0], (uint8_t)w[1]};
         at += 16 + w[0];
     }
+    k->hot = (uint8_t)(head[2] >> 31); // (the profile is part of the cache's keys)
     k->hash = inline_hash_of(k);
     inlinable[fn] = k;
     return 1;
@@ -4187,7 +4253,7 @@ static MirSlot lower_bound_call(NodeId id)
         audit_call(L.f->sym, fn);
     }
     const Inlinable *inline_body = inlinable_for(fn);
-    if (inline_body && inline_body->n > INLINE_MAX && !L.loops)
+    if (inline_body && !inline_fits(inline_body))
     {
         inline_body = NULL;
     }
@@ -4530,7 +4596,7 @@ static MirSlot lower_call(NodeId id)
     // anything (a call would reuse the window); otherwise into a temporary, copied at the end.
     // A call that is inlined keeps its arguments where they are computed.
     const Inlinable *inline_body = inlinable_for(fn);
-    if (inline_body && ((inline_body->n > INLINE_MAX && !L.loops) || id == L.guard_call))
+    if (inline_body && (id == L.guard_call || !inline_fits(inline_body)))
     {
         inline_body = NULL; // larger than a call outside a loop is worth; or a boundary
     }
@@ -7460,6 +7526,10 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out)
     L.two = L.fails || L.gives_nil;
     L.struct_abi = is_multi(L.ret) || is_array(L.ret) || L.two; // (a result with its error: never inlined, for now)
     L.loops = (SYM(fn)->flags & SYM_F_LOOPS) != 0; // it calls itself (the checker saw it)
+    L.hot = -1;
+    L.hot_unit = u;
+    L.hot_fn = fn;
+    L.hot_budget = INLINE_HOT_BUDGET;
     L.for_compiler = 0;
     L.handled_call = 0;
     L.guard_call = 0;
@@ -7768,6 +7838,7 @@ int mir_lower_expr(Unit *u, NodeId expr, TypeId type, SymId fn, MirFunc *out)
     L.has_self = 0;
     L.struct_abi = 1; // never kept for inlining
     L.loops = 0;
+    L.hot = 0;
     L.for_compiler = 1;
     L.fails = 0; // (an error with nowhere to go stops the compiler: error_up)
     L.handled_call = L.guard_call = 0;
