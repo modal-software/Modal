@@ -1108,6 +1108,163 @@ static int known_bounds(Opt *o)
     return changed;
 }
 
+// May `in` change slot s, in whole or in part, or through memory? (A call writes its window and
+// whatever is addressed; a store, whatever is addressed.)
+static int may_write(const Opt *o, const MirInst *in, MirSlot s)
+{
+    if (in->op == MIR_ZERO)
+    {
+        return s >= in->a && s < in->a + in->imm;
+    }
+    if (in->op == MIR_MOVE || in->op == MIR_LOADN)
+    {
+        return s >= in->d && s < in->d + in->imm;
+    }
+    if (in->op == MIR_CALL)
+    {
+        return s >= o->f->frame_size || s >= o->nslots || o->addressed[s];
+    }
+    if (in->op == MIR_STORE)
+    {
+        return s >= o->nslots || o->addressed[s];
+    }
+    return produces(in->op) && in->d == s;
+}
+
+// The loop lower_for makes for a `[..]T` (study, experiment 1 of "Modelos de execução"):
+//
+//       last = copy len                ; the length, read once
+//       t = ge.u64 i, last; jnz t, end
+//   L:  ...
+//       c = lt.u64 i, len; jnz c, ok; trap   ; `xs[i]`: its bounds check
+//   ok: ...
+//       i = add.u64 i, 1
+//       t = lt.u64 i, last; jnz t, L
+//
+// At L, i < last on both ways in. When nothing in the loop writes i (but the step at its end),
+// last or len, and len is not written between the copy and L, every `lt.u64 i, len` (or
+// `i, last`) before the step is true: it becomes the constant 1, and fold drops the trap.
+static int loop_bounds(Opt *o)
+{
+    MirFunc *f = o->f;
+    int changed = 0;
+    uint32_t nlabels = 0;
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (f->code[k].op == MIR_LABEL && f->code[k].imm + 1 > nlabels)
+        {
+            nlabels = (uint32_t)f->code[k].imm + 1;
+        }
+    }
+    if (!nlabels)
+    {
+        return 0;
+    }
+    uint32_t *at = (uint32_t *)region_push(REGION_MIR, (nlabels * sizeof(uint32_t) + 7) & ~(size_t)7); // a label's index, + 1
+    for (uint32_t l = 0; l < nlabels; l++)
+    {
+        at[l] = 0;
+    }
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (f->code[k].op == MIR_LABEL)
+        {
+            at[f->code[k].imm] = (uint32_t)k + 1;
+        }
+    }
+    for (size_t b = 3; b < f->n; b++)
+    {
+        const MirInst *back = &f->code[b], *more = &f->code[b - 1], *step = &f->code[b - 2];
+        if (back->op != MIR_JNZ || back->imm >= nlabels || !at[back->imm] || at[back->imm] - 1 >= b)
+        {
+            continue;
+        }
+        size_t h = at[back->imm] - 1; // L
+        MirSlot i = step->d, last = more->b;
+        if (more->op != MIR_BIN || more->sub != MB_LT || more->var != MV_U64 || more->d != back->a ||
+            more->a != i || step->op != MIR_BINI || step->sub != MB_ADD || step->var != MV_U64 ||
+            step->a != i || step->imm != 1 || i == last || h < 2)
+        {
+            continue;
+        }
+        const MirInst *skip = &f->code[h - 1], *ge = &f->code[h - 2];
+        if (skip->op != MIR_JNZ || ge->op != MIR_BIN || ge->sub != MB_GE || ge->var != MV_U64 ||
+            ge->d != skip->a || ge->a != i || ge->b != last || ge->d == i || ge->d == last)
+        {
+            continue;
+        }
+        // last = copy len, straight before the guard, and len unchanged from there to L
+        MirSlot len = 0;
+        int found = 0;
+        for (size_t k = h - 2; k-- > 0;)
+        {
+            const MirInst *in = &f->code[k];
+            if (in->op == MIR_LABEL || MIR_BRANCHES(in) || MIR_ENDS(in))
+            {
+                break;
+            }
+            if (may_write(o, in, last))
+            {
+                found = in->op == MIR_COPY && in->a != last;
+                len = in->a;
+                break;
+            }
+        }
+        if (!found)
+        {
+            continue;
+        }
+        int ok = 1;
+        for (size_t k = h - 2; ok && k-- > 0;)
+        {
+            const MirInst *in = &f->code[k];
+            if (in->op == MIR_COPY && in->d == last)
+            {
+                break;
+            }
+            ok = !may_write(o, in, len);
+        }
+        // L is reached only from the guard and the back edge; no branch from outside goes into
+        // the loop; inside it, i changes only at the step, and last and len not at all.
+        for (size_t k = 0; ok && k < f->n; k++)
+        {
+            const MirInst *in = &f->code[k];
+            if (MIR_BRANCHES(in) && in->imm < nlabels && at[in->imm])
+            {
+                size_t to = at[in->imm] - 1;
+                int inside = k > h && k <= b;
+                ok = to == h ? k == b : !(to > h && to <= b) || inside;
+            }
+            if (ok && k > h && k <= b)
+            {
+                if (k != b - 2 && may_write(o, in, i))
+                {
+                    ok = 0;
+                }
+                if (may_write(o, in, last) || may_write(o, in, len) || MIR_IS_TAIL(in))
+                {
+                    ok = 0;
+                }
+            }
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        for (size_t k = h + 1; k < b - 2; k++)
+        {
+            MirInst *in = &f->code[k];
+            if (in->op == MIR_BIN && in->sub == MB_LT && in->var == MV_U64 && in->a == i &&
+                (in->b == len || in->b == last) && in->d != i && in->d != last && in->d != len)
+            {
+                *in = (MirInst){.op = MIR_CONST, .d = in->d, .imm = 1};
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
 // ---- the pass ---------------------------------------------------------------------------------
 
 void mir_optimize(MirFunc *f)
@@ -1146,6 +1303,7 @@ void mir_optimize(MirFunc *f)
         int changed = frame_fields(&o);
         mark_addressed(&o);
         changed |= known_bounds(&o);
+        changed |= loop_bounds(&o);
         changed |= fold(&o);
         compact(f);
         expand_writes(&o);
