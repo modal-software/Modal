@@ -1108,6 +1108,312 @@ static int known_bounds(Opt *o)
     return changed;
 }
 
+// May `in` change slot s, in whole or in part, or through memory? (A call writes its window and
+// whatever is addressed; a store, whatever is addressed.)
+static int may_write(const Opt *o, const MirInst *in, MirSlot s)
+{
+    if (in->op == MIR_ZERO)
+    {
+        return s >= in->a && s < in->a + in->imm;
+    }
+    if (in->op == MIR_MOVE || in->op == MIR_LOADN)
+    {
+        return s >= in->d && s < in->d + in->imm;
+    }
+    if (in->op == MIR_CALL)
+    {
+        return s >= o->f->frame_size || s >= o->nslots || o->addressed[s];
+    }
+    if (in->op == MIR_STORE)
+    {
+        return s >= o->nslots || o->addressed[s];
+    }
+    return produces(in->op) && in->d == s;
+}
+
+// The loop lower_for makes for a collection (study, experiment 1 of "Modelos de execução"):
+//
+//       last = copy len                ; the length, read once
+//       t = ge.u64 i, last; jnz t, end
+//   L:  ...
+//       c = lt.u64 i, len; jnz c, ok; trap   ; `xs[i]` of a `[..]T`: its bounds check
+//   ok: ...
+//       i = add.u64 i, 1
+//       t = lt.u64 i, last; jnz t, L
+//
+// Is the JNZ at b the back edge of one, with L reached only from the guard and from b, no
+// branch from outside going into it, and nothing inside it writing i (but the step at b - 2),
+// last or len? Then i < last = len everywhere before the step. (*h: L's index.)
+typedef struct
+{
+    uint32_t *at; // a label's index, + 1 (0: no such label)
+    uint32_t *in; // the branches to a label
+    uint32_t n;   // labels
+} Labels;
+
+static int labels_of(MirFunc *f, Labels *l)
+{
+    l->n = 0;
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (f->code[k].op == MIR_LABEL && f->code[k].imm + 1 > l->n)
+        {
+            l->n = (uint32_t)f->code[k].imm + 1;
+        }
+    }
+    if (!l->n)
+    {
+        return 0;
+    }
+    size_t bytes = (l->n * sizeof(uint32_t) + 7) & ~(size_t)7;
+    l->at = (uint32_t *)region_push(REGION_MIR, bytes);
+    l->in = (uint32_t *)region_push(REGION_MIR, bytes);
+    memset(l->at, 0, l->n * sizeof(uint32_t));
+    memset(l->in, 0, l->n * sizeof(uint32_t));
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (f->code[k].op == MIR_LABEL)
+        {
+            l->at[f->code[k].imm] = (uint32_t)k + 1;
+        }
+        else if (MIR_BRANCHES(&f->code[k]) && f->code[k].imm < l->n)
+        {
+            l->in[f->code[k].imm]++;
+        }
+    }
+    return 1;
+}
+
+static int for_loop(const Opt *o, const Labels *l, size_t b, size_t *hp, MirSlot *ip, MirSlot *lastp, MirSlot *lenp)
+{
+    const MirFunc *f = o->f;
+    if (b < 3)
+    {
+        return 0;
+    }
+    const MirInst *back = &f->code[b], *more = &f->code[b - 1], *step = &f->code[b - 2];
+    if (back->op != MIR_JNZ || back->imm >= l->n || !l->at[back->imm] || l->at[back->imm] - 1 >= b ||
+        l->in[back->imm] != 1)
+    {
+        return 0;
+    }
+    size_t h = l->at[back->imm] - 1; // L
+    MirSlot i = step->d, last = more->b;
+    if (more->op != MIR_BIN || more->sub != MB_LT || more->var != MV_U64 || more->d != back->a ||
+        more->a != i || step->op != MIR_BINI || step->sub != MB_ADD || step->var != MV_U64 ||
+        step->a != i || step->imm != 1 || i == last || h < 2)
+    {
+        return 0;
+    }
+    const MirInst *skip = &f->code[h - 1], *ge = &f->code[h - 2];
+    if (skip->op != MIR_JNZ || ge->op != MIR_BIN || ge->sub != MB_GE || ge->var != MV_U64 ||
+        ge->d != skip->a || ge->a != i || ge->b != last || ge->d == i || ge->d == last)
+    {
+        return 0;
+    }
+    // last = copy len, straight before the guard, and len unchanged from there to L
+    MirSlot len = 0;
+    int found = 0;
+    for (size_t k = h - 2; k-- > 0;)
+    {
+        const MirInst *in = &f->code[k];
+        if (in->op == MIR_LABEL || MIR_BRANCHES(in) || MIR_ENDS(in))
+        {
+            break;
+        }
+        if (may_write(o, in, last))
+        {
+            found = in->op == MIR_COPY && in->a != last && in->a != i;
+            len = in->a;
+            break;
+        }
+    }
+    if (!found || ge->d == len)
+    {
+        return 0;
+    }
+    for (size_t k = h - 2; k-- > 0;)
+    {
+        const MirInst *in = &f->code[k];
+        if (in->op == MIR_COPY && in->d == last)
+        {
+            break;
+        }
+        if (may_write(o, in, len))
+        {
+            return 0;
+        }
+    }
+    for (size_t k = 0; k < f->n; k++)
+    {
+        const MirInst *in = &f->code[k];
+        int inside = k > h && k <= b;
+        if (MIR_BRANCHES(in) && in->imm < l->n && l->at[in->imm] && !inside)
+        {
+            size_t to = l->at[in->imm] - 1;
+            if (to >= h && to <= b)
+            {
+                return 0; // into the loop from outside
+            }
+        }
+        if (inside && ((k != b - 2 && may_write(o, in, i)) || may_write(o, in, last) ||
+                       may_write(o, in, len) || MIR_IS_TAIL(in)))
+        {
+            return 0;
+        }
+    }
+    *hp = h;
+    *ip = i;
+    *lastp = last;
+    *lenp = len;
+    return 1;
+}
+
+// In such a loop, every `lt.u64 i, len` (or `i, last`) before the step is true: it becomes the
+// constant 1, and fold drops the bounds check's trap.
+static int loop_bounds(Opt *o)
+{
+    MirFunc *f = o->f;
+    Labels l;
+    if (!labels_of(f, &l))
+    {
+        return 0;
+    }
+    int changed = 0;
+    for (size_t b = 3; b < f->n; b++)
+    {
+        size_t h;
+        MirSlot i, last, len;
+        if (!for_loop(o, &l, b, &h, &i, &last, &len))
+        {
+            continue;
+        }
+        for (size_t k = h + 1; k < b - 2; k++)
+        {
+            MirInst *in = &f->code[k];
+            if (in->op == MIR_BIN && in->sub == MB_LT && in->var == MV_U64 && in->a == i &&
+                (in->b == len || in->b == last) && in->d != i && in->d != last && in->d != len)
+            {
+                *in = (MirInst){.op = MIR_CONST, .d = in->d, .imm = 1};
+                changed = 1;
+            }
+        }
+    }
+    return changed;
+}
+
+// In such a loop, the address of xs[i], `t = mul.u64 i, K; p = add.u64 base, t`, at the top of
+// the turn: p becomes an induction variable. It is set once before the guard (base + i * K) and
+// moves by K with the step, and the two instructions go. Only when the pair is reached straight
+// from L (no branch before it, and no label anything branches to), base does not change in the
+// loop, t is read nowhere else and p nowhere outside the turn after the pair. One loop a call:
+// the rounds of mir_optimize do the next.
+static int loop_iv(Opt *o)
+{
+    MirFunc *f = o->f;
+    Labels l;
+    if (!labels_of(f, &l))
+    {
+        return 0;
+    }
+    for (size_t b = 3; b < f->n; b++)
+    {
+        size_t h;
+        MirSlot i, last, len;
+        if (!for_loop(o, &l, b, &h, &i, &last, &len))
+        {
+            continue;
+        }
+        size_t k = h + 1;
+        for (; k + 1 < b - 2; k++)
+        {
+            const MirInst *in = &f->code[k];
+            if (MIR_BRANCHES(in) || MIR_ENDS(in) || in->op == MIR_CALL ||
+                (in->op == MIR_LABEL && in->imm < l.n && l.in[in->imm]))
+            {
+                k = b; // a turn that is not straight to the pair
+                break;
+            }
+            if (in->op == MIR_BINI && in->sub == MB_MUL && in->var == MV_U64 && in->a == i)
+            {
+                break;
+            }
+        }
+        if (k + 1 >= b - 2)
+        {
+            continue;
+        }
+        const MirInst *mul = &f->code[k], *add = &f->code[k + 1];
+        MirSlot t = mul->d, p = add->d;
+        MirSlot base = add->a == t ? add->b : add->a;
+        if (add->op != MIR_BIN || add->sub != MB_ADD || add->var != MV_U64 || (add->a != t && add->b != t) ||
+            add->a == add->b || t == i || p == i || p == t || base == p || base == i || base == t ||
+            p == last || p == len || t == last || t == len || base >= o->nslots || o->addressed[base] ||
+            p >= o->nslots || o->addressed[p] || t >= o->nslots || o->addressed[t] ||
+            p >= f->frame_size || t >= f->frame_size)
+        {
+            continue;
+        }
+        int ok = 1;
+        for (size_t j = 0; ok && j < f->n; j++)
+        {
+            const MirInst *in = &f->code[j];
+            int inside = j > h && j <= b;
+            if (j == k || j == k + 1)
+            {
+                continue;
+            }
+            if (reads(o, in, t) || (inside && may_write(o, in, t)))
+            {
+                ok = 0; // t: only the pair's
+            }
+            else if (inside && (may_write(o, in, base) || may_write(o, in, p)))
+            {
+                ok = 0;
+            }
+            else if (reads(o, in, p) && !(j > k + 1 && j < b - 2))
+            {
+                ok = 0; // p read before the pair in the turn, or after the loop
+            }
+        }
+        if (!ok)
+        {
+            continue;
+        }
+        // Two before the guard and one after the step; the pair becomes nops (compact drops them).
+        // At the guard, base and i hold what they hold at L: the guard writes neither.
+        uint32_t step_k = mul->imm;
+        size_t need = f->n + 3;
+        if (need > f->cap)
+        {
+            f->code = (MirInst *)region_grow_array(REGION_MIR, f->code, sizeof(MirInst), &f->cap, need);
+        }
+        MirInst init_mul = {.op = MIR_BINI, .sub = MB_MUL, .var = MV_U64, .d = p, .a = i, .imm = step_k};
+        MirInst init_add = {.op = MIR_BIN, .sub = MB_ADD, .var = MV_U64, .d = p, .a = base, .b = p};
+        MirInst move = {.op = MIR_BINI, .sub = MB_ADD, .var = MV_U64, .d = p, .a = p, .imm = step_k};
+        f->code[k].op = MIR__COUNT;
+        f->code[k + 1].op = MIR__COUNT;
+        // From the end: after the step (b - 2) one more; before the guard (h - 2) two more.
+        size_t to = need;
+        for (size_t j = f->n; j-- > 0;)
+        {
+            if (j == b - 2)
+            {
+                f->code[--to] = move;
+            }
+            f->code[--to] = f->code[j];
+            if (j == h - 2)
+            {
+                f->code[--to] = init_add;
+                f->code[--to] = init_mul;
+            }
+        }
+        f->n = need;
+        return 1;
+    }
+    return 0;
+}
+
 // ---- the pass ---------------------------------------------------------------------------------
 
 void mir_optimize(MirFunc *f)
@@ -1146,6 +1452,8 @@ void mir_optimize(MirFunc *f)
         int changed = frame_fields(&o);
         mark_addressed(&o);
         changed |= known_bounds(&o);
+        changed |= loop_bounds(&o);
+        changed |= loop_iv(&o);
         changed |= fold(&o);
         compact(f);
         expand_writes(&o);
