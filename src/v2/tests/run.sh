@@ -1061,6 +1061,24 @@ if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's syst
         echo "FAIL  MODAL_PROFILE_USE: the next compilation finds every function in the profile (got: $got)"
         fail=1
     fi
+    # mid has 65 instructions, past what the lowering incorporates without a profile; the profile
+    # shows run calling it 2,000 times, so it goes into run
+    awk 'BEGIN { printf "print := import(\"std\").io.print\nu64 seed = 3\nmid(a: u64, b: u64): u64 {\n    return 0"
+        for (j = 0; j < 16; j++) printf " + (a + %d) * (b + %d)", j, j + 1
+        print "\n}\nrun(i: u64, acc: u64): u64 {\n    if i { 0: return acc, _: return run(i - 1, acc + mid(acc, i)) }\n}"
+        print "main(): u8 {\n    print(run(2000, seed))\n    return 0\n}" }' > "$SC/hot.modal"
+    rm -f "$SC/hot.prof" "$SC/hot.prof.keys"
+    MODAL_PROFILE_GEN="$SC/hot.prof" $BIN --backend native -o "$SC/hot.gen" "$SC/hot.modal" >/dev/null 2>&1
+    "$SC/hot.gen" >/dev/null 2>&1
+    plain=$($BIN --backend native -o "$SC/hot" "$SC/hot.modal" --stats 2>&1 | grep -o '^functions [0-9]*')
+    used=$(MODAL_PROFILE_USE="$SC/hot.prof" $BIN --backend native -o "$SC/hot2" "$SC/hot.modal" --stats 2>&1 | grep -o '^functions [0-9]*')
+    out=$("$SC/hot2" 2>&1)
+    if [ "$plain" = "functions 3" ] && [ "$used" = "functions 2" ] && [ "$out" = "2852779844379889859" ]; then
+        echo "ok    MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it"
+    else
+        echo "FAIL  MODAL_PROFILE_USE: a larger function called from a hot loop is incorporated into it (got: $plain / $used / $out)"
+        fail=1
+    fi
 fi
 awk 'BEGIN { n = 100000
     for (i = 0; i < n; i++) printf "[]u8 f%d(xs: []u8): f%d(xs)\n", i, i + 1

@@ -19,6 +19,10 @@ dois), como deveria. O binário instrumentado faz o mesmo que o normal nos 136 p
 executados. Ler o perfil custa cerca de 10 ms em `reached` (50 mil funções) e nada mensurável em
 `layout`; o build instrumentado, que só se faz uma vez, custa de 8% a 19% a mais.
 
+O perfil também guia o inlining (seção [Inlining guiado pelo perfil](#inlining-guiado-pelo-perfil)):
+uma função quente de até 128 instruções entra no chamador quente, uma por chamador. Num laço que
+chama uma função de 65 instruções, o tempo cai 7% (97 para 90 ms); nos outros programas fica igual.
+
 ## Como usar
 
 ```sh
@@ -166,12 +170,116 @@ que este passo junta, sem passadas nem representações a mais:
 - **A estimativa e a medida são a mesma grandeza.** As duas dão entradas e voltas, na mesma escala
   (a raiz vale 1), então uma função sem perfil cai no lugar certo ao lado das medidas.
 
+## Inlining guiado pelo perfil
+
+Segundo passo do mesmo dia. O inliner decide no lowering e, sem perfil, só incorpora corpos de até
+16 instruções (32 dentro de um laço). Com `MODAL_PROFILE_USE`, ele passa a ler o perfil antes:
+
+1. **O perfil é lido uma vez, antes do lowering.** A mesma tabela de hashes serve ao inliner e à
+   ordem. Ao montar a tabela, as chaves medidas quentes (entradas mais voltas a partir de 1.024)
+   vão para uma segunda tabela, pequena: o lowering pergunta por toda função, e quase nenhuma é
+   quente, então a pergunta quase sempre termina nessa tabela, sem tocar a grande.
+2. **Corpos maiores, só de funções quentes.** Uma função com 1.024 entradas medidas ou mais fica
+   guardada para ser incorporada com até 128 instruções.
+3. **Só em quem chama quente, e com orçamento.** Uma função cujas entradas mais voltas passam de
+   1.024 recebe esses corpos maiores até 128 instruções no total, ou seja, um deles. O chamador só
+   é procurado no perfil quando aparece um corpo quente para incorporar.
+4. **A cache F2 acompanha o perfil.** O hash do perfil (as duas partes do arquivo) entra no
+   contexto de todo produto guardado (`global_ctx` em [cache.c](../src/v2/compiler/sema/cache.c)):
+   trocar o perfil, ou tirá-lo, gera de novo o código guardado; repetir o mesmo perfil reaproveita.
+   A checagem de tipos (`unit_key`) não muda, porque o perfil não muda o que ela decide.
+5. `MODAL_PROFILE_INLINE=0` mantém só a ordem pelo perfil, para comparar.
+
+**Por que o orçamento é de um corpo.** A primeira versão deixava até 2.048 instruções por chamador.
+Medido com o tempo de CPU mínimo de 15 execuções intercaladas (duas rodadas separadas por barra,
+quando houve duas):
+
+| programa | só ordem pelo perfil | com inlining até 2.048 | com inlining até 128 |
+|---|---|---|---|
+| 1 função de 65 instruções no laço | 75,1 / 78,5 ms | 69,8 / 73,7 ms | 73,6 ms |
+| 2 funções | 71,0 ms | 71,6 ms | |
+| 4 funções | 73,6 ms | 74,1 ms | |
+| 8 funções | 72,5 / 75,3 ms | 75,3 / 75,1 ms | 72,6 ms |
+| `layout` (52 incorporadas no laço) | 231,5 ms | 244,4 ms | 233,4 ms |
+
+Incorporar uma função de 65 instruções no laço que a chama acelera cerca de 6%. Incorporar duas ou
+mais não acelera, e as 52 de `layout` deixam o programa 5% mais lento, embora o cachegrind mostre 8%
+menos instruções e quase nenhum acesso à memória no lugar das chamadas. A causa provável é o
+tamanho do corpo do laço (o que a CPU guarda das instruções já decodificadas), mas sem `perf`
+neste ambiente isso não foi confirmado. Com o orçamento de 128, os casos ruins ficam iguais à
+ordem pelo perfil e o caso bom continua.
+
+### Resultados com o protocolo
+
+Mesmo protocolo de antes, com dois programas a mais e um modo a mais: `perfil, só ordem`
+(`MODAL_PROFILE_INLINE=0`) e `perfil` (ordem e inlining). `inline` tem 8 funções de 65 instruções
+chamadas em toda volta de um laço de 1 milhão de voltas, e 200 iguais chamadas uma vez; `one` é o
+mesmo com uma função quente e 8 milhões de voltas. Os números de `data`, `layout` e `reached`
+desta rodada são de outro momento da VM; compare os modos dentro da mesma tabela.
+
+| programa | build | mesma saída e status | tempo p50 / p95 ms, lotes 1 e 2 | CPU p50 ms |
+|---|---|---|---|---|
+| data | estimativa | sim | 535,59 / 565,01 · 538,99 / 574,17 | 534,58 · 538,35 |
+| data | perfil, só ordem | sim | 477,52 / 504,70 · 474,46 / 508,34 | 474,61 · 472,45 |
+| data | perfil | sim | 476,67 / 510,15 · 483,13 / 518,13 | 474,14 · 479,54 |
+| layout | estimativa | sim | 293,58 / 311,12 · 297,58 / 320,39 | 292,52 · 294,99 |
+| layout | perfil, só ordem | sim | 297,09 / 313,45 · 300,37 / 317,14 | 295,17 · 297,71 |
+| layout | perfil | sim | 296,12 / 316,31 · 302,49 / 329,76 | 295,15 · 299,40 |
+| inline | estimativa | sim | 93,85 / 102,68 · 93,01 / 98,81 | 92,74 · 92,53 |
+| inline | perfil, só ordem | sim | 94,28 / 97,88 · 93,05 / 98,60 | 92,77 · 92,57 |
+| inline | perfil | sim | 94,11 / 104,71 · 91,73 / 96,20 | 91,81 · 91,37 |
+| one | estimativa | sim | 97,15 / 101,20 · 97,22 / 100,20 | 96,36 · 96,43 |
+| one | perfil, só ordem | sim | 97,25 / 101,44 · 96,77 / 103,15 | 96,52 · 96,26 |
+| one | perfil | sim | 89,80 / 92,43 · 90,43 / 95,05 | 89,24 · 90,01 |
+| reached | estimativa | sim | 1,18 / 1,54 · 1,21 / 1,64 | 1,05 · 1,06 |
+| reached | perfil, só ordem | sim | 1,18 / 1,52 · 1,23 / 1,64 | 1,05 · 1,10 |
+| reached | perfil | sim | 1,20 / 1,50 · 1,29 / 1,58 | 1,04 · 1,13 |
+
+Em `one`, o inlining pelo perfil tira 7% do tempo (97 para 90 ms): a função quente entra no laço,
+e as chamadas e a passagem de argumentos pela pilha somem. Nos outros quatro programas o resultado
+fica igual ao da ordem pelo perfil, dentro do ruído: em `inline` só uma das 8 cabe no orçamento, e em
+`data`, `layout` e `reached` as funções quentes não passam de 32 instruções ou não estão num laço
+quente.
+
+| programa | build | tempo de compilação p50 / p95 ms, lotes 1 e 2 | CPU p50 ms | pico de RSS p50 KiB |
+|---|---|---|---|---|
+| layout | estimativa | 584,120 / 614,418 · 576,578 / 613,624 | 575,125 · 567,847 | 61292 · 61292 |
+| layout | perfil, só ordem | 583,855 / 610,378 · 586,350 / 622,362 | 576,980 · 579,809 | 65352 · 65352 |
+| layout | perfil | 591,000 / 612,305 · 589,102 / 619,397 | 579,821 · 579,770 | 66880 · 66880 |
+| inline | estimativa | 8,373 / 9,431 · 8,624 / 10,686 | 7,602 · 7,771 | 48112 · 48112 |
+| inline | perfil, só ordem | 8,541 / 10,052 · 8,682 / 9,722 | 7,704 · 7,875 | 48112 · 48112 |
+| inline | perfil | 8,473 / 9,187 · 8,722 / 10,153 | 7,723 · 7,859 | 48112 · 48112 |
+| reached | estimativa | 249,954 / 261,734 · 250,179 / 279,361 | 246,875 · 247,831 | 50860 · 50856 |
+| reached | perfil, só ordem | 266,699 / 280,456 · 260,942 / 283,548 | 263,811 · 257,963 | 60160 · 60160 |
+| reached | perfil | 268,273 / 287,141 · 268,110 / 287,192 | 263,516 · 265,710 | 55948 · 55952 |
+
+Perguntar ao perfil durante o lowering custa pouco: de 2 a 7 ms a mais que só ordenar em
+`reached` (50 mil funções), de 3 a 7 ms em `layout`, nada em `inline`. A primeira versão perguntava
+direto à tabela grande e custava cerca de 9 ms em `reached`; a tabela só das quentes resolveu.
+(O pico de RSS de `reached` oscila entre os dois modos com perfil; não investiguei.)
+
+### Verificação do inlining
+
+- `sh src/v2/tests/run.sh`: 716 ok, as mesmas 41 falhas. Um teste novo: uma função de 65
+  instruções, chamada 2.000 vezes num laço, entra no laço com o perfil (`functions 3` vira
+  `functions 2`, mesma saída).
+- Sem perfil o código não muda: os `.modal` do repositório nos 6 alvos saem idênticos byte a byte
+  ao compilador anterior (532 compilações; 136 execuções x86_64-linux iguais).
+- Com perfil, num build com o limiar de quente em 1 (`-DMIR_PROFILE_HOT=1`, para o inlining agir
+  em quase tudo): 130 programas do corpus geram o perfil, recompilam com ele e executam com a mesma
+  saída e status; 45 mudam de bytes. Os mesmos perfis compilam para arm64-linux, e para arm64-macos
+  nos programas que já compilam para esse alvo sem perfil.
+- Cache: compilar com `--cache` sem perfil, com perfil, com o mesmo perfil e sem de novo gera,
+  gera, reaproveita e gera; o binário com perfil pela cache é idêntico ao sem cache.
+- ASan e UBSan com o limiar em 1: os 45 programas do corpus que mudam, compilados com o perfil para
+  x86-64 e arm64, o programa de `inline` e a sequência da cache: limpos, salvo um aviso do UBSan em
+  `comptime.c:1101` que já aparece no compilador anterior, sem perfil.
+
 ## O que falta
 
-1. **Inlining guiado pelo perfil.** O inliner decide no lowering, antes de o perfil ser lido, e
-   guarda só corpos de até 32 instruções. Usar o perfil ali pede ler o perfil antes do lowering,
-   guardar corpos maiores só para funções quentes e invalidar a cache F2 quando o perfil muda. Fica
-   para o próximo passo.
+1. **Inlining guiado pelo perfil, além de um corpo.** Feito com orçamento de um corpo por
+   chamador (acima). Entender por que vários corpos não aceleram pede contadores da CPU, que este
+   ambiente não tem.
 2. **Contagens por chamada e por bloco.** Hoje cada função tem entradas e voltas. A escolha de
    quem chama mais, no C3, ainda usa o peso estático da chamada; contar por chamada (arestas) e por
    bloco é o que o Propeller usa para ordenar blocos e separar a parte fria.

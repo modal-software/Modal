@@ -636,10 +636,32 @@ static char *prof_read(const char *path, size_t *len)
     return buf;
 }
 
-// The entries and turns measured for each key, two numbers a key (-1: not in the profile), or NULL
-// if the profile cannot be read.
-static double *prof_load(const char *path, const ProfKey *keys, size_t m)
+// The profile MODAL_PROFILE_USE names, read once (the lowering asks first, for inlining): each
+// key's hash, and its entries and turns.
+static struct
 {
+    int read, ok;
+    size_t cap;
+    uint64_t *slot; // a key's hash (0: none)
+    uint64_t *val;  // two a slot: entries, turns
+    uint64_t hash;  // of both files (0: no profile): part of the cache's keys
+    size_t hot_cap;
+    uint64_t *hot;  // the keys measured hot (entries + turns >= MIR_PROFILE_HOT): the lowering asks
+                    // of every function, and most are not, so its table stays small
+} prof_tab;
+
+static void prof_open(void)
+{
+    if (prof_tab.read)
+    {
+        return;
+    }
+    prof_tab.read = 1;
+    const char *path = getenv("MODAL_PROFILE_USE");
+    if (!path || !*path)
+    {
+        return;
+    }
     size_t klen = strlen(path) + 6, tlen = 0, clen = 0;
     char *kpath = (char *)malloc(klen);
     order_oom_check(kpath);
@@ -658,17 +680,18 @@ static double *prof_load(const char *path, const ProfKey *keys, size_t m)
                         "differ); the functions keep their estimates\n", path);
         free(text);
         free(counts);
-        return NULL;
+        return;
     }
     size_t cap = 16;
     while (cap < lines * 2)
     {
         cap *= 2;
     }
-    uint64_t *slot = (uint64_t *)calloc(cap, sizeof(uint64_t)); // a key's hash (0: none)
-    uint32_t *line_of = (uint32_t *)malloc(cap * sizeof(uint32_t));
-    order_oom_check(slot);
-    order_oom_check(line_of);
+    prof_tab.slot = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    prof_tab.val = (uint64_t *)malloc(cap * 2 * sizeof(uint64_t));
+    order_oom_check(prof_tab.slot);
+    order_oom_check(prof_tab.val);
+    prof_tab.cap = cap;
     const char *line = text;
     for (size_t i = 0; i < lines; i++)
     {
@@ -676,32 +699,115 @@ static double *prof_load(const char *path, const ProfKey *keys, size_t m)
         uint64_t hash = prof_hash_bytes(PROF_HASH0, line, (size_t)(end - line));
         hash += !hash;
         size_t at = hash & (cap - 1);
-        while (slot[at] && slot[at] != hash)
+        while (prof_tab.slot[at] && prof_tab.slot[at] != hash)
         {
             at = (at + 1) & (cap - 1);
         }
-        slot[at] = hash;
-        line_of[at] = (uint32_t)i;
+        prof_tab.slot[at] = hash;
+        memcpy(&prof_tab.val[2 * at], counts + i * 16, 16);
         line = end + 1;
+    }
+    prof_tab.hash = prof_hash_bytes(prof_hash_bytes(PROF_HASH0, text, tlen), counts, clen);
+    size_t nhot = 0;
+    for (size_t at = 0; at < cap; at++)
+    {
+        nhot += prof_tab.slot[at] && prof_tab.val[2 * at] + prof_tab.val[2 * at + 1] >= MIR_PROFILE_HOT;
+    }
+    prof_tab.hot_cap = 16;
+    while (prof_tab.hot_cap < nhot * 2)
+    {
+        prof_tab.hot_cap *= 2;
+    }
+    prof_tab.hot = (uint64_t *)calloc(prof_tab.hot_cap, sizeof(uint64_t));
+    order_oom_check(prof_tab.hot);
+    for (size_t at = 0; at < cap; at++)
+    {
+        if (prof_tab.slot[at] && prof_tab.val[2 * at] + prof_tab.val[2 * at + 1] >= MIR_PROFILE_HOT)
+        {
+            size_t h = prof_tab.slot[at] & (prof_tab.hot_cap - 1);
+            while (prof_tab.hot[h])
+            {
+                h = (h + 1) & (prof_tab.hot_cap - 1);
+            }
+            prof_tab.hot[h] = prof_tab.slot[at];
+        }
+    }
+    const char *inl = getenv("MODAL_PROFILE_INLINE"); // what lower.c's profile_hot reads
+    prof_tab.hash ^= inl && inl[0] == '0' ? 0x9E3779B97F4A7C15ull : 0;
+    prof_tab.hash += !prof_tab.hash;
+    prof_tab.ok = 1;
+    free(text);
+    free(counts);
+}
+
+static int prof_find(const ProfKey *key, uint64_t *entries, uint64_t *turns)
+{
+    prof_open();
+    if (!prof_tab.ok)
+    {
+        return 0;
+    }
+    uint64_t hash = prof_key_hash(key);
+    hash += !hash;
+    size_t at = hash & (prof_tab.cap - 1);
+    while (prof_tab.slot[at] && prof_tab.slot[at] != hash)
+    {
+        at = (at + 1) & (prof_tab.cap - 1);
+    }
+    if (!prof_tab.slot[at])
+    {
+        return 0;
+    }
+    *entries = prof_tab.val[2 * at];
+    *turns = prof_tab.val[2 * at + 1];
+    return 1;
+}
+
+int mir_profile_hot(const Unit *u, SymId fn, int with_turns)
+{
+    prof_open();
+    if (!prof_tab.ok || !fn)
+    {
+        return 0;
+    }
+    ProfKey key = {u ? (u->canon ? u->canon : u->path ? u->path : "-") : "-", NULL, 0, 0};
+    key.name = symbol_name(fn, &key.nl);
+    uint64_t hash = prof_key_hash(&key);
+    hash += !hash;
+    size_t h = hash & (prof_tab.hot_cap - 1);
+    while (prof_tab.hot[h] && prof_tab.hot[h] != hash)
+    {
+        h = (h + 1) & (prof_tab.hot_cap - 1);
+    }
+    uint64_t entries = 0, turns = 0;
+    return prof_tab.hot[h] && prof_find(&key, &entries, &turns) &&
+           (with_turns ? entries + turns : entries) >= MIR_PROFILE_HOT;
+}
+
+uint64_t mir_profile_hash(void)
+{
+    prof_open();
+    return prof_tab.hash;
+}
+
+// The entries and turns measured for each key, two numbers a key (-1: not in the profile), or NULL
+// if there is no profile.
+static double *prof_load(const ProfKey *keys, size_t m)
+{
+    prof_open();
+    if (!prof_tab.ok)
+    {
+        return NULL;
     }
     double *measured = (double *)malloc((2 * m + 1) * sizeof(double));
     order_oom_check(measured);
     size_t known = 0;
-    prof_file = NULL;
     for (size_t k = 0; k < m; k++)
     {
-        uint64_t hash = prof_key_hash(&keys[k]);
-        hash += !hash;
-        size_t at = hash & (cap - 1);
-        while (slot[at] && slot[at] != hash)
-        {
-            at = (at + 1) & (cap - 1);
-        }
+        uint64_t c[2];
         measured[2 * k] = measured[2 * k + 1] = -1;
-        if (slot[at])
+        if (prof_find(&keys[k], &c[0], &c[1]))
         {
-            uint64_t c[2];
-            memcpy(c, counts + (size_t)line_of[at] * 16, 16);
             measured[2 * k] = (double)c[0];
             measured[2 * k + 1] = (double)c[1];
             known++;
@@ -711,10 +817,6 @@ static double *prof_load(const char *path, const ProfKey *keys, size_t m)
     {
         fprintf(stderr, "profile %zu of %zu functions measured\n", known, m);
     }
-    free(slot);
-    free(line_of);
-    free(text);
-    free(counts);
     return measured;
 }
 
@@ -1211,7 +1313,7 @@ static void later_emit(void)
     gen = gen && *gen ? gen : NULL;
     use = use && *use ? use : NULL;
     ProfKey *keys = gen || use ? prof_keys(list, m, r.nsym) : NULL;
-    double *measured = use ? prof_load(use, keys, m) : NULL;
+    double *measured = use ? prof_load(keys, m) : NULL;
     ProfGen pg = {0};
     uint32_t *counter = NULL; // per held function: its counter (UINT32_MAX: none)
     char *gen_path = NULL;

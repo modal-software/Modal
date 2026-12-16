@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """pgo_cost.py: the functions ordered by the program's own profile, against the estimates.
 
-docs/study-pgo.md. Three builds of each program with the same compiler: in the order lowered
+docs/study-pgo.md. Four builds of each program with the same compiler: in the order lowered
 (MODAL_ORDER=lowered), in call-graph order with the counts estimated from the code (the default),
-and in call-graph order with the counts the program measured itself (MODAL_PROFILE_GEN builds an
-instrumented binary, which writes the profile when main returns; MODAL_PROFILE_USE reads it).
+in call-graph order with the counts the program measured itself (MODAL_PROFILE_GEN builds an
+instrumented binary, which writes the profile when main returns; MODAL_PROFILE_USE reads it) with
+the profile only ordering (`order`, MODAL_PROFILE_INLINE=0), and with it also inlining (`profile`).
 
     make
     taskset -c 2 python3 -I src/v2/tools/experiments/pgo_cost.py -n 31
@@ -22,6 +23,12 @@ Programs (generated here):
           estimate gives them all the same count.
   layout  order_cost.py's: the hot ones in a loop, the others once from main. The estimate is
           right here (the loop shows in the code); the profile should change nothing.
+  inline  HOT functions of 65 MIR instructions (16 products), all called on every turn of a loop
+          of K turns, and COLD more of the same size called once from main. 65 is past what the
+          lowering incorporates without a profile (16, or 32 into a loop); with it, a function
+          entered 1024 times or more is kept up to 128 instructions and goes into a caller whose
+          own count is that high, up to 128 instructions a caller (so one of the HOT here).
+  one     the same with one hot function and a loop of 8 million turns: the case it is for.
   reached merge_count.py's small program.
 """
 import argparse
@@ -71,15 +78,32 @@ def gen_data(n=20000, step=20, k=30000, terms=12, chunk=1000):
     return "\n".join(out) + "\n"
 
 
+def gen_inline(hot=8, cold=200, k=1000000, terms=16):
+    out = ['print := import("std").io.print', 'u64 seed = 7']
+    for i in range(hot + cold):
+        t = [f"(a + {i * 16 + j}) * (b + {j + 1})" for j in range(terms)]
+        out.append(f"m{i}(a: u64, b: u64): u64 {{\n    return {' + '.join(t)}\n}}")
+    calls = " + ".join(f"m{i}(acc, i)" for i in range(hot))
+    out.append(f"run(i: u64, acc: u64): u64 {{\n    if i {{ 0: return acc, _: return run(i - 1, "
+               f"acc + {calls}) }}\n}}")
+    once = " + ".join(f"m{i}(acc, 1)" for i in range(hot, hot + cold))
+    out.append(f"cold(acc: u64): u64 {{\n    return acc + {once}\n}}")
+    out.append(f'main(): u8 {{\n    print("all", run({k}, cold(seed)))\n    return 0\n}}')
+    return "\n".join(out) + "\n"
+
+
 def env_for(mode, prof):
     env = dict(os.environ)
     for k in ("MODAL_CACHE", "MODAL_MERGE", "MODAL_EMIT", "MODAL_ORDER", "MODAL_PROFILE_GEN",
-              "MODAL_PROFILE_USE", "MODAL_PROFILE_PRINT"):
+              "MODAL_PROFILE_USE", "MODAL_PROFILE_PRINT", "MODAL_PROFILE_INLINE"):
         env.pop(k, None)
     if mode == "lowered":
         env["MODAL_ORDER"] = "lowered"
     elif mode == "profile":
         env["MODAL_PROFILE_USE"] = prof
+    elif mode == "order":
+        env["MODAL_PROFILE_USE"] = prof
+        env["MODAL_PROFILE_INLINE"] = "0"
     elif mode == "instrumented":
         env["MODAL_PROFILE_GEN"] = prof + ".scratch"
     return env
@@ -133,11 +157,12 @@ def main():
         raise SystemExit("run from the repository root after make")
     rng = random.Random(20261215)
     target = "x86_64-linux"
-    modes = ("lowered", "estimate", "profile")
+    modes = ("lowered", "estimate", "order", "profile")
     with tempfile.TemporaryDirectory() as w:
         gen, prof, exes = {}, {}, {}
-        for name, text in (("data", gen_data()), ("layout", oc.gen_layout()),
-                           ("reached", mc.gen_bench("reached"))):
+        programs = (("data", gen_data()), ("layout", oc.gen_layout()), ("inline", gen_inline()),
+                    ("one", gen_inline(hot=1, k=8000000)), ("reached", mc.gen_bench("reached")))
+        for name, text in programs:
             p = os.path.join(w, name + ".modal")
             with open(p, "w") as f:
                 f.write(text)
@@ -155,7 +180,7 @@ def main():
         print("| program built | mode | same output and status | wall p50 / p95 ms, batches 1 "
               "and 2 | CPU p50 ms | minor page faults p50 |")
         print("|---|---|---|---|---|---|")
-        for name in ("data", "layout", "reached"):
+        for name in ("data", "layout", "inline", "one", "reached"):
             out = exes[name]
             got = {m: subprocess.run([out[m]], capture_output=True) for m in modes}
             same = "yes" if len({(g.stdout, g.returncode) for g in got.values()}) == 1 else "NO"
@@ -168,8 +193,8 @@ def main():
         print("| program | mode | wall p50 / p95 ms, batches 1 and 2 | CPU p50 ms | "
               "peak RSS p50 KiB |")
         print("|---|---|---|---|---|")
-        cmodes = ("estimate", "profile", "instrumented")
-        for name in ("layout", "reached"):
+        cmodes = ("estimate", "order", "profile", "instrumented")
+        for name in ("layout", "inline", "reached"):
             tmp = os.path.join(w, "scratch")
             res = protocol(args.n, rng, cmodes,
                            lambda m: compile_once(gen[name], tmp, target, m, prof[name]))

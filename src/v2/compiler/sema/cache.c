@@ -25,6 +25,7 @@
 #define _XOPEN_SOURCE 700
 #include "v2/compiler/cx.h"
 #include "v2/compiler/ast/visitor.h"
+#include "v2/compiler/mir/mir.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
@@ -1560,7 +1561,7 @@ static void place_of(const Unit *u, uint32_t off, uint32_t *line, uint32_t *col)
 }
 
 // What every product depends on: the compiler (this build of it), the target, the options that
-// change the code, and build.modal.
+// change the code, the profile in use (MODAL_PROFILE_USE) and build.modal.
 static uint64_t global_ctx(void)
 {
     static const char stamp[] = MODAL_VERSION " " __DATE__ " " __TIME__;
@@ -1570,6 +1571,11 @@ static uint64_t global_ctx(void)
     const char *regs = getenv("MODAL_REGS");
     uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && regs[0] == '0'};
     h = hash_bytes(flags, sizeof(flags), h);
+    uint64_t profile = mir_profile_hash(); // the profile decides what is inlined (lower.c)
+    if (profile)
+    {
+        h = hash_bytes(&profile, 8, h);
+    }
     for (uint32_t i = 0; i < cx.nunits; i++)
     {
         if (cx.units[i].is_build)

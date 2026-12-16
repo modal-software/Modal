@@ -234,4 +234,14 @@ uint32_t mir_global_count(void);
 // n more slots after them (the profile's counters, registry.c): the first one's index.
 uint32_t mir_global_reserve(uint32_t n);
 
+// The program's own profile (MODAL_PROFILE_USE, registry.c): the entries and loop turns measured
+// for function fn of unit u (its first clause). 0: no profile, or the profile does not know it.
+// A function the profile measured hot: entries (and, with turns, loop turns) of MIR_PROFILE_HOT
+// or more. (-D sets it, for experiments.)
+#ifndef MIR_PROFILE_HOT
+#define MIR_PROFILE_HOT 1024
+#endif
+int mir_profile_hot(const Unit *u, SymId fn, int with_turns);
+uint64_t mir_profile_hash(void); // of the profile's files (0: none): part of the cache's keys
+
 #endif // MODAL_V2_MIR_H
