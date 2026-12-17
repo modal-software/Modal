@@ -1,0 +1,53 @@
+-- What a fork keeps of the message of a branch that fails: build.modal's `fork_message`, a number of
+-- bytes (1024 when it does not say), 0 or "all". The tests put one beside this file, and change
+-- `which` (run.sh): the branch that fails has a long text, a site of its own, or an index.
+print := import("std").io.print
+assert := import("std").assert
+panic := import("std").panic
+
+which := 0
+two: struct { u64 a, u64 b }
+pair: struct { two a, u64 b }
+
+-- a text longer than what is kept, made while the program runs
+long(v: u64): u64 {
+    [3000]u8 t = {}
+    for k: 0..2999 { t[k] = u8(65 + k - k / 26 * 26) }
+    (v < 9).(true: panic("long: ", t[0..], " end"))
+    return v
+}
+-- a site given by hand, in the frame that fails
+own(v: u64): u64 {
+    [8]u8 t = {}
+    for k: 0..7 { t[k] = u8(65 + v) }
+    assert(v > 9, t[0..])
+    return v
+}
+index(v: u64): u64 {
+    [4]u64 t = {}
+    return t[v]
+}
+small(v: u64): u64 {
+    assert(v > 9)
+    return v
+}
+longs(v: u64): two { return v.two{ a: long, b: own } }
+owns(v: u64): two { return v.two{ a: own, b: long } }
+indexes(v: u64): two { return v.two{ a: index, b: small } }
+-- a fork in the branch of another: the message is handed over
+nested(v: u64): pair { return v.pair{ a: longs, b: small } }
+-- a boundary takes the failure: its number, and no text
+taken(v: u64): u64 {
+    n, e := nested(v)
+    return e.(nil: n.b, panic.raised: 1, _: 2)
+}
+-- the same while compiling
+known := taken(1)
+
+main(): u8 {
+    u64 n = 0
+    for k: 0..99 { n = n + taken(1) }
+    print(n, known)
+    which.(0: print(nested(1).b), 1: print(owns(1).b), 2: print(indexes(5).b), _: print(longs(1).b))
+    return 0
+}

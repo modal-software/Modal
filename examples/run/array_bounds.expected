@@ -1,0 +1,2 @@
+200
+./examples/run/array_bounds.modal:9:12: index out of range (0 to 3)

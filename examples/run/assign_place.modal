@@ -1,0 +1,104 @@
+-- `place = value`: the place first (its index, its reference, its limits), then the value, on every
+-- backend (study §1.3, R89). A call in the value can make the array grow, and so move it: the
+-- place is then found again, from the same index and the same reference, before the store.
+print := import("std").io.print
+vec := import("std").vec
+panic := import("std").panic
+pt: struct { u64 x, u64 y }
+cell: struct { []u8 name, u64 n, pt at }
+holder: struct { vec(u64) v, u64 n, u64 unread }
+grid: struct { vec(holder) rows }
+say(v: u64): u64 { print("say", v)
+  return v }
+named(h: *holder): *holder { print("named")
+  return h }
+text(v: u64): []u8 { print("text", v)
+  return if v == 1 { true: "um", _: "dois" } }
+point(v: u64): pt { print("point", v)
+  return pt{ x: v, y: v + 1 } }
+inc(p: *u64): u64 { *p = *p + 1
+  return 50 }
+-- n more elements, the last one n: the memory of 5000 is not where the memory of 8 was
+many(xs: *vec(u64), n: u64): u64 {
+  for i: 1..n { xs.push(i) }
+  return xs.len }
+points(xs: *vec(pt), n: u64): u64 {
+  for i: 1..n { xs.push(pt{ x: i, y: i }) }
+  return xs.len }
+rows(g: *grid, n: u64): u64 {
+  for i: 1..n { holder h = {}
+    g.rows.push(h) }
+  return g.rows.len }
+drop(xs: *vec(u64)): u64 { xs.free()
+  return 1 }
+grows(): u64 {
+  vec(u64) v = {}
+  v.push(7)
+  v.push(8)
+  v[1] = many(&v, 5000)
+  print(v[0], v[1], v.len)
+  vec(pt) ps = {}
+  ps.push(pt{ x: 1, y: 2 })
+  ps[0].y = points(&ps, 5000)
+  print(ps[0].x, ps[0].y, ps.len)
+  ps[0] = pt{ x: points(&ps, 9000), y: 3 }
+  print(ps[0].x, ps[0].y, ps.len)
+  holder h = {}
+  h.v.push(9)
+  named(&h).v[say(0)] = many(&h.v, say(9000))
+  print(h.v[0], h.v.len)
+  grid g = {}
+  rows(&g, 1)
+  g.rows[0].v.push(3)
+  g.rows[0].v.push(4)
+  g.rows[say(0)].v[say(1)] = rows(&g, 3000) + many(&g.rows[0].v, 3000)
+  print(g.rows[0].v[0], g.rows[0].v[1], g.rows.len, g.rows[0].v.len)
+  named(&g.rows[0]).unread = say(6)
+  return 0 }
+order(): u64 {
+  u64 k = 0
+  [4]u64 c = {}
+  c[k] = inc(&k)
+  print(c[0], c[1], k)
+  c[inc(&k) - 49] = k
+  print(c[1], k)
+  [3]cell t = {}
+  t[say(1)].name = text(1)
+  t[say(2)] = cell{ name: text(2), n: say(3), at: point(4) }
+  t[say(0)].at = point(8)
+  t[say(0)].at.y = say(9)
+  print(t[1].name, t[2].name, t[2].n, t[2].at.x, t[0].at.x, t[0].at.y)
+  pt b = point(2)
+  *(&b.y) = say(7) + b.x
+  print(b.y)
+  [3]i8 s = {}
+  s[say(1)] = 0 - 5
+  print(s[1])
+  return 0 }
+-- the limit is the place's: it stops before the value runs, and before a division in it
+outside(i: u64): u64 {
+  vec(u64) v = {}
+  v.push(1)
+  v[i] = say(20)
+  return 0 }
+zero(i: u64, z: u64): u64 {
+  [4]u64 c = {}
+  c[i] = 1 / z
+  return c[0] }
+-- an array that shrank under its index: the second look at the place stops
+shrank(): u64 {
+  vec(u64) v = {}
+  v.push(1)
+  v[0] = drop(&v)
+  return 0 }
+which(e: error): []u8 { return e.(nil: "ok", panic.index: "index", panic.division: "division", _: "other") }
+main(): u8 {
+  print(grows(), order())
+  a, e1 := outside(say(5))
+  print(a, which(e1))
+  b, e2 := zero(say(6), say(0))
+  print(b, which(e2))
+  c, e3 := shrank()
+  print(c, which(e3))
+  return 0
+}

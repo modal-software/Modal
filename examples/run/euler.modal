@@ -1,0 +1,42 @@
+print := import("std").io.print
+vec := import("std").vec
+
+u32 pow(b, x: u32): x * (b * b);
+
+
+PREFIX := 1;
+BASE := 2;
+
+fracao: struct {}
+
+u32 i1 = 0
+fracao_sum(den: vec(u32), num: u32) {
+    if i1 {
+        den.len: {
+            print(den[i1])
+            i1 = i1 + 1
+        },
+        _: print("finished")
+    }
+}
+
+find_base(u32 n): vec(u32) {
+    vec(u32) base = {};
+
+    for i: 0..n {
+       b := pow(n, 1)
+       base.push(b);
+       print("res:", b)
+    }
+
+
+    return base
+}
+
+main(): u8 {
+    b := find_base(2)
+
+    fracao_sum(b, 1) 
+
+    return 0;
+}

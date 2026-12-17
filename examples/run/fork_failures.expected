@@ -1,0 +1,39 @@
+77
+two 200
+302
+div 3
+two 3
+cry
+division
+two 3
+cry
+assert
+two 3
+division
+two 3
+nil
+5
+two 9
+index
+two 3
+no
+nah
+bad
+no
+div 3
+nah
+bad
+two 3
+cry
+div 3
+two 3
+cry
+two 3
+assert
+div 4
+two 4
+cry
+division
+two 5
+cry
+./examples/run/fork_failures.modal:15:19: assert(v > 100) is false

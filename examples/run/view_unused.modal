@@ -1,0 +1,96 @@
+-- a function that does not give back what it is given lets go of it: its result outlives the array
+print := import("std").io.print
+text: []u8
+bad: error
+point: struct { i32 x, i32 y }
+deep: struct { point p, u64 k }
+box: struct { s: []u8, point p }
+pair: point, u64
+greeting := "oi"
+side(x: []u8): u64, text { return x }
+half(x: []u8): u64, text, nil { if x.len { 0: return nil, 1: return 7, _: return x } }
+fails(x: []u8): []u8, error { if x.len { 0: return bad, _: return x } }
+maybe(x: []u8): []u8, nil { if x.len { 0: return nil, _: return x } }
+fixed(t: []u8): []u8 { return "fixo" }
+size(t: []u8): []u8 { if t.len { 0: return "nada", _: return "algo" } }
+num(n: u64): []u8 { return "num" }
+-- in an arm: the value of a call, a union with a name, a call that can fail, one arm in another
+unnamed(): []u8 {
+    [4]u8 a = {}
+    return side(a[0..]).(text: fixed, _: "")
+}
+others(): []u8 {
+    [4]u8 a = {}
+    return half(a[0..]).(text: size, u64: num, nil: greeting)
+}
+named(): []u8 {
+    [4]u8 a = {}
+    v := side(a[0..])
+    return v.(text: fixed, _: "x")
+}
+failing(): []u8 {
+    [4]u8 a = {}
+    return fails(a[0..]).(text: fixed, error: "erro")
+}
+absent(): []u8 {
+    [4]u8 a = {}
+    return maybe(a[0..]).(text: size, nil: greeting)
+}
+bound(): []u8 {
+    [4]u8 a = {}
+    r := side(a[0..]).(text: size, u64: num)
+    return r
+}
+nested(): []u8 {
+    [4]u8 a = {}
+    return side(a[0..]).(text: fixed, _: side(a[1..]).(text: size, _: "z"))
+}
+-- after any number of calls that do give it back
+s1(t: []u8): []u8 { return t }
+s2(t: []u8): []u8 { return t }
+s3(t: []u8): []u8 { return t }
+s4(t: []u8): []u8 { return t }
+s5(t: []u8): []u8 { return t }
+s6(t: []u8): []u8 { return t }
+s7(t: []u8): []u8 { return t }
+chain(): []u8 {
+    [4]u8 a = {}
+    return fixed(s7(s6(s5(s4(s3(s2(s1(a[0..]))))))))
+}
+-- a struct of numbers is a copy, wherever it was read
+first(ps: [2]point): point { return ps[0] }
+at(ps: [..]point, i: u64): point { return ps[i] }
+wrap(ps: [..]point): deep { return deep{ p: ps[0], k: 1 } }
+either(ps: [..]point): pair { if ps.len { 0: return 3, _: return ps[0] } }
+c1(): point {
+    [2]point a = {}
+    a[0].x = 1
+    return first(a)
+}
+c2(): point {
+    [2]point a = {}
+    a[1].x = 2
+    return at(a[0..], 1)
+}
+c3(): deep {
+    [2]point a = {}
+    a[0].x = 3
+    return wrap(a[0..])
+}
+c4(): pair {
+    [2]point a = {}
+    a[0].x = 4
+    return either(a[0..])
+}
+c5(): point {
+    [4]u8 b = {}
+    box h = box{ s: b[0..], p: point{ x: 5, y: 0 } }
+    return h.p
+}
+main(): u8 {
+    print(unnamed(), others(), named(), failing(), absent(), bound(), nested(), chain())
+    print(c1().x, c2().x, c3().p.x, c5().x)
+    v := c4()
+    if v { point: print(v.x), u64: print(v) }
+    return 0
+}

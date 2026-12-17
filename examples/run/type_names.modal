@@ -1,0 +1,45 @@
+-- `name: T` at module level gives a name to a type (U2). The name is the type: it converts, it is
+-- given where a type is taken, and it names a side of a union.
+print := import("std").io.print
+vec := import("std").vec
+type := import("std").type
+text: []u8
+id: u64
+point: struct {
+    u32 x, y: u32
+    at(x: u32): point { return point{ x: x, y: 1 } }
+    u32 sum(self): self.x + self.y
+}
+pair: point
+bytes: vec(u8)
+three: [3]u32
+again: text
+limit: id = 7
+named: struct { text name, id n, pair p }
+size(t: text): id { return t.len }
+text pick(u64 k): if k { 0: "zero", _: "more" }
+total(a: three): u32 { return a[0] + a[2] }
+same(T: type, v: T): T { return v }
+size_of(t: type): u64 { return t.size }
+grow(*bytes b) { b.push(4) }
+main(): u8 {
+    print(size("abc"), pick(0), pick(3), limit)
+    n := named{ name: "anna", n: 3, p: pair{ x: 4, y: 5 } }
+    print(n.name, n.n, n.p.sum())
+    q := pair.at(9)
+    point r = q
+    print(r.x, r.sum())
+    bytes b = {}
+    grow(&b)
+    print(b.len, b[0])
+    b.free()
+    three z = {}
+    z[2] = 8
+    print(total(z))
+    again w = "fim"
+    print(w, sizeof(id), sizeof(pair), sizeof(text))
+    print(id(limit) + 1, same(id, 5), same(text, "hi"), size_of(id), size_of(pair))
+    u8 small = 200
+    print(id(small) * 2)
+    return 0
+}

@@ -1,0 +1,23 @@
+-- The value's side of `T, nil` and `T, error` is named by its type, by any name of the type.
+print := import("std").io.print
+bad: error
+num: u64
+text: []u8
+pt: struct { u64 x, u64 y }
+add(x: num): num { return x + 1 }
+size(t: text): u64 { return t.len }
+sum(p: pt): u64 { return p.x + p.y }
+make(x: num): num, nil { if x { 1: return nil, _: return x } }
+word(x: num): text, nil { if x { 1: return nil, _: return "word" } }
+place(x: num): pt, nil { if x { 1: return nil, _: return pt{ x: x, y: 2 } } }
+risky(x: num): num, error { if x { 1: return bad, _: return x } }
+back(x: num): u64 { return place(x).(pt: sum, nil: 3) }
+any(x: num): u64 { return word(x).(nil: 4, _: 5) }
+main(): u8 {
+    print(back(4), back(1), any(4), any(1))
+    print(make(4).(num: add, nil: 0), make(1).(num: add, nil: 0), make(1).(num: add, _: 9), make(4).(u64: add, nil: 0))
+    print(word(4).(text: size, nil: 0), word(1).(text: size, nil: 7))
+    print(place(4).(pt: sum, nil: 0), place(1).(pt: sum, nil: 8))
+    print(risky(4).(num: add, error: 0), risky(1).(num: add, bad: 5, _: 6))
+    return 0
+}

@@ -1,0 +1,59 @@
+-- what a call reads through a reference to a local outlives the local: only the address ends with it
+print := import("std").io.print
+holder: struct { u64 k, []u8 name }
+box: struct { *holder r }
+node: struct { u64 k, *node next }
+walker: struct { *holder at
+    now(self): *holder { return self.at }
+    label(self): []u8 { return self.at.name }
+}
+pick(u8 i, h: *holder): *holder { return h }
+name(h: *holder): []u8 { return h.name }
+inner(b: *box): *holder { return b.r }
+rest(n: *node): *node { return n.next }
+label_of(h: *holder): []u8 {
+    walker w = walker{ at: h }
+    return w.label()
+}
+same(h: *holder): *holder {
+    walker w = walker{ at: h }
+    box b = box{ r: w.now() }
+    p := &b
+    return inner(p)
+}
+after(n: *node): *node {
+    node copy = *n
+    return rest(&copy)
+}
+fixed(): []u8 {
+    holder h = holder{ k: 1, name: "fixed" }
+    return name(&h)
+}
+down(b: *box, n: u64): u64 {
+    if n == 0 { return b.r.k }
+    holder h = holder{ k: b.r.k + n, name: "" }
+    box next = box{ r: &h }
+    return down(&next, n - 1)
+}
+elem(xs: *[3]holder): *holder { return &xs[1] }
+part(a: []u8): []u8 {
+    g := (n: u64): a[..n]
+    return g(2)
+}
+main(): u8 {
+    holder h = holder{ k: 5, name: "local" }
+    print(label_of(&h), same(&h).k, pick(0, &h).k, fixed())
+    node a = {}
+    a.k = 1
+    node b = node{ k: 2, next: &a }
+    print(after(&b).k)
+    p := &a
+    p.next = &b
+    print(a.next.k, p.next.next.k)
+    box o = box{ r: &h }
+    print(down(&o, 4))
+    [3]holder xs = {}
+    xs[1].k = 9
+    print(elem(&xs).k, part("abc"))
+    return 0
+}
