@@ -74,6 +74,16 @@ typedef enum
     // `vec(u8)` is a struct of its own, made from the struct's text with T the type given.
     AST_TYPEFN_DECL, // name         params       the struct (AST_TYPE_STRUCT)
     AST_TYPE_APPLY,  // name         arg types    `vec(u8)`: the struct a type function makes
+    AST_TYPE_UNION,  // first type   sides        `: A, B, nil`, a result: the union of these types, with no name (U2)
+    // `text: []u8` at module level: a name for a type (the owner, 2026-12-15). Type last is
+    // immutable and it has no value, so it could only be a constant nobody gave one. `name: error`
+    // (an error, whose value is its number) and `T: type` (a type variable) are not this.
+    AST_TYPE_ALIAS,  // name         type
+    // A union's side word (U2): as a type, the word's (a u64); as a value (aux), one side's number.
+    AST_SIDE,
+    // A match's value bound to a name no program can write (held_tok), then what is matched of it:
+    // `f(x).(u64: double, nil: 0)`, where double is given a side of the value (U2).
+    AST_HELD,        // the name     the value    an expression that reads the name
     AST__COUNT,
 } AstNodeKind;
 
@@ -115,8 +125,20 @@ enum
     PAT_ANY = 1u << 5,    // `_`: every value (in an arm)
     PAT_NAME = 1u << 6,   // an existing name (a = its AST_IDENT): equal to its value (in an arm)
     PAT_ENDS = 1u << 7,   // a range with a name at an end (with PAT_RANGE): a = low end, b = high (0: open)
+    PAT_SIDE = 1u << 9,   // a side of a union (the checker): its number, PAT_SIDE_OF
     PAT_COND = 1u << 8,   // a condition (a = a bool expression, `k > a.len`): the arm is taken when it is true
 };
+
+#define PAT_SIDE_SHIFT 10
+#define PAT_SIDE_OF(aux) ((aux) >> PAT_SIDE_SHIFT)
+#define MAX_SIDES 60 // what PAT_SIDE_OF holds, with some to spare
+// A union, `valor: u64, text, nil` (study, U2; the owner, 2026-12-15): an AST_STRUCT_DECL with a
+// field per side, named by its type and in the order written, and last the side word (a field named
+// by the declaration's `:`, which no program can write), 0 for the first side. The sides do not
+// overlap, so reading one never reads another's bytes as its own. `nil` has no field: aux holds
+// where it is, plus one (0: no nil).
+#define DECL_UNION 0x8000u
+#define UNION_NIL(aux) ((int)((aux) & 0xff) - 1)
 
 #define IDENT_NONZERO 1
 // An AST_IDENT naming an immutable parameter of its function (not a local that hides it): its

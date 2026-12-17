@@ -102,6 +102,7 @@ struct Unit
     uint32_t domain;
     size_t max_body;     // bytes of the largest deferred body: a bound on its tokens and nodes
     uint32_t amp_tok;    // a `&` after the EOF, for an `&xs` the checker makes (`xs.(push: v)`)
+    uint32_t held_tok;   // after it, the name of a match's value that has none (AST_HELD)
     uint32_t decl_tokens; // tokens that stay: the declarations', and defaults copied outside a body
     uint32_t nimports;   // import(...) expressions in this file
     uint32_t module_imports; // of them, those outside bodies (counted before any body is parsed)
@@ -170,6 +171,7 @@ typedef struct
 {
     uint8_t eager;  // parse every body up front and keep the whole tree (--eager, --ast)
     uint8_t timing; // --time: measure the per-function phases too
+    uint8_t spans;  // --spans: where the whole process's time goes (span_enter)
     uint8_t cache;  // --cache: skip checking the bodies of files that have not changed
     uint8_t code_cache; // --cache with -o or --run (native): each function's machine code is a product (F2)
     uint8_t show_mir; // --mir: print each function's MIR as it is generated
@@ -223,6 +225,7 @@ typedef struct
     uint32_t names_resolved;         // names and invocations the body checker led to a declaration
     uint32_t calls_resolved;
     uint8_t ok;
+    uint8_t unions;                  // a file declares a union: values are given to sides (give_side)
     int warnings;
     // The tables of files and domains, MAX_UNITS and MAX_DOMAINS entries each, in space reserved
     // by context_init and kept by context_reset (which empties what a compilation used).
@@ -379,6 +382,49 @@ static inline uint64_t phase_end(Phase phase, uint64_t start)
     return now;
 }
 
+// --spans (study START-01): the whole process, from main to its exit, each moment in one span. The
+// time is exclusive: what a span enters (the check lowers a function, the lowering runs the VM) is
+// the inner one's, so the spans add up to the process's. A program compiled again (layout_recompile)
+// adds to the same spans. Without --spans, entering one is a test of a flag; in a stable version,
+// which does not have the option (MODAL_NIGHTLY), nothing.
+typedef enum
+{
+    SPAN_DRIVER,   // the options, the regions, the files opened to write: what is none of the others
+    SPAN_READ,     // the source files read
+    SPAN_PARSE,    // scanned, parsed and declared, as --time's
+    SPAN_CHECK,    // imports linked, bodies checked
+    SPAN_VM,       // run by the compiler
+    SPAN_LOWER,    // AST to MIR
+    SPAN_OPTIMIZE, // MIR to MIR
+    SPAN_EMIT,     // MIR to machine code, or the AST to C; the executable's bytes
+    SPAN_CACHE,    // --cache read and looked up; the C backend's kept executables
+    SPAN_CC,       // the external C compiler, waited for
+    SPAN_LOAD,     // the code copied into fresh memory, its calls resolved
+    SPAN_PROTECT,  // that memory made read-execute
+    SPAN_THREAD,   // the program's thread made, its signals set, and joined
+    SPAN_RUN,      // the program (in this process, or a process of its own, waited for)
+    SPAN_PUBLISH,  // the cache written (cache_save)
+    SPAN__COUNT,
+} Span;
+
+extern Span span_now;
+
+// The clock goes to the span given until the next call; returns the one it was on, to go back to.
+Span span_switch(Span to);
+static inline Span span_enter(Span to)
+{
+    return MODAL_NIGHTLY && opt.spans ? span_switch(to) : SPAN_DRIVER;
+}
+static inline void span_leave(Span was)
+{
+    if (MODAL_NIGHTLY && opt.spans)
+    {
+        span_switch(was);
+    }
+}
+void span_start(uint64_t at); // at: clock_ns() when main was entered
+void span_print(void);        // on stderr, at the very end
+
 // ---- diagnostics ---------------------------------------------------------------------------
 
 // Prints `level [file:line:col]: message`, the source line and a caret under the token.
@@ -416,6 +462,8 @@ Unit *module_target_unit(void); // import("target"): made by the compiler
 // (that field's type in the struct it was made from); 0 when tn is not that parameter.
 int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out);
 SymId module_type_fn(Unit *at, uint32_t tok, SymId fn, const TypeId *types, uint32_t n); // `vec(u8)`: its struct
+SymId module_union(const Unit *at, const NameId *names, const TypeId *types, uint32_t n); // `: A, B`: its union
+int module_union_unnamed(SymId st); // is union st one module_union made?
 int module_type_fn_param(const Unit *u, NameId name, TypeId *out); // T, in a struct a type function made
 SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n); // the type function s was made by, or 0
 Unit *module_type_fn_home(const Unit *u); // a made unit's: the file that declares its type function
@@ -435,10 +483,23 @@ int cache_lookup(Unit *u);          // 1: unchanged and checked clean before; co
 void cache_note_body(Unit *u, NodeId body, SymId fn); // fn's body was checked: the functions it names
 void cache_note_call(SymId fn, SymId to);             // fn calls `to`, which its text does not name
 void cache_note_unit(Unit *u);       // u was checked (clean or not): what its declarations name
-void cache_note_begin(Unit *u);      // what checking sees from now on is u's doing (NULL: no file's)
+// Declarations in load order, entry values, then bodies in dependency order.
+typedef enum { CACHE_DECLS, CACHE_ENTRY, CACHE_BODIES, CACHE_PHASES } CachePhase;
+void cache_note_begin(Unit *u, CachePhase phase);
+void cache_output(const char *bytes, size_t n); // only the VM's committed attempt
+void cache_replay(const Unit *u, CachePhase phase);
+uint32_t sema_spec_bindings(SymId fn, const TypeId **types, const uint8_t **kinds, const uint64_t **values);
 SymId sema_fn_origin(SymId fn);      // a specialization's generic function (fn for any other)
 void cache_record(Unit *u, uint32_t names, uint32_t calls); // checked clean just now
 void cache_save(void);              // writes the cache back if it changed
+// The whole program (START-03): 1 when the last build read what this one would and left its
+// output as it is (nothing to do); then what this build reads, and what it wrote, or that it
+// leaves no record (it printed more than its last line).
+int cache_program_reuse(int argc, char **argv, const char *entry);
+void cache_read_seen(const char *path, const char *bytes, size_t len); // bytes NULL: not there
+void cache_output_add(const void *p, size_t n); // the executable's bytes, as they are written
+void cache_program_made(const char *exe, const char *map);
+void cache_program_none(void);
 void cache_forget(const Unit *u);   // u had errors after its record: it is checked again next time
 // Does u's text say `import` more times than its declarations import (one in a body, or in a
 // block comment)? Its bodies may then depend on files its declarations do not name.
@@ -462,7 +523,7 @@ int mir_inline_import(SymId fn, const uint8_t *bytes, size_t len); // kept again
 // product is used (registry.c). Symbols are written as their file and declaration (CacheRef).
 typedef struct
 {
-    uint64_t path, id; // a declaration: its file (path hash) and node; a routine: its put's (0: none)
+    uint64_t path, id; // a declaration: its file (path hash) and node or specialization hash; a routine: its put's (0: none)
     uint32_t kind;     // CREF_*
     uint32_t aux;      // CREF_DECL: the symbol's kind; CREF_ROUTINE: the routine's kind
 } CacheRef;
@@ -689,6 +750,8 @@ int sema_call_into(uint32_t domain, size_t *at, SymId *caller, SymId *callee);
 // build.modal (study C2): the effects a domain's limit allows (EFFECT_ bits), or -1: no limit.
 int module_domain_limit(uint32_t domain);
 uint64_t build_config_int(const char *key, uint64_t fallback); // a setting of build.modal
+#define FORK_MESSAGE_ALL UINT64_MAX
+uint64_t build_fork_message(void); // `fork_message`: bytes of a branch's message a fork keeps, or "all"
 int sema_exact_value(const Unit *u, NodeId id, uint64_t *bits, int *negative); // `64 * 1024`
 int module_build_struct(SymId st); // a struct of std/build.modal: the compiler reads its values
 void audit_use(SymId member, uint32_t domain); // --audit: `domain` uses `member` (another domain's)
@@ -722,6 +785,8 @@ int sema_pattern_of(Unit *u, NodeId param, SymId owner, Pattern *out, int loud);
 // Do two parameters of clauses with the same types take a value in common? (no pattern: all)
 int sema_params_overlap(Unit *u, NodeId a, NodeId b, SymId owner);
 int sema_pattern_span(Unit *u, NodeId param, SymId owner, Pattern *pat, uint64_t *lo, uint64_t *hi);
+int sema_is_union(SymId s); // a union's struct (DECL_UNION)
+void sema_union_str(SymId st, char *buf, size_t cap); // its sides, as a result writes them
 int sema_arm_pattern(Unit *u, NodeId pat, TypeId type, Pattern *out); // an arm's (0: `_`, a run-time name)
 NodeId sema_arm_name(Unit *u, NodeId pat, TypeId type); // a run-time name pattern: its AST_IDENT (else 0)
 NodeId sema_arm_cond(Unit *u, NodeId pat);              // a condition pattern (`k > a.len:`): its expression (else 0)
@@ -754,6 +819,7 @@ int sema_fn_two(SymId fn);   // either: the result is the value, then one more w
 // returns, and whether one is not known (it returns one it holds). Returns 1 when every function
 // it reaches was checked (the set is whole).
 int sema_error_set(SymId fn, uint8_t *panics, const uint64_t **ids, uint32_t *n, int *any);
+int sema_raises_nothing(SymId fn); // no error comes out of it, and no panic
 int sema_error_name(uint64_t id, char *buf, size_t cap); // `bad_input`, `panic.division`
 const uint64_t *sema_errors(uint32_t *count); // every error the program can name (print(e)); no cap
 void sema_errors_finish(void); // every body is checked: `if e` on a call's error against its set

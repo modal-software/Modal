@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L // fileno, write (glibc hides them under -std=c17)
 #endif
 #include "v2/compiler/backend/native/macho.h"
+#include "v2/compiler/cx.h"
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -316,6 +317,7 @@ static int write_all(FILE *out, const uint8_t *p, size_t n)
         return 0;
     }
     int fd = fileno(out);
+    cache_output_add(p, n); // (START-03: the file as this build wrote it)
     while (n)
     {
         ssize_t k = write(fd, p, n);

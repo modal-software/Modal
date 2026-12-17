@@ -22,7 +22,7 @@
 static int usage(const char *argv0)
 {
     fprintf(stderr,
-            "modal v2 %s\n"
+            "modal v2 %s%s\n"
             "usage: %s [options] file.modal\n"
             "  check only (default): report errors, or one line saying what was verified\n"
             "  -o FILE          generate code into FILE\n"
@@ -39,13 +39,17 @@ static int usage(const char *argv0)
             "                   can stop at run time, its recursion and its writes\n"
             "  --stats          print token, node, symbol and memory counts\n"
             "  --time           print the time spent in each phase\n"
+#if MODAL_NIGHTLY
+            "  --spans          print, on stderr, where the whole process's time went, in nanoseconds\n"
+            "                   (only in beta and nightly versions)\n"
+#endif
             "  --eager          parse every body up front and keep the whole tree\n"
             "  --repeat N       compile N times in one process; --time shows the fastest run\n"
             "  --mir            print the MIR of every function generated (machine-code backends)\n"
             "  --cache          skip checking files that did not change (in .modal-cache, or\n"
             "                   $MODAL_CACHE); with -o or --run (native), keeps each function's\n"
             "                   machine code instead\n",
-            MODAL_VERSION, argv0, backend_default()->name);
+            MODAL_VERSION, MODAL_NIGHTLY ? "-nightly" : "", argv0, backend_default()->name);
     return 1;
 }
 
@@ -85,7 +89,10 @@ static int toolchain_build(const char *toolchain, const char *out, const char *i
     argv[n++] = (char *)out;
     argv[n++] = (char *)in;
     argv[n] = NULL;
-    return spawn_wait(argv);
+    Span was = span_enter(SPAN_CC);
+    int status = spawn_wait(argv);
+    span_leave(was);
+    return status;
 }
 
 static char *file_read(const char *path, size_t *len)
@@ -187,7 +194,9 @@ static int build_and_run(const Backend *backend, const char *source, const char 
     remove(source);
 
     char *argv[] = {exe, NULL};
+    span_enter(SPAN_RUN);
     int status = spawn_wait(argv);
+    span_leave(SPAN_DRIVER);
     if (status < 0)
     {
         fprintf(stderr, "fatal: cannot start '%s'\n", exe);
@@ -421,6 +430,7 @@ static void release_output(int write)
 
 static int compiler_main(int argc, char **argv)
 {
+    uint64_t entered = clock_ns(); // (--spans: the first thing done)
     const char *entry = NULL;
     uint8_t show_ast = 0, show_syms = 0, show_stats = 0, show_sig = 0;
     uint8_t run = 0, show_time = 0, eager = 0, repeat = 1, use_cache = 0;
@@ -483,6 +493,11 @@ static int compiler_main(int argc, char **argv)
         else if (strcmp(argv[i], "--time") == 0)
         {
             show_time = 1;
+        }
+        else if (MODAL_NIGHTLY && strcmp(argv[i], "--spans") == 0)
+        {
+            opt.spans = 1;
+            span_start(entered);
         }
         else if (strcmp(argv[i], "--repeat") == 0 && i + 1 < argc)
         {
@@ -564,6 +579,22 @@ static int compiler_main(int argc, char **argv)
         fprintf(stderr, "%s: fatal: a %s executable cannot run on this machine; write it with -o\n",
                 argv[0], target_get()->name);
         return 2;
+    }
+
+    // The whole program (START-03): a build like the last one, whose executable is still as that
+    // build wrote it, has nothing to do (cache.c). Only a build that prints nothing but its last
+    // line: no listing, no timing, and not one that verifies the cache.
+    int whole = use_cache && out_path && !run && backend->fragment_take && !opt.show_mir && !opt.audit &&
+                !show_ast && !show_syms && !show_sig && !show_stats && !show_time && repeat == 1 &&
+                !getenv("MODAL_CACHE_VERIFY");
+    if (whole && cache_program_reuse(argc, argv, entry))
+    {
+        printf("ok: %s -> %s (backend %s)\n", entry, out_path, backend->name);
+        if (MODAL_NIGHTLY && opt.spans)
+        {
+            span_print();
+        }
+        return 0;
     }
 
     // Diagnostics are buffered: unbuffered stderr makes every fprintf/fputc of a report its
@@ -714,6 +745,7 @@ static int compiler_main(int argc, char **argv)
         }
         diag_quiet_warnings = 0;
     }
+    int printed = held_len != 0; // (START-03: a build that printed leaves no manifest)
     release_output(1); // the last compilation: what it printed is written
 
     if (in_memory)
@@ -737,6 +769,7 @@ static int compiler_main(int argc, char **argv)
             if (trap_codes_write(map) < 0)
             {
                 fprintf(stderr, "%s: cannot write '%s'\n", argv[0], map);
+                printed = 1;
             }
         }
     }
@@ -829,7 +862,9 @@ static int compiler_main(int argc, char **argv)
             // The backend wrote the program itself: it only has to be started.
             chmod(gen_path, 0755);
             char *argv[] = {gen_path, NULL};
+            span_enter(SPAN_RUN);
             status = spawn_wait(argv);
+            span_leave(SPAN_DRIVER);
             remove(gen_path);
             if (status < 0)
             {
@@ -839,6 +874,7 @@ static int compiler_main(int argc, char **argv)
         }
         else
         {
+            span_enter(SPAN_CACHE);
             status = build_and_run(backend, gen_path, tmp); // the program's output and status
         }
     }
@@ -920,7 +956,21 @@ static int compiler_main(int argc, char **argv)
             fprintf(stderr, "\n%d error%s\n", cx.errors, cx.errors == 1 ? "" : "s");
         }
     }
+    if (whole && !status && !cx.errors && !cx.warnings && !printed)
+    {
+        char map[PATH_MAX + 8];
+        snprintf(map, sizeof(map), "%s.traps", out_path);
+        cache_program_made(out_path, map);
+    }
+    else if (whole)
+    {
+        cache_program_none();
+    }
     cache_save();
+    if (MODAL_NIGHTLY && opt.spans)
+    {
+        span_print();
+    }
     // The regions are not unmapped one by one (arena_drop): the exit takes the whole address
     // space down at once, and the munmaps alone cost ~0.04 ms, a tenth of a small compile.
     return status;

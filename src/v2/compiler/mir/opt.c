@@ -24,8 +24,12 @@ typedef struct
     MirFunc *f;
     uint32_t nslots;
     uint8_t *addressed; // per slot: covered by some ADDR
-    uint8_t *known;     // per slot: value known in this block
+    uint32_t *known;    // per slot: the block its value was learned in (known when that is `block`)
+    uint32_t block;     // a label starts another: everything known is forgotten at once
     uint64_t *value;
+    uint32_t *since;     // per slot known: the instruction that wrote it
+    MirSlot recent[32];  // the last slots learned: those a label is asked about (keep_constants)
+    uint32_t nrecent, at; // how many in all; the instruction fold is at
 } Opt;
 
 // The memory facts of the current block: (base slot, offset, width) holds a known constant.
@@ -65,6 +69,13 @@ static int produces(uint8_t op)
     default:
         return 0;
     }
+}
+
+// Can `in` go when nobody reads what it writes? Reading a device's register does something by
+// itself (it clears a flag, takes a byte out of a queue): it stays, as C's volatile does.
+static int only_produces(const MirInst *in)
+{
+    return produces(in->op) && !(in->op == MIR_LOAD && in->sub == MIR_MEM_DEVICE);
 }
 
 // Does `in` read slot s? (CALL reads its window and anything addressed; RET the result.)
@@ -119,6 +130,17 @@ static int kills(const MirInst *in, MirSlot s)
     return produces(in->op) && in->d == s;
 }
 
+// May `in` change what slot s holds? A call writes its window, and through an address as a store.
+static int changes(const Opt *o, const MirInst *in, MirSlot s)
+{
+    if (in->op == MIR_CALL || in->op == MIR_STORE)
+    {
+        return s >= o->f->frame_size || o->addressed[s];
+    }
+    return kills(in, s) ||
+           ((in->op == MIR_MOVE || in->op == MIR_LOADN) && s >= in->d && s < in->d + in->imm);
+}
+
 // Is the value in slot s (written by instruction i) read before it is overwritten? A branch, a
 // label or the end of a long scan counts as a read: only straight-line code is followed.
 static int live_after(const Opt *o, size_t i, MirSlot s)
@@ -170,19 +192,27 @@ static void forget(Opt *o, MirSlot s)
     }
 }
 
+#define RECENT(o) (sizeof((o)->recent) / sizeof((o)->recent[0]))
+
 static void learn(Opt *o, MirSlot s, uint64_t v)
 {
+    int again = s < o->nslots && o->known[s] == o->block;
     forget(o, s);
     if (s < o->nslots && !o->addressed[s])
     {
-        o->known[s] = 1;
+        if (!again)
+        {
+            o->recent[o->nrecent++ % RECENT(o)] = s;
+        }
+        o->since[s] = o->at;
+        o->known[s] = o->block;
         o->value[s] = v;
     }
 }
 
 static int is_known(const Opt *o, MirSlot s, uint64_t *v)
 {
-    if (s < o->nslots && o->known[s])
+    if (s < o->nslots && o->known[s] == o->block)
     {
         *v = o->value[s];
         return 1;
@@ -192,8 +222,40 @@ static int is_known(const Opt *o, MirSlot s, uint64_t *v)
 
 static void forget_block(Opt *o)
 {
-    memset(o->known, 0, o->nslots);
+    o->block++; // (from 1: 0 is a slot forgotten by itself)
     nfacts = 0;
+    o->nrecent = 0;
+}
+
+// Forgets the block, but for the constants in slots `from` the last known to `keep`.
+static void forget_but(Opt *o, const MirSlot *keep, uint32_t nkeep)
+{
+    forget_block(o);
+    for (uint32_t k = 0; k < nkeep; k++)
+    {
+        o->known[keep[k]] = o->block;
+        o->recent[o->nrecent++] = keep[k];
+    }
+}
+
+// The slots learned last that are still known, oldest first.
+static uint32_t recent_constants(const Opt *o, MirSlot *out)
+{
+    uint32_t n = 0, size = (uint32_t)RECENT(o);
+    for (uint32_t k = o->nrecent > size ? o->nrecent - size : 0; k < o->nrecent; k++)
+    {
+        MirSlot s = o->recent[k % size];
+        int twice = 0;
+        for (uint32_t m = 0; m < n && !twice; m++)
+        {
+            twice = out[m] == s;
+        }
+        if (o->known[s] == o->block && !twice)
+        {
+            out[n++] = s;
+        }
+    }
+    return n;
 }
 
 static void delete_inst(MirInst *in)
@@ -245,10 +307,116 @@ static size_t value_text(uint8_t sub, uint64_t v, char *buf)
 
 static uint8_t *write_dead(Opt *o);
 
+// Is instruction k `t = a <compare> b`, whose result is 0 or 1?
+static int compares(const MirFunc *f, size_t k, MirSlot t)
+{
+    const MirInst *in = &f->code[k];
+    return (in->op == MIR_BIN || in->op == MIR_BINI) && in->sub >= MB_EQ && in->d == t;
+}
+
+// `t = i < n; u = t != 1; jnz u, l` (an `if` with true: and false:) is `jz t, l`: the branch asks
+// the comparison itself, and nobody is left to read u.
+static int branch_on_compare(MirFunc *f, size_t k)
+{
+    MirInst *br = &f->code[k];
+    if (k < 2)
+    {
+        return 0;
+    }
+    const MirInst *u = &f->code[k - 1];
+    if (u->op != MIR_BINI || u->d != br->a || u->a == u->d || (u->sub != MB_NE && u->sub != MB_EQ) || u->imm > 1 ||
+        !compares(f, k - 2, u->a))
+    {
+        return 0;
+    }
+    if ((u->sub == MB_NE) == (u->imm == 1)) // u is `not t`
+    {
+        br->op = br->op == MIR_JZ ? MIR_JNZ : MIR_JZ;
+    }
+    br->a = u->a;
+    return 1;
+}
+
+// The branches to a label: 1 + the first instruction of them and the last, 0 without any.
+typedef struct
+{
+    uint32_t first, last;
+} Comes;
+
+// At the label of instruction `at`: a constant is still known when every way there has it. What is
+// known here was written by `since` and by nobody after it, so that holds for a branch from after
+// `since`. A loop (a branch back to here, and to what is in it) must not write it either, and is
+// not entered in its middle from before `since`.
+#define CONSTANT_REACH 4096 // the longest loop looked at
+static void keep_constants(Opt *o, const Comes *comes, size_t at)
+{
+    const MirFunc *f = o->f;
+    MirSlot keep[RECENT(o)];
+    uint32_t n = recent_constants(o, keep);
+    size_t end = at;
+    for (size_t m = at; m <= end && n; m++)
+    {
+        const MirInst *in = &f->code[m];
+        uint32_t first = UINT32_MAX;
+        if (in->op == MIR_LABEL)
+        {
+            const Comes *c = &comes[in->imm];
+            first = c->first && c->first - 1 < at ? c->first - 1 : first;
+            end = c->last > end + 1 ? c->last - 1 : end;
+            if (end - at > CONSTANT_REACH)
+            {
+                n = 0;
+            }
+            if (first == UINT32_MAX)
+            {
+                continue;
+            }
+        }
+        else if (!produces(in->op) && in->op != MIR_CALL && in->op != MIR_ZERO && in->op != MIR_MOVE && in->op != MIR_LOADN)
+        {
+            continue;
+        }
+        uint32_t left = 0;
+        for (uint32_t k = 0; k < n; k++)
+        {
+            int stays = in->op == MIR_LABEL ? o->since[keep[k]] < first : !changes(o, in, keep[k]);
+            keep[left] = keep[k];
+            left += stays;
+        }
+        n = left;
+    }
+    forget_but(o, keep, n);
+}
+
+// After a call: it writes its window, and memory.
+static void keep_frame(Opt *o)
+{
+    MirSlot keep[RECENT(o)];
+    uint32_t n = recent_constants(o, keep), left = 0;
+    for (uint32_t k = 0; k < n; k++)
+    {
+        keep[left] = keep[k];
+        left += keep[k] < o->f->frame_size;
+    }
+    forget_but(o, keep, left);
+}
+
 static int fold(Opt *o)
 {
     MirFunc *f = o->f;
     int changed = 0;
+    // (the region is not given back: what a call folded below lowers stays after it)
+    Comes *comes = (Comes *)region_push(REGION_MIR, ((size_t)f->nlabels + 1) * sizeof(Comes));
+    memset(comes, 0, (size_t)f->nlabels * sizeof(Comes));
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (MIR_BRANCHES(&f->code[k]))
+        {
+            Comes *c = &comes[f->code[k].imm];
+            c->first = c->first ? c->first : (uint32_t)k + 1;
+            c->last = (uint32_t)k + 1;
+        }
+    }
     // (in a long function, whether a write's slot is read after it is read once for all, as in
     // merge_output: fold changes no code after the instruction it is at)
     uint8_t *dead = f->n > DCE_BY_SCAN ? write_dead(o) : NULL;
@@ -257,6 +425,7 @@ static int fold(Opt *o)
     {
         MirInst *in = &f->code[i];
         uint64_t a, b, r;
+        o->at = (uint32_t)i;
         switch (in->op)
         {
         case MIR_CONST:
@@ -303,6 +472,13 @@ static int fold(Opt *o)
         case MIR_NEG:
         case MIR_NOT:
         case MIR_NORM:
+            if (in->op == MIR_NORM && (in->var == MV_U64 || in->var == MV_I64)) // a slot holds 64 bits already
+            {
+                *in = (MirInst){.op = MIR_COPY, .d = in->d, .a = in->a};
+                changed = 1;
+                i--; // (as the copy it is)
+                break;
+            }
             if (is_known(o, in->a, &a))
             {
                 r = in->op == MIR_NEG    ? mir_normalize(0 - a, in->var)
@@ -344,14 +520,8 @@ static int fold(Opt *o)
             break;
         }
         case MIR_STORE:
-            nfacts = 0; // it may overlap anything seen through another pointer
-            for (MirSlot s = 0; s < o->nslots; s++)
-            {
-                if (o->addressed[s])
-                {
-                    o->known[s] = 0;
-                }
-            }
+            nfacts = 0; // it may overlap anything seen through another pointer (a slot with an
+                        // address is never known: learn)
             if (in->sub != MIR_MEM_DEVICE && is_known(o, in->b, &b))
             {
                 facts[0] = (Fact){in->a, in->imm, in->var, mir_normalize(b, in->var)};
@@ -385,21 +555,21 @@ static int fold(Opt *o)
             // (p.md B5; sema/comptime.c says when it does not).
             if (in->sub == MIR_CALL_SYS) // the system's: never run while compiling
             {
-                forget_block(o);
+                keep_frame(o);
                 break;
             }
             SymId callee = (SymId)in->imm;
             uint32_t nargs = callee != f->sym && SYM(callee)->kind == SYM_METHOD ? mir_param_slots(callee) : 9;
             uint64_t args[8], result;
             uint32_t nresult = 0;
-            int all = nargs <= 8 && in->sub != MIR_CALL_GUARD; // (a boundary gives its error slot too)
+            int all = nargs <= 8 && in->sub != MIR_CALL_GUARD && in->sub != MIR_CALL_FORK; // (a boundary gives its error slot too)
             for (uint32_t k = 0; k < nargs && all; k++)
             {
                 all = is_known(o, f->frame_size + (MirSlot)k, &args[k]);
             }
             // (the callee is lowered for the compiler only now, when the fold can happen)
             int folded = all && comptime_fold_call(callee, args, nargs, &result, &nresult);
-            forget_block(o); // the callee writes its window, and memory
+            keep_frame(o);
             if (folded)
             {
                 if (nresult)
@@ -416,7 +586,7 @@ static int fold(Opt *o)
             break;
         }
         case MIR_LABEL:
-            forget_block(o);
+            keep_constants(o, comes, i);
             break;
         case MIR_JZ:
         case MIR_JNZ:
@@ -447,6 +617,25 @@ static int fold(Opt *o)
                         i = k - 1; // the label is next: it forgets the block
                     }
                 }
+            }
+            else
+            {
+                changed |= branch_on_compare(f, i);
+            }
+            break;
+        case MIR_JUMP:
+            if (i + 1 < f->n && f->code[i + 1].op == MIR_LABEL && f->code[i + 1].imm == in->imm)
+            {
+                delete_inst(in); // to the next instruction
+                changed = 1;
+            }
+            else if (i > 0 && i + 1 < f->n && (in[-1].op == MIR_JZ || in[-1].op == MIR_JNZ) &&
+                     in[1].op == MIR_LABEL && in[1].imm == in[-1].imm) // a branch over a jump: one branch
+            {
+                in[-1].op = in[-1].op == MIR_JZ ? MIR_JNZ : MIR_JZ;
+                in[-1].imm = in->imm;
+                delete_inst(in);
+                changed = 1;
             }
             break;
         case MIR_WRITE:
@@ -571,7 +760,8 @@ static int merge_output(Opt *o)
         }
         if (!have_slot)
         {
-            continue; // only spaces and newlines: no slot to carry a string
+            i = j - 1; // only spaces and newlines: no slot to carry a string
+            continue;
         }
         uint32_t id = add_string(f, text, len);
         f->code[i] = (MirInst){.op = MIR_STR, .d = slot, .imm = id};
@@ -588,6 +778,148 @@ static int merge_output(Opt *o)
 }
 
 // ---- stores -----------------------------------------------------------------------------------
+
+// What the whole function does with one slot, for unread_structs. `reads` and `cover` are kept as
+// differences between neighbours until summed, so a range of slots costs two entries.
+typedef struct
+{
+    uint32_t writes; // instructions that write it
+    uint32_t stores; // stores through it
+    int32_t reads;   // reads of it, other than as the base of a store
+    int32_t cover;   // ADDRs of blocks that hold it
+    uint32_t busy;   // of the slots before this one: those read in any way, or held by two ADDRs
+    uint8_t gone;    // the address of a struct nobody reads: the stores through it go
+} SlotUse;
+
+static void use_range(const Opt *o, SlotUse *use, uint64_t from, uint64_t n, int cover)
+{
+    uint64_t end = from + n < o->nslots ? from + n : o->nslots;
+    if (from < end)
+    {
+        *(cover ? &use[from].cover : &use[from].reads) += 1;
+        *(cover ? &use[end].cover : &use[end].reads) -= 1; // (there are nslots + 1 of them)
+    }
+}
+
+// Stores into a frame struct nobody reads: its address (one ADDR, written once) is only ever the
+// base of stores, and its slots are read by nothing. The function is read once for every ADDR
+// (it was read once per ADDR: 8,000 struct locals took minutes).
+static int unread_structs(Opt *o)
+{
+    MirFunc *f = o->f;
+    int changed = 0, any = 0;
+    for (size_t i = 0; i < f->n && !any; i++)
+    {
+        any = f->code[i].op == MIR_ADDR;
+    }
+    if (!any)
+    {
+        return 0;
+    }
+    char *base = cx.regions[REGION_MIR].base;
+    size_t mark = cx.regions[REGION_MIR].used;
+    SlotUse *use = (SlotUse *)region_push(REGION_MIR, ((size_t)o->nslots + 1) * sizeof(SlotUse));
+    memset(use, 0, ((size_t)o->nslots + 1) * sizeof(SlotUse));
+    int calls = 0;
+    for (size_t k = 0; k < f->n; k++)
+    {
+        const MirInst *in = &f->code[k];
+        calls |= in->op == MIR_CALL;
+        if (produces(in->op) && in->d < o->nslots)
+        {
+            use[in->d].writes++;
+        }
+        switch (in->op)
+        {
+        case MIR_ADDR:
+            use_range(o, use, in->a, in->imm, 1);
+            break;
+        case MIR_STORE:
+            use_range(o, use, in->b, 1, 0);
+            if (in->sub == MIR_MEM_DEVICE)
+            {
+                use_range(o, use, in->a, 1, 0);
+            }
+            else
+            {
+                use[in->a].stores++;
+            }
+            break;
+        case MIR_BIN:
+            use_range(o, use, in->b, 1, 0);
+            use_range(o, use, in->a, 1, 0);
+            break;
+        case MIR_COPY:
+        case MIR_BINI:
+        case MIR_NEG:
+        case MIR_NOT:
+        case MIR_NORM:
+        case MIR_LOAD:
+        case MIR_JZ:
+        case MIR_JNZ:
+        case MIR_GSTORE:
+        case MIR_TRAP:
+            use_range(o, use, in->a, 1, 0);
+            break;
+        case MIR_WRITE:
+            if (in->sub != MW_SPACE && in->sub != MW_NL)
+            {
+                use_range(o, use, in->a, 1, 0);
+            }
+            break;
+        case MIR_RET:
+            use_range(o, use, 0, f->ret_slots, 0);
+            break;
+        case MIR_LOADN: // (what it writes in full is no address of a struct any more)
+            use_range(o, use, in->a, 1, 0);
+            use_range(o, use, in->d, in->imm, 0);
+            break;
+        case MIR_MOVE:
+            use_range(o, use, in->a, in->imm, 0);
+            use_range(o, use, in->d, in->imm, 0);
+            break;
+        default:
+            break;
+        }
+    }
+    int32_t reads = 0, cover = 0;
+    uint32_t busy = 0;
+    for (uint32_t k = 0; k <= o->nslots; k++)
+    {
+        use[k].reads = reads += use[k].reads;
+        use[k].cover = cover += use[k].cover;
+        use[k].busy = busy;
+        busy += reads || cover > 1 || use[k].stores;
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *ad = &f->code[i];
+        if (ad->op != MIR_ADDR || ad->d >= f->frame_size || ad->d < f->ret_slots || ad->a + ad->imm > f->frame_size)
+        {
+            continue;
+        }
+        SlotUse *p = &use[ad->d];
+        if (p->stores && !p->reads && p->writes == 1 && !(calls && p->cover) &&
+            use[ad->a + ad->imm].busy == use[ad->a].busy)
+        {
+            p->gone = 1;
+            changed = 1;
+        }
+    }
+    for (size_t k = 0; changed && k < f->n; k++)
+    {
+        MirInst *in = &f->code[k];
+        if (in->op == MIR_STORE && use[in->a].gone)
+        {
+            delete_inst(in);
+        }
+    }
+    if (cx.regions[REGION_MIR].base == base)
+    {
+        region_set_end(REGION_MIR, base + mark);
+    }
+    return changed;
+}
 
 static int dead_stores(Opt *o)
 {
@@ -620,61 +952,7 @@ static int dead_stores(Opt *o)
             }
         }
     }
-    // Stores into a frame struct nobody reads: its address (one ADDR, written once) is only ever
-    // the base of stores, and its slots are read by nothing.
-    for (size_t i = 0; i < f->n; i++)
-    {
-        const MirInst *ad = &f->code[i];
-        if (ad->op != MIR_ADDR || ad->d >= f->frame_size || ad->d < f->ret_slots ||
-            ad->a + ad->imm > f->frame_size)
-        {
-            continue;
-        }
-        MirSlot p = ad->d, lo = ad->a, hi = (MirSlot)(ad->a + ad->imm);
-        int ok = 1, stores = 0;
-        for (size_t k = 0; k < f->n && ok; k++)
-        {
-            const MirInst *in = &f->code[k];
-            if (k == i)
-            {
-                continue;
-            }
-            if (in->op == MIR_ADDR && in->a < hi && in->a + in->imm > lo)
-            {
-                ok = 0; // another pointer into it
-            }
-            if (produces(in->op) && in->d == p)
-            {
-                ok = 0; // p is reused for something else
-            }
-            for (MirSlot s = lo; s < hi && ok; s++)
-            {
-                ok = !(reads(o, in, s) && in->op != MIR_CALL) && !(in->op == MIR_CALL && s >= f->frame_size);
-            }
-            if (ok && reads(o, in, p))
-            {
-                if (in->op == MIR_STORE && in->a == p && in->b != p && in->sub != MIR_MEM_DEVICE)
-                {
-                    stores++;
-                }
-                else
-                {
-                    ok = 0;
-                }
-            }
-        }
-        if (ok && stores)
-        {
-            for (size_t k = 0; k < f->n; k++)
-            {
-                if (f->code[k].op == MIR_STORE && f->code[k].a == p)
-                {
-                    delete_inst(&f->code[k]);
-                }
-            }
-            changed = 1;
-        }
-    }
+    changed |= unread_structs(o);
     compact(f);
     return changed;
 }
@@ -699,17 +977,19 @@ static int frame_fields(Opt *o)
     }
     MirSlot *base = (MirSlot *)region_push(REGION_MIR, o->nslots * sizeof(MirSlot) * 2);
     MirSlot *count = base + o->nslots; // slots of the struct p points into; 0: p is no such address
-    memset(count, 0, o->nslots * sizeof(MirSlot));
+    uint32_t *seen = (uint32_t *)region_push(REGION_MIR, ((size_t)o->nslots * 4 + 7) & ~(size_t)7);
+    uint32_t block = 1; // count[p] is of the block seen[p]: a label forgets all of them at once
+    memset(seen, 0, (size_t)o->nslots * 4);
     for (size_t i = 0; i < f->n; i++)
     {
         MirInst *in = &f->code[i];
         if (in->op == MIR_LABEL)
         {
-            memset(count, 0, o->nslots * sizeof(MirSlot));
+            block++;
             continue;
         }
         if ((in->op == MIR_LOAD || in->op == MIR_STORE) && in->sub != MIR_MEM_DEVICE && in->a < o->nslots &&
-            count[in->a] && in->imm % 8 == 0 && in->imm / 8 < count[in->a])
+            seen[in->a] == block && in->imm % 8 == 0 && in->imm / 8 < count[in->a])
         {
             MirSlot slot = base[in->a] + (MirSlot)(in->imm / 8);
             int whole = in->var == MV_U64 || in->var == MV_I64;
@@ -727,9 +1007,10 @@ static int frame_fields(Opt *o)
         }
         if (produces(in->op) && in->d < o->nslots)
         {
-            count[in->d] = 0;
+            seen[in->d] = 0;
             if (in->op == MIR_ADDR && in->d < f->frame_size && in->a + in->imm <= f->frame_size)
             {
+                seen[in->d] = block;
                 base[in->d] = in->a;
                 count[in->d] = (MirSlot)in->imm;
             }
@@ -739,7 +1020,7 @@ static int frame_fields(Opt *o)
             MirSlot to = in->op == MIR_ZERO ? in->a : in->d;
             for (uint64_t k = 0; k < in->imm && to + k < o->nslots; k++)
             {
-                count[to + k] = 0;
+                seen[to + k] = 0;
             }
         }
     }
@@ -752,16 +1033,18 @@ static void mark_addressed(Opt *o)
 {
     memset(o->addressed, 0, o->nslots);
     const MirFunc *f = o->f;
+    uint32_t last_a = 0; // the block marked last: an array indexed many times has an ADDR for each
+    uint64_t last_n = 0;
     for (size_t i = 0; i < f->n; i++)
     {
         const MirInst *in = &f->code[i];
-        if (in->op == MIR_ADDR)
+        if (in->op != MIR_ADDR || (in->a == last_a && in->imm <= last_n) || in->a >= o->nslots)
         {
-            for (uint64_t k = 0; k < in->imm && in->a + k < o->nslots; k++)
-            {
-                o->addressed[in->a + k] = 1;
-            }
+            continue;
         }
+        last_a = in->a;
+        last_n = in->imm;
+        memset(o->addressed + in->a, 1, in->imm < o->nslots - in->a ? in->imm : o->nslots - in->a);
     }
 }
 
@@ -887,6 +1170,35 @@ static void live_step(Live *l, const MirInst *in)
     live_reads(l, in); // (LOADN's a and MOVE's own slots: read, so live again)
 }
 
+// Takes out what writes a slot that no instruction reads. Liveness does not see it when a branch
+// or a label comes next (there, every slot counts as read), so it stayed in the loops.
+static int dce_unread(Opt *o)
+{
+    MirFunc *f = o->f;
+    int changed = 0;
+    char *base = cx.regions[REGION_MIR].base;
+    size_t mark = cx.regions[REGION_MIR].used;
+    Live read = {o, (uint32_t *)region_push(REGION_MIR, ((size_t)o->nslots * 4 + 7) & ~(size_t)7),
+                 (uint8_t *)region_push(REGION_MIR, (o->nslots + 7) & ~(size_t)7), 1, 0};
+    memset(read.stamp, 0, (size_t)o->nslots * 4);
+    for (size_t i = 0; i < f->n; i++)
+    {
+        live_reads(&read, &f->code[i]);
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        if (only_produces(&f->code[i]) && !live_get(&read, f->code[i].d))
+        {
+            delete_inst(&f->code[i]);
+            changed = 1;
+        }
+    }
+    if (cx.regions[REGION_MIR].base == base)
+    {
+        region_set_end(REGION_MIR, base + mark);
+    }
+    return changed;
+}
 
 static int dce_scan(Opt *o)
 {
@@ -895,7 +1207,7 @@ static int dce_scan(Opt *o)
     for (size_t i = f->n; i-- > 0;)
     {
         MirInst *in = &f->code[i];
-        if (produces(in->op) && !live_after(o, i, in->d))
+        if (only_produces(in) && !live_after(o, i, in->d))
         {
             delete_inst(in);
             changed = 1;
@@ -934,7 +1246,7 @@ static int dce(Opt *o)
     for (size_t i = f->n; i-- > 0;)
     {
         MirInst *in = &f->code[i];
-        if (produces(in->op) && !live_get(&l, in->d))
+        if (only_produces(in) && !live_get(&l, in->d))
         {
             delete_inst(in); // (removed: it reads nothing, so what it read may die too)
             changed = 1;
@@ -963,6 +1275,25 @@ static int dce(Opt *o)
     return changed;
 }
 
+// `t = a + b; d = t` with t read by nobody else: `d = a + b`.
+static int settle_copies(Opt *o)
+{
+    MirFunc *f = o->f;
+    int changed = 0;
+    for (size_t i = 1; i < f->n; i++)
+    {
+        MirInst *in = &f->code[i], *made = in - 1;
+        if (in->op == MIR_COPY && in->a != in->d && produces(made->op) && made->d == in->a && in->a < o->nslots &&
+            in->d < o->nslots && !o->addressed[in->a] && !o->addressed[in->d] && !live_after(o, i, in->a))
+        {
+            made->d = in->d;
+            delete_inst(in);
+            changed = 1;
+        }
+    }
+    return changed;
+}
+
 // Per instruction: 1 when it is a write whose slot nobody reads after it (fold, merge_output).
 // In the region, after the code: given back with the region's next start (it is small: n bytes).
 static uint8_t *write_dead(Opt *o)
@@ -986,7 +1317,21 @@ static uint8_t *write_dead(Opt *o)
 // An index guard (`t = lt.u64 i, N; jnz t, ok; ...; trap; ok:`) that passed says i < N from `ok`
 // on, while i is not written: `ok` is reached only from it (the other way traps). A later guard of
 // the same i against N or more is then true (`xs[i]` read, `out[i]` written: one check), and fold
-// takes its trap away.
+// takes its trap away. N is a constant or a slot, a slice's length: that one only while the slot is
+// not written either.
+
+typedef struct
+{
+    MirSlot i;
+    MirSlot len; // the slot N is in, or UINT32_MAX: it is the constant n
+    uint64_t n;
+} Below;
+
+// Does knowing a say b?
+static int below_says(const Below *a, const Below *b)
+{
+    return a->i == b->i && a->len == b->len && a->n <= b->n;
+}
 
 // The constant in slot s at instruction k, if the block writes it with one before k.
 static int const_before(const MirFunc *f, size_t k, MirSlot s, uint64_t *v)
@@ -1011,67 +1356,145 @@ static int const_before(const MirFunc *f, size_t k, MirSlot s, uint64_t *v)
     return 0;
 }
 
-// Is instruction k `t = lt.u64 i, N` with N known? (Its i and N.)
-static int index_compare(const MirFunc *f, size_t k, MirSlot *i, uint64_t *n)
+// Is instruction k `t = lt.u64 i, N` (sub: or its opposite, MB_GE)?
+static int index_compare(const MirFunc *f, size_t k, uint8_t sub, Below *b)
 {
     const MirInst *in = &f->code[k];
-    if ((in->op != MIR_BIN && in->op != MIR_BINI) || in->sub != MB_LT || in->var != MV_U64 || in->d == in->a)
+    if ((in->op != MIR_BIN && in->op != MIR_BINI) || in->sub != sub || in->var != MV_U64 || in->d == in->a)
     {
         return 0;
     }
-    *i = in->a;
+    *b = (Below){in->a, UINT32_MAX, in->imm};
     if (in->op == MIR_BINI)
     {
-        *n = in->imm;
         return 1;
     }
-    return in->b != in->d && const_before(f, k, in->b, n);
+    if (!const_before(f, k, in->b, &b->n))
+    {
+        b->len = in->b;
+        b->n = 0;
+    }
+    return in->b != in->d;
+}
+
+// What the branch at k proves where it goes: `t = i < N; jnz t, l`, or `jz t, out; jump l`.
+static int branch_proves(const MirFunc *f, size_t k, Below *b)
+{
+    const MirInst *br = &f->code[k];
+    if (br->op == MIR_JUMP && k > 0 && f->code[k - 1].op == MIR_JZ && f->code[k - 1].imm != br->imm)
+    {
+        br = &f->code[--k];
+    }
+    else if (br->op != MIR_JNZ)
+    {
+        return 0;
+    }
+    return k > 0 && f->code[k - 1].d == br->a && index_compare(f, k - 1, MB_LT, b);
+}
+
+// `for i: lo..hi` with both known: the loop of label k, which only the branch at j comes back to,
+// while i + 1 is not hi + 1 (or is less than a length). So in it i is below hi + 1, if nothing
+// else writes i.
+#define RANGE_REACH 4096 // the longest body looked at: loops inside loops are each looked at
+static int range_loop(const Opt *o, size_t k, size_t j, Below *b)
+{
+    const MirFunc *f = o->f;
+    if (j < k + 3 || j - k > RANGE_REACH || f->code[j].op != MIR_JNZ)
+    {
+        return 0;
+    }
+    const MirInst *cmp = &f->code[j - 1], *next = &f->code[j - 2];
+    uint64_t lo, end = cmp->imm;
+    if (next->op != MIR_BINI || next->sub != MB_ADD || next->var != MV_U64 || next->imm != 1 || next->a != next->d ||
+        f->code[j].a != cmp->d || (cmp->op != MIR_BINI && cmp->op != MIR_BIN) ||
+        (cmp->sub != MB_NE && cmp->sub != MB_LT) ||
+        cmp->var != MV_U64 || cmp->a != next->d || cmp->d == next->d || !const_before(f, k, next->d, &lo) ||
+        (cmp->op == MIR_BIN && !const_before(f, k, cmp->b, &end)) || lo >= end)
+    {
+        return 0;
+    }
+    for (size_t m = k + 1; m < j - 2; m++)
+    {
+        if (changes(o, &f->code[m], next->d) || (cmp->op == MIR_BIN && changes(o, &f->code[m], cmp->b)))
+        {
+            return 0;
+        }
+    }
+    *b = (Below){next->d, UINT32_MAX, end};
+    return 1;
 }
 
 static int known_bounds(Opt *o)
 {
     MirFunc *f = o->f;
     int changed = 0;
-    struct
+    // The branches to each label, as lists: 1 + the instruction, 0 at the end.
+    char *base = cx.regions[REGION_MIR].base;
+    size_t mark = cx.regions[REGION_MIR].used;
+    uint32_t *to = (uint32_t *)region_push(REGION_MIR, ((size_t)f->nlabels * 4 + 8) & ~(size_t)7);
+    uint32_t *next = (uint32_t *)region_push(REGION_MIR, (f->n * 4 + 8) & ~(size_t)7);
+    memset(to, 0, (size_t)f->nlabels * 4);
+    for (size_t k = 0; k < f->n; k++)
     {
-        MirSlot i;
-        uint64_t n;
-    } held[MAX_FACTS];
+        if (MIR_BRANCHES(&f->code[k]))
+        {
+            next[k] = to[f->code[k].imm];
+            to[f->code[k].imm] = (uint32_t)k + 1;
+        }
+    }
+    Below held[MAX_FACTS];
     int nheld = 0;
     uint32_t pending_label = UINT32_MAX; // the `ok` of the guard just passed, and what it proves
-    MirSlot pending_i = 0;
-    uint64_t pending_n = 0;
+    Below pending = {0, 0, 0};
     for (size_t k = 0; k < f->n; k++)
     {
         MirInst *in = &f->code[k];
         if (in->op == MIR_LABEL)
         {
-            int keep = in->imm == pending_label && k > 0 && MIR_ENDS(&f->code[k - 1]);
-            int branches = 0; // to this label: only the guard's
-            for (size_t j = 0; j < f->n && keep; j++)
+            uint32_t only = to[in->imm]; // the guard's branch, when no other comes here
+            if (!only) // nobody does: the code before it just goes on
             {
-                branches += MIR_BRANCHES(&f->code[j]) && f->code[j].imm == in->imm;
+                delete_inst(in);
+                changed = 1;
+                continue;
             }
-            keep = keep && branches == 1;
-            if (!keep)
+            int guard = in->imm == pending_label && k > 0 && MIR_ENDS(&f->code[k - 1]) && only && !next[only - 1];
+            if (guard)
+            {
+                if (nheld < MAX_FACTS)
+                {
+                    held[nheld++] = pending;
+                }
+            }
+            else if (k > 0 && MIR_NO_FALLTHROUGH(&f->code[k - 1]))
             {
                 nheld = 0;
             }
-            else if (nheld < MAX_FACTS)
+            for (uint32_t j = nheld && !guard ? only : 0; j; j = next[j - 1])
             {
-                held[nheld].i = pending_i;
-                held[nheld++].n = pending_n;
+                Below b = {0, 0, 0}; // (a loop: what its last test proves is what the first one did)
+                int proves = branch_proves(f, j - 1, &b);
+                for (int h = 0; h < nheld; h++)
+                {
+                    if (!proves || !below_says(&b, &held[h]))
+                    {
+                        held[h--] = held[--nheld];
+                    }
+                }
+            }
+            if (!next[only - 1] && only - 1 > k && nheld < MAX_FACTS && range_loop(o, k, only - 1, &held[nheld]))
+            {
+                nheld++;
             }
             pending_label = UINT32_MAX;
             continue;
         }
-        MirSlot i;
-        uint64_t n;
-        if (index_compare(f, k, &i, &n))
+        Below b;
+        if (index_compare(f, k, MB_LT, &b))
         {
             for (int h = 0; h < nheld; h++)
             {
-                if (held[h].i == i && held[h].n <= n)
+                if (below_says(&held[h], &b))
                 {
                     *in = (MirInst){.op = MIR_CONST, .d = in->d, .imm = 1};
                     changed = 1;
@@ -1081,36 +1504,34 @@ static int known_bounds(Opt *o)
             if (in->op != MIR_CONST && k + 1 < f->n && f->code[k + 1].op == MIR_JNZ && f->code[k + 1].a == in->d)
             {
                 pending_label = (uint32_t)f->code[k + 1].imm;
-                pending_i = i;
-                pending_n = n;
+                pending = b;
             }
+        }
+        if ((in->op == MIR_JZ || in->op == MIR_JNZ) && k > 0 && nheld < MAX_FACTS && f->code[k - 1].d == in->a &&
+            index_compare(f, k - 1, in->op == MIR_JZ ? MB_LT : MB_GE, &b)) // not taken: it is below
+        {
+            held[nheld++] = b;
+            pending_label = UINT32_MAX; // (what a guard before this one skips to does not have it)
         }
         // What this instruction writes is no longer known to be in range.
-        if (in->op == MIR_CALL || in->op == MIR_STORE)
-        {
-            for (int h = 0; h < nheld; h++)
-            {
-                if (in->op == MIR_CALL || (held[h].i < o->nslots && o->addressed[held[h].i]) ||
-                    held[h].i >= f->frame_size)
-                {
-                    held[h--] = held[--nheld];
-                }
-            }
-        }
         for (int h = 0; h < nheld; h++)
         {
-            if (kills(in, held[h].i) || ((in->op == MIR_MOVE || in->op == MIR_LOADN) && held[h].i >= in->d && held[h].i < in->d + in->imm))
+            if (changes(o, in, held[h].i) || (held[h].len != UINT32_MAX && changes(o, in, held[h].len)))
             {
                 held[h--] = held[--nheld];
             }
         }
+    }
+    if (cx.regions[REGION_MIR].base == base)
+    {
+        region_set_end(REGION_MIR, base + mark);
     }
     return changed;
 }
 
 // ---- the pass ---------------------------------------------------------------------------------
 
-void mir_optimize(MirFunc *f)
+static void optimize(MirFunc *f)
 {
     // The slots it may touch: the frame, the call window, and what instructions name.
     uint32_t nslots = f->frame_size + 1;
@@ -1137,10 +1558,12 @@ void mir_optimize(MirFunc *f)
     {
         return; // too large to be worth it here
     }
-    Opt o = {f, nslots, NULL, NULL, NULL};
+    Opt o = {.f = f, .nslots = nslots};
     o.addressed = (uint8_t *)region_push(REGION_MIR, (nslots + 7) & ~(size_t)7);
-    o.known = (uint8_t *)region_push(REGION_MIR, (nslots + 7) & ~(size_t)7);
+    o.known = (uint32_t *)region_push(REGION_MIR, ((size_t)nslots * 4 + 7) & ~(size_t)7);
+    memset(o.known, 0, (size_t)nslots * 4);
     o.value = (uint64_t *)region_push(REGION_MIR, nslots * sizeof(uint64_t));
+    o.since = (uint32_t *)region_push(REGION_MIR, ((size_t)nslots * 4 + 7) & ~(size_t)7);
     for (int round = 0; round < 8; round++)
     {
         int changed = frame_fields(&o);
@@ -1153,11 +1576,20 @@ void mir_optimize(MirFunc *f)
         changed |= merge_output(&o);
         changed |= dead_stores(&o);
         mark_addressed(&o);
-        changed |= dce(&o);
+        changed |= dce_unread(&o) | dce(&o);
+        compact(f);
+        changed |= settle_copies(&o);
         compact(f);
         if (!changed)
         {
             break;
         }
     }
+}
+
+void mir_optimize(MirFunc *f)
+{
+    Span was = span_enter(SPAN_OPTIMIZE);
+    optimize(f);
+    span_leave(was);
 }

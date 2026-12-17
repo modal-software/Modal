@@ -99,7 +99,9 @@ void codegen_begin(Unit *u)
         uint64_t t = opt.timing ? clock_ns() : 0;
         codegen.job.entry = u;
         module_reachable_prepare(); // what main can reach, before the first body is generated
+        Span was = span_enter(SPAN_EMIT);
         codegen.backend->begin(&codegen.job);
+        span_leave(was);
         codegen.begun = 1;
         if (opt.timing)
         {
@@ -139,7 +141,9 @@ static void emit_mir(MirFunc *f)
     }
     audit_function(f);
     note_trap_codes(f);
+    Span was = span_enter(SPAN_EMIT);
     codegen.backend->function_mir(&codegen.job, f);
+    span_leave(was);
 }
 
 // Every backend gets the functions of every file: the program is linked as a whole (machine
@@ -167,7 +171,10 @@ void codegen_function(Unit *u, SymId fn)
     {
         // After an error nothing is written: lowering more would only add follow-on reports.
         // A function the cache kept, unchanged, is put back instead of generated (F2).
-        if (!cx.errors && product_try(u, fn))
+        Span was = span_enter(SPAN_CACHE);
+        int kept = !cx.errors && product_try(u, fn);
+        span_leave(was);
+        if (kept)
         {
             codegen_check_end(fn); // (put back: nothing to record)
             if (opt.timing)
@@ -224,7 +231,9 @@ void codegen_function(Unit *u, SymId fn)
     }
     else
     {
+        Span was = span_enter(SPAN_EMIT);
         codegen.backend->function(&codegen.job, fn);
+        span_leave(was);
     }
     if (opt.timing)
     {
@@ -239,6 +248,7 @@ int codegen_finish(void)
         return 0; // the entry file did not get as far as being checked: nothing was emitted
     }
     uint64_t t = clock_ns();
+    Span was = span_enter(SPAN_EMIT);
     if (codegen.backend->function_mir && !cx.errors) // the routines the compiler made
     {
         MirFunc f;
@@ -256,6 +266,7 @@ int codegen_finish(void)
         }
     }
     int errors = codegen.backend->end(&codegen.job);
+    span_leave(was);
     phase_end(PHASE_EMIT, t);
     codegen.begun = 0;
     return errors;
@@ -275,6 +286,40 @@ int codegen_run(void)
 static char **trap_texts;
 static uint8_t *trap_used; // in the code generated (not only run by the compiler)
 static uint32_t ntraps, ctraps;
+static uint32_t *trap_index; // by the text's hash: its code, or 0 (open addressing, at most half full)
+static uint32_t ctrap_index;
+
+// Where the code of this text is, or goes, in trap_index.
+static uint32_t *trap_slot(const char *text, size_t len)
+{
+    uint32_t at = (uint32_t)hash_bytes(text, len, 0) & (ctrap_index - 1);
+    while (trap_index[at])
+    {
+        const char *have = trap_texts[trap_index[at] - 1];
+        if (strncmp(have, text, len) == 0 && !have[len])
+        {
+            break;
+        }
+        at = (at + 1) & (ctrap_index - 1);
+    }
+    return &trap_index[at];
+}
+
+static void trap_index_grow(void)
+{
+    ctrap_index = ctrap_index ? ctrap_index * 2 : 64;
+    free(trap_index);
+    trap_index = calloc(ctrap_index, sizeof(*trap_index));
+    if (!trap_index)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (uint32_t i = 0; i < ntraps; i++)
+    {
+        *trap_slot(trap_texts[i], strlen(trap_texts[i])) = i + 1;
+    }
+}
 
 // The codes a generated function carries: those go in the map.
 static void note_trap_codes(const MirFunc *f)
@@ -303,14 +348,16 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
         out[n] = 0;
         return n;
     }
-    for (uint32_t i = 0; i < ntraps; i++) // the same place twice (a function lowered again): one code
+    if (ntraps >= ctrap_index / 2)
     {
-        if (strlen(trap_texts[i]) == len && memcmp(trap_texts[i], text, len) == 0)
-        {
-            product_log_text(PL_TRAP, text, len, i + 1);
-            int k = snprintf(out, cap, "trap %u", i + 1);
-            return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
-        }
+        trap_index_grow();
+    }
+    uint32_t *code = trap_slot(text, len);
+    if (*code) // the same place twice (a function lowered again): one code
+    {
+        product_log_text(PL_TRAP, text, len, *code);
+        int k = snprintf(out, cap, "trap %u", *code);
+        return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
     }
     if (ntraps == ctraps)
     {
@@ -323,6 +370,7 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
     memcpy(copy, text, len);
     copy[len] = 0;
     trap_texts[ntraps++] = copy;
+    *code = ntraps;
     product_log_text(PL_TRAP, text, len, ntraps);
     int k = snprintf(out, cap, "trap %u", ntraps);
     return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
@@ -339,6 +387,24 @@ static void trap_mark_used(uint32_t n)
     {
         trap_used[n - 1] = 1;
     }
+}
+
+// The stack is full when fn is called (backend/stack_plan.c): the place is fn's own.
+size_t stack_panic_text(SymId fn, char *out, size_t cap)
+{
+    const Unit *u = &cx.units[SYM(fn)->unit];
+    int line, col;
+    source_pos(u->src, TSTART(TOK(u, SYM(fn)->tok)), &line, &col);
+    char place[540], shown[540];
+    int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
+    trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown, sizeof(shown));
+    unsigned code;
+    if (opt.trap_codes && sscanf(shown, "trap %u", &code) == 1)
+    {
+        trap_mark_used(code);
+    }
+    int n = snprintf(out, cap, "%s: the stack is full\n", shown);
+    return n < 0 ? 0 : (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
 const char *trap_code_text(uint32_t n)

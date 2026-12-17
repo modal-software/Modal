@@ -163,6 +163,11 @@ char *type_str(TypeId t, char *buf, size_t cap)
             t = type_ref(t);
             continue;
         }
+        if (k == T_STRUCT && sema_is_union(type_ref(t)) && module_union_unnamed(type_ref(t)))
+        {
+            sema_union_str(type_ref(t), buf + n, cap - n); // `u64, text, nil`: a result's, which has no name
+            return buf;
+        }
         int len;
         const char *name = symbol_name(type_ref(t), &len);
         snprintf(buf + n, cap - n, k == T_FUNC ? "function %.*s" : "%.*s", len, name);

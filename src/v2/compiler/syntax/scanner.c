@@ -680,9 +680,9 @@ int scan_all(const char *filename, const char *src, size_t len, int eager, Token
         exit(2);
     }
     // Every token but the EOF takes at least one byte of source, so len + 2 slots can never
-    // overflow: the scanning loop needs no growth path. They are the free end of the token
+    // overflow: the scanning loop needs no growth path. (And one more: module.c adds two tokens.) They are the free end of the token
     // region, which costs address space only; the caller claims what was written.
-    out->cap = len + 2;
+    out->cap = len + 3;
     out->size = 0;
     out->data = (Token *)region_room(REGION_TOKENS, out->cap * sizeof(Token));
     *max_body = 0;

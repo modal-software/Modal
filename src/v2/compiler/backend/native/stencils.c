@@ -33,6 +33,8 @@ typedef struct Ctx
     uint8_t *buf;
     uint64_t *globals; // module-level variables: the bottom of the value stack
     u64 *jb;           // the boundary a panic goes back to (`n, e := f()`, guards.md §5), or 0
+                       // (bit 0: a fork's, jb[15] then is the fork's block)
+    u64 *fork;         // the block of the fork whose branch runs (MIR_TRAP_OPEN)
 } Ctx;
 
 
@@ -117,8 +119,11 @@ RUNTIME void rt_write_uint(Ctx *c, u64 v)
     int i = 24;
     do
     {
-        tmp[--i] = (uint8_t)('0' + v % 10);
-        v /= 10;
+        // v / 10: a program that prints numbers spends its time here, and compiled for size this
+        // was a division (twice the time, for 16 bytes less)
+        u64 q = (u64)((unsigned __int128)v * 0xCCCCCCCCCCCCCCCDull >> 67);
+        tmp[--i] = (uint8_t)('0' + (v - q * 10));
+        v = q;
     } while (v);
     rt_put(c, tmp + i, (u64)(24 - i));
 }
@@ -143,6 +148,11 @@ RUNTIME void rt_write_bool(Ctx *c, u64 b)
     rt_put(c, text, b ? 4 : 5);
 }
 
+// A message's length word: its length; FORK_OWNED (mir.h), when a fork made it; in the top byte, a
+// panic's number, or FORK_MADE.
+#define MSG_LEN 0x007fffffffffffffull
+#define MSG_OWNED (1ull << 55)
+
 // A trap (a division by zero): the output written so far goes out first, then the message
 // (a length and its bytes) to the error output, and the program ends with status 1. `exit` is
 // the system's on macOS, exit_group on Linux, the halt on bare metal (each system layer).
@@ -157,8 +167,43 @@ RUNTIME void rt_trap_part(Ctx *c, const uint8_t *msg)
     rt_flush(c);
     u64 n;
     __builtin_memcpy(&n, msg, 8);
-    n &= 0x00ffffffffffffffull; // (the top byte: a panic's number)
-    write(2, msg + 8, n);
+    write(2, msg + 8, n & MSG_LEN);
+}
+
+// Back to a boundary: the registers a call keeps, the stack, then its resume point (saved by
+// guarded_call: jb[0..] as that stencil lays them out).
+static inline __attribute__((always_inline, noreturn)) void go_back(u64 *jb)
+{
+#if defined(__aarch64__)
+    register u64 *j __asm__("x17") = jb;
+    __asm__ volatile("ldp x19, x20, [x17, #0]\n\t"
+                     "ldp x21, x22, [x17, #16]\n\t"
+                     "ldp x23, x24, [x17, #32]\n\t"
+                     "ldp x25, x26, [x17, #48]\n\t"
+                     "ldp x27, x28, [x17, #64]\n\t"
+                     "ldp x29, x30, [x17, #80]\n\t"
+                     "ldr x16, [x17, #96]\n\t"
+                     "mov sp, x16\n\t"
+                     "ldr x16, [x17, #104]\n\t"
+                     "br x16"
+                     :
+                     : "r"(j)
+                     : "memory");
+#else
+    u64 *j = jb;
+    __asm__ volatile("movq 0(%0), %%rbx\n\t"
+                     "movq 8(%0), %%rbp\n\t"
+                     "movq 16(%0), %%r12\n\t"
+                     "movq 24(%0), %%r13\n\t"
+                     "movq 32(%0), %%r14\n\t"
+                     "movq 40(%0), %%r15\n\t"
+                     "movq 48(%0), %%rsp\n\t"
+                     "jmpq *56(%0)"
+                     :
+                     : "D"(j)
+                     : "memory");
+#endif
+    __builtin_unreachable();
 }
 
 // A panic: back to the boundary there is (its number is the error there), or the program stops
@@ -167,45 +212,219 @@ RUNTIME __attribute__((noreturn)) void rt_trap(Ctx *c, const uint8_t *msg)
 {
     if (c->jb)
     {
-        // back to the boundary: the registers a call keeps, the stack, then its resume point
-        // (saved by guarded_call: jb[0..] as that stencil lays them out); the panic's number,
-        // the top byte of the message's length word, goes in jb[14]
+        // the panic's number, the top byte of the message's length word, goes in jb[14]
         u64 len;
         __builtin_memcpy(&len, msg, 8);
         c->jb[14] = len >> 56;
-#if defined(__aarch64__)
-        register u64 *j __asm__("x17") = c->jb;
-        __asm__ volatile("ldp x19, x20, [x17, #0]\n\t"
-                         "ldp x21, x22, [x17, #16]\n\t"
-                         "ldp x23, x24, [x17, #32]\n\t"
-                         "ldp x25, x26, [x17, #48]\n\t"
-                         "ldp x27, x28, [x17, #64]\n\t"
-                         "ldp x29, x30, [x17, #80]\n\t"
-                         "ldr x16, [x17, #96]\n\t"
-                         "mov sp, x16\n\t"
-                         "ldr x16, [x17, #104]\n\t"
-                         "br x16"
-                         :
-                         : "r"(j)
-                         : "memory");
-#else
-        u64 *j = c->jb;
-        __asm__ volatile("movq 0(%0), %%rbx\n\t"
-                         "movq 8(%0), %%rbp\n\t"
-                         "movq 16(%0), %%r12\n\t"
-                         "movq 24(%0), %%r13\n\t"
-                         "movq 32(%0), %%r14\n\t"
-                         "movq 40(%0), %%r15\n\t"
-                         "movq 48(%0), %%rsp\n\t"
-                         "jmpq *56(%0)"
-                         :
-                         : "D"(j)
-                         : "memory");
-#endif
-        __builtin_unreachable();
+        go_back(c->jb);
     }
     rt_trap_part(c, msg); // (one copy of the code: clang would otherwise outline what they share)
     exit(1);
+}
+
+// ---- forks (study G2 to G4; the block: mir.h, MIR_TRAP_OPEN) ----------------------------------
+//
+// A program with a MIR_CALL_FORK traps through rt_fork_trap and rt_fork_part: the backend sends
+// the calls of rt_trap and rt_trap_part here. In the others, none of this is there.
+//
+// rt_fork_hold puts a message, or a part of one, in the block of a fork: the first failure only. It
+// comes in three, one for each `fork_message` (a number of bytes, 0, "all"): the backend sends the
+// calls of the first to the program's (runtime_ref).
+#define FORK_CAP 28 // (mir.h)
+
+RUNTIME void rt_fork_hold(u64 *b, const uint8_t *msg)
+{
+    if (b[0])
+    {
+        return; // a branch before this one failed: its failure is the fork's
+    }
+    u64 word, n, cap = b[3] >> FORK_CAP, len = b[3] & ((1ull << FORK_CAP) - 1);
+    __builtin_memcpy(&word, msg, 8);
+    n = word & MSG_LEN;
+    n = n > cap - len ? cap - len : n;
+    uint8_t *to = (uint8_t *)(b + 4) + len;
+    for (u64 i = 0; i < n; i++)
+    {
+        to[i] = msg[8 + i];
+    }
+    len += n;
+    b[3] = word >> 56 ? len | (word >> 56 << 56) : len | cap << FORK_CAP;
+    b[0] = word >> 56 ? 1 : 0;
+}
+
+// No text is kept: where the first part and the last are (mir.h). A part made in a frame that goes
+// away is not kept; as the first, the text before it stands for the whole message.
+RUNTIME void rt_fork_hold_none(u64 *b, const uint8_t *msg)
+{
+    u64 word;
+    __builtin_memcpy(&word, msg, 8);
+    if (b[0])
+    {
+        return;
+    }
+    if (word >> 56 == 0 || word >> 56 == 255)
+    {
+        if (!b[3] && !b[4])
+        {
+            if (word >> 56)
+            {
+                __builtin_memcpy(&b[4], msg - 8, 8);
+            }
+            else
+            {
+                b[3] = (u64)msg;
+            }
+        }
+        return;
+    }
+    if (!b[4])
+    {
+        b[4] = (u64)msg;
+    }
+    b[0] = 1;
+}
+
+// Linux's mmap and munmap: a message of any length is in pages of its own, asked for only when a
+// branch fails. The word before its length word: the bytes of those pages.
+static inline __attribute__((always_inline)) u64 sys_pages(u64 at, u64 bytes)
+{
+#if defined(__aarch64__)
+    register u64 x8 __asm__("x8") = at ? 215 : 222;
+    register u64 x0 __asm__("x0") = at;
+    register u64 x1 __asm__("x1") = bytes;
+    register u64 x2 __asm__("x2") = 3;
+    register u64 x3 __asm__("x3") = 0x22;
+    register u64 x4 __asm__("x4") = ~0ull;
+    register u64 x5 __asm__("x5") = 0;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+#else
+    register u64 r10 __asm__("r10") = 0x22;
+    register u64 r8 __asm__("r8") = ~0ull;
+    register u64 r9 __asm__("r9") = 0;
+    u64 r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(at ? 11 : 9), "D"(at), "S"(bytes), "d"(3), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    return r;
+#endif
+}
+
+RUNTIME void rt_fork_free(const uint8_t *msg)
+{
+    u64 word;
+    __builtin_memcpy(&word, msg, 8);
+    if (word & MSG_OWNED)
+    {
+        u64 at = (u64)msg - 8;
+        sys_pages(at, *(u64 *)at);
+    }
+}
+
+RUNTIME void rt_fork_hold_all(u64 *b, const uint8_t *msg)
+{
+    if (b[0])
+    {
+        rt_fork_free(msg);
+        return;
+    }
+    u64 word, *have = (u64 *)b[3];
+    __builtin_memcpy(&word, msg, 8);
+    if (!have && word >> 56) // whole: the program's own text, or what another fork kept, now this one's
+    {
+        b[3] = (u64)msg;
+        b[0] = 1;
+        return;
+    }
+    u64 n = word & MSG_LEN, len = have ? *have & MSG_LEN : 0;
+    if (!have || 16 + len + n > have[-1])
+    {
+        u64 bytes = (2 * (16 + len + n) + 4095) & ~4095ull;
+        u64 *more = (u64 *)sys_pages(0, bytes);
+        if ((u64)more > ~4095ull) // the system has no memory: what is kept so far is the message
+        {
+            n = 0;
+        }
+        else
+        {
+            *more++ = bytes;
+            for (u64 i = 0; i < len; i++)
+            {
+                ((uint8_t *)(more + 1))[i] = ((uint8_t *)(have + 1))[i];
+            }
+            if (have)
+            {
+                sys_pages((u64)(have - 1), have[-1]);
+            }
+            have = more;
+            b[3] = (u64)have;
+        }
+    }
+    if (!have)
+    {
+        return;
+    }
+    for (u64 i = 0; i < n; i++)
+    {
+        ((uint8_t *)(have + 1))[len + i] = msg[8 + i];
+    }
+    *have = (len + n) | MSG_OWNED | (word >> 56 << 56);
+    b[0] = word >> 56 ? 1 : 0;
+    rt_fork_free(msg);
+}
+
+RUNTIME void rt_fork_keep(Ctx *c, const uint8_t *msg)
+{
+    rt_fork_hold(c->fork, msg);
+}
+
+RUNTIME void rt_fork_part(Ctx *c, const uint8_t *msg)
+{
+    u64 *jb = (u64 *)((u64)c->jb & ~(u64)1);
+    if (jb != c->jb)
+    {
+        rt_fork_hold((u64 *)jb[15], msg);
+        return;
+    }
+    rt_trap_part(c, msg);
+}
+
+RUNTIME __attribute__((noreturn)) void rt_fork_trap(Ctx *c, const uint8_t *msg)
+{
+    u64 *jb = (u64 *)((u64)c->jb & ~(u64)1);
+    if (jb != c->jb)
+    {
+        rt_fork_hold((u64 *)jb[15], msg);
+        go_back(jb);
+    }
+    rt_trap(c, msg);
+}
+
+// The same with "all": a boundary takes the panic's number, and its text is given back.
+RUNTIME __attribute__((noreturn)) void rt_fork_trap_all(Ctx *c, const uint8_t *msg)
+{
+    u64 *jb = (u64 *)((u64)c->jb & ~(u64)1);
+    if (jb != c->jb)
+    {
+        rt_fork_hold_all((u64 *)jb[15], msg);
+        go_back(jb);
+    }
+    if (jb)
+    {
+        u64 word;
+        __builtin_memcpy(&word, msg, 8);
+        jb[14] = word >> 56;
+        rt_fork_free(msg);
+        go_back(jb);
+    }
+    rt_trap(c, msg);
+}
+
+// A panic came back to a MIR_CALL_FORK: the branch ends.
+RUNTIME void rt_fork_back(u64 *b)
+{
+    b[2] = 1;
 }
 
 // ---- entry: the C `main` of the program ---------------------------------------------------------
@@ -553,17 +772,12 @@ STENCIL(sys)
 // slot (after the value) holds the panic's number; a callee that cannot fail leaves it 0. The
 // registers the caller keeps across the call come back too: a function with __builtin_setjmp
 // saves every callee-saved register, and restores them when it ends.
-STENCIL(guarded_call)
+// The call runs inside the asm, which first saves what go_back restores: the registers a call
+// keeps, the stack pointer, and the resume point (label 1). The compiler sees one asm that
+// keeps those registers, as any call does; on the way back it is the same. 1: a panic came back.
+static inline __attribute__((always_inline)) u64 call_saved(u64 *g, Ctx *c, u64 *jb)
 {
-    u64 jb[15];
-    u64 *outer = c->jb;
-    u64 *g = f + A;
-    u64 k = B >> 1;
     u64 resumed;
-    c->jb = jb;
-    // The call runs inside the asm, which first saves what rt_trap restores: the registers a call
-    // keeps, the stack pointer, and the resume point (label 1). The compiler sees one asm that
-    // keeps those registers, as any call does; on the way back it is the same.
 #if defined(__aarch64__)
     __asm__ volatile("stp x19, x20, [%[jb], #0]\n\t"
                      "stp x21, x22, [%[jb], #16]\n\t"
@@ -622,6 +836,17 @@ STENCIL(guarded_call)
                        "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14",
                        "xmm15", "memory", "cc");
 #endif
+    return resumed;
+}
+
+STENCIL(guarded_call)
+{
+    u64 jb[15];
+    u64 *outer = c->jb;
+    u64 *g = f + A;
+    u64 k = B >> 1;
+    c->jb = jb;
+    u64 resumed = call_saved(g, c, jb);
     c->jb = outer;
     if (resumed)
     {
@@ -634,6 +859,22 @@ STENCIL(guarded_call)
     else if (!(B & 1))
     {
         g[k] = 0;
+    }
+    NEXT_FRESH;
+}
+
+// A call in a branch of a fork (MIR_CALL_FORK): CALLEE with its frame at slot A.
+STENCIL(fork_call)
+{
+    u64 jb[16];
+    u64 *outer = c->jb;
+    jb[15] = (u64)c->fork;
+    c->jb = (u64 *)((u64)jb | 1);
+    u64 resumed = call_saved(f + A, c, jb);
+    c->jb = outer;
+    if (resumed)
+    {
+        rt_fork_back((u64 *)jb[15]);
     }
     NEXT_FRESH;
 }
@@ -677,6 +918,8 @@ static inline __attribute__((always_inline)) void put_byte(Ctx *c, uint8_t ch)
 
 WRITE(byte, put_byte(c, (uint8_t)x))
 WRITE(trap_part, rt_trap_part(c, (const uint8_t *)(uintptr_t)x)) // MIR_TRAP with sub MIR_TRAP_PART
+WRITE(fork_open, c->fork = (u64 *)(uintptr_t)x)                    // MIR_TRAP_OPEN
+WRITE(fork_keep, rt_fork_keep(c, (const uint8_t *)(uintptr_t)x))   // MIR_TRAP_KEEP
 
 // A trap (MIR_TRAP): A holds the address of its message. It does not come back.
 STENCIL(trap) { rt_trap(c, (const uint8_t *)(uintptr_t)f[A]); }

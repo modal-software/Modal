@@ -686,12 +686,12 @@ def _(c):
 
 
 @proof("junction", "§5.9",
-       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 974 bytes com registradores "
-       "e 1.270 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
+       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 930 bytes com registradores "
+       "e 1.286 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
 def _(c):
     c.outputs("choose.modal", "9 4", fixed("choose.modal"), stencils=True)
     c.outputs("visits.modal", "9 1 4 11", fixed("visits.modal"), stencils=True)
-    for regs, size in ((True, 974), (False, 1270)):
+    for regs, size in ((True, 930), (False, 1286)):
         exe, log = build_elf(fixed("choose.modal"), regs)
         c.eq("bytes do ELF, " + ("registradores" if regs else "stencils"), size,
              os.path.getsize(exe) if exe else first_error(log))
@@ -733,15 +733,15 @@ def _(c):
 
 
 @proof("native-sizes", "§5.7",
-       "Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três "
-       "executáveis concordam; só `loops` diverge da fixture.")
+       "Tamanho do ELF completo de quatro exemplos com registradores e com stencils. "
+       "Os três executáveis concordam com a saída esperada.")
 def _(c):
     if not ELF:
         c.skip("native-sizes", "needs Linux x86-64")
         return
-    table = {"generic_loop": (826, 962, True), "loops": (1510, 2110, False),
-             "map_fold": (3270, 6070, True), "matching": (4970, 8074, True)}
-    for ex, (regs, stencils, fixture) in table.items():
+    table = {"generic_loop": (850, 1042), "loops": (1398, 1902),
+             "map_fold": (2662, 5306), "matching": (4622, 7774)}
+    for ex, (regs, stencils) in table.items():
         src = os.path.join(ROOT, "examples", "run", ex + ".modal")
         outs = []
         for use_regs, size in ((True, regs), (False, stencils)):
@@ -757,8 +757,7 @@ def _(c):
         c.eq("%s, executáveis concordam" % ex, "sim", "sim" if len(set(outs)) == 1 else "não")
         with open(os.path.join(ROOT, "examples", "run", ex + ".expected")) as f:
             same = f.read() == outs[0]
-        c.eq("%s, saída igual à fixture" % ex, "sim" if fixture else "não",
-             "sim" if same else "não")
+        c.eq("%s, saída igual à fixture" % ex, "sim", "sim" if same else "não")
 
 
 
@@ -1164,7 +1163,8 @@ def _(c):
        "a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que "
        "a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, "
        "número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. "
-       "Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é "
+       "Especializações com tipos, comprimentos e callbacks nomeados têm produtos distintos mesmo "
+       "quando muda a ordem das chamadas. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é "
        "idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só "
        "ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável "
        "de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo.")
@@ -1264,7 +1264,254 @@ def _(c):
     sh([BIN, "--backend", "native", "--cache", "-o", "a", "p.modal"], cwd=m, env=menv)
     st, log = sh([BIN, "--backend", "native", "--cache", "--stats", "-o", "b", "p.modal"], cwd=m, env=menv)
     c.has("structs: quente, nenhuma função gerada de novo", "0 generated and kept", log)
+    # A single declaration has several products. Reverse discovery order, then edit
+    # the generic body and one callback while retaining the same cache.
+    calls = ["id(u8(2))", "u8(id(u64(3)))", "u8(apply(1, a))", "u8(apply(2, b))",
+             "u8(length(xs))", "u8(length(ys))"]
+    def specs(order, body="x", delta=3):
+        with open(os.path.join(d, "main.modal"), "w") as h:
+            h.write('T := import("std").T\nid(x: T): T { return %s }\n'
+                    'u64 a(u64 n) { return n + %d }\nu64 b(u64 n): n * 2\n'
+                    'apply(u64 x, f: function(u64): u64): u64 { return f(x) }\n'
+                    'u64 length(xs: []u64): xs.len\n'
+                    'main(): u8 {\n    [2]u64 xs\n    [5]u64 ys\n    return %s\n}\n'
+                    % (body, delta, " + ".join(order)))
+    specs(calls)
+    st, cold, log = build("spec_cold", True)
+    c.eq("especializações: build frio", 0, st)
+    for label, order, body, delta in (("quente", calls, "x", 3), ("ordem inversa", calls[::-1], "x", 3),
+                                      ("corpo editado", calls[::-1], "x + x", 3),
+                                      ("callback editado", calls[::-1], "x + x", 7)):
+        specs(order, body, delta)
+        st, counts, log = build("spec", True)
+        if label in ("quente", "ordem inversa"):
+            c.eq(label + ": tipos, comprimentos e callbacks reutilizados", True,
+                 st == 0 and bool(cold) and counts == (cold[1], 0) and counts[0] >= 6 and "0 generated (not kept)" in log)
+        else:
+            c.eq(label + ": recompila", True, st == 0 and bool(counts) and counts[1] > 0)
+        c.eq(label + ": binário das especializações idêntico ao sem cache", True,
+             st == 0 and build("spec_plain", False)[0] == 0 and same("spec_plain", "spec"))
 
+
+
+@proof("cache-publish", "§5.12 (START-02)",
+       "Um build com `--cache` que reaproveita tudo não regrava o arquivo: o grafo de chamadas tem uma soma, "
+       "gravada no fim, e quando ela, as entradas e os produtos são os mesmos não há o que publicar. O "
+       "arquivo continua renovando a data de uso. Na sequência A, A, B, C, A, com uma dependência que muda "
+       "sem mudar os bytes de máquina e com uma chamada trocada por outra igual, cada executável é o de um "
+       "build sem cache, e a edição seguinte à repetição pulada ainda é vista. Dois builds ao mesmo tempo "
+       "e um build morto no meio deixam um arquivo que serve.")
+def _(c):
+    d = os.path.join(WORK, "cache-publish")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    def program(leaf="x * 3 + 1", middle="leaf(x)", top=""):
+        big = "".join("    u64 a%d = a%d * 3 + %d\n" % (i, i - 1, i) for i in range(1, 30))
+        with open(os.path.join(d, "lib.modal"), "w") as f:
+            f.write(top + "u64 leaf(u64 x) {\n    u64 a0 = " + leaf + "\n" + big + "    return a29 / 7\n}\n"
+                    "u64 twin(u64 x) {\n    u64 a0 = x * 3 + 1\n" + big + "    return a29 / 7\n}\n"
+                    "u64 middle(u64 x) {\n    u64 a0 = " + middle + "\n" + big + "    return a29 / 9\n}\n")
+        with open(os.path.join(d, "main.modal"), "w") as f:
+            f.write('print := import("std").io.print\nl := import("./lib")\nu64 seed = 3\n'
+                    'main(): u8 {\n    print(l.middle(seed), l.twin(seed))\n    return 0\n}\n')
+    def args(out, cache=True):
+        return [BIN, "--backend", "native", "--stats"] + (["--cache"] if cache else []) + ["-o", out, "main.modal"]
+    def kept():
+        names = [n for n in os.listdir(env["MODAL_CACHE"]) if n.endswith(".cache")]
+        path = os.path.join(env["MODAL_CACHE"], names[0])
+        return os.stat(path).st_ino, open(path, "rb").read()
+    def step(name):
+        st, log = sh(args("with"), cwd=d, env=env)
+        sh(args("without", False), cwd=d)
+        same = all(os.path.exists(os.path.join(d, n)) for n in ("with", "without")) and \
+            open(os.path.join(d, "with"), "rb").read() == open(os.path.join(d, "without"), "rb").read()
+        c.eq("%s: o executável é o de um build sem cache" % name, (0, True), (st, same))
+        m = re.search(r"^code cache: (\d+) functions reused, (\d+) generated", log, re.M)
+        return (int(m.group(1)), int(m.group(2))) if m else (0, -1)
+    program()
+    step("A")
+    first = kept()
+    c.eq("A de novo: nenhuma função gerada", 0, step("A de novo")[1])
+    c.eq("A de novo: o arquivo não é substituído", True, kept() == first)
+    program(leaf="x * 4 + 1")
+    c.at_least("B (a folha muda): funções geradas", 2, step("B")[1], "")
+    c.eq("B: o arquivo é substituído", True, kept()[1] != first[1])
+    second = kept()
+    step("B de novo")
+    c.eq("B de novo: o arquivo não é substituído", True, kept() == second)
+    program(leaf="x * 4 + 1", middle="twin(x)")
+    step("C (a mesma conta por outra função)")
+    program(leaf="1 + x * 4", middle="twin(x)", top="-- um comentário\n")
+    step("C com a folha escrita de outro modo")
+    step("C de novo")
+    program(leaf="x * 5 + 1", middle="twin(x)")
+    step("D (a folha que ninguém alcança muda)")
+    program(leaf="x * 5 + 1")
+    step("E (a chamada volta)")
+    program()
+    step("A no fim")
+    c.eq("A no fim, de novo: nenhuma função gerada", 0, step("A no fim, de novo")[1])
+    # two writers: every file seen is whole
+    for k in range(6):
+        program(leaf="x * %d + 1" % (k + 6))
+        both = [subprocess.Popen(args("w%d" % i), cwd=d, env=dict(os.environ, **env), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL) for i in range(2)]
+        for p in both:
+            p.wait()
+    c.eq("dois builds ao mesmo tempo: nenhuma função gerada depois", 0, step("depois de dois builds ao mesmo tempo")[1])
+    # a build stopped anywhere: the file is the old one or the new one
+    for k in range(12):
+        program(leaf="x * %d + 2" % (k + 20))
+        p = subprocess.Popen(args("killed"), cwd=d, env=dict(os.environ, **env), stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        time.sleep(0.0002 * k)
+        p.kill()
+        p.wait()
+    step("depois de builds mortos no meio")
+    c.eq("depois de builds mortos, de novo: nenhuma função gerada", 0, step("e mais uma vez")[1])
+
+
+@proof("cache-program", "§5.12 (START-03)",
+       "Um build com `--cache` e `-o` igual ao anterior não faz nada: o cache guarda, antes dos produtos, "
+       "o que o build leu (cada arquivo com a soma do que tinha, cada caminho procurado e não achado), a "
+       "linha de comando, o compilador e o ambiente, e o executável pela soma do que o build escreveu. "
+       "Basta conferir isso e o executável no disco. Qualquer diferença, ou um build que imprimiu algo além "
+       "da última linha (aviso, saída de uma avaliação, erro), e o build é feito inteiro. Em cada passo o "
+       "executável, a saída e o status são os de um build sem cache. Dois builds de programas diferentes ao "
+       "mesmo tempo no mesmo `-o` não deixam o build seguinte aceitar o executável do outro.")
+def _(c):
+    d = os.path.join(WORK, "cache-program")
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(os.path.join(d, "sub"))
+    cache = os.path.join(d, "cache")
+    def put(name, text):
+        with open(os.path.join(d, name), "w") as f:
+            f.write(text)
+    def build(argv, env, with_cache):
+        return sh([BIN, "--backend", "native"] + (["--cache"] if with_cache else []) + argv, cwd=d,
+                  env=dict({"MODAL_CACHE": cache}, **env))
+    def step(name, argv, skipped, env={}):
+        out = os.path.join(d, argv[argv.index("-o") + 1])
+        if os.path.exists(out):
+            os.utime(out, ns=(1, 1)) # a build that writes it changes this
+        st, log = build(argv, env, True)
+        was_skipped = os.path.exists(out) and os.stat(out).st_mtime_ns == 1
+        ref = [a if a != argv[argv.index("-o") + 1] else "ref" for a in argv]
+        st2, log2 = build(ref, env, False)
+        same = (st, log.replace("-> " + os.path.basename(out) + " ", "-> X ")) == \
+               (st2, log2.replace("-> ref ", "-> X ")) and \
+               (open(out, "rb").read() if os.path.exists(out) else None) == \
+               (open(os.path.join(d, "ref"), "rb").read() if os.path.exists(os.path.join(d, "ref")) else None)
+        c.eq("%s: (pulado, igual a um build sem cache)" % name, (skipped, True), (was_skipped, same))
+    put("main.modal", 'print := import("std").io.print\nlib := import("lib")\n'
+        'main(): u8 {\n    print(lib.f(2))\n    return 0\n}\n')
+    put("lib.modal", "u64 f(u64 x) { return x * 10 }\n")
+    A = ["-o", "a", "main.modal"]
+    step("primeiro build", A, False)
+    step("de novo", A, True)
+    step("e de novo", A, True)
+    put("lib.modal", "u64 f(u64 x) { return x * 11 }\n")
+    step("dependência editada", A, False)
+    step("de novo", A, True)
+    os.utime(os.path.join(d, "lib.modal"))
+    step("dependência com outra data e os mesmos bytes", A, True)
+    os.remove(os.path.join(d, "a"))
+    step("executável apagado", A, False)
+    b = bytearray(open(os.path.join(d, "a"), "rb").read())
+    b[200] ^= 1
+    open(os.path.join(d, "a"), "wb").write(b)
+    step("executável alterado", A, False)
+    os.chmod(os.path.join(d, "a"), 0o644)
+    step("executável sem permissão de execução", A, False)
+    step("de novo", A, True)
+    step("outro -o", ["-o", "b", "main.modal"], False)
+    step("outra opção (--eager)", ["--eager", "-o", "a", "main.modal"], False)
+    step("o -o de antes", A, False)
+    step("MODAL_REGS=0", A, False, {"MODAL_REGS": "0"})
+    step("de novo com ele", A, True, {"MODAL_REGS": "0"})
+    step("sem ele", A, False)
+    step("build que confere o cache (MODAL_CACHE_VERIFY)", A, False, {"MODAL_CACHE_VERIFY": "1"})
+    # an import looked for in several places: one that appears nearer wins
+    put("sub/main.modal", 'print := import("std").io.print\nlib := import("lib")\n'
+        'main(): u8 {\n    print(lib.f(3))\n    return 0\n}\n')
+    S = ["-o", "s", os.path.join(d, "sub", "main.modal")]
+    step("import achado na pasta de cima", S, False)
+    step("de novo", S, True)
+    put("sub/lib.modal", "u64 f(u64 x) { return x + 1 }\n")
+    step("aparece um lib.modal mais perto", S, False)
+    step("de novo", S, True)
+    os.remove(os.path.join(d, "sub", "lib.modal"))
+    step("ele some", S, False)
+    # builds that print more than their last line leave nothing to skip
+    put("ct.modal", 'print := import("std").io.print\nk(): u64 {\n    print(7)\n    return 3\n}\n'
+        'v: u64 = k()\nmain(): u8 {\n    print(v)\n    return 0\n}\n')
+    step("impressão em compile-time", ["-o", "ct", "ct.modal"], False)
+    step("de novo: imprime de novo", ["-o", "ct", "ct.modal"], False)
+    shutil.copy(os.path.join(ROOT, "examples", "errors", "warn_reprint.modal"), os.path.join(d, "w.modal"))
+    step("aviso com --warn", ["--warn", "-o", "w", "w.modal"], False)
+    step("de novo: avisa de novo", ["--warn", "-o", "w", "w.modal"], False)
+    step("aviso só contado", ["-o", "w", "w.modal"], False)
+    step("de novo", ["-o", "w", "w.modal"], False)
+    put("e.modal", "main(): u8 {\n    return nope\n}\n")
+    step("erro", ["-o", "e", "e.modal"], False)
+    step("de novo: o mesmo erro", ["-o", "e", "e.modal"], False)
+    # what embed reads and the build.modal
+    os.makedirs(os.path.join(d, "data"))
+    put("build.modal", 'build := import("std").build\ndata := build.read("data")\n')
+    put("data/t.txt", "hello")
+    put("em.modal", 'print := import("std").io.print\nembed := import("std").embed\nconfig := embed("data/t.txt")\n'
+        'main(): u8 {\n    print(config)\n    return 0\n}\n')
+    E = ["-o", "em", "em.modal"]
+    step("embed", E, False)
+    step("de novo", E, True)
+    put("data/t.txt", "hellO")
+    step("arquivo lido por embed editado", E, False)
+    step("de novo", E, True)
+    put("build.modal", 'build := import("std").build\ndata := build.read("data")\n\n')
+    step("build.modal editado", E, False)
+    step("de novo", E, True)
+    for n in os.listdir(cache):
+        path = os.path.join(cache, n)
+        b = bytearray(open(path, "rb").read())
+        b[40] ^= 4
+        open(path, "wb").write(b)
+    step("registro danificado", E, False)
+    step("de novo", E, True)
+    # two programs written to the same -o at once
+    put("x.modal", 'print := import("std").io.print\nmain(): u8 {\n    print(1)\n    return 0\n}\n')
+    put("y.modal", 'print := import("std").io.print\nmain(): u8 {\n    print(2)\n    return 0\n}\n')
+    refs = {}
+    for p in ("x", "y"):
+        build(["-o", "ref" + p, p + ".modal"], {}, False)
+        refs[p] = open(os.path.join(d, "ref" + p), "rb").read()
+    wrong = 0
+    for k in range(10):
+        both = [subprocess.Popen([BIN, "--backend", "native", "--cache", "-o", "xy", p + ".modal"], cwd=d,
+                                 env=dict(os.environ, MODAL_CACHE=cache), stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL) for p in ("x", "y")]
+        for q in both:
+            q.wait()
+        for p in ("x", "y"):
+            build(["-o", "xy", p + ".modal"], {}, True)
+            wrong += open(os.path.join(d, "xy"), "rb").read() != refs[p]
+    c.eq("dois programas no mesmo -o ao mesmo tempo, 10 vezes: executáveis errados depois", 0, wrong)
+    # what it saves: 400 functions, the repetition against a build that reuses every function
+    put("big.modal", 'print := import("std").io.print\n' +
+        "".join("f%d(u64 x): u64 { return x * %d + 1 }\n" % (i, i + 3) for i in range(400)) +
+        "main(): u8 {\n    u64 s = 0\n" + "".join("    s = s + f%d(s)\n" % i for i in range(400)) +
+        "    print(s)\n    return 0\n}\n")
+    def best(argv, n=15):
+        times = []
+        for _ in range(n):
+            t = time.perf_counter()
+            sh([BIN, "--backend", "native", "--cache"] + argv, cwd=d, env={"MODAL_CACHE": cache})
+            times.append(time.perf_counter() - t)
+        return min(times)
+    build(["-o", "big", "big.modal"], {}, True)
+    skipped = best(["-o", "big", "big.modal"])
+    reused = best(["--stats", "-o", "big", "big.modal"]) # (--stats prints: never skipped)
+    c.at_least("400 funções: repetição pulada contra a que reaproveita cada função", 3, reused / skipped)
 
 
 @proof("cache-comptime", "§5.3, §6 (etapa F: F1)",
@@ -1274,8 +1521,8 @@ def _(c):
        "código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou "
        "(corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor "
        "calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o "
-       "executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de "
-       "novo; um valor feito do número de um tipo (`typeof(T).id`) também não.")
+       "executável de um build sem cache. A saída acompanha o valor. O número de um tipo "
+       "(`typeof(T).id`) continua fora do cache.")
 def _(c):
     d = os.path.join(WORK, "cache-comptime")
     shutil.rmtree(d, ignore_errors=True)
@@ -1304,20 +1551,21 @@ def _(c):
     lib("", 1)
     st, log, cold_ms, code, val = build("cold")
     c.eq("frio: status", 0, st)
-    c.eq("frio: limit calculado e guardado; o print não", (0, 1, 1), val)
+    c.eq("frio, limit e print guardados", (0, 2, 0), val)
     st, log, warm_ms, code, val = build("warm")
-    c.eq("quente: limit reaproveitado, o print calculado de novo", (1, 0, 1), val)
-    c.has("quente: o print de compile-time sai de novo", "computing at compile time", log)
+    c.eq("quente, limit e print reaproveitados", (2, 0, 0), val)
+    c.eq("quente, uma única impressão", 1, log.splitlines().count("computing at compile time"))
     c.eq("quente: nenhuma função gerada de novo", 0, code[1] if code else None)
     c.info("build frio", "%.1f ms" % cold_ms)
     c.info("build quente (a avaliação não roda)", "%.1f ms" % warm_ms)
     build("plain", cache=False)
     c.eq("quente: o executável é idêntico ao de um build sem cache", True, same("plain", "warm"))
     st, log, _, _, _ = build("verify", verify=True)
+    c.eq("MODAL_CACHE_VERIFY=1, uma única impressão", 1, log.splitlines().count("computing at compile time"))
     c.eq("MODAL_CACHE_VERIFY=1: nenhuma diferença", False, "cache verify" in log)
     lib("\n    u64 unused = s * 0", 1) # heavy's body changes; limit does not
     st, log, _, code, val = build("same")
-    c.eq("corpo editado, mesmo valor: limit calculado de novo", (0, 1, 1), val)
+    c.eq("corpo editado, mesmo valor, módulo recalculado", (0, 2, 0), val)
     c.eq("corpo editado, mesmo valor: só heavy é gerada de novo", 1, code[1] if code else None)
     build("same_plain", cache=False)
     c.eq("corpo editado, mesmo valor: o executável é o de um build sem cache", True, same("same_plain", "same"))
@@ -1341,11 +1589,69 @@ def _(c):
 
 
 
+@proof("cache-output", "§4.2, §5.3 (CACHE-01)",
+       "Uma checagem que pula arquivos reproduz os bytes de comptime na ordem da avaliação. "
+       "Um build nativo reaproveita a saída de valores persistíveis. A tentativa abandonada "
+       "da VM não imprime, e a tentativa final imprime uma vez, inclusive em caso de erro.")
+def _(c):
+    d = os.path.join(WORK, "cache-output")
+    os.makedirs(d)
+    def run(*args, cache=True, verify=False):
+        env = {"MODAL_CACHE": "cache", "MODAL_CACHE_VERIFY": str(int(verify))}
+        return sh([BIN] + (["--cache"] if cache else []) + list(args), cwd=d, env=env)
+
+    src = os.path.join(ROOT, "examples", "run", "compile_print.modal")
+    for args in [(), ("--backend", "native", "--run"), ("--backend", "c", "--run"),
+                 ("--backend", "native", "-o", "app"), ("--backend", "c", "-o", "app.c")]:
+        plain = run(*args, src, cache=False)
+        cold, warm = run(*args, src), run(*args, src)
+        # CACHE-06 tracks the driver's symbol count separately from the bytes printed by the VM.
+        for name, result in zip(("limpo", "frio", "quente"), (plain, cold, warm)):
+            status, log = result
+            output, ok, summary = log.partition("ok: ")
+            c.eq((" ".join(args) or "checagem") + ", " + name, True,
+                 status == 0 and output == "11\n" and bool(ok and summary.startswith(src)) == ("--run" not in args))
+    st, log = run("--stats", src)
+    c.eq("a checagem reutiliza o arquivo que imprime", True,
+         st == 0 and "4 of 4 files skipped" in log and log.startswith("11\n"))
+
+    write("cache-output/main.modal", 'print := import("std").io.print\na := import("./a")\n'
+          'b := import("./b")\nprint("entry")\nmain(): u8 { print("runtime")\n    return 0 }\n')
+    write("cache-output/b.modal", 'print := import("std").io.print\nprint("last")\n')
+    for text in ("first", "changed"):
+        write("cache-output/a.modal", 'print := import("std").io.print\nprint("%s")\n' % text)
+        expected = "entry\n%s\nlast\n" % text
+        for args in [(), ("--backend", "native", "--run")]:
+            plain = run(*args, "main.modal", cache=False)
+            c.eq(text + (" no build" if args else " na checagem"), True,
+                 plain[0] == 0 and plain[1].startswith(expected) and
+                 run(*args, "main.modal") == plain and run(*args, "main.modal") == plain)
+    # A module write without a newline must not be lost, split or terminated.
+    write("cache-output/partial.modal", 'print := import("std").io.print\nwrite("part")\n'
+          'main(): u8 { print("ial")\n    return 0 }\n')
+    for i in range(2):
+        c.eq("escrita parcial %d" % (i + 1), (0, "partial\n"),
+             run("--backend", "native", "--run", "partial.modal"))
+    moved = d + "-moved"
+    os.rename(d, moved)
+    d = moved
+    c.eq("projeto e cache movidos", (0, expected + "runtime\n"), run("--backend", "native", "--run", "main.modal"))
+    for depth in (999, 1000):
+        name = "retry%d.modal" % depth
+        write("cache-output-moved/" + name, retry_program(depth))
+        for args in [(), ("--backend", "native", "-o", "app")]:
+            plain = run(*args, name, cache=False)
+            c.eq("VM %d, %s" % (depth, "build" if args else "checagem"), True,
+                 plain[0] == int(depth == 1000) and plain[1].splitlines().count("evaluation") == 1
+                 and run(*args, name) == plain and run(*args, name) == plain
+                 and run(*args, name, verify=True) == plain)
+
+
 @proof("cache-measure", "§6 (etapa F: F5)",
        "Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. "
        "Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz "
        "checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a "
-       "std); uma declaração nova na std, todos os que a carregam.")
+       "std); uma declaração nova num arquivo da std, todos os que o carregam.")
 def _(c):
     d = os.path.join(WORK, "cache-measure")
     shutil.rmtree(d, ignore_errors=True)
@@ -1390,11 +1696,11 @@ def _(c):
     c.eq("quente: programas checados de novo", 0, again)
     c.info("quente: check somado", "%.1f ms" % warm)
     # the edited std file is always checked again where it is loaded: counted apart
-    edit(os.path.join(std, "array.modal"), "_: fold_from(xs, i + 1, f(acc, xs[i]), f)",
-         "_: fold_from(xs, i + 1, f(acc, xs[i]), f) -- one more")
+    edit(os.path.join(std, "array.modal"), "        r = f(r, x)\n",
+         "        r = f(r, x) -- one more\n")
     again, _, t, _ = run_all(1)
-    c.info("corpo de fold_from (genérico) editado: checados de novo", "%d de %d (check %.1f ms)" % (again, loaders, t))
-    c.at_most("corpo de fold_from editado: fração dos que carregam a std", 0.5, again / float(max(loaders, 1)), unit="")
+    c.info("corpo de fold (genérico) editado: checados de novo", "%d de %d (check %.1f ms)" % (again, loaders, t))
+    c.at_most("corpo de fold editado: fração dos que carregam a std", 0.5, again / float(max(loaders, 1)), unit="")
     run_all(0)
     edit(os.path.join(std, "debug.modal"), 'false: trap(site, " is false\\n")', 'false: trap(site, " was false\\n")')
     again, _, t, _ = run_all(1)
@@ -1403,7 +1709,15 @@ def _(c):
     edit(os.path.join(std, "debug.modal"), "assert(bool ok, site: site) {",
          "u64 unused_here(u64 x) { return x }\nassert(bool ok, site: site) {")
     again, _, t, _ = run_all(1)
-    c.eq("declaração nova na std: todos os que a carregam checam de novo", loaders, again)
+    # the programs that load debug.modal: those a broken one stops, without the cache (one that only
+    # looks for an array's method in std loads array.modal and bytes.modal, and not this file)
+    with open(os.path.join(std, "debug.modal")) as f:
+        text = f.read()
+    with open(os.path.join(std, "debug.modal"), "w") as f:
+        f.write(text + "broken( {\n")
+    use = sum(sh([BIN, p], cwd=d, env=env)[0] != 0 for p in progs)
+    c.at_most("programas que carregam a std sem carregar o arquivo editado", 2, loaders - use, unit="")
+    c.eq("declaração nova na std: todos os que carregam o arquivo checam de novo", use, again)
 
 @proof("type-each", "§4.3, §6 (etapa E: E2)",
        "`type.each(point, F: regra)` no nível de módulo é uma struct com os campos de "
@@ -1706,7 +2020,7 @@ def _(c):
     for name, setting, expected in (
             ("passos", "comptime_steps := 1000\n",
              "takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', "
-             "which called itself 124 times in a row, called by 'outer'"),
+             "which called itself 142 times in a row, called by 'outer'"),
             ("profundidade", "comptime_depth := 50\n",
              "calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', "
              "which called itself 48 times in a row, called by 'outer'")):
@@ -1899,6 +2213,12 @@ def _(c):
     c.eq("sem cache", expected, compiles(src))
     c.eq("--cache, fria", expected, compiles(src, "--cache"))
     c.eq("--cache, quente", expected, compiles(src, "--cache"))
+    with open(src, "a") as f:
+        f.write('print := import("std").io.print\nprint("before late error")\n')
+    plain = sh([BIN, src])
+    c.eq("saída antes do erro tardio", (1, 1), (plain[0], plain[1].splitlines().count("before late error")))
+    for i in range(2):
+        c.eq("saída e diagnóstico com cache, tentativa %d" % (i + 1), True, sh([BIN, "--cache", src]) == plain)
 
 
 # --- the report ------------------------------------------------------------------------------

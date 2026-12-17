@@ -17,8 +17,9 @@
 //      its slot's place in the frame, which no other value of that slot needs at the same time
 //   3. liveness again over the names; each name's range is the hull of the points where it is
 //      live or named, in code order (a loop's values are live over all of it)
-//   4. Poletto & Sarkar's linear scan: ranges by start; when no register is free, the range that
-//      ends last stays in the frame
+//   4. Poletto & Sarkar's linear scan: ranges by start; when no register is free, the range whose
+//      uses run least stays in the frame (each loop around a use is taken to run it 8 times), the
+//      one that ends last when two run the same
 // Slots live at entry (parameters) are loaded first. The result's slots are never split: the
 // return reads them by their slot.
 #include "v2/compiler/backend/native/regalloc.h"
@@ -106,7 +107,74 @@ typedef struct
     uint32_t start, end; // instruction indices, inclusive
     uint32_t name;       // index in RegAlloc.reg
     MirSlot as;          // the name as the code writes it
+    uint64_t uses;       // how many times its instructions run, guessed from the loops around them
 } Range;
+
+// Does `in` only make a value? Not read, it can go.
+static int only_makes(const MirInst *in)
+{
+    switch (in->op)
+    {
+    case MIR_CONST:
+    case MIR_COPY:
+    case MIR_BIN:
+    case MIR_BINI:
+    case MIR_NEG:
+    case MIR_NOT:
+    case MIR_NORM:
+    case MIR_ADDR:
+    case MIR_STR:
+    case MIR_GLOAD:
+        return 1;
+    case MIR_LOAD:
+        return in->sub != MIR_MEM_DEVICE;
+    default:
+        return 0;
+    }
+}
+
+// Is x the one to leave in the frame, of the two?
+static int runs_less(const Range *x, const Range *y)
+{
+    return x->uses != y->uses ? x->uses < y->uses : x->end > y->end;
+}
+
+// How many loops are around each instruction (at most 7): a branch back to a label makes one.
+const uint8_t *loop_depths(const MirFunc *f)
+{
+    uint32_t *at = (uint32_t *)arena_alloc((f->nlabels + 1) * sizeof(uint32_t)); // 1 + the label's place
+    uint32_t *ends = (uint32_t *)arena_alloc((f->n + 1) * sizeof(uint32_t));     // loops that end there
+    uint32_t *last = (uint32_t *)arena_alloc((f->nlabels + 1) * sizeof(uint32_t)); // its last branch back
+    uint8_t *depth = (uint8_t *)arena_alloc(f->n + 1);
+    memset(at, 0, (f->nlabels + 1) * sizeof(uint32_t));
+    memset(ends, 0, (f->n + 1) * sizeof(uint32_t));
+    memset(last, 0, (f->nlabels + 1) * sizeof(uint32_t));
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        if (in->op == MIR_LABEL)
+        {
+            at[in->imm] = (uint32_t)i + 1;
+        }
+        else if ((in->op == MIR_JUMP || in->op == MIR_JZ || in->op == MIR_JNZ) && at[in->imm])
+        {
+            last[in->imm] = (uint32_t)i;
+        }
+    }
+    uint32_t now = 0;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        if (in->op == MIR_LABEL && last[in->imm])
+        {
+            ends[last[in->imm]]++;
+            now++;
+        }
+        depth[i] = (uint8_t)(now < 7 ? now : 7);
+        now -= ends[i];
+    }
+    return depth;
+}
 
 static int by_start(const void *x, const void *y)
 {
@@ -129,7 +197,10 @@ typedef struct
     uint32_t *first, *last, *label_block;
 } Blocks;
 
-// Liveness of the names of `code`: dense[name] is its bit (UINT32_MAX: not tracked).
+// Liveness of the names of `code`: dense[name] is its number (UINT32_MAX: not tracked). Only the
+// first nd cross blocks and have a bit: a name of one value (RA_VIRTUAL) dies in the block that
+// makes it. With a bit for those too, the sets grew with the function's length twice (blocks and
+// names): 2,000 ifs took 70 MB, and 8,000 would not fit.
 typedef struct
 {
     const MirInst *code;
@@ -176,19 +247,19 @@ static int liveness(const Blocks *bl, Live *lv)
             int nr = inst_reads(in, r, &all_ret);
             for (int j = 0; j < nr; j++)
             {
-                if (bit_of(lv, r[j], &k) && !BIT(d, k))
+                if (bit_of(lv, r[j], &k) && k < lv->nd && !BIT(d, k))
                 {
                     SETBIT(u, k);
                 }
             }
             for (MirSlot s = 0; all_ret && s < f->ret_slots; s++)
             {
-                if (bit_of(lv, s, &k) && !BIT(d, k))
+                if (bit_of(lv, s, &k) && k < lv->nd && !BIT(d, k))
                 {
                     SETBIT(u, k);
                 }
             }
-            if (inst_writes(in) && bit_of(lv, in->d, &k))
+            if (inst_writes(in) && bit_of(lv, in->d, &k) && k < lv->nd)
             {
                 SETBIT(d, k);
             }
@@ -254,11 +325,12 @@ static MirSlot current_name(void *ctx, MirSlot s)
     return rn->stamp[s] == rn->block ? rn->cur[s] : s;
 }
 
-int regalloc(const MirFunc *f, int preserved, int scratch, const uint8_t *clobber, RegAlloc *out)
+#define ADDR_REACH 64 // how far the accesses of an address are looked for
+int regalloc(const MirFunc *f, int preserved, int scratch, uint32_t reach, const uint8_t *clobber, int exact, RegAlloc *out)
 {
     int nregs = preserved + scratch;
     memset(out, 0, sizeof(*out));
-    if (f->n == 0 || f->n > 50000)
+    if (f->n == 0 || f->n > (1u << 20)) // (the optimizer's limit: what it does grows with n, no faster)
     {
         return 0;
     }
@@ -294,7 +366,7 @@ int regalloc(const MirFunc *f, int preserved, int scratch, const uint8_t *clobbe
     uint8_t *ok = (uint8_t *)arena_alloc(nslots + 1);
     for (uint32_t s = 0; s < nslots; s++)
     {
-        ok[s] = s < 4096 && (!calls || s < f->frame_size); // past 4096 no short offset reaches it
+        ok[s] = s < reach && (!calls || s < f->frame_size);
     }
     for (size_t i = 0; i < f->n; i++)
     {
@@ -330,6 +402,9 @@ int regalloc(const MirFunc *f, int preserved, int scratch, const uint8_t *clobbe
     out->fused = (uint8_t *)arena_alloc(f->n);
     memset(out->live_in, 0, nslots);
     memset(out->fused, 0, f->n);
+    out->depth = loop_depths(f);
+    out->frame = (uint32_t *)arena_alloc((nslots + f->n + 1) * sizeof(uint32_t)); // (a value per instruction, at most)
+    memset(out->frame, 0, (nslots + f->n + 1) * sizeof(uint32_t));
     for (uint32_t s = 0; s < nslots; s++)
     {
         out->home[s] = !ok[s];
@@ -465,7 +540,7 @@ int regalloc(const MirFunc *f, int preserved, int scratch, const uint8_t *clobbe
     }
 
     // 3. Liveness of the names, and their ranges.
-    names = (Live){code, out, dense2, nd + nvirt, 0, NULL, NULL};
+    names = (Live){code, out, dense2, nd, 0, NULL, NULL};
     if (!liveness(&bl, &names))
     {
         return 0;
@@ -478,12 +553,12 @@ ranges:;
     {
         if (ok[s])
         {
-            rg[dense[s]] = (Range){UINT32_MAX, 0, s, s};
+            rg[dense[s]] = (Range){UINT32_MAX, 0, s, s, 0};
         }
     }
     for (uint32_t k = 0; k < nvirt; k++)
     {
-        rg[nd + k] = (Range){UINT32_MAX, 0, nslots + k, RA_VIRTUAL | k};
+        rg[nd + k] = (Range){UINT32_MAX, 0, nslots + k, RA_VIRTUAL | k, 0};
     }
     memset(named, 0, nn * sizeof(uint32_t));
 #define TOUCH(k, i)                                                                                \
@@ -492,9 +567,15 @@ ranges:;
         rg[k].start = (i) < rg[k].start ? (i) : rg[k].start;                                       \
         rg[k].end = (i) > rg[k].end ? (i) : rg[k].end;                                             \
     } while (0)
+    const uint8_t *depth = out->depth;
+    uint32_t *nread = (uint32_t *)arena_alloc(nn * sizeof(uint32_t)); // instructions reading it
+    uint32_t *def = (uint32_t *)arena_alloc(nn * sizeof(uint32_t));   // 1 + the one writing it
+    memset(nread, 0, nn * sizeof(uint32_t));
+    memset(def, 0, nn * sizeof(uint32_t));
     for (size_t i = 0; i < f->n; i++)
     {
         const MirInst *in = &code[i];
+        uint64_t runs = 1ull << 3 * depth[i];
         MirSlot r[2];
         int all_ret;
         uint32_t k;
@@ -505,6 +586,8 @@ ranges:;
             {
                 TOUCH(k, (uint32_t)i);
                 named[k]++;
+                nread[k]++;
+                rg[k].uses += runs;
             }
         }
         for (MirSlot s = 0; all_ret && s < f->ret_slots; s++)
@@ -512,12 +595,15 @@ ranges:;
             if (bit_of(&names, s, &k))
             {
                 TOUCH(k, (uint32_t)i);
+                nread[k]++;
             }
         }
         if (inst_writes(in) && bit_of(&names, in->d, &k))
         {
             TOUCH(k, (uint32_t)i);
             named[k]++;
+            def[k] = def[k] ? UINT32_MAX : (uint32_t)i + 1;
+            rg[k].uses += runs;
         }
     }
     size_t words = names.words;
@@ -556,6 +642,35 @@ ranges:;
         }
     }
 #undef TOUCH
+    // A value one instruction makes and only its own block reads, after it.
+#define LOCAL(k)                                                                                   \
+    (def[k] && def[k] != UINT32_MAX && !entry[k] && rg[k].start == def[k] - 1 &&                    \
+     rg[k].end <= bl.last[block_of[def[k] - 1]])
+
+    // Values nobody reads: what makes them is left out, then what only it read.
+    for (size_t i = f->n; i-- > 0;)
+    {
+        const MirInst *in = &code[i];
+        uint32_t k;
+        if (!only_makes(in) || !bit_of(&names, in->d, &k) || nread[k] || !LOCAL(k))
+        {
+            continue;
+        }
+        out->fused[i] = RA_LEFT_OUT;
+        rg[k].start = UINT32_MAX;
+        MirSlot r[2];
+        int all_ret;
+        int nr = inst_reads(in, r, &all_ret);
+        for (int j = 0; j < nr; j++)
+        {
+            if (bit_of(&names, r[j], &k))
+            {
+                nread[k]--;
+                rg[k].uses -= 1ull << 3 * depth[i];
+                rg[k].end = !nread[k] && LOCAL(k) ? rg[k].start : rg[k].end;
+            }
+        }
+    }
 
     // Comparisons that only feed the next branch: no register.
     for (uint32_t k = 0; k < nn; k++)
@@ -570,10 +685,97 @@ ranges:;
             (br->op == MIR_JZ || br->op == MIR_JNZ) && br->a == r->as && cmp->a != r->as &&
             (cmp->op == MIR_BINI || cmp->b != r->as))
         {
-            out->fused[r->start] = 1;
+            out->fused[r->start] = RA_COMPARE;
             r->start = UINT32_MAX;
         }
     }
+
+    // An element's address that only its access reads: no register, the access names the base and
+    // the index. The three are in a row and write nothing but the two, so both are still where
+    // the sum, or the product, would have read them.
+    uint32_t *sum_at = (uint32_t *)arena_alloc((f->n + 1) * sizeof(uint32_t)); // 1 + the range made there
+    memset(sum_at, 0, (f->n + 1) * sizeof(uint32_t));
+    for (uint32_t k = 0; k < nn; k++)
+    {
+        const Range *r = &rg[k];
+        if (r->start == UINT32_MAX || r->end != r->start + 1 || entry[k])
+        {
+            continue;
+        }
+        const MirInst *add = &code[r->start], *mem = &code[r->end];
+        if (add->op == MIR_BIN && add->sub == MB_ADD && add->var == MV_U64 && add->d == r->as && add->a != r->as &&
+            add->b != r->as && (mem->op == MIR_LOAD || (mem->op == MIR_STORE && mem->b != r->as)) &&
+            mem->a == r->as && mem->sub != MIR_MEM_DEVICE && (exact ? mem->imm == 0 : mem->imm <= INT32_MAX))
+        {
+            sum_at[r->start] = k + 1;
+        }
+    }
+    for (uint32_t k = 0; k < nn; k++) // with its product
+    {
+        Range *r = &rg[k];
+        if (r->start == UINT32_MAX || r->end != r->start + 1 || entry[k] || !sum_at[r->end])
+        {
+            continue;
+        }
+        const MirInst *mul = &code[r->start], *add = &code[r->end], *mem = add + 1;
+        uint64_t size = (uint64_t)1 << (mem->var & 3);
+        if (mul->op == MIR_BINI && mul->sub == MB_MUL && mul->var == MV_U64 && mul->d == r->as && mul->a != r->as &&
+            (add->a == r->as) != (add->b == r->as) && (mem->op == MIR_LOAD || mem->b != r->as) &&
+            (exact ? mul->imm == size : mul->imm == 2 || mul->imm == 4 || mul->imm == 8))
+        {
+            out->fused[r->start] = RA_PRODUCT;
+            rg[sum_at[r->end] - 1].start = UINT32_MAX;
+            sum_at[r->end] = 0;
+            r->start = UINT32_MAX;
+        }
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        if (sum_at[i])
+        {
+            out->fused[i] = RA_SUM;
+            rg[sum_at[i] - 1].start = UINT32_MAX;
+        }
+    }
+
+    // The address of a place in the frame (a local array, mostly) that one access or two read:
+    // they name the frame instead, which the CPU adds for free. With more, a register is smaller.
+    for (size_t i = 0; i < f->n && !exact; i++)
+    {
+        const MirInst *in = &code[i];
+        uint32_t k;
+        if (in->op != MIR_ADDR || out->fused[i] || !bit_of(&names, in->d, &k) || !LOCAL(k) || nread[k] > 2 ||
+            rg[k].end - i > ADDR_REACH)
+        {
+            continue;
+        }
+        uint32_t left = nread[k];
+        for (size_t j = i + 1; j <= rg[k].end && left; j++)
+        {
+            const MirInst *at = &code[j];
+            MirSlot r[2];
+            int all_ret;
+            int nr = out->fused[j] == RA_LEFT_OUT ? 0 : inst_reads(at, r, &all_ret);
+            if ((nr < 1 || r[0] != in->d) && (nr < 2 || r[1] != in->d))
+            {
+                continue;
+            }
+            int element = out->fused[j] == RA_SUM || (out->fused[j - 1] == RA_PRODUCT && at->op == MIR_BIN);
+            int access = (at->op == MIR_LOAD || (at->op == MIR_STORE && at->b != in->d)) && at->imm <= INT32_MAX / 2;
+            if (!element && !access)
+            {
+                break;
+            }
+            left--;
+        }
+        if (!left)
+        {
+            out->fused[i] = RA_LEFT_OUT;
+            out->frame[rg[k].name] = in->a + 1;
+            rg[k].start = UINT32_MAX;
+        }
+    }
+#undef LOCAL
 
     // Clobbers before each instruction, to ask whether one is inside a range.
     uint32_t *before = (uint32_t *)arena_alloc((f->n + 1) * sizeof(uint32_t));
@@ -650,23 +852,19 @@ ranges:;
             used = r < preserved && r + 1 > used ? r + 1 : used;
             continue;
         }
-        if (!crosses)
-        {
-            continue; // the scratch and preserved registers are taken: the frame
-        }
-        int far = -1; // spill the range in a preserved register that ends last
+        int least = -1; // of the ranges in a register this one could have
         for (int a = 0; a < nactive; a++)
         {
-            if (reg[active[a]->name] < preserved && (far < 0 || active[a]->end > active[far]->end))
+            if ((!crosses || reg[active[a]->name] < preserved) && (least < 0 || runs_less(active[a], active[least])))
             {
-                far = a;
+                least = a;
             }
         }
-        if (far >= 0 && active[far]->end > cur->end)
+        if (least >= 0 && runs_less(active[least], cur))
         {
-            reg[cur->name] = reg[active[far]->name];
-            reg[active[far]->name] = RA_NONE;
-            active[far] = cur;
+            reg[cur->name] = reg[active[least]->name];
+            reg[active[least]->name] = RA_NONE;
+            active[least] = cur;
         }
     }
     out->used = used;

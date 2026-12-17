@@ -657,7 +657,7 @@ int layout_field_use(SymId field, uint64_t *value)
         gather_facts();
         // a struct's nameless field (its body) is read and written without its name: always kept
         int body = SYM(field)->kind == SYM_FIELD && NODE(&cx.units[SYM(field)->unit], SYM(field)->decl)->aux == FIELD_BODY;
-        if (!body && !F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
+        if (!body && !sema_is_union(s) && !F.off && !F.pin_all && SYM(field)->kind == SYM_FIELD && s && !sema_is_register_block(s) &&
             !sema_is_any(s) && !(sema_std_type() && SYM(s)->unit == SYM(sema_std_type())->unit) &&
             !module_build_struct(s) &&
             !struct_marked(s, FN_PINNED)) // std's any, type and member, build's limit: read by the compiler

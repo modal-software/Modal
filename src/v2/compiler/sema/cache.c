@@ -25,23 +25,25 @@
 #define _XOPEN_SOURCE 700
 #include "v2/compiler/cx.h"
 #include "v2/compiler/ast/visitor.h"
+#include "v2/compiler/sema/pack.h"
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dirent.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define CACHE_MAGIC 0x36454843444f4dull // "MODCHE6": the products (F2) after the entries
+#define CACHE_MAGIC 0x42454843444f4dull // "MODCHEB": packed (pack.c), with one sum for the file
 
 // Node ids are below 2^32: these name the other two kinds of node of the graph of calls.
 #define ID_MODULE (1ull << 40) // a file's module-level values and one-line bodies
 // A product that is a module-level value (comptime(declaration), F1): its declaration's node with
 // this bit. Its key is its file's module node's (what the module level reaches) and the node.
 #define ID_COMPTIME (1ull << 43)
-static uint64_t key_node(uint64_t id);
+#define ID_SPEC (1ull << 63) // a specialization: the hash of its declaration and bindings
 #define ID_WHOLE (1ull << 41)  // all of a file (a function with no stable identity is in it)
 #define ID_GENERIC (1ull << 42) // with a declaration's node: a generic function (see expand)
 
@@ -51,6 +53,7 @@ typedef struct
     uint64_t key;
     uint32_t names, calls; // what checking it added to the counters of the ok line
     uint32_t nedges, nreach;
+    uint64_t nout[CACHE_PHASES]; // bytes in each phase, contiguous after the reach rows
 } CacheHead; // as written
 
 typedef struct
@@ -69,6 +72,7 @@ typedef struct
 {
     CacheHead h;
     size_t edge_at, reach_at; // in the loaded rows, or in the fresh ones when fresh
+    size_t out_at[CACHE_PHASES];
     uint8_t fresh;            // recorded in this run
 } CacheEntry;
 
@@ -78,10 +82,14 @@ static size_t nentries, entries_cap;
 static CacheEdge *ld_edges, *fr_edges;
 static CacheReach *ld_reach, *fr_reach;
 static size_t ld_nedges, ld_nreach, fr_nedges, fr_edges_cap, fr_nreach, fr_reach_cap;
+static char *ld_out, *fr_out;
+static size_t fr_len, fr_cap;
+static CachePhase phase;
 static CacheEdge *ld_graph; // the calls the last build's checking saw (its graph), as read
 static size_t ld_ngraph;
 static uint8_t *ld_products; // as read: per product its head, refs and bytes (padded to 8)
 static size_t ld_products_len;
+static uint64_t ld_graph_sum; // graph_sum() of the build that wrote the graph, as read
 // The entries by path hash: open addressing, 1 + an index in entries (0: empty), a power of two at
 // least twice their count. A search per file walked them all: a warm build of U files did U²
 // compares (study §3.3).
@@ -94,7 +102,7 @@ static char cache_path[PATH_MAX], cache_dir[PATH_MAX];
 #define CACHE_MAX_BYTES (50ull << 20)
 static void entries_room(size_t n);
 static void products_parse(void);
-static int products_write(FILE *f);
+static void products_write(void);
 static CacheEntry *find_entry(uint64_t path);
 
 // What this run's checking named: (file, node) -> function, in the order seen.
@@ -464,20 +472,109 @@ static uint64_t unit_key(const Unit *u)
     return key ? key : 1;
 }
 
-void cache_open(const char *entry)
+// The file: magic, how many bytes it holds, a sum of those written, and they in blocks, each packed
+// (pack.c). The sum covers machine code that will run: a damaged file is not used at all, and its
+// program is built as if it had none. Before the blocks, as it is, what the last build read
+// (START-03, below): it is read alone.
+#define BLOCK (256u << 10)
+typedef struct
 {
-    if (!opt.cache && !opt.code_cache)
+    uint64_t magic, len, sum, manifest;
+} FileHead;
+typedef struct
+{
+    uint32_t len, packed; // of one block: every one but the last holds BLOCK bytes
+} BlockHead;
+
+static uint8_t *ld_bytes; // what the file holds: the loaded rows point into it
+static size_t ld_len, ld_at;
+static uint8_t *ld_manifest; // what the last build read (START-03), as read
+static size_t ld_manifest_len;
+#define MANIFEST_MAX (16u << 20)
+
+static int read_cache(int fd)
+{
+    struct stat st;
+    FileHead h;
+    ld_len = ld_at = 0;
+    ld_manifest_len = 0;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(h) || read(fd, &h, sizeof(h)) != sizeof(h) ||
+        h.magic != CACHE_MAGIC || h.manifest > MANIFEST_MAX || h.manifest > (uint64_t)st.st_size - sizeof(h))
     {
-        return;
+        return 0;
     }
+    ld_manifest = (uint8_t *)cache_grow(ld_manifest, (size_t)h.manifest + 1);
+    if (read(fd, ld_manifest, (size_t)h.manifest) != (ssize_t)h.manifest)
+    {
+        return 0;
+    }
+    ld_manifest_len = (size_t)h.manifest;
+    size_t n = (size_t)st.st_size - sizeof(h) - (size_t)h.manifest, at = 0, to = 0;
+    uint8_t *packed = (uint8_t *)cache_grow(NULL, n);
+    int ok = read(fd, packed, n) == (ssize_t)n && h.len / 256 <= n; // (no packing gives more)
+    ld_len = ok ? (size_t)h.len : 0;
+    ld_bytes = (uint8_t *)cache_grow(ld_bytes, ld_len);
+    uint64_t sum = 0;
+    while (ok && at < n)
+    {
+        BlockHead b;
+        ok = n - at >= sizeof(b);
+        if (ok)
+        {
+            memcpy(&b, packed + at, sizeof(b));
+            at += sizeof(b);
+            ok = b.packed <= n - at && b.len <= ld_len - to && unpack_bytes(packed + at, b.packed, ld_bytes + to, b.len);
+        }
+        if (ok)
+        {
+            sum = hash_bytes(packed + at, b.packed, hash_bytes(&b, sizeof(b), sum));
+            at += b.packed;
+            to += b.len;
+        }
+    }
+    free(packed);
+    return ok && to == ld_len && sum == h.sum;
+}
+
+// The next n bytes of the file, or NULL when it has fewer.
+static void *take(size_t n)
+{
+    if (n > ld_len - ld_at)
+    {
+        return NULL;
+    }
+    ld_at += n;
+    return ld_bytes + ld_at - n;
+}
+
+// A count, and as many rows of `size` bytes.
+static void *take_rows(size_t size, uint64_t *n)
+{
+    const uint64_t *count = (const uint64_t *)take(8);
+    *n = count ? *count : 0;
+    return count && *n <= (ld_len - ld_at) / size ? take((size_t)*n * size) : NULL;
+}
+
+// Names the file of this program's cache; its folder.
+static const char *name_cache(const char *entry)
+{
     const char *dir = getenv("MODAL_CACHE") ? getenv("MODAL_CACHE") : ".modal-cache";
-    dep_n = 0; // (the cache is opened once, before the compilation that uses it)
-    mkdir(dir, 0777); // fails harmlessly when it exists
     char abs[PATH_MAX];
     const char *name = realpath(entry, abs) ? abs : entry; // once per run, for the file name
     snprintf(cache_dir, sizeof(cache_dir), "%s", dir);
     snprintf(cache_path, sizeof(cache_path), "%s/%016llx.cache", dir,
              (unsigned long long)relative_hash(name, 4));
+    return dir;
+}
+
+static void open_cache(const char *entry)
+{
+    if (!opt.cache && !opt.code_cache)
+    {
+        return;
+    }
+    dep_n = 0; // (the cache is opened once, before the compilation that uses it)
+    mkdir(name_cache(entry), 0777); // fails harmlessly when it exists
 
     nentries = indexed = 0;
     ld_nedges = ld_nreach = 0;
@@ -491,67 +588,63 @@ void cache_open(const char *entry)
         return;
     }
     futimens(fd, NULL); // used now: the last to go when the cache is over its size (F4)
-    // magic, the number of entries, their heads, then every entry's edges, then every reach
-    uint64_t head[2] = {0, 0};
-    struct stat st;
-    if (fstat(fd, &st) != 0 || read(fd, head, 16) != 16 || head[0] != CACHE_MAGIC ||
-        head[1] > (uint64_t)st.st_size / sizeof(CacheHead))
-    {
-        close(fd);
-        return;
-    }
-    size_t n = (size_t)head[1];
-    CacheHead *heads = (CacheHead *)cache_grow(NULL, n * sizeof(CacheHead));
-    size_t ne = 0, nr = 0;
-    int ok = read(fd, heads, n * sizeof(CacheHead)) == (ssize_t)(n * sizeof(CacheHead));
+    int ok = read_cache(fd);
+    close(fd);
+    // the number of entries, their heads, then every entry's edges, then every reach
+    uint64_t n = 0;
+    CacheHead *heads = NULL;
+    size_t ne = 0, nr = 0, no = 0;
+    ok = ok && (heads = (CacheHead *)take_rows(sizeof(CacheHead), &n)) != NULL;
     for (size_t k = 0; ok && k < n; k++)
     {
         ne += heads[k].nedges;
         nr += heads[k].nreach;
+        for (int j = 0; j < CACHE_PHASES; j++)
+        {
+            no += heads[k].nout[j];
+        }
     }
-    ok = ok && ne * sizeof(CacheEdge) + nr * sizeof(CacheReach) <= (size_t)st.st_size;
-    if (ok)
-    {
-        ld_edges = (CacheEdge *)cache_grow(ld_edges, ne * sizeof(CacheEdge));
-        ld_reach = (CacheReach *)cache_grow(ld_reach, nr * sizeof(CacheReach));
-        ok = read(fd, ld_edges, ne * sizeof(CacheEdge)) == (ssize_t)(ne * sizeof(CacheEdge)) &&
-             read(fd, ld_reach, nr * sizeof(CacheReach)) == (ssize_t)(nr * sizeof(CacheReach));
-    }
-    // then the products (F2): the last build's graph of calls and its products
-    uint64_t ng = 0, plen = 0;
-    ok = ok && read(fd, &ng, 8) == 8 && ng <= (uint64_t)st.st_size / sizeof(CacheEdge);
-    if (ok)
-    {
-        ld_graph = (CacheEdge *)cache_grow(ld_graph, (size_t)(ng + 1) * sizeof(CacheEdge));
-        ok = read(fd, ld_graph, (size_t)ng * sizeof(CacheEdge)) == (ssize_t)(ng * sizeof(CacheEdge)) &&
-             read(fd, &plen, 8) == 8 && plen <= (uint64_t)st.st_size;
-    }
-    if (ok)
-    {
-        ld_products = (uint8_t *)cache_grow(ld_products, (size_t)plen + 1);
-        ok = read(fd, ld_products, (size_t)plen) == (ssize_t)plen;
-    }
+    ld_edges = ok ? (CacheEdge *)take(ne * sizeof(CacheEdge)) : NULL;
+    ld_reach = ld_edges ? (CacheReach *)take(nr * sizeof(CacheReach)) : NULL;
+    ld_out = ld_reach ? (char *)take((no + 7) & ~(size_t)7) : NULL;
+    // then the products (F2): the last build's graph of calls and, up to the end, its products
+    uint64_t ng = 0;
+    const uint64_t *sum = ld_out ? (const uint64_t *)take(8) : NULL;
+    ld_graph_sum = sum ? *sum : 0;
+    ld_graph = sum ? (CacheEdge *)take_rows(sizeof(CacheEdge), &ng) : NULL;
+    ok = ld_graph != NULL;
+    size_t plen = ok ? ld_len - ld_at : 0;
+    ld_products = ok ? (uint8_t *)take(plen) : NULL;
     ld_ngraph = ok ? (size_t)ng : 0;
-    ld_products_len = ok ? (size_t)plen : 0;
+    ld_products_len = plen;
     products_parse();
-    close(fd);
     if (!ok)
     {
-        free(heads);
         return;
     }
     entries_room(n);
-    size_t at_e = 0, at_r = 0;
+    size_t at_e = 0, at_r = 0, at_o = 0;
     for (size_t k = 0; k < n; k++)
     {
-        entries[k] = (CacheEntry){heads[k], at_e, at_r, 0};
+        entries[k] = (CacheEntry){.h = heads[k], .edge_at = at_e, .reach_at = at_r};
+        for (int j = 0; j < CACHE_PHASES; j++)
+        {
+            entries[k].out_at[j] = at_o;
+            at_o += heads[k].nout[j];
+        }
         at_e += heads[k].nedges;
         at_r += heads[k].nreach;
     }
     nentries = n;
     ld_nedges = ne;
     ld_nreach = nr;
-    free(heads);
+}
+
+void cache_open(const char *entry)
+{
+    Span was = span_enter(SPAN_CACHE);
+    open_cache(entry);
+    span_leave(was);
 }
 
 static void entries_room(size_t n)
@@ -751,8 +844,9 @@ static int note_refs(Unit *u, NodeId id, uint32_t depth, void *ctx)
     return VISIT_CONTINUE;
 }
 
-void cache_note_begin(Unit *u)
+void cache_note_begin(Unit *u, CachePhase at)
 {
+    phase = at;
     maker = u ? u->id : UINT32_MAX;
 }
 
@@ -832,7 +926,7 @@ void cache_note_unit(Unit *u)
 
 // ---- lookup and record -------------------------------------------------------------------------
 
-int cache_lookup(Unit *u)
+static int lookup_unit(Unit *u)
 {
     if (!opt.cache && !opt.code_cache)
     {
@@ -845,7 +939,7 @@ int cache_lookup(Unit *u)
     }
     // A hit skips the bodies, and with them the facts --sig and --audit report (what a function
     // does, what it reaches): those runs check every body until the facts are kept in the cache.
-    if (opt.kinds || opt.audit)
+    if (opt.kinds || opt.audit || opt.show_mir)
     {
         return 0;
     }
@@ -884,7 +978,65 @@ int cache_lookup(Unit *u)
     cx.names_resolved += e->h.names;
     cx.calls_resolved += e->h.calls;
     u->cached = 1;
+    cache_replay(u, CACHE_DECLS);
     return 1;
+}
+
+int cache_lookup(Unit *u)
+{
+    Span was = span_enter(SPAN_CACHE);
+    int r = lookup_unit(u);
+    span_leave(was);
+    return r;
+}
+
+// A phase runs without interleaving another file's phase. Save offsets, since
+// appending another evaluation can move the buffer. A partial entry has no key.
+static CacheEntry *fresh_entry(const Unit *u)
+{
+    uint64_t path = path_hash(u);
+    CacheEntry *e = find_entry(path);
+    if (e && e->fresh)
+    {
+        return e;
+    }
+    if (!e)
+    {
+        entries_room(nentries + 1);
+        e = &entries[nentries++];
+    }
+    *e = (CacheEntry){.h.path = path, .fresh = 1};
+    return e;
+}
+
+void cache_output(const char *bytes, size_t n)
+{
+    if (!opt.cache || !n || maker >= cx.nunits)
+    {
+        return;
+    }
+    CacheEntry *e = fresh_entry(&cx.units[maker]);
+    if (!e->h.nout[phase])
+    {
+        e->out_at[phase] = fr_len;
+    }
+    if (fr_len + n > fr_cap)
+    {
+        fr_cap = (fr_len + n) * 2;
+        fr_out = cache_grow(fr_out, fr_cap);
+    }
+    memcpy(fr_out + fr_len, bytes, n);
+    fr_len += n;
+    e->h.nout[phase] += n;
+}
+
+void cache_replay(const Unit *u, CachePhase at)
+{
+    const CacheEntry *e = find_entry(path_hash(u));
+    if (e && e->h.nout[at])
+    {
+        fwrite(ld_out + e->out_at[at], 1, e->h.nout[at], COMPILE_OUT);
+    }
 }
 
 void cache_record(Unit *u, uint32_t names, uint32_t calls)
@@ -898,14 +1050,10 @@ void cache_record(Unit *u, uint32_t names, uint32_t calls)
     {
         return; // never looked up as unchanged: it may depend on files no declaration names
     }
-    uint64_t path = path_hash(u);
-    CacheEntry *e = find_entry(path);
-    if (!e)
-    {
-        entries_room(nentries + 1);
-        e = &entries[nentries++];
-    }
-    *e = (CacheEntry){{path, key, names, calls, 0, 0}, 0, 0, 1}; // its rows: at the save
+    CacheEntry *e = fresh_entry(u);
+    e->h.key = key;
+    e->h.names = names;
+    e->h.calls = calls;
     changed = 1;
 }
 
@@ -1278,15 +1426,9 @@ static void reach_of(uint32_t x, CacheEntry *e)
 
 typedef struct
 {
-    uint64_t path, id, key;
-    uint64_t sum; // of its refs and bytes: machine code is run, so a damaged product is not used
+    uint64_t path, id, key, node;
     uint32_t nrefs, len;
 } ProductHead; // as written
-
-static uint64_t product_sum(const void *refs, uint32_t nrefs, const uint8_t *blob, uint32_t len)
-{
-    return hash_bytes(blob, len, hash_bytes(refs, (size_t)nrefs * sizeof(CacheRef), 0x5D));
-}
 
 typedef struct
 {
@@ -1439,11 +1581,81 @@ static void dmap_put(uint64_t k, SymId s)
     dmap_n++;
 }
 
+// Interned type and symbol numbers are local to a run. Peel type constructors and
+// name nominal types and callbacks by declaration. A local literal has no such name.
+static int hash_decl(SymId s, uint64_t *h)
+{
+    if (!s || !stable_decl(s))
+    {
+        return 0;
+    }
+    const Symbol *y = SYM(s);
+    // The caller may supply a type from outside the generic's import closure.
+    if (dep_taint[y->unit])
+    {
+        return 0;
+    }
+    uint64_t name[] = {unit_term(&cx.units[y->unit]), dep_key[y->unit], y->decl, y->kind};
+    *h = hash_bytes(name, sizeof(name), *h);
+    return 1;
+}
+
+static int hash_binding_type(TypeId t, uint64_t *h)
+{
+    while (t >= T__PRIM_COUNT)
+    {
+        TypeKind kind = type_kind(t);
+        uint32_t part[] = {kind, kind == T_ARRAY ? type_len(t) : 0};
+        *h = hash_bytes(part, sizeof(part), *h);
+        if (kind == T_STRUCT || kind == T_TYPE || kind == T_FUNC)
+        {
+            return hash_decl(type_ref(t), h);
+        }
+        t = type_ref(t);
+    }
+    *h = hash_bytes(&t, sizeof(t), *h);
+    return t != T_NONE;
+}
+
+static uint64_t spec_id(SymId s)
+{
+    const TypeId *types;
+    const uint8_t *kinds;
+    const uint64_t *values;
+    uint32_t n = sema_spec_bindings(s, &types, &kinds, &values);
+    uint64_t h = 0xF2;
+    if (!n || !hash_decl(sema_fn_origin(s), &h))
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        h = hash_bytes(&kinds[i], 1, h);
+        if (kinds[i] == 1)
+        {
+            h = hash_bytes(&values[i], sizeof(values[i]), h);
+        }
+        else if (!(kinds[i] == 2 ? hash_decl((SymId)values[i], &h) : hash_binding_type(types[i], &h)))
+        {
+            return 0;
+        }
+    }
+    return (h | ID_SPEC) & ~ID_COMPTIME;
+}
+
 static SymId dmap_get(uint64_t k)
 {
     for (; dmap_upto < cx.syms.size; dmap_upto++) // the symbols made since the last question
     {
-        if (stable_decl(dmap_upto))
+        if (SYM(dmap_upto)->flags & SYM_F_SPEC)
+        {
+            uint64_t id = spec_id(dmap_upto);
+            if (id)
+            {
+                dmap_put(id, dmap_upto);
+            }
+        }
+        else if (stable_decl(dmap_upto))
         {
             const Symbol *y = SYM(dmap_upto);
             dmap_put(decl_word(y->unit, y->kind, y->decl), dmap_upto);
@@ -1483,6 +1695,16 @@ int cache_ref_of(SymId s, CacheRef *out)
         return 1;
     }
     const Symbol *y = SYM(s);
+    if (y->flags & SYM_F_SPEC)
+    {
+        uint64_t id = spec_id(s);
+        if (!id || dmap_get(id) != s)
+        {
+            return 0;
+        }
+        *out = (CacheRef){path_hash(&cx.units[y->unit]), id, CREF_DECL, y->kind};
+        return 1;
+    }
     if (!stable_decl(s) || dmap_get(decl_word(y->unit, y->kind, y->decl)) != s)
     {
         return 0;
@@ -1494,6 +1716,11 @@ int cache_ref_of(SymId s, CacheRef *out)
 SymId cache_ref_sym(const CacheRef *r)
 {
     uint32_t u;
+    if (r->kind == CREF_DECL && (r->id & ID_SPEC))
+    {
+        SymId s = dmap_get(r->id);
+        return s && SYM(s)->kind == r->aux && path_hash(&cx.units[SYM(s)->unit]) == r->path ? s : 0;
+    }
     if (r->kind != CREF_DECL || r->id >= (1ull << 32) || r->aux > 15 || !unit_by_path(r->path, &u) ||
         u >= dep_n)
     {
@@ -1568,7 +1795,7 @@ static uint64_t global_ctx(void)
     const char *target = target_get()->name;
     h = hash_bytes(target, strlen(target), h);
     const char *regs = getenv("MODAL_REGS");
-    uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && regs[0] == '0'};
+    uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && !strcmp(regs, "leaf") ? 2 : regs && regs[0] == '0'};
     h = hash_bytes(flags, sizeof(flags), h);
     for (uint32_t i = 0; i < cx.nunits; i++)
     {
@@ -1930,7 +2157,7 @@ static void loaded_keys(void)
     }
     for (size_t k = 0; k < nlprod; k++)
     {
-        loaded_node(&ld_keys, lprod[k].h.path, key_node(lprod[k].h.id));
+        loaded_node(&ld_keys, lprod[k].h.path, lprod[k].h.node);
     }
     graph_implied(&ld_keys);
     graph_keys(&ld_keys);
@@ -1958,7 +2185,7 @@ static int product_node(SymId fn, uint32_t *unit, uint64_t *id)
         return 0;
     }
     *unit = SYM(fn)->unit;
-    *id = SYM(fn)->decl;
+    *id = r.id;
     return 1;
 }
 
@@ -2046,23 +2273,31 @@ static uint64_t value_closure(uint32_t unit)
     return h;
 }
 
-// The graph node a product's key is found at, and its key from that node's.
-static uint64_t key_node(uint64_t id)
+// All bindings share the generic's dependency graph, each has its own product.
+static uint64_t key_node(SymId fn, uint64_t id)
 {
+    if (id & ID_SPEC)
+    {
+        return ID_GENERIC | SYM(fn)->decl;
+    }
     return id & ID_COMPTIME ? ID_MODULE : id;
 }
 
 static uint64_t head_key(uint64_t node_key, uint64_t values, uint64_t id)
 {
     uint64_t k = product_key(node_key);
+    if (id & ID_SPEC)
+    {
+        k = hash_bytes(&id, 8, k);
+    }
     return id & ID_COMPTIME ? hash_bytes(&id, 8, k) : hash_bytes(&values, 8, k);
 }
 
-static int product_find_at(uint32_t unit, uint64_t id, const CacheRef **refs, uint32_t *nrefs,
+static int product_find_at(SymId fn, uint32_t unit, uint64_t id, const CacheRef **refs, uint32_t *nrefs,
                            const uint8_t **blob, size_t *len)
 {
     LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
-    if (!p)
+    if (!p || p->h.node != key_node(fn, id))
     {
         return 0;
     }
@@ -2070,9 +2305,8 @@ static int product_find_at(uint32_t unit, uint64_t id, const CacheRef **refs, ui
     // Every product has its node, unless its file was loaded after the keys were found (a stage's
     // unit): then it gets a node now, and no key: a miss.
     uint32_t keyed = ld_keys.n;
-    uint32_t v = graph_node(&ld_keys, unit, key_node(id));
-    if (v >= keyed || !ld_keys.key || head_key(ld_keys.key[v], id & ID_COMPTIME ? 0 : value_closure(unit), id) != p->h.key ||
-        product_sum(p->refs, p->h.nrefs, p->blob, p->h.len) != p->h.sum)
+    uint32_t v = graph_node(&ld_keys, unit, p->h.node);
+    if (v >= keyed || !ld_keys.key || head_key(ld_keys.key[v], id & ID_COMPTIME ? 0 : value_closure(unit), id) != p->h.key)
     {
         return 0;
     }
@@ -2088,8 +2322,7 @@ static void product_used_at(uint32_t unit, uint64_t id)
     LoadedProduct *p = loaded_product(path_hash(&cx.units[unit]), id);
     if (p)
     {
-        p->used = 1;
-        changed = 1; // (its graph is written again: the next build needs it)
+        p->used = 1; // (is the graph to be written again? graph_sum, at the save)
     }
 }
 
@@ -2129,7 +2362,7 @@ int cache_product_find(SymId fn, const CacheRef **refs, uint32_t *nrefs, const u
     uint32_t unit;
     uint64_t id;
     return opt.code_cache && nlprod && product_node(fn, &unit, &id) &&
-           product_find_at(unit, id, refs, nrefs, blob, len);
+           product_find_at(fn, unit, id, refs, nrefs, blob, len);
 }
 
 void cache_product_used(SymId fn)
@@ -2169,7 +2402,7 @@ int cache_comptime_find(const Unit *u, NodeId d, const CacheRef **refs, uint32_t
                         size_t *len)
 {
     uint64_t id;
-    return nlprod && comptime_node(u, d, &id) && product_find_at(u->id, id, refs, nrefs, blob, len);
+    return nlprod && comptime_node(u, d, &id) && product_find_at(0, u->id, id, refs, nrefs, blob, len);
 }
 
 void cache_comptime_used(const Unit *u, NodeId d)
@@ -2196,6 +2429,14 @@ void cache_comptime_keep(const Unit *u, NodeId d, const SymId *syms, uint32_t ns
 void cache_restart(void)
 {
     nnotes = 0;
+    fr_len = 0;
+    for (size_t k = 0; k < nentries; k++)
+    {
+        if (entries[k].fresh)
+        {
+            entries[k].h = (CacheHead){.path = entries[k].h.path};
+        }
+    }
     if (unit_checked)
     {
         memset(unit_checked, 0, unit_checked_cap);
@@ -2231,17 +2472,75 @@ void cache_restart(void)
     }
 }
 
+// The calls this build's checking saw, as one number, whatever their order: the graph that is written
+// is those calls, each once, so equal sums are an equal graph (a build of the same program sees them
+// the same number of times; a different count only writes the same file again).
+static uint64_t graph_sum(void)
+{
+    uint64_t sum = 0;
+    for (size_t k = 0; k < nnotes; k++)
+    {
+        if (notes[k].to)
+        {
+            uint32_t w;
+            uint64_t to;
+            fn_ident(notes[k].to, &w, &to);
+            uint64_t edge[4] = {cx.units[notes[k].unit].path_hash, notes[k].id, cx.units[w].path_hash, to};
+            sum += hash_bytes(edge, sizeof(edge), 0);
+        }
+    }
+    return sum;
+}
+
 // The save: this build's graph and products. A product it used and did not make again is
 // written as it was read; one it neither used nor made is left out (its function changed, or the
 // program no longer has it).
-static int products_write(FILE *f)
+static FILE *wr; // the file being written, a block at a time
+static FileHead wr_head;
+static size_t wr_n; // bytes waiting in its block
+static int wr_ok;
+
+static uint8_t wr_block[BLOCK];
+
+static void put_block(void)
+{
+    static uint8_t packed[BLOCK + BLOCK / 255 + 16]; // (pack_bound)
+    BlockHead b = {(uint32_t)wr_n, (uint32_t)pack_bytes(wr_block, wr_n, packed)};
+    wr_head.sum = hash_bytes(packed, b.packed, hash_bytes(&b, sizeof(b), wr_head.sum));
+    wr_head.len += wr_n;
+    wr_ok = wr_ok && fwrite(&b, sizeof(b), 1, wr) == 1 && fwrite(packed, 1, b.packed, wr) == b.packed;
+    wr_n = 0;
+}
+
+static void put(const void *p, size_t n)
+{
+    while (n)
+    {
+        size_t k = n < BLOCK - wr_n ? n : BLOCK - wr_n;
+        memcpy(wr_block + wr_n, p, k);
+        p = (const uint8_t *)p + k;
+        n -= k;
+        wr_n += k;
+        if (wr_n == BLOCK)
+        {
+            put_block();
+        }
+    }
+}
+
+static void put_rows(const void *rows, size_t size, uint64_t n)
+{
+    put(&n, 8);
+    put(rows, (size_t)n * size);
+}
+
+static void products_write(void)
 {
     if (!opt.code_cache) // a run that only checks: the products go back as they came
     {
-        uint64_t n = ld_ngraph;
-        int ok = fwrite(&n, 8, 1, f) == 1 && (!n || fwrite(ld_graph, sizeof(CacheEdge), n, f) == n);
-        n = ld_products_len;
-        return ok && fwrite(&n, 8, 1, f) == 1 && (!n || fwrite(ld_products, 1, n, f) == n);
+        put_rows(ld_graph, sizeof(CacheEdge), ld_ngraph);
+        put(ld_products, ld_products_len);
+        return;
     }
     Graph g = {0};
     for (size_t k = 0; k < nnotes; k++)
@@ -2264,46 +2563,42 @@ static int products_write(FILE *f)
         uint64_t id;
         unit = fprod[k].unit;
         id = fprod[k].id;
-        fresh_node[k] = graph_node(&g, unit, key_node(id));
+        fresh_node[k] = graph_node(&g, unit, key_node(fprod[k].fn, id));
     }
     graph_implied(&g);
     graph_keys(&g);
     // the graph: the explicit edges (the implied ones are found again from the declarations)
     uint64_t n = explicit_edges;
-    int ok = fwrite(&n, 8, 1, f) == 1;
-    for (size_t e = 0; ok && e < explicit_edges; e++)
+    put(&n, 8);
+    for (size_t e = 0; e < explicit_edges; e++)
     {
         const GNode *a = &g.nodes[g.from[e]], *b = &g.nodes[g.to[e]];
         CacheEdge row = {cx.units[a->unit].path_hash, a->id, cx.units[b->unit].path_hash, b->id};
-        ok = fwrite(&row, sizeof(row), 1, f) == 1;
+        put(&row, sizeof(row));
     }
-    // the products: sizes first, as the region is read in one go
-    long len_at = ftell(f);
-    n = 0;
-    ok = ok && fwrite(&n, 8, 1, f) == 1;
-    uint64_t total = 0;
+    // the products
     static const uint8_t zero[8] = {0};
-    uint8_t *written = (uint8_t *)calloc((size_t)g.n + 1, 1); // per node: its product is written
-    for (size_t k = nfprod; ok && k-- > 0;) // the last made of a function is the one kept
+    uint8_t *written = (uint8_t *)calloc(cx.syms.size, 1); // per function, including distinct specializations
+    for (size_t k = nfprod; k-- > 0;) // the last made of a function is the one kept
     {
         if (fresh_node[k] == UINT32_MAX)
         {
             continue;
         }
-        int dup = !(fprod[k].id & ID_COMPTIME) && written[fresh_node[k]]; // (a value is made once)
+        int dup = fprod[k].fn && written[fprod[k].fn]; // (a value is made once)
         const CacheRef *refs = fprod[k].refs;
         if (!dup)
         {
             const GNode *v = &g.nodes[fresh_node[k]];
-            ProductHead h = {cx.units[v->unit].path_hash, fprod[k].id, head_key(g.key[fresh_node[k]], fprod[k].values, fprod[k].id),
-                             product_sum(refs, fprod[k].nsyms, fprod[k].blob, (uint32_t)fprod[k].len),
+            ProductHead h = {cx.units[v->unit].path_hash, fprod[k].id,
+                             head_key(g.key[fresh_node[k]], fprod[k].values, fprod[k].id), v->id,
                              fprod[k].nsyms, (uint32_t)fprod[k].len};
             size_t pad = (size_t)(-(int64_t)fprod[k].len & 7);
-            ok = fwrite(&h, sizeof(h), 1, f) == 1 &&
-                 (!h.nrefs || fwrite(refs, sizeof(CacheRef), h.nrefs, f) == h.nrefs) &&
-                 (!h.len || fwrite(fprod[k].blob, 1, h.len, f) == h.len) && (!pad || fwrite(zero, 1, pad, f) == pad);
-            total += sizeof(h) + (uint64_t)h.nrefs * sizeof(CacheRef) + h.len + pad;
-            written[fresh_node[k]] |= !(fprod[k].id & ID_COMPTIME);
+            put(&h, sizeof(h));
+            put(refs, (size_t)h.nrefs * sizeof(CacheRef));
+            put(fprod[k].blob, h.len);
+            put(zero, pad);
+            written[fprod[k].fn] = 1;
             LoadedProduct *old = loaded_product(h.path, h.id);
             if (old)
             {
@@ -2311,27 +2606,19 @@ static int products_write(FILE *f)
             }
         }
     }
-    for (size_t k = 0; ok && k < nlprod; k++)
+    for (size_t k = 0; k < nlprod; k++)
     {
         const LoadedProduct *p = &lprod[k];
-        if (!p->used)
+        if (p->used)
         {
-            continue;
+            put(&p->h, sizeof(ProductHead));
+            put(p->refs, (size_t)p->h.nrefs * sizeof(CacheRef));
+            put(p->blob, ((size_t)p->h.len + 7) & ~(size_t)7);
         }
-        size_t size = sizeof(ProductHead) + (size_t)p->h.nrefs * sizeof(CacheRef) + (((size_t)p->h.len + 7) & ~(size_t)7);
-        ok = fwrite(&p->h, sizeof(ProductHead), 1, f) == 1 &&
-             (!p->h.nrefs || fwrite(p->refs, sizeof(CacheRef), p->h.nrefs, f) == p->h.nrefs) &&
-             fwrite(p->blob, 1, size - sizeof(ProductHead) - (size_t)p->h.nrefs * sizeof(CacheRef), f) ==
-                 size - sizeof(ProductHead) - (size_t)p->h.nrefs * sizeof(CacheRef);
-        total += size;
     }
     free(written);
     free(fresh_node);
     graph_free(&g);
-    long end = ftell(f);
-    ok = ok && len_at >= 0 && end >= 0 && fseek(f, len_at, SEEK_SET) == 0 && fwrite(&total, 8, 1, f) == 1 &&
-         fseek(f, end, SEEK_SET) == 0;
-    return ok;
 }
 
 typedef struct
@@ -2410,7 +2697,322 @@ static void cache_evict(void)
     free(files);
 }
 
-void cache_save(void)
+// The whole program (START-03). A build with the same command line, compiler and environment
+// that reads the same files, finds the same paths missing, and finds the executable it wrote as it
+// left it, would write it again byte for byte: it has nothing to do. The last build left, in the
+// cache, what it read (a manifest): every path it opened with the sum of what it held, every path
+// it looked for and did not find (an import is looked for in several places), and what it wrote.
+// Only a build that printed nothing but its last line leaves one: any report, warning or output of
+// an evaluation, and the next build is done in full, as it is when anything differs.
+//
+//   sum of the rest, key (command line, compiler, environment), files read, files written
+//   per file: sum, length (MISSING: not there), its mode (written files), path length, path
+#define MISSING UINT64_MAX
+#ifndef MAP_POPULATE
+#define MAP_POPULATE 0 // (not Linux: the pages come as they are read)
+#endif
+typedef struct
+{
+    uint64_t sum, len;
+    uint32_t mode, path_len;
+} SeenFile;
+
+// A file's sum, taken in pieces of any size: the same however it was cut (an executable is summed as
+// it is written, and checked whole).
+typedef struct
+{
+    uint64_t h, total;
+    uint8_t tail[8];
+    uint32_t ntail;
+} FileSum;
+
+static void sum_word(FileSum *s, const uint8_t *p)
+{
+    uint64_t w;
+    memcpy(&w, p, 8);
+    s->h = (s->h ^ (w * 0xBF58476D1CE4E5B9ull)) * 0x94D049BB133111EBull;
+    s->h ^= s->h >> 31;
+}
+
+static void sum_add(FileSum *s, const void *data, size_t n)
+{
+    const uint8_t *p = (const uint8_t *)data;
+    s->total += n;
+    while (n && s->ntail) // first the word the last piece left open
+    {
+        s->tail[s->ntail++] = *p++;
+        n--;
+        if (s->ntail == 8)
+        {
+            sum_word(s, s->tail);
+            s->ntail = 0;
+        }
+    }
+    for (; n >= 8; p += 8, n -= 8)
+    {
+        sum_word(s, p);
+    }
+    memcpy(s->tail + s->ntail, p, n);
+    s->ntail += (uint32_t)n;
+}
+
+static uint64_t sum_end(const FileSum *s)
+{
+    return hash_bytes(s->tail, s->ntail, s->h ^ s->total);
+}
+
+static uint64_t sum_of(const void *p, size_t n)
+{
+    FileSum s = {0x46, 0, {0}, 0};
+    sum_add(&s, p, n);
+    return sum_end(&s);
+}
+
+static FileSum out_sum = {0x46, 0, {0}, 0}; // the executable this run writes, as it writes it
+static int out_summed;
+
+static uint8_t *mf; // the manifest this run makes: its files as they were read
+static size_t mf_len, mf_cap, mf_files;
+static uint64_t *mf_seen; // the paths it holds, by hash (0: free)
+static size_t mf_seen_cap;
+static int probing, made_manifest;
+
+static void mf_put(const void *p, size_t n)
+{
+    if (mf_len + n > mf_cap)
+    {
+        mf_cap = (mf_len + n) * 2 + 4096;
+        mf = (uint8_t *)cache_grow(mf, mf_cap);
+    }
+    memcpy(mf + mf_len, p, n);
+    mf_len += n;
+}
+
+static void mf_file(const char *path, const void *bytes, uint64_t len, uint32_t mode)
+{
+    size_t n = strlen(path);
+    uint64_t h = hash_bytes(path, n, 0x4D46) | 1;
+    if (mf_files * 2 >= mf_seen_cap) // (a path looked for twice is written once)
+    {
+        uint64_t *old = mf_seen;
+        size_t cap = mf_seen_cap;
+        mf_seen_cap = cap ? cap * 2 : 256;
+        mf_seen = (uint64_t *)calloc(mf_seen_cap, 8);
+        for (size_t k = 0; k < cap; k++)
+        {
+            for (size_t j = old[k] & (mf_seen_cap - 1); old[k]; j = (j + 1) & (mf_seen_cap - 1))
+            {
+                if (!mf_seen[j])
+                {
+                    mf_seen[j] = old[k];
+                    break;
+                }
+            }
+        }
+        free(old);
+    }
+    size_t j = h & (mf_seen_cap - 1);
+    for (; mf_seen[j]; j = (j + 1) & (mf_seen_cap - 1))
+    {
+        if (mf_seen[j] == h)
+        {
+            return;
+        }
+    }
+    mf_seen[j] = h;
+    mf_files++;
+    SeenFile f = {len == MISSING ? 0 : bytes ? sum_of(bytes, (size_t)len) : sum_end(&out_sum), len, mode, (uint32_t)n};
+    mf_put(&f, sizeof(f));
+    mf_put(path, n);
+    mf_put("\0\0\0\0\0\0\0", (8 - n % 8) % 8);
+}
+
+void cache_read_seen(const char *path, const char *bytes, size_t len)
+{
+    if (probing)
+    {
+        mf_file(path, bytes, bytes ? len : MISSING, 0);
+    }
+}
+
+// The command line, the compiler and the environment it reads.
+static uint64_t program_key(int argc, char **argv)
+{
+    static const char stamp[] = MODAL_VERSION " " __DATE__ " " __TIME__;
+    uint64_t h = hash_bytes(stamp, sizeof(stamp) - 1, 0x53543033); // "ST03"
+    struct stat st;
+    if (stat("/proc/self/exe", &st) == 0 || stat(argv[0], &st) == 0) // (the compiler rebuilt in the same second)
+    {
+        uint64_t id[4] = {(uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)st.st_ino, (uint64_t)st.st_dev};
+        h = hash_bytes(id, sizeof(id), h);
+    }
+    char cwd[PATH_MAX];
+    const char *at = getcwd(cwd, sizeof(cwd)) ? cwd : "";
+    h = hash_bytes(at, strlen(at) + 1, h);
+    for (int i = 1; i < argc; i++)
+    {
+        h = hash_bytes(argv[i], strlen(argv[i]) + 1, h);
+    }
+    const char *std = opt.std_dir ? opt.std_dir : "";
+    h = hash_bytes(std, strlen(std) + 1, h);
+    const char *target = target_get()->name;
+    h = hash_bytes(target, strlen(target) + 1, h);
+    static const char *const vars[] = {"MODAL_REGS", "MODAL_STD", "MODAL_ORDER", "MODAL_TREE", "CC"};
+    for (size_t i = 0; i < sizeof(vars) / sizeof(vars[0]); i++)
+    {
+        const char *v = getenv(vars[i]);
+        h = v ? hash_bytes(v, strlen(v) + 1, h ^ (i + 1)) : hash_bytes(&i, sizeof(i), h);
+    }
+    return h;
+}
+
+static uint64_t run_key;
+
+// A file is as the manifest says: there, of the length and sum, or not there.
+static int file_as_seen(const SeenFile *f, const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    int there = fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode); // (as read_source finds it)
+    int ok = there == (f->len != MISSING);
+    if (ok && there)
+    {
+        ok = (uint64_t)st.st_size == f->len && (!f->mode || ((uint32_t)(st.st_mode & 07777) | 0x10000) == f->mode);
+        // Mapped, not copied: the pages the system holds are read where they are.
+        void *at = ok && f->len ? mmap(NULL, (size_t)f->len, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0) : NULL;
+        ok = ok && at != MAP_FAILED && sum_of(at ? at : "", (size_t)f->len) == f->sum;
+        if (at && at != MAP_FAILED)
+        {
+            munmap(at, (size_t)f->len);
+        }
+    }
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+    return ok;
+}
+
+int cache_program_reuse(int argc, char **argv, const char *entry)
+{
+    probing = 1;
+    run_key = program_key(argc, argv);
+    name_cache(entry);
+    int fd = open(cache_path, O_RDONLY);
+    FileHead h;
+    if (fd < 0)
+    {
+        return 0;
+    }
+    int ok = read(fd, &h, sizeof(h)) == sizeof(h) && h.magic == CACHE_MAGIC && h.manifest >= 24 &&
+             h.manifest <= MANIFEST_MAX;
+    uint8_t *m = ok ? (uint8_t *)cache_grow(NULL, (size_t)h.manifest) : NULL;
+    ok = ok && read(fd, m, (size_t)h.manifest) == (ssize_t)h.manifest;
+    uint64_t sum, key;
+    if (ok)
+    {
+        memcpy(&sum, m, 8);
+        memcpy(&key, m + 8, 8);
+        ok = sum == hash_bytes(m + 8, (size_t)h.manifest - 8, 0x4D) && key == run_key;
+    }
+    for (size_t at = 16; ok && at < h.manifest;)
+    {
+        SeenFile f;
+        ok = h.manifest - at >= sizeof(f);
+        if (ok)
+        {
+            memcpy(&f, m + at, sizeof(f));
+            at += sizeof(f);
+            size_t room = ((size_t)f.path_len + 7) & ~(size_t)7;
+            ok = f.path_len < PATH_MAX && room <= h.manifest - at;
+            char path[PATH_MAX];
+            if (ok)
+            {
+                memcpy(path, m + at, f.path_len);
+                path[f.path_len] = 0;
+                ok = file_as_seen(&f, path);
+            }
+            at += room;
+        }
+    }
+    if (ok)
+    {
+        futimens(fd, NULL); // used now (F4)
+    }
+    close(fd);
+    free(m);
+    return ok;
+}
+
+void cache_output_add(const void *p, size_t n)
+{
+    if (probing)
+    {
+        out_summed = 1;
+        sum_add(&out_sum, p, n);
+    }
+}
+
+void cache_program_made(const char *exe, const char *map)
+{
+    struct stat st;
+    if (!probing || !opt.code_cache || !out_summed || stat(exe, &st) != 0 || !S_ISREG(st.st_mode) ||
+        (uint64_t)st.st_size != out_sum.total)
+    {
+        return; // (not as this run wrote it: no manifest, the next build is done in full)
+    }
+    // the executable by what this run wrote: another build writing the same file meanwhile leaves
+    // it different, and the next build does it again
+    mf_file(exe, NULL, out_sum.total, (uint32_t)(st.st_mode & 07777) | 0x10000);
+    // the map of its traps, as read back (or that there is none)
+    int fd = open(map, O_RDONLY);
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        mf_file(map, NULL, MISSING, 0);
+    }
+    else
+    {
+        uint8_t *buf = (uint8_t *)cache_grow(NULL, (size_t)st.st_size + 1);
+        int whole = read(fd, buf, (size_t)st.st_size) == (ssize_t)st.st_size;
+        if (whole)
+        {
+            mf_file(map, buf, (uint64_t)st.st_size, (uint32_t)(st.st_mode & 07777) | 0x10000);
+        }
+        free(buf);
+        if (!whole)
+        {
+            close(fd);
+            return;
+        }
+    }
+    if (fd >= 0)
+    {
+        close(fd);
+    }
+    // its head, in front of the files: they were put at 16
+    uint8_t *files = mf;
+    size_t n = mf_len;
+    mf = NULL;
+    mf_len = mf_cap = 0;
+    mf_put(&(uint64_t){0}, 8);
+    mf_put(&run_key, 8);
+    mf_put(files, n);
+    free(files);
+    uint64_t sum = hash_bytes(mf + 8, mf_len - 8, 0x4D);
+    memcpy(mf, &sum, 8);
+    made_manifest = 1;
+}
+
+void cache_program_none(void)
+{
+    if (probing)
+    {
+        made_manifest = 1; // an empty one: this build leaves none
+        mf_len = 0;
+    }
+}
+
+static void save_cache(void)
 {
     if (!(opt.cache || opt.code_cache) || !cache_path[0])
     {
@@ -2419,6 +3021,18 @@ void cache_save(void)
     for (size_t k = 0; opt.code_cache && k < nlprod && !changed; k++)
     {
         changed = !lprod[k].used; // one to leave out
+    }
+    // Every product was used and none was made: what is left that may differ is the graph. When it does
+    // not either, the file already holds what would be written (START-02): nothing is sorted, hashed
+    // or written. (open_cache marked it as used now, for cache_evict.)
+    uint64_t sum = opt.code_cache ? graph_sum() : ld_graph_sum;
+    if (!changed && opt.code_cache && nlprod)
+    {
+        changed = sum != ld_graph_sum;
+    }
+    if (!changed && made_manifest) // what the build read changed, and nothing it made
+    {
+        changed = mf_len != ld_manifest_len || memcmp(mf, ld_manifest, mf_len) != 0;
     }
     if (!changed)
     {
@@ -2484,35 +3098,69 @@ void cache_save(void)
     // Written aside and renamed over: a run that stops halfway never leaves a torn cache.
     char tmp[PATH_MAX + 16];
     snprintf(tmp, sizeof(tmp), "%s.%ld", cache_path, (long)getpid());
-    FILE *f = fopen(tmp, "wb");
-    if (!f)
+    wr = fopen(tmp, "wb");
+    if (!wr)
     {
         return;
     }
-    uint64_t head[2] = {CACHE_MAGIC, nentries};
-    int ok = fwrite(head, 16, 1, f) == 1;
-    for (size_t k = 0; ok && k < nentries; k++)
+    const uint8_t *manifest = made_manifest ? mf : ld_manifest;
+    size_t manifest_len = made_manifest ? mf_len : ld_manifest_len;
+    wr_head = (FileHead){CACHE_MAGIC, 0, 0, manifest_len};
+    wr_n = 0;
+    wr_ok = fwrite(&wr_head, sizeof(wr_head), 1, wr) == 1 && // (written again at the end)
+            (!manifest_len || fwrite(manifest, 1, manifest_len, wr) == manifest_len);
+    uint64_t n = nentries;
+    put(&n, 8);
+    for (size_t k = 0; k < nentries; k++)
     {
-        ok = fwrite(&entries[k].h, sizeof(CacheHead), 1, f) == 1;
+        put(&entries[k].h, sizeof(CacheHead));
     }
-    for (size_t k = 0; ok && k < nentries; k++)
+    for (size_t k = 0; k < nentries; k++)
     {
         const CacheEntry *e = &entries[k];
-        const CacheEdge *rows = e->fresh ? fr_edges : ld_edges;
-        ok = !e->h.nedges || fwrite(rows + e->edge_at, sizeof(CacheEdge), e->h.nedges, f) == e->h.nedges;
+        if (e->h.nedges)
+        {
+            put((e->fresh ? fr_edges : ld_edges) + e->edge_at, e->h.nedges * sizeof(CacheEdge));
+        }
     }
-    for (size_t k = 0; ok && k < nentries; k++)
+    for (size_t k = 0; k < nentries; k++)
     {
         const CacheEntry *e = &entries[k];
-        const CacheReach *rows = e->fresh ? fr_reach : ld_reach;
-        ok = !e->h.nreach || fwrite(rows + e->reach_at, sizeof(CacheReach), e->h.nreach, f) == e->h.nreach;
+        if (e->h.nreach)
+        {
+            put((e->fresh ? fr_reach : ld_reach) + e->reach_at, e->h.nreach * sizeof(CacheReach));
+        }
     }
-    ok = ok && products_write(f);
-    ok = fclose(f) == 0 && ok;
+    size_t nout = 0;
+    for (size_t k = 0; k < nentries; k++)
+    {
+        const CacheEntry *e = &entries[k];
+        for (int j = 0; j < CACHE_PHASES; j++)
+        {
+            if (e->h.nout[j])
+            {
+                put((e->fresh ? fr_out : ld_out) + e->out_at[j], (size_t)e->h.nout[j]);
+                nout += (size_t)e->h.nout[j];
+            }
+        }
+    }
+    put(&(uint64_t){0}, (size_t)(-(int64_t)nout & 7));
+    put(&sum, 8);
+    products_write();
+    put_block();
+    int ok = wr_ok && fseek(wr, 0, SEEK_SET) == 0 && fwrite(&wr_head, sizeof(wr_head), 1, wr) == 1;
+    ok = fclose(wr) == 0 && ok;
     if (!ok || rename(tmp, cache_path) != 0)
     {
         remove(tmp);
         return;
     }
     cache_evict();
+}
+
+void cache_save(void)
+{
+    Span was = span_enter(SPAN_PUBLISH);
+    save_cache();
+    span_leave(was);
 }
