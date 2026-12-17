@@ -170,7 +170,7 @@ Rules:
   the domain's face.
 - Config names are a closed set (`sema/module.c`): `implicit_self`, `nil_return`, `profile`,
   `version`, `stack`, `output_buffer`, `max_code`, `max_ram`, `flash_origin`, `flash_size`,
-  `ram_origin`, `ram_size`. An unknown name or wrong value kind is an error.
+  `ram_origin`, `ram_size`, `fork_message` (a number of bytes or `"all"`). An unknown name or wrong value kind is an error.
 - Acted on: `implicit_self` (a bare `n1` in a method resolves to `self.n1`), the budgets and
   sizes (§14.4), the memory map (§14.6). `nil_return`, `profile`, `version` are accepted only.
 - Config is not inherited by subfolders yet.
@@ -1812,7 +1812,8 @@ Phase A of the plan (the owner's order 3 -> 1 -> 4 -> 5 -> mod.modal).
   disjoint arms in random order (and found a C warning: a value match's result is now cast).
 - **Inlining:** `keep_if_small` keeps bodies up to `INLINE_LOOP_MAX` (32) and with returns before
   the end (`splice` turns each into a jump to a new end label). A body over `INLINE_MAX` (16) is
-  inlined only into a function that calls itself (`SYM_F_LOOPS`, set by `check_call`). 4-arm
+  inlined only into a function that calls itself (`SYM_F_LOOPS`, set by `check_call`) and, since R94,
+  in the body of a `for` (`lower_for` sets `L.loops`). 4-arm
   classify in a loop: 178 -> 114 ms. 32 everywhere was measured and rejected (structs 3,016 ->
   7,228 B, big emit +19%). std's `assert` is now inlined, so a failing assert at module level is
   reported in the function it was inlined into (`'checks' fails at ...: assert(...) is false`).
@@ -3057,6 +3058,192 @@ phase. The generators of §70 were run again on every feature (n and 4n), past t
 - `merge_output` and `fold` keep the scan below 512 instructions; `known_bounds` and
   `dead_stores` were not looked at for long blocks.
 - The 200-level nesting guard stays.
+
+## 72. Specialization cache and startup baseline (2026-12-14)
+
+**What works.** The implementation history after §71 is in [study.md](study.md#implementação).
+R77 gives specializations with stable bindings separate native products. The new
+[startup benchmark](../src/v2/tools/startup.py) compares fresh processes across backends.
+
+**How.** `sema_spec_bindings` exposes ordered bindings to `spec_id` in `sema/cache.c`.
+The key uses structural type constructors and stable declarations. Products share the
+generic's graph node and are written separately in MODCHE7. A local literal without
+stable identity still requires generation. The benchmark isolates both caches and
+checks output and status. No execution policy changed in the benchmark.
+
+**Measured.** [Study §5.12](study.md#512-partida-fria-e-reutilização-de-código) records the
+full baseline, program sizes, counter definitions and limits. These are execution modes
+on one compiler, not a before/after timing comparison of R77.
+
+| Test | f84b22c | R77 working tree |
+|---|---:|---:|
+| make test, passing | 712 | 712 |
+| make test, failing | 37 | 37 |
+
+**Verified.** Same failing checks on Linux x86-64. All 43 study proofs held on the working
+tree. The native binaries of 105 run examples matched their uncached builds byte for byte.
+
+**Not yet.** See [QA-04, CACHE and START](issues.md) for outstanding validation, cold
+storage tests and the proposed experiments. The historical source snapshot below is unchanged.
+
+---
+
+## 73. Regression suite and compile-time output (2026-12-14)
+
+**What works.** All 37 baseline failures have a cause and a passing check on Linux x86-64.
+[QA-01 through QA-03](study.md#validação-da-fila-em-14122026) list the reasons for changing
+each program or expectation. CACHE-01 preserves compile-time output through file skips and
+native value reuse.
+
+**How.** `run.sh` compares exit status before comparing bytes and translates ELF trap IDs
+with the binary's map. Only the MMIO and board tests need `elfrun` on Linux. In the C emitter,
+`backend_c_end` now knows which error helpers need prototypes before it writes the prelude.
+In `comptime.c`, only the outer evaluation commits the final attempt. `cache.c` stores the
+bytes of declarations, entry values and bodies separately in MODCHE8. `module.c` replays each
+phase at its original position. Native products keep their bytes with the value. Verification
+executes the evaluation and compares the saved bytes without printing both copies.
+
+**Measured.** Linux x86-64, `make bench N=3`, best of three, local R77 before the changes.
+The process baseline varied from 0.596 to 0.271 ms. These short runs establish sizes and
+give timing context only. They do not establish a speedup.
+
+| Check | R77 | With QA and CACHE-01 |
+|---|---:|---:|
+| General suite, passed / failed | 712 / 37 | 754 / 0 |
+| Study proofs holding | 43 / 43 | 44 / 44 |
+| big, warm check / emit (ms) | 103.561 / 151.992 | 99.375 / 146.942 |
+| reached, warm check / emit (ms) | 106.287 / 161.369 | 99.749 / 156.228 |
+| specs, warm check / emit (ms) | 91.643 / 129.040 | 86.594 / 123.629 |
+| big, compiler used / taken (KB) | 38998.7 / 39476.0 | 38998.7 / 39476.0 |
+| reached, ELF bytes | 3057894 | 3057894 |
+| loops, output bytes | 40000056 | 56 |
+
+**Verified.** GCC and Clang accepted `counter` and `device` under C99 with `-Wall -Wextra
+-Werror`. C, native in memory and Linux ELF ran on x86-64. `make fuzz N=200 SEED=7` ran 138
+programs, 11 trapping, with zero differences. With ASan and UBSan and leak detection off,
+the suite, the same fuzz run and four targeted proofs passed (`vm-retry-output`,
+`cache-output`, `cache-comptime`, `cache-late-errors`). For 106 files directly in
+`examples/run`, native `-o` with no cache, cold cache and warm cache produced identical
+binaries, trap maps, compiler output and status. See [the proof report](study-proofs.md).
+
+**Not yet.** No arm64 run or physical board test. CACHE-06 tracks the cold/warm symbol
+count difference. A native value creating a specialization still requires evaluation.
+CACHE-05 covers validation beyond the new format tag and length checks.
+
+## 74. The stack guard: `panic.stack` (2026-12-15)
+
+A recursion that does not fit in the stack used to crash: status 139 in an ELF, status 1 and no
+message in memory, and what the program had printed was lost. Now the call that does not fit is a
+panic like any other: a boundary recovers from it, and without one the program writes
+`file:line:col: the stack is full` (or `trap N` and its map) and exits with 1.
+
+- **Which functions check** (`backend/stack_plan.c`, shared by both backends; C changed in §76): the strongly
+  connected components of the calls that stay calls. The functions such a call enters inside its
+  component check; nothing else does. A program without them has the bytes it had before
+  (`reached`, 54,000 functions: identical).
+- **What a check asks**: the most that can be used until the next check, along every path, so a
+  small recursive function that calls one with a large frame counts that frame too.
+- **Native**: a prefix of 17 bytes on x86-64 (35 with the machine stack, 24 and 44 on arm64),
+  placed when the dead code is taken out. The end of the stack is found from `ctx.globals`, so
+  the entry and the stencils did not change. The machine stack is checked only when it could fill
+  before the value stack: the frames, `stack` and `max_ram` or the board's RAM say so.
+- **C**: the end of the system's stack comes from `getrlimit`, once, at the first check. The C
+  compiler's frames are not known here, so the need is estimated from above.
+- **Who is told**: `--sig` lists `panic.stack` for a recursion that can grow. A call is taken for a
+  loop only when every backend makes it a jump. Checked by making both backends abort when they
+  guarded a function whose card did not list it: none in the examples nor in 279 random programs.
+
+Verified on Linux x86-64: 763 checks pass (754 before), also under ASan and UBSan; 0 differences
+in 83 + 279 random programs. `fib(40)`: native 0.750 to 0.764 s; C with `gcc -O2`, 0.172 to
+0.441 s (GCC had inlined several levels of the recursion). The bare-metal `blink` with 5,000
+calls, which crashed, stops. arm64 was read in the disassembly and not run.
+
+## 75. Native loops and direct destinations; references to immutables (2026-12-15)
+
+- **Arithmetic in its own register** (x86-64, `x_arith`): add, sub and mul write the register of
+  their result, with `lea` when the operand lives on. It was load to rax, compute, store.
+- **A loop's arguments** (`settle_loop_args`, MIR): a turn computed them in the call window and
+  copied them to the parameters. One of the two goes when nothing between needs the old value.
+- **The test at the end of the turn** (`test_at_the_end`, MIR): one branch a turn, not two.
+- Measured: an array sum 0.256 to 0.104 s, arithmetic 0.255 to 0.207 s, map and fold 0.191 to
+  0.128 s; the ELF of 54,000 functions 15% smaller, compiled in the same time. `clang -O3` is
+  still about 8 times faster on the first two. Details, and what was tried and dropped, in
+  docs/compilation-experiments.md.
+- **References to immutables** (study R80): `&w` given back by a call, taken from the arms of an
+  `if` or given to a function literal could write w. Now they are errors.
+
+## 76. A cheaper stack check in C (2026-12-15)
+
+§74's check cost `fib(40)` 152% with `gcc -O2`. The mechanism is the same, a comparison of the
+stack. What changed (study R81):
+
+- **Who checks**: the function that makes the growing call, not the one it enters
+  (`StackPlan.inside`), and only on the path that calls: after a first `return`, inside an arm,
+  in the last clause. A turn that ends before it pays nothing. If the text before the check names
+  a function of the program, the check goes back to the entry.
+- **How**: the stack pointer is a global register variable and the rare path is a cold function.
+  An `asm volatile` in each body kept GCC from inlining the recursion.
+- **Fixed**: the estimate of a frame did not see arrays declared inside arms. With `-O0` such a
+  recursion ended in a segmentation fault. `examples/run/stack_arms.modal`, also built with `-O0`.
+
+Cost over no check, before and now: `fib(40)` +152% to +10% (`gcc -O2`), +75% to +14%
+(`clang -O2`). The worst left is mutual recursion with almost empty bodies, +170% with `gcc -O2`
+(+425% before). The table is in docs/compilation-experiments.md. Verified: 777 checks, also under
+ASan and UBSan, and the 44 proofs of the study.
+
+## 77. Who says what may be written (2026-12-15)
+
+The owner's rule (study R82): an immutable name is never given another value; a field follows its
+own declaration, whatever holds it. All in `sema/check.c`.
+
+- **`place_field`** says what decides for a place: a mutable field (1), a type-last one (2), or the
+  variable it is in (0). An element is its array's; a struct's nameless body is the struct's.
+- **`immutable_root`** asks it first: 0 in a mutable field, 6 in a type-last one. Module variables
+  of 4 and 5 are constants and keep refusing; a `for`'s name too (its copy is lost).
+- **Facts of writes have a kind** (`PwWrite.kind`): `PW_WHOLE`, `PW_FIELD` (a mutable field's),
+  `PW_ASKED` (no write, but given to a `*T p`). `pw_cl` closes over whole and field writes and
+  answers for forks; `pw_cw` over whole and asked ones and answers for immutables.
+- **A literal has facts of its own** (`pw_literal_end`): closed over its parameters, and still its
+  function's too. A literal at module level is a body like any other.
+
+## 78. The stack check, back to the cost of none (2026-12-15)
+
+Study R83, after §76. Same comparison, fewer and cheaper (`backend/stack_plan.c`, `c/emit.c`).
+
+- **`M_NEAR`** (128 KB) is kept free below the limit: a need within it compares `rsp` as it is.
+- **`StackPlan.few`**: the functions an edge goes back to, in the walk, cover every turn of their
+  recursion. They check alone when they are fewer, unless a turn needs over 256 KB
+  (`STACK_FEW_MAX`): a large frame keeps a check of its own.
+- **A twin** (`Guarded.twin`, `m2_m_f`): a small function that calls itself twice on a path is
+  written twice, and only one copy checks; each calls the other. One that calls itself once is
+  left alone, since a C compiler makes it a loop and the twin would stop that.
+- **`inline`** on the small functions of a recursion, so GCC joins its turns again.
+- `m_stack_full` always compares: a limit read before the first check is only stale.
+
+## 79. Unions (2026-12-15)
+
+Study R84. `value: u64, text, nil` is a struct to everything below the checker: a field per side
+(named by the side's token), then the side word. What follows values through structs (moves, views,
+write rules, layout, both backends, the evaluator, the cache) follows unions with no new case.
+
+- **Parser:** `AST_STRUCT_DECL` with `DECL_UNION` in aux (and where `nil` sits, which has no field);
+  `name: T` with no value is `AST_TYPE_ALIAS`. A result's list is `AST_TYPE_UNION`.
+- **`give_side`**, at the end of `check_expr`: a value whose place expects a union becomes the literal
+  that writes its field and the word (`AST_SIDE`).
+- **`open_union`**: a match on a union becomes a match on its word (`PAT_SIDE`). The name it opens
+  reads the field inside an arm (`Local.side`, `Check.self_side`, `Check.open_var`).
+- **`AST_HELD`**: a value with no name whose arm names a function (`f(x).(u64: double)`) is bound once
+  to `0held`, a name no program can write.
+- **`module_union`**: a result's union, made once per list of types in a unit of its own, as
+  `vec(u8)`'s struct is.
+- **Nodes moving:** the checker adds nodes to a body. It keeps `const AstNode *` across calls, which is
+  safe while a moved array leaves the old one readable, and wrong for a field written since. Built
+  with an array that moves at every added node, the 122 programs give the same output. Three old
+  writes through such a pointer were fixed (`to_body`, `MATCH_*` flags, a stage's call).
+- **Fixed on the way:** a match inside an arm shared its parent's coverage table (`covers_at`), so a
+  later `_:` was refused; a struct that holds itself by value reached the C compiler (`check_holds`).
+
+---
 
 ## Appendix A. The owner's original specification inputs
 

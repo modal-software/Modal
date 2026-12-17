@@ -45,6 +45,8 @@ Done (details in context.md):
 | audit | specializations found by index, not by walking the table: bench `specs` (4,000 specializations) `-o` 841.0 → 59.3 ms, `big` unchanged | §69 |
 | scale | no fixed limit on locals, specializations, files, labels, error names; walks inside walks removed (12,000 structs 508 → 21 ms; 400 unused generics 97 → 21 ms); C arms past 5,000 compile; a function of another file main cannot reach is not generated; native arena on big 20.3 → 15.0 MB | §70 |
 | scale 2 | one declaration at scale is linear: 8,000 clauses 1,430 → 4 ms (check), 12,800 locals 944 → 6.5 ms (native), 16,000 fields 469 → 4.8 ms (C); C `print(e)` one routine; `--repeat` does the same work each run; big check −2% instructions | §71 |
+| QA-01–03, CACHE-01 | Linux x86-64, 754 checks passing and 0 failing, 44 proofs holding. Unchanged `big` compiler usage (38,998.7 KB) and `reached` ELF size (3,057,894 B). | [§73](context.md#73-regression-suite-and-compile-time-output-2026-12-14) |
+| startup | Linux x86-64, R77 working tree, 51 fresh processes. Median time to first stdout byte for hello was 47.455 ms with an empty C cache, 0.732 ms running native from source, 0.344 ms for the prepared ELF. OS page cache left intact. | [study §5.12](study.md#512-partida-fria-e-reutilização-de-código), [START](issues.md#p1-partida-e-custo-por-execução) |
 
 Not done: the Cortex-M backend (register allocation, its base, is done: §20), interrupts (need
 QEMU or a board to verify).
@@ -338,4 +340,4 @@ system calls, bare-metal `_start`).
 - §4.5's SSA-named operands: liveness over slots served the allocator, so they were not needed.
 - Narrow fields not at a slot's start: MIR has no bit insertion.
 - Recursive programs still take `stack` (512 KB by default) for their value stack: their
-  depth is not known when compiling.
+  depth is not known when compiling. A call that does not fit stops with `panic.stack` (§74).
