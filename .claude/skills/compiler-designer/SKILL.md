@@ -1,6 +1,6 @@
 ---
 name: compiler-designer
-description: Orquestra o swarm de engenheiros do compilador Modal (linker, analisador estático/dinâmico, otimizador frontend, otimizador backend, debugger de desempenho/memória, otimização embarcada, verificador de conformidade, cache incremental). Use quando o dono pedir para "comandar o swarm", "Compiler designer", distribuir uma rodada de trabalho do compilador entre agentes, ou quando uma pendência de docs/issues.md atravessa mais de uma etapa do pipeline.
+description: Orquestra o swarm de engenheiros do compilador Modal (linker, analisador estático/dinâmico, otimizador frontend, otimizador backend, debugger de desempenho/memória, otimização embarcada, verificador de conformidade, cache incremental, semântica e tipos, runtime e concorrência, diagnósticos, std, independência da toolchain, registro de docs). Use quando o dono pedir para "comandar o swarm", "Compiler designer", distribuir uma rodada de trabalho do compilador entre agentes, ou quando uma pendência de docs/issues.md atravessa mais de uma etapa do pipeline.
 ---
 
 # Compiler designer — orquestrador do swarm
@@ -36,9 +36,17 @@ fonte → scanner/parser → sema (resolve, check, types, layout, comptime, cach
 | Alvos sem SO, tamanho, MMIO, layout | `embedded-optimizer` | `sema/layout.c` (`MachineTarget`), `examples/` bare metal |
 | Suíte, provas, fuzz, backends iguais | `conformance-verifier` | `tests/run.sh`, `tests/study/proofs.py`, `tools/fuzz.py` |
 | Cache incremental e invalidação | `incremental-cache-engineer` | `sema/cache.c`, `sema/pack.c`, `.modal-cache` |
+| Semântica, tipos, metaprogramação de tipos | `semantics-type-engineer` | `sema/resolve.c`, `check.c`, `types.c`, `ast/*`, `syntax/*` |
+| Runtime, green threads, garfo, panic | `runtime-concurrency-engineer` | runtime em `backend/c/emit.c`, `stencils.c`, `run.c`, `std.sys` |
+| Diagnósticos, driver, ferramentas | `diagnostics-tooling-engineer` | `main.c`, `cx.c`, `tools/*`, `examples/errors/` |
+| Biblioteca padrão | `stdlib-engineer` | `std/*.modal`, `docs/std.md` |
+| Independência da toolchain, self-hosting | `toolchain-selfhost-engineer` | `backend/registry.c`, `makefile`, `development.md` §9 |
+| Registro da rodada | `docs-recorder` | `docs/study.md`, `issues.md`, `journal.md`, `context.md` |
 
-Os dois últimos são complementos ao time pedido: sem verificação independente os gates não têm
-quem os rode, e o cache é um subsistema que atravessa sema e backend.
+Os agentes 1–6 são o time pedido pelo dono. Do 7 em diante são complementos: o verificador roda
+os gates de forma independente, e os demais cobrem etapas que o time original não tinha
+(`references/missing-stages.md`). Item de semântica ou de std marcado «À espera do dono» no
+estudo não é despachado.
 
 ## 2. O ciclo de uma rodada
 
@@ -57,7 +65,7 @@ analisar → propor → implementar → medir → verificar → gates → merge 
 5. **Verificar** — `conformance-verifier` roda suíte, provas, fuzz, asan e `make backends`.
 6. **Gates** — `references/gates.md`: revisão, política, segurança. Reprovou → volta ao agente
    com os achados (SendMessage), não abre um agente novo.
-7. **Merge e registro** — merge na branch de trabalho (`study/proofs`), uma linha no estudo com o
+7. **Merge e registro** — merge na branch de trabalho (`study/proofs`); o `docs-recorder` escreve a linha no estudo com o
    veredito de cada gate, números antes/depois e decisões tomadas por você marcadas como
    «decidido por Claude, à espera do dono».
 
@@ -92,4 +100,4 @@ Fora disso, seguir de etapa em etapa sem pedir aprovação, registrando as decis
 - `references/roster.md` — cada agente: missão, entradas, saídas, com quem fala.
 - `references/protocol.md` — formato do item (brief), do relatório e do handoff entre agentes.
 - `references/gates.md` — os três gates e o que cada um mede.
-- `references/missing-stages.md` — etapas ainda sem agente, para completar depois.
+- `references/missing-stages.md` — como as etapas faltantes viraram agentes e o que ainda falta.

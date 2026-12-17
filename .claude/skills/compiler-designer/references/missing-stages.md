@@ -1,16 +1,26 @@
-# Etapas ainda sem agente
+# Etapas faltantes do time original
 
-O time cobre link, análise, otimização frontend/backend, medição, embarcado, verificação e cache.
-Ficam de fora, para criar quando o trabalho pedir:
+O time pedido pelo dono (1–6) cobria link, análise, otimização frontend/backend, medição e
+embarcado. Estes complementos foram criados para fechar o pipeline:
 
-| Etapa | Por que pode virar agente | Quando criar |
+| Etapa | Agente | Criado |
 |---|---|---|
-| Linguagem e sistema de tipos (sema: resolve, check, types, uniões, `type.make`) | Itens E, U2, G1 mudam semântica, não desempenho; o otimizador frontend não deve decidir regra | Quando uma rodada tiver item de semântica |
-| Runtime e concorrência (green threads, executor G5, panic/stack) | Atravessa backend, linker e embarcado | Quando G5 entrar na fila |
-| Diagnósticos e ferramentas (mensagens, `--sig`, spans, LSP) | Qualidade de erro é contrato com o usuário | Quando houver pendência de diagnóstico |
-| Biblioteca padrão (`std/`, codec, arrays) | Itens D e array da std esperam o dono | Depois da decisão do dono |
-| Self-hosting / independência da toolchain (`development.md` §9) | Exige coordenar linker, backend e uma referência que não seja C | Quando a §9 for priorizada |
-| Documentação e registro (study.md, journal, context) | Hoje feito pelo orquestrador | Se as rodadas ficarem grandes |
+| Verificação independente (gate de segurança) | `conformance-verifier` | 2026-12-17 |
+| Cache incremental | `incremental-cache-engineer` | 2026-12-17 |
+| Linguagem e sistema de tipos | `semantics-type-engineer` | 2026-12-17 |
+| Runtime e concorrência (G5, garfo, panic) | `runtime-concurrency-engineer` | 2026-12-17 |
+| Diagnósticos e ferramentas | `diagnostics-tooling-engineer` | 2026-12-17 |
+| Biblioteca padrão | `stdlib-engineer` | 2026-12-17 |
+| Independência da toolchain e self-hosting | `toolchain-selfhost-engineer` | 2026-12-17 |
+| Registro de documentação | `docs-recorder` | 2026-12-17 |
+
+## O que ainda pode virar agente
+
+| Etapa | Quando criar |
+|---|---|
+| Scanner e parser (gramática, recuperação de erro, desempenho do frontend léxico) | Quando houver mudança de sintaxe grande; hoje fica com `semantics-type-engineer` |
+| Segurança e fuzzing dirigido (fuzz por cobertura, parser e cache como superfície de ataque) | Se o fuzz aleatório de `conformance-verifier` parar de achar defeitos |
+| Novo alvo (Windows, RISC-V, Cortex-M) | Quando um alvo entrar na fila; hoje dividido entre linker, backend e embarcado |
 
 Para criar: copiar um arquivo de `.claude/agents/`, ajustar missão, arquivos e validação, e
-acrescentar a linha em `roster.md`.
+acrescentar a linha em `roster.md`, na tabela de §1 do `SKILL.md` e aqui.
