@@ -1,36 +1,36 @@
--- A field or an element of a variable bound with `:=`, declared name-first, or a parameter name-first, is as immutable as it (R73);
--- writing through a reference, and a type-first variable, are legal.
-holder: struct { []u8 b, u8 k }
+-- A name declared immutable is never given another value, and its fields follow their own declarations
+-- (study R82): `u8 k` is written, `k: u8` is not. An element is its array's; a module's `:=` is a constant.
+holder: struct { []u8 b, k: u8 }
 inner: struct { holder h }
 u64 loc() {
     v := holder{ b: "x", k: 1 }
     v.k = 7
     w := inner{ h: holder{ b: "x", k: 1 } }
     w.h.k = 7
-    [2]holder a = {}
+    [2]open a = {}
     c := a
-    c[0].k = 7
+    c[0].n = 7
     return 0
 }
 u64 p1(h: holder) {
     h.k = 7
     return 0
 }
-u64 p2(hs: [2]holder) {
-    hs[0].k = 7
+u64 p2(hs: [2]open) {
+    hs[0].n = 7
     return 0
 }
 u64 p3(w: inner) {
     w.h.k = 7
     return 0
 }
-g := holder{ b: "x", k: 1 }
+g := open{ n: 1 }
 u64 m1() {
-    g.k = 7
+    g.n = 7
     return 0
 }
 -- the chain below has 70 fields: no depth lets a write through
-t0: struct { u8 k }
+t0: struct { k: u8 }
 t1: struct { t0 f }
 t2: struct { t1 f }
 t3: struct { t2 f }
@@ -107,18 +107,28 @@ u64 deep(d: t70) {
 }
 -- legal:
 u64 loc2() {
-    holder v = holder{ b: "x", k: 1 }
-    v.k = 7
-    [2]holder a = {}
-    a[0].k = 7
+    v := open{ n: 1 }
+    v.n = 7
+    w := outer{ in: open{ n: 1 } }
+    w.in.n = 7
+    [2]open a = {}
+    a[0].n = 7
     return 0
 }
-u64 q(holder h) {
-    h.k = 7
+u64 q(h: open) {
+    h.n = 7
     return 0
 }
-u64 r(h: *holder) {
-    h.k = 7
+u64 r(h: *open) {
+    h.n = 7
+    return 0
+}
+open: struct { u8 n }
+outer: struct { in: open }
+-- refused: a for's name is a copy of the element
+u64 each() {
+    [2]open a = {}
+    for x: a { x.n = 3 }
     return 0
 }
 main(): u8 { return 0 }

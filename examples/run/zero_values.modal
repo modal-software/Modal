@@ -1,9 +1,12 @@
 -- `{}`: the zero value of the declared type (the owner, after R42): a number is 0, a struct has
 -- every field zero, an array every element. `xs: vec(u8) = {}` will start a vec the same way.
+
 print := import("std").io.print
 point: struct { u32 x, u32 y }
+
 count: u64 = {}
 u64 total = {}
+
 main(): u8 {
     p: point = {}
     point q = {}

@@ -1,8 +1,12 @@
 -- `{}` where a type is known, without std's vec (which the copy-and-patch backend, with no system, cannot run).
+
 print := import("std").io.print
 point: struct { u32 x, u32 y }
+
 box: struct { point p, u64 n }
+
 u32 sum(p: point): p.x + p.y
+
 point origin() {
     return {}
 }

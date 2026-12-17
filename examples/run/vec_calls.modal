@@ -1,8 +1,11 @@
 -- std's vec reached both ways (the owner, after R51): `xs.push(v)` is the stage `xs.(push: v)`,
 -- push(&xs, v), with std/vec.modal's push. Not a method the type holds: another way to write the call.
+
 print := import("std").io.print
 vec := import("std").vec
+
 point: struct { u32 x, u32 y }
+
 main(): u8 {
     vec(u8) xs = {}
     xs.push(104)

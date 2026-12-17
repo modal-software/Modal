@@ -49,10 +49,9 @@ main(): u8 {
     r.(nil: print("run ok"))
     q := run(0)
     q.(bad_input: print("run failed"))
-    x, h := parse("")       
-    -- if you remove this line below
-    -- h is never read: the error stops the program here
-    h.(bad_input: print("bad_input", x)).(_: print("error here"))
+    x, handled := parse("")
+    handled.(bad_input: print("bad_input", x)).(_: print("error here"))
+    y, h := parse("")       -- h is never read: panic.unhandled
     print("not reached")
     return 0
 }

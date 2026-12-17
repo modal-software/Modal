@@ -5,4 +5,5 @@ c is still 0
 50 8 1 200
 104 111
 200
-./examples/run/arrays.modal:51:12: index out of range (0 to 3)
+0
+guarded

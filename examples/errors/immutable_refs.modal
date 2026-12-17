@@ -1,11 +1,11 @@
--- What is declared immutable is never written, a reference included (the owner, after R51): a
--- reference to it may be given to a function that only reads (`show(&p)`), never to one that
--- writes through it.
+-- What is declared immutable is never given another value, a reference included (the owner, after R51):
+-- a reference to it goes to a function that reads (`show(&p)`), never to one that writes it, or that
+-- asks for a reference that writes (`*point p`). Its fields declared mutable are written (study R82).
 print := import("std").io.print
 vec := import("std").vec
 point: struct { u32 x }
 nil fill(p: *[3]u32) { p[0] = 7 }
-nil setx(p: *point) { p.x = 5 }
+nil setx(*point p) { p.x = 5 }
 u32 show(p: *point): p.x
 -- a module variable too: what is bound or declared type-last at module level, its fields and elements
 pair: struct { u32 k, point at }
