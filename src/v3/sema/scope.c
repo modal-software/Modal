@@ -34,6 +34,7 @@ Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets)
     }
     Scope *s = REGION_NEW(r, Scope, 1);
     s->owner = owner;
+    s->region = r;
     s->mask = n - 1;
     s->buckets = REGION_ZNEW(r, Sym *, n);
     return s;
@@ -52,8 +53,42 @@ Sym *scope_find(const Scope *s, const char *name, uint32_t len)
     return NULL;
 }
 
+// Twice the buckets, each chain read from its newest and kept in that order: a name's symbols stay
+// in the order a lookup finds them.
+static void scope_grow(Scope *s)
+{
+    uint32_t old_n = s->mask + 1, n = old_n * 2;
+    Region *r = s->region;
+    Sym **buckets = REGION_ZNEW(r, Sym *, n);
+    Sym **tails = REGION_ZNEW(r, Sym *, n);
+    for (uint32_t i = 0; i < old_n; i++)
+    {
+        for (Sym *x = s->buckets[i], *next; x; x = next)
+        {
+            next = x->next;
+            uint32_t b = x->hash & (n - 1);
+            x->next = NULL;
+            if (tails[b])
+            {
+                tails[b]->next = x;
+            }
+            else
+            {
+                buckets[b] = x;
+            }
+            tails[b] = x;
+        }
+    }
+    s->buckets = buckets;
+    s->mask = n - 1;
+}
+
 void scope_insert(Scope *s, Sym *sym)
 {
+    if (++s->count > 2 * (s->mask + 1))
+    {
+        scope_grow(s);
+    }
     Sym **b = &s->buckets[sym->hash & s->mask];
     sym->next = *b;
     *b = sym;

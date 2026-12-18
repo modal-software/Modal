@@ -48,11 +48,15 @@ struct Scope
     Sym *owner;
     Sym **buckets;
     uint32_t mask;
+    uint32_t count;
+    Region *region; // where it grows
 };
 
 uint64_t sym_hash(const void *data, size_t len, uint64_t seed);
 
-Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets); // a power of two at least nbuckets
+// A scope starts with a power of two at least nbuckets and grows (doubling) when it holds twice as
+// many symbols: methods attached from outside a struct are not counted by it.
+Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets);
 Sym *scope_find(const Scope *s, const char *name, uint32_t len);
 void scope_insert(Scope *s, Sym *sym);
 
