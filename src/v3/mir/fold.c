@@ -1,0 +1,203 @@
+// fold.c (v3): constant folding and a minimal dead-code pass over one function. What folds,
+// what reads and writes a register, and what may be deleted all come from defs/mir.def; the
+// only instruction named here is `const`, the form a folded value takes.
+#include "v3/mir/mir.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+// ---- the semantics of the table, as a function of known values ---------------------------------
+
+// The value of a foldable VAL instruction (the same expression the interpreter runs).
+#define MIR_FOLDCASE_VAL_YES(name, ...)                                                            \
+    case MIR_##name:                                                                               \
+        return (__VA_ARGS__);
+#define MIR_FOLDCASE_VAL_NO(name, ...)
+#define MIR_FOLDCASE_CTL_NO(name, ...)
+#define MIR_FOLDCASE_CTL_YES(name, ...)
+
+static int64_t fold_eval(MirOp op, int64_t a, int64_t b, int64_t k)
+{
+    (void)a;
+    (void)b;
+    (void)k;
+#define A a
+#define B b
+#define K k
+    switch (op)
+    {
+#define MIR_INST(name, kind, d, ra, rb, rk, fx, fold, ...)                                         \
+    MIR_FOLDCASE_##kind##_##fold(name, __VA_ARGS__)
+#include "v3/defs/mir.def"
+#undef MIR_INST
+    default:
+        return 0;
+    }
+#undef A
+#undef B
+#undef K
+}
+
+#undef MIR_FOLDCASE_VAL_YES
+#undef MIR_FOLDCASE_CTL_YES
+#define MIR_FOLDCASE_VAL_YES(name, ...)
+#define MIR_FOLDCASE_CTL_YES(name, ...)                                                            \
+    case MIR_##name:                                                                               \
+        return (__VA_ARGS__) != 0;
+
+// Whether a foldable CTL instruction jumps, for these values.
+static int fold_taken(MirOp op, int64_t a, int64_t b, int64_t k)
+{
+    (void)a;
+    (void)b;
+    (void)k;
+#define A a
+#define B b
+#define K k
+    switch (op)
+    {
+#define MIR_INST(name, kind, d, ra, rb, rk, fx, fold, ...)                                         \
+    MIR_FOLDCASE_##kind##_##fold(name, __VA_ARGS__)
+#include "v3/defs/mir.def"
+#undef MIR_INST
+    default:
+        return 1;
+    }
+#undef A
+#undef B
+#undef K
+}
+
+// ---- the passes --------------------------------------------------------------------------------
+
+// Delete the marked instructions; branch targets move to the next one that stays.
+static uint32_t compact(MirFunc *f, const uint8_t *dead)
+{
+    uint32_t *at = malloc(((size_t)f->len + 1) * sizeof(uint32_t));
+    uint32_t n = 0;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        at[pc] = n;
+        n += !dead[pc];
+    }
+    at[f->len] = n;
+    n = 0;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        if (dead[pc])
+        {
+            continue;
+        }
+        MirInst i = f->code[pc];
+        if (mir_info[i.op].role[3] == MIR_ROLE_T)
+        {
+            i.k = at[i.k];
+        }
+        f->code[n++] = i;
+    }
+    free(at);
+    f->len = n;
+    return n;
+}
+
+uint32_t mir_fold(MirFunc *f)
+{
+    uint8_t *known = calloc(f->nregs, 1);
+    int64_t *val = calloc(f->nregs, sizeof(int64_t));
+    uint8_t *is_target = calloc((size_t)f->len + 1, 1);
+    uint8_t *dead = calloc((size_t)f->len + 1, 1);
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T)
+        {
+            is_target[f->code[pc].k] = 1;
+        }
+    }
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        MirInst *i = &f->code[pc];
+        const MirInfo *info = &mir_info[i->op];
+        if (is_target[pc])
+        {
+            memset(known, 0, f->nregs); // other paths arrive here
+        }
+        int32_t reg[3] = {i->d, i->a, i->b};
+        int all = 1;
+        for (int s = 0; s < 3; s++)
+        {
+            if (info->role[s] == MIR_ROLE_R && !known[reg[s]])
+            {
+                all = 0;
+            }
+        }
+        int64_t a = info->role[1] == MIR_ROLE_R ? val[i->a] : 0;
+        int64_t b = info->role[2] == MIR_ROLE_R ? val[i->b] : 0;
+        if (info->kind == MIR_KIND_VAL)
+        {
+            if (all && info->fold)
+            {
+                int64_t v = fold_eval((MirOp)i->op, a, b, i->k);
+                *i = (MirInst){MIR_const, i->d, 0, 0, v};
+                known[i->d] = 1;
+                val[i->d] = v;
+            }
+            else if (info->role[0] == MIR_ROLE_W)
+            {
+                known[i->d] = 0;
+            }
+        }
+        else if (all && info->fold && !fold_taken((MirOp)i->op, a, b, i->k))
+        {
+            dead[pc] = 1; // never taken: a fall through
+        }
+    }
+    uint32_t n = compact(f, dead);
+    free(known);
+    free(val);
+    free(is_target);
+    free(dead);
+    return n;
+}
+
+uint32_t mir_dce(MirFunc *f)
+{
+    uint32_t *reads = calloc(f->nregs, sizeof(uint32_t));
+    uint8_t *dead = calloc((size_t)f->len + 1, 1);
+    reads[0] = 1; // the result
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *info = &mir_info[i->op];
+        int32_t reg[3] = {i->d, i->a, i->b};
+        for (int s = 0; s < 3; s++)
+        {
+            reads[reg[s]] += info->role[s] == MIR_ROLE_R;
+        }
+    }
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *i = &f->code[pc];
+            const MirInfo *info = &mir_info[i->op];
+            // deletable: yields a value, nobody reads it, and it writes no memory and no control
+            if (dead[pc] || info->kind != MIR_KIND_VAL || info->role[0] != MIR_ROLE_W ||
+                (info->fx & (MIR_FX_MEMW | MIR_FX_CTRL)) || reads[i->d])
+            {
+                continue;
+            }
+            dead[pc] = 1;
+            changed = 1;
+            int32_t reg[3] = {i->d, i->a, i->b};
+            for (int s = 0; s < 3; s++)
+            {
+                reads[reg[s]] -= info->role[s] == MIR_ROLE_R;
+            }
+        }
+    }
+    uint32_t n = compact(f, dead);
+    free(reads);
+    free(dead);
+    return n;
+}
