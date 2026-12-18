@@ -228,3 +228,7 @@ DIAG(ASSIGN_SLICE, 1, "a slice ([..]T) is read only: `&x[1..]` makes one that wr
 DIAG(COMPILE_TIME_VALUE, 1, "'{0}' is {1}, a compile-time value: a function body cannot read it. Give its value a name at module level (`n := ... {0} ...`) and use that name here")
 DIAG(INDEX_ARRAY_BOUNDS, 1, "an index into {0} is 0 to {1}")
 DIAG(BINARY_VIEWS, 1, "'{0}' cannot be applied to {1} and {2}: two views are equal when their bytes are, which holds for numbers and bools only. Compare the elements one by one (for)")
+DIAG(OUTPUT_NO_OUT, 1, "this file declares its own `out`, and output goes to the `out` in scope: there is none here. Take the context parameter `out: out`, or declare `out := out.new()`")
+DIAG(OUTPUT_NEEDS_PUT, 1, "`out` needs a method `put(self: out, b: u8)` to be printed to")
+DIAG(SYS_PUT_ONE, 1, "std.sys.put takes one byte: put(b: u8)")
+DIAG(SYS_PUT_TYPE, 1, "std.sys.put takes a u8, not {0}")

@@ -343,9 +343,10 @@ int fn_is_generic(Ck *c, Sym *fn)
         {
             continue;
         }
-        if (param_type(c, home, p, fn->owner, 0) == T_NONE || t->kind == AST_TypeFunc)
+        TypeId pt = param_type(c, home, p, fn->owner, 0);
+        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE)
         {
-            return 1;
+            return 1; // `xs: []T` is an array of the length each call has
         }
     }
     return 0;

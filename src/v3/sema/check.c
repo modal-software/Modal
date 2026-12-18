@@ -275,9 +275,9 @@ static void report_missing(Ck *c, uint32_t tok, int is_call)
              NULL, NULL);
 }
 
-// `print := import("std").io.print`: the one std function the compiler knows. It prints its
-// arguments and returns nothing.
-static int is_std_print(Ck *c, Sym *s)
+// `print := import("std").io.print`, `put := import("std").sys.put`: the std functions the compiler
+// knows by their path.
+static int is_std_path(Ck *c, Sym *s, const char *member, const char *module)
 {
     if (!s || s->kind != SYM_IMPORT || s->decl->kind != AST_Define)
     {
@@ -285,17 +285,22 @@ static int is_std_print(Ck *c, Sym *s)
     }
     const Mod *home = mod_at(c->ms, s->unit);
     const Node *v = s->decl->Define.value;
-    if (!v || v->kind != AST_Selector || !ck_tok_is(home, v->tok, "print"))
+    if (!v || v->kind != AST_Selector || !ck_tok_is(home, v->tok, member))
     {
         return 0;
     }
     v = v->Selector.target;
-    if (v->kind != AST_Selector || !ck_tok_is(home, v->tok, "io"))
+    if (v->kind != AST_Selector || !ck_tok_is(home, v->tok, module))
     {
         return 0;
     }
     v = v->Selector.target;
     return v->kind == AST_Import && (ck_tok_is(home, v->tok, "std") || ck_tok_is(home, v->tok, "\"std\""));
+}
+
+static int is_std_print(Ck *c, Sym *s)
+{
+    return is_std_path(c, s, "print", "io");
 }
 
 // ---- members and types ----------------------------------------------------------------------
@@ -790,6 +795,64 @@ static TypeId check_convert(Ck *c, Node *call, TypeId to)
     return to;
 }
 
+// print and write go to the `out` in scope: a local (or the context parameter `out: out`); with
+// none, to the system's output, unless this file declares an `out` of its own.
+static void route_output(Ck *c, uint32_t at)
+{
+    int li = -1;
+    for (int i = (int)c->locals.len - 1; i >= 0 && li < 0; i--)
+    {
+        if (ck_tok_is(c->m, c->locals.data[i].tok, "out"))
+        {
+            li = i;
+        }
+    }
+    Sym *declared = scope_find(c->m->r.scope, "out", 3);
+    int file_has_out = declared && declared->kind == SYM_STRUCT;
+    if (li < 0)
+    {
+        if (file_has_out)
+        {
+            ck_error(c, DIAG_OUTPUT_NO_OUT, at, NULL, NULL, NULL, NULL);
+        }
+        return;
+    }
+    Sym *st = struct_of(c, c->locals.data[li].type);
+    if (st && st->len == 3 && !memcmp(st->name, "out", 3))
+    {
+        for (Sym *m = scope_find(st->members, "put", 3); m; m = m->kind == SYM_METHOD ? m->next_overload : NULL)
+        {
+            if (m->kind == SYM_METHOD && arity_of(c, m) == 1)
+            {
+                return;
+            }
+        }
+        if (file_has_out && st == declared)
+        {
+            ck_error(c, DIAG_OUTPUT_NEEDS_PUT, at, NULL, NULL, NULL, NULL);
+        }
+    }
+}
+
+static TypeId check_sys_put(Ck *c, Node *call, uint32_t at)
+{
+    Node *args = call->Call.args;
+    if (!args || args->next)
+    {
+        ck_error(c, DIAG_SYS_PUT_ONE, at, NULL, NULL, NULL, NULL);
+        check_args(c, args, NULL, NULL);
+        return T_VOID;
+    }
+    TypeId t = check_expr(c, args);
+    if (!fits(c, t, T_U8))
+    {
+        ck_error(c, DIAG_SYS_PUT_TYPE, args->tok, ck_type(c, t), NULL, NULL, NULL);
+        return T_VOID;
+    }
+    check_bounds(c, args, T_U8);
+    return T_VOID;
+}
+
 // ---- calls ----------------------------------------------------------------------------------
 
 static TypeId check_call(Ck *c, Node *n)
@@ -858,7 +921,8 @@ static TypeId check_call(Ck *c, Node *n)
                 check_args(c, args, NULL, NULL);
                 return T_VOID;
             }
-            if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) && target && target->kind == SYM_METHOD)
+            if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) && !is_std_path(c, sym, "put", "sys") && target &&
+                target->kind == SYM_METHOD)
             {
                 return call_function(c, n, tok, target); // `f := import("./a").f`
             }
@@ -896,8 +960,19 @@ static TypeId check_call(Ck *c, Node *n)
                 return check_convert(c, n, to);
             }
         }
+        if (kind == NAME_SYMBOL && is_std_path(c, sym, "put", "sys"))
+        {
+            return check_sys_put(c, n, tok);
+        }
+        if (kind == NAME_SYMBOL && is_std_path(c, sym, "call", "sys"))
+        {
+            ck_note_out(c, OUT_COMPTIME_CALL);
+            check_args(c, args, NULL, NULL);
+            return T_I64;
+        }
         if (kind == NAME_BUILTIN || (kind == NAME_SYMBOL && is_std_print(c, sym))) // write(...), print
         {
+            route_output(c, tok);
             check_args(c, args, NULL, NULL);
             return T_VOID;
         }
