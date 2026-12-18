@@ -1948,7 +1948,10 @@ static MirFunc finish(Lw *w)
     MirFunc mf = {0};
     mf.len = f->code.len;
     mf.code = REGION_NEW(PROG, MirInst, f->code.len ? f->code.len : 1);
-    memcpy(mf.code, f->code.data, sizeof(MirInst) * f->code.len);
+    if (f->code.len)
+    {
+        memcpy(mf.code, f->code.data, sizeof(MirInst) * f->code.len);
+    }
     mf.nregs = f->regs.len;
     mf.nargs = f->nargs;
     mf.nframe = f->nframe;
