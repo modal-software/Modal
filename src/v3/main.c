@@ -162,7 +162,7 @@ int main(int argc, char **argv)
         EMITC,
         RUN
     } mode = CHECK;
-    int classify = 0, fold = 1, stats = 0;
+    int classify = 0, fold = 3, stats = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
     {
@@ -197,6 +197,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--no-fold") == 0)
         {
             fold = 0;
+        }
+        else if (strcmp(argv[i], "--post-fold") == 0)
+        {
+            fold = 2; // only the passes of fold.c, on the finished functions
+        }
+        else if (strcmp(argv[i], "--build-fold") == 0)
+        {
+            fold = 1; // only the fold while building
         }
         else if (strcmp(argv[i], "--stats") == 0)
         {

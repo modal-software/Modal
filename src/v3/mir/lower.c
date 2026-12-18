@@ -28,11 +28,13 @@ typedef struct
     int64_t pos;    // the instruction it stands at (-1: not placed yet)
     int64_t chain;  // the last instruction that names it, each holding the one before in k
     uint32_t nrefs; // how many instructions jump to it
+    uint32_t first; // the first of them (UINT32_MAX: none)
 } Label;
 
 typedef struct
 {
     int64_t val; // what the register holds, when known
+    uint32_t at; // where the fact was made: the length of the code just after it
     uint8_t known;
     uint8_t mut; // written more than once: what is known of it ends at a join
 } RegInfo;
@@ -203,12 +205,21 @@ static void reg_mut(Lw *w, uint32_t r)
 
 static int known(const Lw *w, uint32_t r)
 {
-    return w->fold && w->f.regs.data[r].known;
+    return (w->fold & 1) && w->f.regs.data[r].known;
 }
 
 static int64_t value_of(const Lw *w, uint32_t r)
 {
     return w->f.regs.data[r].val;
+}
+
+// What is known of a register from here on.
+static void fact(Lw *w, uint32_t r, int is_known, int64_t v)
+{
+    RegInfo *ri = &w->f.regs.data[r];
+    ri->known = (uint8_t)is_known;
+    ri->val = v;
+    ri->at = w->f.code.len;
 }
 
 static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t k)
@@ -225,8 +236,7 @@ static uint32_t konst(Lw *w, int64_t v)
 {
     uint32_t d = reg_new(w);
     emit(w, MIR_const, d, 0, 0, v);
-    w->f.regs.data[d].known = 1;
-    w->f.regs.data[d].val = v;
+    fact(w, d, 1, v);
     return d;
 }
 
@@ -234,7 +244,7 @@ static uint32_t konst(Lw *w, int64_t v)
 static uint32_t op_val(Lw *w, MirOp op, uint32_t a, uint32_t b, int64_t k)
 {
     const MirInfo *mi = &mir_info[op];
-    if (w->fold && mi->fold && mi->kind == MIR_KIND_VAL &&
+    if ((w->fold & 1) && mi->fold && mi->kind == MIR_KIND_VAL &&
         (mi->role[1] != MIR_ROLE_R || known(w, a)) && (mi->role[2] != MIR_ROLE_R || known(w, b)))
     {
         int64_t v;
@@ -259,12 +269,11 @@ static void assign(Lw *w, uint32_t dst, uint32_t src)
     if (known(w, src))
     {
         emit(w, MIR_const, dst, 0, 0, value_of(w, src));
-        w->f.regs.data[dst].known = 1;
-        w->f.regs.data[dst].val = value_of(w, src);
+        fact(w, dst, 1, value_of(w, src));
         return;
     }
     emit(w, MIR_move, dst, src, 0, 0);
-    w->f.regs.data[dst].known = 0;
+    fact(w, dst, 0, 0);
 }
 
 static void label_init(Label *l)
@@ -272,6 +281,7 @@ static void label_init(Label *l)
     l->pos = -1;
     l->chain = -1;
     l->nrefs = 0;
+    l->first = UINT32_MAX;
 }
 
 static void label_ref(Lw *w, Label *l, int64_t at)
@@ -281,6 +291,10 @@ static void label_ref(Lw *w, Label *l, int64_t at)
         return;
     }
     l->nrefs++;
+    if ((uint32_t)at < l->first)
+    {
+        l->first = (uint32_t)at;
+    }
     if (l->pos >= 0)
     {
         w->f.code.data[at].k = l->pos;
@@ -302,7 +316,7 @@ static void jump(Lw *w, Label *l)
 static void branch(Lw *w, MirOp op, uint32_t a, uint32_t b, Label *l)
 {
     const MirInfo *mi = &mir_info[op];
-    if (w->fold && mi->fold && (mi->role[1] != MIR_ROLE_R || known(w, a)) &&
+    if ((w->fold & 1) && mi->fold && (mi->role[1] != MIR_ROLE_R || known(w, a)) &&
         (mi->role[2] != MIR_ROLE_R || known(w, b)))
     {
         int taken;
@@ -319,8 +333,11 @@ static void branch(Lw *w, MirOp op, uint32_t a, uint32_t b, Label *l)
     label_ref(w, l, emit(w, op, 0, a, b, 0));
 }
 
-// Here the label's position is set; the facts about registers written more than once end here.
-static void place(Lw *w, Label *l)
+// Here the label's position is set. What is known of a register written more than once stays
+// when it was made before the first jump to this label (every way here has it, and nothing
+// wrote the register since: a write makes a fact of its own, later); at the head of a loop the
+// back edge brings what the body wrote, so none stays.
+static void place_as(Lw *w, Label *l, int loop)
 {
     Fn *f = &w->f;
     int fall = !f->dead;
@@ -343,8 +360,17 @@ static void place(Lw *w, Label *l)
     f->dead = !(fall || l->nrefs > 0);
     for (uint32_t i = 0; i < f->muts.len; i++)
     {
-        f->regs.data[f->muts.data[i]].known = 0;
+        RegInfo *ri = &f->regs.data[f->muts.data[i]];
+        if (loop || ri->at > l->first)
+        {
+            ri->known = 0;
+        }
     }
+}
+
+static void place(Lw *w, Label *l)
+{
+    place_as(w, l, 0);
 }
 
 // A stop: the check jumps to a stub at the end of the function that says why.
@@ -1218,7 +1244,7 @@ static Val bool_value(Lw *w, const Node *n)
     label_init(&end);
     lower_jump(w, n, 0, &no);
     emit(w, MIR_const, r, 0, 0, 1);
-    w->f.regs.data[r].known = 0;
+    fact(w, r, 0, 0);
     jump(w, &end);
     place(w, &no);
     emit(w, MIR_const, r, 0, 0, 0);
@@ -1789,12 +1815,12 @@ static void lower_for(Lw *w, const Node *n)
         uint32_t some = op_val(w, is_signed(t) ? MIR_les : MIR_leu, i, hi_reg, 0);
         branch(w, MIR_br_ifz, some, 0, &exit);
         var_push(w, first, t, i, 0, 1);
-        place(w, &head);
+        place_as(w, &head, 1);
         lower_stmt(w, n->For.body);
         uint32_t more = op_val(w, MIR_ne, i, hi_reg, 0);
         branch(w, MIR_br_ifz, more, 0, &exit);
         emit(w, MIR_addi, i, i, 0, 1);
-        w->f.regs.data[i].known = 0;
+        fact(w, i, 0, 0);
         jump(w, &head);
     }
     else
@@ -1804,9 +1830,8 @@ static void lower_for(Lw *w, const Node *n)
         reg_mut(w, idx);
         assign(w, len, e.len);
         emit(w, MIR_const, idx, 0, 0, 0);
-        w->f.regs.data[idx].known = 1;
-        w->f.regs.data[idx].val = 0;
-        place(w, &head);
+        fact(w, idx, 1, 0);
+        place_as(w, &head, 1);
         uint32_t c = op_val(w, MIR_ltu, idx, len, 0);
         branch(w, MIR_br_ifz, c, 0, &exit);
         if (names == 2)
@@ -1820,7 +1845,7 @@ static void lower_for(Lw *w, const Node *n)
         bind(w, names == 2 ? second : first, e.elem, ev, 0);
         lower_stmt(w, n->For.body);
         emit(w, MIR_addi, idx, idx, 0, 1);
-        w->f.regs.data[idx].known = 0;
+        fact(w, idx, 0, 0);
         jump(w, &head);
     }
     place(w, &exit);
@@ -1928,7 +1953,7 @@ static MirFunc finish(Lw *w)
     mf.nargs = f->nargs;
     mf.nframe = f->nframe;
     mf.fp = f->fp;
-    if (w->fold)
+    if (w->fold & 2)
     {
         mir_fold(&mf);
         mir_dce(&mf);

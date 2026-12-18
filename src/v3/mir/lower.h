@@ -4,7 +4,8 @@
 //
 // It optimizes as it builds: a value computed from constants is a constant, a branch on a
 // constant is not emitted, and what follows a jump that always happens is skipped (fold = 1).
-// With fold = 0 it builds the plain code, which is what the passes of fold.c are measured against.
+// fold is a mask: 1 folds while building, 2 runs fold.c's passes on each finished function; 0
+// builds the plain code, which is what both are measured against.
 #ifndef MODAL_V3_LOWER_H
 #define MODAL_V3_LOWER_H
 
