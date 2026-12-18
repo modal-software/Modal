@@ -228,7 +228,8 @@ static void index_put(PosIndex *x, uint64_t h, uint32_t pos)
     x->slot[i] = pos + 1;
 }
 
-// Adds item `pos` (the items before it are in): grown (and every item put back) when it is half full.
+// Adds item `pos` (the items before it are in): grown (and every item put back) when it is half
+// full.
 static void index_add(const ModuleSet *ms, PosIndex *x, uint32_t pos, HashOf hash)
 {
     if (2 * (size_t)(pos + 1) > x->cap)
@@ -350,7 +351,8 @@ void modules_init(ModuleSet *ms, const char *std_dir)
         size_t n = path_normalize(ms, std_dir, canon, sizeof(canon));
         ms->std_dir = n ? str_n(canon, n) : NULL;
     }
-    // type and assert are always wanted: typeof and the type functions find std's type without a name
+    // type and assert are always wanted: typeof and the type functions find std's type without a
+    // name
     ms->std_want[0].name = "type";
     ms->std_want[0].len = 4;
     ms->std_want[1].name = "assert";
@@ -434,9 +436,10 @@ static Mod *target_unit(ModuleSet *ms)
     {
         return known;
     }
-    static const char text[] = "-- made by the compiler: the machine this program is compiled for\n"
-                               "ptr_size := 8\nword_size := 8\narch := \"x86_64\"\nos := \"linux\"\n"
-                               "has_output := true\nbig_endian := false\n";
+    static const char text[] =
+        "-- made by the compiler: the machine this program is compiled for\n"
+        "ptr_size := 8\nword_size := 8\narch := \"x86_64\"\nos := \"linux\"\n"
+        "has_output := true\nbig_endian := false\n";
     char *src = REGION_NEW(&regions[REGION_SOURCE], char, sizeof(text));
     memcpy(src, text, sizeof(text));
     Mod *m = mod_make(ms, path, path, sizeof(path) - 1, src, sizeof(text) - 1, 0, 0);
@@ -545,7 +548,8 @@ static Mod *import_target(ModuleSet *ms, Mod *m, const Node *import, const Node 
     if (!relative && len == 3 && memcmp(name, "std", 3) == 0)
     {
         char std_path[PATH_MAX];
-        int n = ms->std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", ms->std_dir) : -1;
+        int n =
+            ms->std_dir ? snprintf(std_path, sizeof(std_path), "%s/mod.modal", ms->std_dir) : -1;
         Mod *s = n > 0 && (size_t)n < sizeof(std_path) ? module_load(ms, std_path) : NULL;
         std_face_note(ms, s);
         if (s && s == ms->std_face)
@@ -625,7 +629,8 @@ static int compiler_namespace(const Mod *m, const Node *import, const Node *sel,
 {
     const Token *arg = res_tok(&m->r, import->tok);
     const char *s = tok_chars(m, import->tok);
-    if (!((arg->len == 5 && memcmp(s, "\"std\"", 5) == 0) || (arg->len == 3 && memcmp(s, "std", 3) == 0)))
+    if (!((arg->len == 5 && memcmp(s, "\"std\"", 5) == 0) ||
+          (arg->len == 3 && memcmp(s, "std", 3) == 0)))
     {
         return 0;
     }
@@ -653,7 +658,8 @@ static void bind_import(ModuleSet *ms, Mod *m, const Node *top, Node *import)
     // (sel is the node right on the import; above, the one that holds sel)
     // The walk above goes from the outermost node down: the last one seen before the import is the
     // selector on it, the one before that is its parent.
-    Mod *target = compiler_namespace(m, import, sel, above) ? NULL : import_target(ms, m, import, sel);
+    Mod *target =
+        compiler_namespace(m, import, sel, above) ? NULL : import_target(ms, m, import, sel);
     VEC_PUSH(CHECK, &m->imports, target);
     import->aux = (uint16_t)m->imports.len;
 }
@@ -706,7 +712,8 @@ static Mod *import_of(const ModuleSet *ms, const Mod *m, const Node *import)
 static int sees_inside(const ModuleSet *ms, const Mod *m, const Mod *target)
 {
     const Domain *t = &ms->domains.data[target->domain], *u = &ms->domains.data[m->domain];
-    return strncmp(u->dir, t->dir, t->dir_len) == 0 && (u->dir[t->dir_len] == '/' || u->dir[t->dir_len] == 0);
+    return strncmp(u->dir, t->dir, t->dir_len) == 0 &&
+           (u->dir[t->dir_len] == '/' || u->dir[t->dir_len] == 0);
 }
 
 static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
@@ -719,7 +726,8 @@ static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
     const char *slash = strrchr(t->dir, '/');
     size_t plen = slash ? (size_t)(slash - t->dir) : 0;
     int is_std = ms->std_dir && strcmp(t->dir, ms->std_dir) == 0; // a root wherever it lives
-    if (!is_std && (strncmp(u->dir, t->dir, plen) != 0 || (u->dir[plen] != '/' && u->dir[plen] != 0)))
+    if (!is_std &&
+        (strncmp(u->dir, t->dir, plen) != 0 || (u->dir[plen] != '/' && u->dir[plen] != 0)))
     {
         const char *parent_end = t->dir + plen;
         const char *parent = parent_end;
@@ -727,8 +735,8 @@ static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
         {
             parent--;
         }
-        mod_error(m, DIAG_DOMAIN_INTERNAL, tok, t->name, str_n(parent, (size_t)(parent_end - parent)),
-                  NULL, NULL);
+        mod_error(m, DIAG_DOMAIN_INTERNAL, tok, t->name,
+                  str_n(parent, (size_t)(parent_end - parent)), NULL, NULL);
         return 0;
     }
     return 1;
@@ -754,8 +762,8 @@ static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mod
 // In a manifest, `name := <literal>` is configuration; `name := import(...)` binds a module.
 static int is_config(const Node *decl)
 {
-    return decl->kind == AST_Define && decl->Define.value && decl->Define.value->kind != AST_FnLit &&
-           !ast_import_root(decl->Define.value);
+    return decl->kind == AST_Define && decl->Define.value &&
+           decl->Define.value->kind != AST_FnLit && !ast_import_root(decl->Define.value);
 }
 
 // Where a binding leads: `john := import("./john")` leads into john's module scope.
@@ -782,8 +790,8 @@ static int may_see(ModuleSet *ms, Mod *m, uint32_t tok, Sym *s)
         const char *name = str_n(tok_chars(m, tok), tok_len(m, tok));
         if (s->kind == SYM_CONST)
         {
-            mod_error(m, DIAG_CONFIG_NOT_FACE, tok, name, ms->domains.data[owner->domain].name, NULL,
-                      NULL);
+            mod_error(m, DIAG_CONFIG_NOT_FACE, tok, name, ms->domains.data[owner->domain].name,
+                      NULL, NULL);
             return 0;
         }
         if (s->kind == SYM_METHOD) // compile time only, like C's `static` (docs/comptime.md §2.2)
@@ -929,7 +937,8 @@ Sym *module_binding_target(ModuleSet *ms, Sym *binding)
     {
         Mod *owner = mod_at(ms, binding->unit);
         const Node *decl = binding->decl;
-        if (decl->kind != AST_Define || !decl->Define.value || decl->Define.value->kind != AST_Selector)
+        if (decl->kind != AST_Define || !decl->Define.value ||
+            decl->Define.value->kind != AST_Selector)
         {
             return NULL;
         }
@@ -1010,16 +1019,11 @@ static const struct
     {"nil_return", CONFIG_BOOL, 0},    // the compiler adds the implicit nil to return types
     {"profile", CONFIG_STRING, 0},     // which function declaration forms the domain accepts
     {"version", CONFIG_STRING, 0},     // version of the domain's contract
-    {"max_code", CONFIG_INT, 1},
-    {"max_ram", CONFIG_INT, 1},
-    {"stack", CONFIG_INT, 1},
-    {"output_buffer", CONFIG_INT, 1},
-    {"fork_message", CONFIG_INT, 1},
-    {"comptime_steps", CONFIG_INT, 1},
-    {"comptime_depth", CONFIG_INT, 1},
-    {"flash_origin", CONFIG_INT, 1},
-    {"flash_size", CONFIG_INT, 1},
-    {"ram_origin", CONFIG_INT, 1},
+    {"max_code", CONFIG_INT, 1},       {"max_ram", CONFIG_INT, 1},
+    {"stack", CONFIG_INT, 1},          {"output_buffer", CONFIG_INT, 1},
+    {"fork_message", CONFIG_INT, 1},   {"comptime_steps", CONFIG_INT, 1},
+    {"comptime_depth", CONFIG_INT, 1}, {"flash_origin", CONFIG_INT, 1},
+    {"flash_size", CONFIG_INT, 1},     {"ram_origin", CONFIG_INT, 1},
     {"ram_size", CONFIG_INT, 1},
 };
 
@@ -1038,8 +1042,10 @@ static void check_config(Mod *m, const Node *decl)
             mod_error(m, DIAG_CONFIG_BUILD_KEY, decl->tok, name, NULL, NULL, NULL);
             return;
         }
-        int is_bool = value->kind == AST_Ident && (tok_word(m, value->tok, "true") || tok_word(m, value->tok, "false"));
-        int is_int = value->kind == AST_NumberLit && !memchr(tok_chars(m, value->tok), '.', tok_len(m, value->tok));
+        int is_bool = value->kind == AST_Ident &&
+                      (tok_word(m, value->tok, "true") || tok_word(m, value->tok, "false"));
+        int is_int = value->kind == AST_NumberLit &&
+                     !memchr(tok_chars(m, value->tok), '.', tok_len(m, value->tok));
         int ok = config_keys[i].kind == CONFIG_BOOL  ? is_bool
                  : config_keys[i].kind == CONFIG_INT ? is_int
                                                      : value->kind == AST_StringLit;
@@ -1059,7 +1065,9 @@ static void check_config(Mod *m, const Node *decl)
 // The import chain a top-level declaration carries, if any.
 static Node *decl_chain(const Node *d)
 {
-    Node *expr = d->kind == AST_Define ? d->Define.value : d->kind == AST_ValDecl ? d->ValDecl.source : (Node *)d;
+    Node *expr = d->kind == AST_Define    ? d->Define.value
+                 : d->kind == AST_ValDecl ? d->ValDecl.source
+                                          : (Node *)d;
     return ast_import_root(expr) ? expr : NULL;
 }
 
@@ -1103,14 +1111,16 @@ static int std_face_link(ModuleSet *ms)
         ast_walk(m->unit.root, count_imports, &imports);
         for (Node *d = m->unit.root->Module.decls; d; d = d->next, k++)
         {
-            bindings += d->kind == AST_Define && d->Define.value && ast_import_root(d->Define.value);
+            bindings +=
+                d->kind == AST_Define && d->Define.value && ast_import_root(d->Define.value);
         }
         ms->std_all = imports != bindings || k > 64;
     }
     int found = 0, k = 0;
     for (Node *d = m->unit.root->Module.decls; d && k < 64; d = d->next, k++)
     {
-        Node *imp = d->kind == AST_Define && d->Define.value ? ast_import_root(d->Define.value) : NULL;
+        Node *imp =
+            d->kind == AST_Define && d->Define.value ? ast_import_root(d->Define.value) : NULL;
         if (!imp || (ms->std_done >> k & 1) || !std_wants(ms, m, d))
         {
             continue;
@@ -1148,7 +1158,8 @@ again:
             const char *slash = strrchr(m->unit.path, '/');
             const char *manifest = fmt("%.*s/mod.modal", slash ? (int)(slash - m->unit.path) : 1,
                                        slash ? m->unit.path : ".");
-            std_face_note(ms, module_load(ms, manifest)); // std/array.modal, loaded for a method: std's
+            std_face_note(ms,
+                          module_load(ms, manifest)); // std/array.modal, loaded for a method: std's
         }
         if (m != ms->std_face) // std's mod.modal: its bindings as they are wanted, below
         {
@@ -1178,9 +1189,10 @@ static void build_load(ModuleSet *ms)
     {
         return; // compiled on its own: an ordinary file
     }
-    const char *path = base > entry->unit.path
-                           ? fmt("%.*s/build.modal", (int)(base - entry->unit.path - 1), entry->unit.path)
-                           : "build.modal";
+    const char *path =
+        base > entry->unit.path
+            ? fmt("%.*s/build.modal", (int)(base - entry->unit.path - 1), entry->unit.path)
+            : "build.modal";
     Mod *b = module_load(ms, path);
     if (b)
     {
@@ -1218,7 +1230,8 @@ static int std_each_call(ModuleSet *ms, Mod *m, const Node *binding)
         return 0;
     }
     const Node *base = sel->Selector.target;
-    Sym *s = base->kind == AST_Ident     ? scope_find(m->r.scope, tok_chars(m, base->tok), tok_len(m, base->tok))
+    Sym *s = base->kind == AST_Ident
+                 ? scope_find(m->r.scope, tok_chars(m, base->tok), tok_len(m, base->tok))
              : base->kind == AST_Selector ? module_member(ms, m, base->Selector.target, base->tok)
                                           : NULL;
     if (s && s->kind == SYM_IMPORT)
@@ -1245,8 +1258,8 @@ int modules_link(ModuleSet *ms)
             if (!std_each_call(ms, m, e->binding))
             {
                 uint32_t tok = e->method->MethodDecl.params->Param.type->tok;
-                mod_error(m, DIAG_SELF_TYPE_NOT_EACH, tok, str_n(tok_chars(m, tok), tok_len(m, tok)),
-                          NULL, NULL, NULL);
+                mod_error(m, DIAG_SELF_TYPE_NOT_EACH, tok,
+                          str_n(tok_chars(m, tok), tok_len(m, tok)), NULL, NULL, NULL);
             }
         }
     }

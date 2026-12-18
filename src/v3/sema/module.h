@@ -27,7 +27,8 @@ struct Mod
     uint32_t domain; // the folder, an index in ModuleSet.domains
     const char *canon;
     uint32_t canon_len;
-    uint64_t dev, ino; // the file's identity: a link to a loaded file is that unit (0: made from text)
+    uint64_t dev,
+        ino; // the file's identity: a link to a loaded file is that unit (0: made from text)
     uint8_t is_manifest; // mod.modal
     uint8_t in_std;
     uint8_t is_build; // build.modal beside the entry
@@ -46,13 +47,14 @@ typedef struct
     uint32_t dir_len;
     const char *name; // its last component
     uint32_t name_len;
-    Mod *manifest;       // its mod.modal, once loaded
+    Mod *manifest; // its mod.modal, once loaded
     uint8_t manifest_tried;
 } Domain;
 
 typedef struct
 {
-    uint32_t *slot; // 1 + a position (0: empty), open addressing, a power of two at least 2x entries
+    uint32_t
+        *slot; // 1 + a position (0: empty), open addressing, a power of two at least 2x entries
     uint32_t cap;
 } PosIndex;
 

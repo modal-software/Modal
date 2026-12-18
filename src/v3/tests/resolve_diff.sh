@@ -25,8 +25,9 @@ files=("$@")
 HOOK='    if (getenv("MODAL_STOP_AFTER_DECLARE"))
     {
         /* every unit loaded and declared, imports and manifests linked: the point just before
-           the bodies are checked. The module paths of the top level (not of function or struct
-           bodies) are checked here, as link_modules would do it a moment later. */
+           the bodies are checked. The module paths of the top level (not of function, method or
+           struct bodies) are checked here, as link_modules would do it a moment later: the nodes
+           of those bodies are marked, and the runs of the others go to module_check_paths. */
         for (uint32_t hi = 0; hi < cx.nunits; hi++)
         {
             Unit *hu = &cx.units[hi];
@@ -34,19 +35,51 @@ HOOK='    if (getenv("MODAL_STOP_AFTER_DECLARE"))
             {
                 continue;
             }
-            NodeId prev = 0;
+            size_t hn = hu->nodes.size;
+            uint8_t *skip = calloc(hn + 1, 1);
+            NodeId *st = malloc(sizeof(NodeId) * (hn + 1));
             for (NodeId d = NODE(hu, hu->root)->a; d; d = NEXT(hu, d))
             {
                 const AstNode *dn = NODE(hu, d);
-                int body = dn->kind == AST_METHOD_DECL || dn->kind == AST_STRUCT_DECL ||
-                           dn->kind == AST_TYPEFN_DECL ||
-                           (dn->kind == AST_DEFINE && NODE(hu, dn->a)->kind == AST_FN_LIT);
-                if (!body)
+                if (!(dn->kind == AST_METHOD_DECL || dn->kind == AST_STRUCT_DECL ||
+                      dn->kind == AST_TYPEFN_DECL ||
+                      (dn->kind == AST_DEFINE && NODE(hu, dn->a)->kind == AST_FN_LIT)))
                 {
-                    module_check_paths(hu, prev + 1, d + 1);
+                    continue;
                 }
-                prev = d;
+                size_t sp = 0;
+                st[sp++] = d;
+                while (sp)
+                {
+                    NodeId x = st[--sp];
+                    const AstNode *xn = NODE(hu, x);
+                    skip[x] = 1;
+                    NodeId kids[2] = {xn->a, xn->b};
+                    for (int k = 0; k < 2; k++)
+                    {
+                        for (NodeId c = (ast_child_mask[xn->kind] >> k & 1) ? kids[k] : 0; c && c < x;
+                             c = NEXT(hu, c))
+                        {
+                            st[sp++] = c;
+                        }
+                    }
+                }
             }
+            for (NodeId i = 1; i < hn;)
+            {
+                NodeId j = i;
+                while (j < hn && !skip[j])
+                {
+                    j++;
+                }
+                if (j > i)
+                {
+                    module_check_paths(hu, i, j);
+                }
+                i = j + 1;
+            }
+            free(skip);
+            free(st);
         }
         fflush(stdout);
         exit(cx.errors > 0 ? 1 : 0);

@@ -354,12 +354,8 @@ static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
                  const char *domain, uint32_t domain_len)
 {
-    *r = (Resolver){.u = u,
-                    .ms = ms,
-                    .unit = unit,
-                    .file = file,
-                    .domain = domain,
-                    .domain_len = domain_len};
+    *r = (Resolver){
+        .u = u, .ms = ms, .unit = unit, .file = file, .domain = domain, .domain_len = domain_len};
     r->scope = scope_new(CHECK, NULL, bucket_count(u->root->Module.decls, 16));
 
     // Pass 1: structs, so that `name(self: T)` can attach to a T declared further down.
