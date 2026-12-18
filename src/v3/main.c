@@ -1,9 +1,14 @@
 // main.c (v3): the driver. Reads the file into the source region, then does what the flag says.
+#include "v3/ast/ast.h"
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
+#include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
+#include <limits.h>
+#include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static const char *read_file(const char *path, size_t *len)
@@ -28,6 +33,30 @@ static const char *read_file(const char *path, size_t *len)
     buf[got] = 0;
     *len = got;
     return buf;
+}
+
+// The module's name: the file's name without its extension, or its folder's for a mod.modal.
+static void unit_name(const char *path, Unit *u)
+{
+    static char canon[PATH_MAX];
+    const char *full = realpath(path, canon) ? canon : path;
+    const char *base = strrchr(full, '/');
+    base = base ? base + 1 : full;
+    if (strcmp(base, "mod.modal") == 0 && base > full + 1)
+    {
+        const char *dir_end = base - 1; // the '/' before it
+        const char *dir = dir_end;
+        while (dir > full && dir[-1] != '/')
+        {
+            dir--;
+        }
+        u->name = dir;
+        u->name_len = (uint32_t)(dir_end - dir);
+        return;
+    }
+    const char *dot = strrchr(base, '.');
+    u->name = base;
+    u->name_len = (uint32_t)(dot ? dot - base : (ptrdiff_t)strlen(base));
 }
 
 // --tokens: one line per token, for checking the scanner.
@@ -97,6 +126,12 @@ int main(int argc, char **argv)
         print_tokens(file, src, &toks);
         return diag_status();
     }
-    (void)mode;
+    Node *root = parse(file, src, &toks);
+    if (mode == AST)
+    {
+        Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
+        unit_name(path, &u);
+        ast_print_unit(&u);
+    }
     return diag_status();
 }

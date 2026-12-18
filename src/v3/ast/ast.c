@@ -55,3 +55,23 @@ void ast_walk(const Node *root, AstVisit visit, void *ctx)
         walk(root, 0, visit, ctx);
     }
 }
+
+Node *ast_import_root(Node *expr)
+{
+    while (expr)
+    {
+        switch (expr->kind)
+        {
+        case AST_Import:
+            return expr;
+        case AST_Selector:
+        case AST_ImportAll:
+        case AST_ImportPick:
+            expr = expr->kid[0]; // target, chain, chain
+            break;
+        default:
+            return NULL;
+        }
+    }
+    return NULL;
+}

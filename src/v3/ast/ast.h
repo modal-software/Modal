@@ -36,6 +36,34 @@ enum
     S1 = 2,
 };
 
+// What `aux` holds, by kind (the numbers are the same as v2's, so the trees compare).
+enum
+{
+    // Param with AST_F_PATTERN, and Pattern: how the literal reads
+    PAT_NEG = 1u << 0,    // the literal (or the range's low end) is negative
+    PAT_RANGE = 1u << 1,  // `lo..hi`, both ends included
+    PAT_NEG_HI = 1u << 2, // the high end is negative
+    PAT_OPEN = 1u << 3,   // `lo..`: no high end
+    PAT_TEXT = 1u << 4,   // a string literal
+    PAT_ANY = 1u << 5,    // `_`: every value
+    PAT_NAME = 1u << 6,   // an existing name: equal to its value
+    PAT_ENDS = 1u << 7,   // a range with a name at an end: lo, hi are expressions
+    PAT_COND = 1u << 8,   // a condition: the arm is taken when it is true
+};
+#define DECL_UNION 0x8000u // StructDecl: a union (`a: A, B, nil`); the low byte is where nil is, plus 1
+#define MAX_SIDES 60
+#define SIG_FAILS 1 // Sig: the result is `T, error`
+#define SIG_NIL 2   // Sig: the result is `T, nil`
+#define INDEX_FROM 2 // Index: `xs[a..]`
+#define INDEX_TO 4   // Index: `xs[..b]`
+#define FIELD_BODY 1 // FieldDecl: a struct's nameless field
+// Match.aux: how it was made
+#define MATCH_STATEMENT 2
+#define MATCH_STAGE 4
+#define MATCH_PARTIAL 8
+#define MATCH_OPEN(aux) (((aux) >> 8) & 0xff)
+#define MATCH_OPEN_AUX(count) ((uint16_t)(((count) > 1 ? 2 : (count)) << 8))
+
 typedef struct Node Node;
 
 // A child slot is `C, name` (one node), `L, name` (a list: the first element, chained by next) or
@@ -115,6 +143,10 @@ enum
 
 extern const AstKindInfo ast_kinds[AST__COUNT];
 extern const char *const ast_flag_printed[AST_F__COUNT]; // by bit
+
+// If `expr` is an import chain (import(x), import(x).a.b, import(x).*, import(x).(a, b)), its
+// Import node; otherwise NULL.
+Node *ast_import_root(Node *expr);
 
 // The generic walk: calls visit on the node, then on its children in order, each list element
 // after the other. visit returns the child slots to leave out (bit i for slot i).
