@@ -35,7 +35,8 @@ TypeId prim_type(const Mod *m, uint32_t tok)
         }
         if (!memcmp(s, "nil", 3))
         {
-            return T_VOID; // `nil f(...)`: no result (a type to write first, so it can be overloaded)
+            return T_VOID; // `nil f(...)`: no result (a type to write first, so it can be
+                           // overloaded)
         }
         if (s[0] == 'u' || s[0] == 'i')
         {
@@ -217,8 +218,8 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
             }
             return T_NONE;
         }
-        int struct_elem = type_kind(ts, elem) == T_STRUCT &&
-                          !(type_symbol(ts, elem)->flags & SYM_F_REGISTERS);
+        int struct_elem =
+            type_kind(ts, elem) == T_STRUCT && !(type_symbol(ts, elem)->flags & SYM_F_REGISTERS);
         if (!(type_is_int(elem) && elem != T_INT_LIT) && elem != T_BOOL && !struct_elem &&
             elem != T_STR)
         {
@@ -388,7 +389,8 @@ TypeId value_type(Ck *c, Sym *s)
         {
             return T_STR;
         }
-        if (v->kind == AST_Ident && (ck_tok_is(home, v->tok, "true") || ck_tok_is(home, v->tok, "false")))
+        if (v->kind == AST_Ident &&
+            (ck_tok_is(home, v->tok, "true") || ck_tok_is(home, v->tok, "false")))
         {
             return T_BOOL;
         }
@@ -427,8 +429,9 @@ TypeId symbol_type(Ck *c, Sym *s)
         if (is_alias(c, s)) // a name for a struct is that struct's (`pair{ ... }`, `pair.new()`)
         {
             TypeId t = alias_type(c, s);
-            return type_kind(&c->ts, t) == T_STRUCT ? type_sym(&c->ts, T_TYPE, type_symbol(&c->ts, t))
-                                                    : T_NONE;
+            return type_kind(&c->ts, t) == T_STRUCT
+                       ? type_sym(&c->ts, T_TYPE, type_symbol(&c->ts, t))
+                       : T_NONE;
         }
         return value_type(c, s);
     case SYM_IMPORT:

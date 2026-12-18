@@ -95,7 +95,8 @@ Layout layout_of(LayoutEnv *e, TypeId t)
         return l;
     }
     default:
-        return (Layout){0, 1}; // no value in memory: nothing, nil, an unsized integer, a function...
+        return (Layout){0,
+                        1}; // no value in memory: nothing, nil, an unsized integer, a function...
     }
 }
 

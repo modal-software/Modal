@@ -72,7 +72,8 @@ static void str_type(Str *s, const Mod *m, const Node *type)
             return;
         case AST_TypeName:
         {
-            const Token *first = ck_tok(m, type->tok), *last = ck_tok(m, type->tok + 2u * type->aux);
+            const Token *first = ck_tok(m, type->tok),
+                        *last = ck_tok(m, type->tok + 2u * type->aux);
             put(s, m->unit.src + first->start, (last->start + last->len) - first->start);
             return;
         }
@@ -180,7 +181,8 @@ void sig_print(Ck *c)
                 printf("config %.*s = %.*s\n", (int)k->len, m->unit.src + k->start, (int)v->len,
                        m->unit.src + v->start);
             }
-            else if (d->kind == AST_MethodDecl || (d->kind == AST_Define && !ast_import_root(d->Define.value)))
+            else if (d->kind == AST_MethodDecl ||
+                     (d->kind == AST_Define && !ast_import_root(d->Define.value)))
             {
                 sig_line_of(c, m, "", d);
             }
@@ -214,7 +216,8 @@ void sig_print(Ck *c)
                 {
                     Mod *saved = c->m;
                     c->m = u;
-                    printf("    %.*s: %s%s\n", (int)s->len, s->name, ck_type(c, value_type(c, (Sym *)s)),
+                    printf("    %.*s: %s%s\n", (int)s->len, s->name,
+                           ck_type(c, value_type(c, (Sym *)s)),
                            (s->flags & SYM_F_MUT) ? "  (writable)" : "");
                     c->m = saved;
                 }

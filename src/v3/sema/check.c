@@ -172,7 +172,8 @@ static Sym *domain_function(Ck *c, uint32_t tok) // a function of the domain's m
 {
     const Mod *man = c->ms->domains.data[c->m->domain].manifest;
     const Token *t = ck_tok(c->m, tok);
-    Sym *s = man && man != c->m ? scope_find(man->r.scope, c->m->unit.src + t->start, t->len) : NULL;
+    Sym *s =
+        man && man != c->m ? scope_find(man->r.scope, c->m->unit.src + t->start, t->len) : NULL;
     if (s && s->kind == SYM_CONST && s->decl->kind == AST_Define && s->decl->Define.value &&
         s->decl->Define.value->kind != AST_FnLit && !ast_import_root(s->decl->Define.value))
     {
@@ -186,7 +187,9 @@ static int wildcard_provides(Ck *c, uint32_t tok)
 {
     for (const Node *d = c->m->unit.root->Module.decls; d; d = d->next)
     {
-        const Node *w = d->kind == AST_ImportAll ? d : d->kind == AST_Define ? d->Define.value : NULL;
+        const Node *w = d->kind == AST_ImportAll ? d
+                        : d->kind == AST_Define  ? d->Define.value
+                                                 : NULL;
         if (w && w->kind == AST_ImportAll && module_member(c->ms, c->m, w, tok))
         {
             return 1;
@@ -236,7 +239,8 @@ static NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type)
     {
         return NAME_SYMBOL;
     }
-    if (c->implicit_self && c->has_self && c->owner && (*sym = scope_find(self_scope(c), s, t->len)))
+    if (c->implicit_self && c->has_self && c->owner &&
+        (*sym = scope_find(self_scope(c), s, t->len)))
     {
         return NAME_MEMBER;
     }
@@ -245,9 +249,10 @@ static NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type)
         return NAME_SYMBOL;
     }
     // the language's primitives, after every declaration: a program's own wins
-    if (ck_tok_is(m, tok, "sizeof") || ck_tok_is(m, tok, "alignof") || ck_tok_is(m, tok, "offsetof") ||
-        ck_tok_is(m, tok, "fieldsof") || ck_tok_is(m, tok, "load") || ck_tok_is(m, tok, "typeof") ||
-        ck_tok_is(m, tok, "trap") || ck_tok_is(m, tok, "panic") || is_int_name(c, tok))
+    if (ck_tok_is(m, tok, "sizeof") || ck_tok_is(m, tok, "alignof") ||
+        ck_tok_is(m, tok, "offsetof") || ck_tok_is(m, tok, "fieldsof") ||
+        ck_tok_is(m, tok, "load") || ck_tok_is(m, tok, "typeof") || ck_tok_is(m, tok, "trap") ||
+        ck_tok_is(m, tok, "panic") || is_int_name(c, tok))
     {
         return NAME_BUILTIN;
     }
@@ -272,8 +277,9 @@ static void report_missing(Ck *c, uint32_t tok, int is_call)
         {
             continue;
         }
-        ck_error(c, s->owner == c->owner && c->has_self ? DIAG_MEMBER_NEEDS_SELF : DIAG_MEMBER_NOT_FREE,
-                 tok, ck_text(m, tok), fn_name(s->owner), NULL, NULL);
+        ck_error(
+            c, s->owner == c->owner && c->has_self ? DIAG_MEMBER_NEEDS_SELF : DIAG_MEMBER_NOT_FREE,
+            tok, ck_text(m, tok), fn_name(s->owner), NULL, NULL);
         return;
     }
     ck_error(c, is_call ? DIAG_NOT_DECLARED_CALL : DIAG_NOT_DECLARED, tok, ck_text(m, tok), NULL,
@@ -300,7 +306,8 @@ static int is_std_path(Ck *c, Sym *s, const char *member, const char *module)
         return 0;
     }
     v = v->Selector.target;
-    return v->kind == AST_Import && (ck_tok_is(home, v->tok, "std") || ck_tok_is(home, v->tok, "\"std\""));
+    return v->kind == AST_Import &&
+           (ck_tok_is(home, v->tok, "std") || ck_tok_is(home, v->tok, "\"std\""));
 }
 
 static int is_std_print(Ck *c, Sym *s)
@@ -522,7 +529,8 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     }
     else if (type_kind(ts, from) == T_PTR && type_ref(ts, from) == to)
     {
-        snprintf(b, 200, ": it is a reference, and `*%s` is the value it points to", text ? text : "x");
+        snprintf(b, 200, ": it is a reference, and `*%s` is the value it points to",
+                 text ? text : "x");
     }
     return b;
 }
@@ -535,7 +543,8 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
     for (Node *a = args; a; a = a->next, index++)
     {
         TypeId pt = param ? param_type(c, home, param, fn->owner, 0) : T_NONE;
-        if (param && a->kind == AST_StructLit && a->aux == 3) // `sum({})`: the parameter's zero value
+        if (param && a->kind == AST_StructLit &&
+            a->aux == 3) // `sum({})`: the parameter's zero value
         {
             c->expect = pt;
         }
@@ -578,7 +587,8 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
             }
             else
             {
-                snprintf(fname, 200, "'%s' (parameter '%s')", fn_name(fn), ck_text(home, param->tok));
+                snprintf(fname, 200, "'%s' (parameter '%s')", fn_name(fn),
+                         ck_text(home, param->tok));
                 ck_error(c, DIAG_ARGUMENT_FITS, a->tok, idx, fname, ck_type(c, pt), got);
             }
         }
@@ -736,9 +746,9 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         if (k == NAME_SYMBOL || k == NAME_MEMBER)
         {
             Sym *target = resolve_target(c, s);
-            t = is_alias(c, s)                             ? alias_type(c, s)
-                : target && target->kind == SYM_STRUCT     ? type_sym(&c->ts, T_STRUCT, target)
-                                                           : check_expr(c, arg);
+            t = is_alias(c, s)                         ? alias_type(c, s)
+                : target && target->kind == SYM_STRUCT ? type_sym(&c->ts, T_STRUCT, target)
+                                                       : check_expr(c, arg);
         }
         else
         {
@@ -787,7 +797,8 @@ static TypeId check_convert(Ck *c, Node *call, TypeId to)
     Node *arg = call->Call.args;
     if (!arg || arg->next)
     {
-        ck_error(c, DIAG_CONVERT_ARGUMENTS, call->Call.callee->tok, ck_type(c, to), NULL, NULL, NULL);
+        ck_error(c, DIAG_CONVERT_ARGUMENTS, call->Call.callee->tok, ck_type(c, to), NULL, NULL,
+                 NULL);
         for (Node *a = arg; a; a = a->next)
         {
             check_expr(c, a);
@@ -827,7 +838,8 @@ static void route_output(Ck *c, uint32_t at)
     Sym *st = struct_of(c, c->locals.data[li].type);
     if (st && st->len == 3 && !memcmp(st->name, "out", 3))
     {
-        for (Sym *m = scope_find(st->members, "put", 3); m; m = m->kind == SYM_METHOD ? m->next_overload : NULL)
+        for (Sym *m = scope_find(st->members, "put", 3); m;
+             m = m->kind == SYM_METHOD ? m->next_overload : NULL)
         {
             if (m->kind == SYM_METHOD && arity_of(c, m) == 1)
             {
@@ -892,9 +904,9 @@ static TypeId check_call(Ck *c, Node *n)
             {
                 return check_convert(c, n, as_int);
             }
-            Sym *st = sym->kind == SYM_STRUCT                    ? sym
-                      : target && target->kind == SYM_STRUCT     ? target
-                                                                 : NULL;
+            Sym *st = sym->kind == SYM_STRUCT                ? sym
+                      : target && target->kind == SYM_STRUCT ? target
+                                                             : NULL;
             if (st && args && !args->next)
             {
                 TypeId at = check_expr(c, args);
@@ -928,8 +940,8 @@ static TypeId check_call(Ck *c, Node *n)
                 check_args(c, args, NULL, NULL);
                 return T_VOID;
             }
-            if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) && !is_std_path(c, sym, "put", "sys") && target &&
-                target->kind == SYM_METHOD)
+            if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) &&
+                !is_std_path(c, sym, "put", "sys") && target && target->kind == SYM_METHOD)
             {
                 return call_function(c, n, tok, target); // `f := import("./a").f`
             }
@@ -977,7 +989,8 @@ static TypeId check_call(Ck *c, Node *n)
             check_args(c, args, NULL, NULL);
             return T_I64;
         }
-        if (kind == NAME_BUILTIN || (kind == NAME_SYMBOL && is_std_print(c, sym))) // write(...), print
+        if (kind == NAME_BUILTIN ||
+            (kind == NAME_SYMBOL && is_std_print(c, sym))) // write(...), print
         {
             route_output(c, tok);
             check_args(c, args, NULL, NULL);
@@ -991,7 +1004,8 @@ static TypeId check_call(Ck *c, Node *n)
     {
         Node *target = callee->Selector.target;
         uint32_t name = callee->tok;
-        int self_target = target->kind == AST_Ident && ck_tok_is(c->m, target->tok, "self") && c->has_self;
+        int self_target =
+            target->kind == AST_Ident && ck_tok_is(c->m, target->tok, "self") && c->has_self;
         TypeId base = self_target ? self_type(c) : check_expr(c, target);
         Sym *s = struct_of(c, base);
         if (s)
@@ -1036,10 +1050,11 @@ static TypeId check_call(Ck *c, Node *n)
                 return call_function(c, n, name, fn);
             }
         }
-        else if (base != T_NONE && (base == T_STR || type_kind(&c->ts, base) == T_ARRAY ||
-                                    type_kind(&c->ts, base) == T_SLICE || type_is_slice(&c->ts, base) ||
-                                    (type_kind(&c->ts, base) == T_PTR &&
-                                     type_kind(&c->ts, type_ref(&c->ts, base)) == T_ARRAY)))
+        else if (base != T_NONE &&
+                 (base == T_STR || type_kind(&c->ts, base) == T_ARRAY ||
+                  type_kind(&c->ts, base) == T_SLICE || type_is_slice(&c->ts, base) ||
+                  (type_kind(&c->ts, base) == T_PTR &&
+                   type_kind(&c->ts, type_ref(&c->ts, base)) == T_ARRAY)))
         {
             ck_note_out(c, OUT_ARRAY_METHODS); // `xs.f(...)` is std's `f(xs, ...)` (3d)
             check_args(c, args, NULL, NULL);
@@ -1047,7 +1062,8 @@ static TypeId check_call(Ck *c, Node *n)
         }
         else if (base != T_NONE)
         {
-            ck_error(c, DIAG_VALUE_NO_METHOD, name, ck_type(c, base), ck_text(c->m, name), NULL, NULL);
+            ck_error(c, DIAG_VALUE_NO_METHOD, name, ck_type(c, base), ck_text(c->m, name), NULL,
+                     NULL);
         }
         check_args(c, args, NULL, NULL);
         return base == T_NONE ? T_NONE : T_EXTERN;
@@ -1061,7 +1077,8 @@ static TypeId check_selector(Ck *c, Node *n)
 {
     Node *target = n->Selector.target;
     uint32_t name = n->tok;
-    int self_target = target->kind == AST_Ident && ck_tok_is(c->m, target->tok, "self") && c->has_self;
+    int self_target =
+        target->kind == AST_Ident && ck_tok_is(c->m, target->tok, "self") && c->has_self;
     TypeId base = self_target ? self_type(c) : check_expr(c, target);
     Sym *s = struct_of(c, base);
     const Types *ts = &c->ts;
@@ -1266,7 +1283,8 @@ static TypeId check_binary(Ck *c, Node *n)
         return (compare || logic) ? T_BOOL : T_EXTERN;
     }
     // `<` `>` `<=` `>=` order numbers; bools, strings and structs have no order. Two integers of
-    // any widths and signs compare by their values, exactly. Arithmetic and assignment stay explicit.
+    // any widths and signs compare by their values, exactly. Arithmetic and assignment stay
+    // explicit.
     int order = op == TOK_LT || op == TOK_GT || op == TOK_LE || op == TOK_GE;
     int ints = type_is_int(l) && type_is_int(r);
     int ok = logic     ? (l == T_BOOL && r == T_BOOL)
@@ -1331,7 +1349,8 @@ static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
     }
     if (!type_is_int(index))
     {
-        ck_error(c, DIAG_INDEX_NOT_INTEGER, n->Index.index->tok, ck_type(c, index), NULL, NULL, NULL);
+        ck_error(c, DIAG_INDEX_NOT_INTEGER, n->Index.index->tok, ck_type(c, index), NULL, NULL,
+                 NULL);
         return T_NONE;
     }
     if (n->aux & (INDEX_FROM | INDEX_TO))
@@ -1441,7 +1460,8 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         {
             if (g->aux != 2 && same_text(c->m, g->tok, f->tok))
             {
-                ck_error(c, DIAG_LITERAL_FIELD_TWICE, f->tok, ck_text(c->m, f->tok), NULL, NULL, NULL);
+                ck_error(c, DIAG_LITERAL_FIELD_TWICE, f->tok, ck_text(c->m, f->tok), NULL, NULL,
+                         NULL);
                 break;
             }
         }
@@ -1466,13 +1486,15 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         int given = 0;
         for (const Node *f = n->StructLit.inits; f && !given; f = f->next)
         {
-            given = f->aux != 2 && ck_tok(c->m, f->tok)->len == ck_tok(home, m->tok)->len &&
-                    !memcmp(c->m->unit.src + ck_tok(c->m, f->tok)->start,
-                            home->unit.src + ck_tok(home, m->tok)->start, ck_tok(home, m->tok)->len);
+            given =
+                f->aux != 2 && ck_tok(c->m, f->tok)->len == ck_tok(home, m->tok)->len &&
+                !memcmp(c->m->unit.src + ck_tok(c->m, f->tok)->start,
+                        home->unit.src + ck_tok(home, m->tok)->start, ck_tok(home, m->tok)->len);
         }
         if (!given)
         {
-            ck_error(c, DIAG_LITERAL_FIELD_MISSING, n->tok, ck_text(home, m->tok), sname, NULL, NULL);
+            ck_error(c, DIAG_LITERAL_FIELD_MISSING, n->tok, ck_text(home, m->tok), sname, NULL,
+                     NULL);
         }
     }
     return type_sym(&c->ts, T_STRUCT, s);
@@ -1513,7 +1535,8 @@ static int always_returns(const Node *n)
     if (n->kind == AST_If) // both branches return
     {
         const Node *br = n->If.branches;
-        return br->Branch.other && always_returns(br->Branch.then) && always_returns(br->Branch.other);
+        return br->Branch.other && always_returns(br->Branch.then) &&
+               always_returns(br->Branch.other);
     }
     if (n->kind != AST_Block)
     {
@@ -1555,7 +1578,8 @@ static void check_return(Ck *c, const Node *at, Node *value)
         const char *hint = reference_hint(c, got, c->ret, text);
         if (text)
         {
-            ck_error(c, DIAG_RETURN_FITS_NAMED, at->tok, text, ck_type(c, c->ret), ck_type(c, got), hint);
+            ck_error(c, DIAG_RETURN_FITS_NAMED, at->tok, text, ck_type(c, c->ret), ck_type(c, got),
+                     hint);
         }
         else
         {
@@ -1579,7 +1603,8 @@ static void check_for(Ck *c, Node *n)
     int range = what->kind == AST_BinOp && ck_tok(c->m, what->tok)->kind == TOK_DOTDOT;
     if (range)
     {
-        TypeId lo = check_expr(c, what->BinOp.left), hi = check_expr(c, what->BinOp.right), t = T_NONE;
+        TypeId lo = check_expr(c, what->BinOp.left), hi = check_expr(c, what->BinOp.right),
+               t = T_NONE;
         Exact k;
         if (names == 2)
         {
@@ -1591,7 +1616,8 @@ static void check_for(Ck *c, Node *n)
         }
         else if (!type_is_int(lo) || !type_is_int(hi))
         {
-            ck_error(c, DIAG_FOR_RANGE_INTEGERS, what->tok, ck_type(c, lo), ck_type(c, hi), NULL, NULL);
+            ck_error(c, DIAG_FOR_RANGE_INTEGERS, what->tok, ck_type(c, lo), ck_type(c, hi), NULL,
+                     NULL);
         }
         else if (lo == T_INT_LIT && hi == T_INT_LIT)
         {
@@ -1611,7 +1637,8 @@ static void check_for(Ck *c, Node *n)
         }
         else
         {
-            ck_error(c, DIAG_FOR_RANGE_ONE_TYPE, what->tok, ck_type(c, lo), ck_type(c, hi), NULL, NULL);
+            ck_error(c, DIAG_FOR_RANGE_ONE_TYPE, what->tok, ck_type(c, lo), ck_type(c, hi), NULL,
+                     NULL);
         }
         push_local(c, first, t == T_NONE ? T_U64 : t, 0);
     }
@@ -1620,10 +1647,11 @@ static void check_for(Ck *c, Node *n)
         const Types *ts = &c->ts;
         TypeId xt = check_expr(c, what);
         TypeId at = type_kind(ts, xt) == T_PTR ? type_ref(ts, xt) : xt;
-        TypeId elem = at == T_STR ? T_U8
-                      : type_kind(ts, at) == T_ARRAY || type_kind(ts, at) == T_SLICE || type_is_slice(ts, at)
-                          ? type_ref(ts, at)
-                          : T_NONE;
+        TypeId elem =
+            at == T_STR ? T_U8
+            : type_kind(ts, at) == T_ARRAY || type_kind(ts, at) == T_SLICE || type_is_slice(ts, at)
+                ? type_ref(ts, at)
+                : T_NONE;
         if (xt != T_NONE && xt != T_EXTERN && elem == T_NONE)
         {
             ck_error(c, DIAG_FOR_WALKS, what->tok, ck_type(c, xt), NULL, NULL, NULL);
@@ -1659,7 +1687,8 @@ static void check_assign(Ck *c, Node *n)
 {
     Node *t = n->Assign.target, *value = n->Assign.value;
     const Types *ts = &c->ts;
-    TypeId base = T_NONE, target = t->kind == AST_Index ? check_index(c, t, &base) : check_expr(c, t);
+    TypeId base = T_NONE,
+           target = t->kind == AST_Index ? check_index(c, t, &base) : check_expr(c, t);
     c->expect = target;
     TypeId vt = check_expr(c, value);
     char tmp[1];
@@ -1678,9 +1707,10 @@ static void check_assign(Ck *c, Node *n)
         const NodeInfo *i = ck_info(c, named, 0);
         afield = i && i->ref && i->ref->kind == SYM_FIELD ? i->ref : NULL;
     }
-    int by_pointer = t->kind == AST_Index && ((type_kind(ts, base) == T_PTR &&
-                                               type_kind(ts, type_ref(ts, base)) == T_ARRAY) ||
-                                              type_kind(ts, base) == T_DYN_MUT);
+    int by_pointer =
+        t->kind == AST_Index &&
+        ((type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY) ||
+         type_kind(ts, base) == T_DYN_MUT);
     const char *name = ck_text(c->m, t->kind == AST_Index ? named->tok : t->tok);
     if (afield)
     {
@@ -1708,8 +1738,8 @@ static void check_assign(Ck *c, Node *n)
              (named->kind != AST_Ident || !local || type_kind(ts, base) != T_ARRAY))
     {
         ck_error(c,
-                 base == T_STR                  ? DIAG_ASSIGN_BYTES
-                 : type_is_slice(ts, base)      ? DIAG_ASSIGN_SLICE
+                 base == T_STR                        ? DIAG_ASSIGN_BYTES
+                 : type_is_slice(ts, base)            ? DIAG_ASSIGN_SLICE
                  : base == T_NONE || base == T_EXTERN ? DIAG_ASSIGN_ELEMENTS_OF
                                                       : DIAG_ASSIGN_ELEMENTS_OF,
                  n->tok, NULL, NULL, NULL, NULL);
@@ -1718,8 +1748,8 @@ static void check_assign(Ck *c, Node *n)
     {
         if (!local->mut)
         {
-            ck_error(c, DIAG_IMMUTABLE_ELEMENTS, n->tok, local->param ? "parameter " : "local ", name,
-                     NULL, NULL);
+            ck_error(c, DIAG_IMMUTABLE_ELEMENTS, n->tok, local->param ? "parameter " : "local ",
+                     name, NULL, NULL);
         }
         else if (!fits(c, vt, target))
         {
@@ -1750,7 +1780,8 @@ static void check_assign(Ck *c, Node *n)
         ck_error(c, DIAG_ASSIGN_TARGET, n->tok, NULL, NULL, NULL, NULL);
     }
     else if (!local && t->kind == AST_Ident && ck_info(c, t, 0) && ck_info(c, t, 0)->ref &&
-             ck_info(c, t, 0)->ref->kind == SYM_CONST && !(ck_info(c, t, 0)->ref->flags & SYM_F_MUT))
+             ck_info(c, t, 0)->ref->kind == SYM_CONST &&
+             !(ck_info(c, t, 0)->ref->flags & SYM_F_MUT))
     {
         ck_error(c, DIAG_IMMUTABLE_DECLARED, n->tok, "", name, NULL, NULL);
     }
@@ -1848,7 +1879,8 @@ static TypeId check_local_decl(Ck *c, Node *n)
         {
             const char *text = value_text(c, init);
             const char *hint = reference_hint(c, got, declared, text);
-            ck_error(c, DIAG_INITIALIZE_FITS, init->tok, ck_type(c, declared), ck_type(c, got), hint, NULL);
+            ck_error(c, DIAG_INITIALIZE_FITS, init->tok, ck_type(c, declared), ck_type(c, got),
+                     hint, NULL);
         }
         else
         {
@@ -1873,7 +1905,9 @@ static TypeId check_zero_literal(Ck *c, Node *n, TypeId want)
     else
     {
         ck_error(c, DIAG_ZERO_BAD_TYPE, n->tok, ck_type(c, want),
-                 type_kind(&c->ts, want) == T_ARRAY ? " (an array is not assigned whole: `T a = {}` declares one zero)" : "",
+                 type_kind(&c->ts, want) == T_ARRAY
+                     ? " (an array is not assigned whole: `T a = {}` declares one zero)"
+                     : "",
                  NULL, NULL);
     }
     return T_NONE;
@@ -2025,7 +2059,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         TypeId pt = param_type(c, c->m, p, owner, 1);
         if (dyn_only(c, pt) && (p->flags & AST_F_MUT))
         {
-            ck_error(c, DIAG_DYN_ONLY, p->tok, NULL, NULL, NULL, NULL); // `[..]u32 xs`: read, never written
+            ck_error(c, DIAG_DYN_ONLY, p->tok, NULL, NULL, NULL,
+                     NULL); // `[..]u32 xs`: read, never written
         }
         push_local(c, p->tok, pt, (p->flags & AST_F_MUT) != 0);
         Local *l = &c->locals.data[c->locals.len - 1];
@@ -2087,7 +2122,8 @@ void check_field_decl(Ck *c, Node *decl, Sym *owner)
         TypeId got = check_expr(c, init);
         if (!fits(c, got, declared))
         {
-            ck_error(c, DIAG_INITIALIZE_FITS, init->tok, ck_type(c, declared), ck_type(c, got), "", NULL);
+            ck_error(c, DIAG_INITIALIZE_FITS, init->tok, ck_type(c, declared), ck_type(c, got), "",
+                     NULL);
         }
         else
         {
@@ -2131,7 +2167,9 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
         {
             break;
         }
-        Sym *s = enclosing ? NULL : scope_find(c->m->r.scope, ck_text(c->m, decl->tok), ck_tok(c->m, decl->tok)->len);
+        Sym *s = enclosing ? NULL
+                           : scope_find(c->m->r.scope, ck_text(c->m, decl->tok),
+                                        ck_tok(c->m, decl->tok)->len);
         TypeId t = check_expr(c, v);
         if (s && s->decl == decl)
         {
@@ -2140,9 +2178,11 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
         }
         Exact e;
         if (!enclosing && t == T_INT_LIT && !c->m->is_manifest &&
-            (!exact_value(c, c->m, v, &e) || e < -(Exact)0x8000000000000000ull || e > (Exact)UINT64_MAX))
+            (!exact_value(c, c->m, v, &e) || e < -(Exact)0x8000000000000000ull ||
+             e > (Exact)UINT64_MAX))
         {
-            ck_error(c, DIAG_CONSTANT_TOO_LARGE, decl->tok, ck_text(c->m, decl->tok), NULL, NULL, NULL);
+            ck_error(c, DIAG_CONSTANT_TOO_LARGE, decl->tok, ck_text(c->m, decl->tok), NULL, NULL,
+                     NULL);
         }
         break;
     }
@@ -2166,10 +2206,12 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
     case AST_TypeAlias:
     {
         if (resolve_type(c, c->m, decl->TypeAlias.type, NULL, 1) == T_NONE &&
-            decl->TypeAlias.type->kind == AST_TypeName && ck_tok(c->m, decl->TypeAlias.type->tok)->len == ck_tok(c->m, decl->tok)->len &&
+            decl->TypeAlias.type->kind == AST_TypeName &&
+            ck_tok(c->m, decl->TypeAlias.type->tok)->len == ck_tok(c->m, decl->tok)->len &&
             same_text(c->m, decl->TypeAlias.type->tok, decl->tok))
         {
-            ck_error(c, DIAG_TYPE_ALIAS_SELF, decl->tok, ck_text(c->m, decl->tok), NULL, NULL, NULL);
+            ck_error(c, DIAG_TYPE_ALIAS_SELF, decl->tok, ck_text(c->m, decl->tok), NULL, NULL,
+                     NULL);
         }
         break;
     }
@@ -2279,7 +2321,8 @@ static uint32_t text_hash(const char *p, size_t n)
 
 static int is_function_decl(const Node *d)
 {
-    return d->kind == AST_MethodDecl || (d->kind == AST_Define && d->Define.value && d->Define.value->kind == AST_FnLit);
+    return d->kind == AST_MethodDecl ||
+           (d->kind == AST_Define && d->Define.value && d->Define.value->kind == AST_FnLit);
 }
 
 static uint32_t body_order(Ck *c, Node ***out)
@@ -2288,7 +2331,8 @@ static uint32_t body_order(Ck *c, Node ***out)
     uint32_t n = (uint32_t)count_list(m->unit.root->Module.decls);
     Node **decls = REGION_NEW(CHECK, Node *, n + 1), **placed = REGION_NEW(CHECK, Node *, n + 1);
     uint8_t *state = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    uint32_t *next = REGION_ZNEW(CHECK, uint32_t, n + 1), *last = REGION_ZNEW(CHECK, uint32_t, n + 1);
+    uint32_t *next = REGION_ZNEW(CHECK, uint32_t, n + 1),
+             *last = REGION_ZNEW(CHECK, uint32_t, n + 1);
     uint32_t cap = 16;
     while (cap < n * 2 + 2)
     {
@@ -2378,7 +2422,8 @@ static uint32_t body_order(Ck *c, Node ***out)
                     for (uint32_t s = h & (cap - 1); slot[s]; s = (s + 1) & (cap - 1))
                     {
                         const Token *g = ck_tok(m, decls[slot[s] - 1]->tok);
-                        if (g->len == k->len && !memcmp(m->unit.src + g->start, m->unit.src + k->start, k->len))
+                        if (g->len == k->len &&
+                            !memcmp(m->unit.src + g->start, m->unit.src + k->start, k->len))
                         {
                             f->chain = slot[s];
                             break;

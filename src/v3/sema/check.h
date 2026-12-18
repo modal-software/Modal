@@ -25,7 +25,7 @@ enum
 #define X(id, name) OUT_##id##_BIT_,
     CHECK_OUT(X)
 #undef X
-        OUT__COUNT,
+    OUT__COUNT,
 };
 enum
 {

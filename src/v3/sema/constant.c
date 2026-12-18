@@ -25,10 +25,10 @@ static int number_value(const char *s, uint32_t len, uint64_t *out, int *overflo
         {
             continue;
         }
-        int d = ch >= '0' && ch <= '9'                       ? ch - '0'
-                : base == 16 && ch >= 'a' && ch <= 'f'       ? ch - 'a' + 10
-                : base == 16 && ch >= 'A' && ch <= 'F'       ? ch - 'A' + 10
-                                                             : -1;
+        int d = ch >= '0' && ch <= '9'                 ? ch - '0'
+                : base == 16 && ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+                : base == 16 && ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
+                                                       : -1;
         if (d < 0)
         {
             return 0;
@@ -77,7 +77,8 @@ static int is_local(Ck *c, const Mod *home, const Node *n)
     for (uint32_t i = c->locals.len; i-- > 0;)
     {
         const Token *l = ck_tok(home, c->locals.data[i].tok);
-        if (l->len == t->len && memcmp(home->unit.src + l->start, home->unit.src + t->start, t->len) == 0)
+        if (l->len == t->len &&
+            memcmp(home->unit.src + l->start, home->unit.src + t->start, t->len) == 0)
         {
             return 1;
         }
@@ -221,7 +222,7 @@ int length_value(Ck *c, Mod *home, const Node *n, Exact *out)
         }
         Mod *h = mod_at(c->ms, s->unit);
         const Node *d = s->decl;
-        const Node *init = d->kind == AST_Define                                  ? d->Define.value
+        const Node *init = d->kind == AST_Define                                 ? d->Define.value
                            : d->kind == AST_FieldDecl && !(d->flags & AST_F_MUT) ? d->FieldDecl.init
                                                                                  : NULL;
         if (!init || c->depth >= 64)

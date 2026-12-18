@@ -38,13 +38,13 @@ struct Ck
     ModuleSet *ms;
     Types ts;
     LayoutEnv lay;
-    Mod *m; // the unit being checked
-    Sym *owner;      // the struct that owns the callable being checked (NULL: the module)
-    Sym *fn;         // the function whose body is checked
-    int has_self;    // the callable declares `self`
+    Mod *m;            // the unit being checked
+    Sym *owner;        // the struct that owns the callable being checked (NULL: the module)
+    Sym *fn;           // the function whose body is checked
+    int has_self;      // the callable declares `self`
     int implicit_self; // domain config: a bare member name stands for self.name
-    int in_body;     // inside a function (locals are looked up)
-    TypeId ret;      // declared result of the callable being checked
+    int in_body;       // inside a function (locals are looked up)
+    TypeId ret;        // declared result of the callable being checked
     int fails, gives_nil;
     VEC(Local) locals;
     uint32_t block_base; // first local of the innermost block
@@ -64,7 +64,7 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
               const char *a3);
 const char *ck_text(const Mod *m, uint32_t tok); // the token's text, NUL-terminated
 const char *ck_type(Ck *c, TypeId t);
-const char *ck_text_n(const char *s, uint32_t len);            // a type's spelling, NUL-terminated
+const char *ck_text_n(const char *s, uint32_t len); // a type's spelling, NUL-terminated
 static inline const Token *ck_tok(const Mod *m, uint32_t tok)
 {
     return &m->unit.toks[tok];
@@ -81,14 +81,14 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud);
 TypeId alias_type(Ck *c, Sym *s);
 int is_alias(Ck *c, Sym *s);
 TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud);
-TypeId value_type(Ck *c, Sym *s);       // the type of a field or module-level value
-TypeId symbol_type(Ck *c, Sym *s);      // a declaration named as a value
-TypeId fn_ret_type(Ck *c, Sym *fn);     // a function's result
-Sym *struct_of(Ck *c, TypeId t);        // the struct of a struct or a pointer to one; else NULL
-Sym *resolve_target(Ck *c, Sym *s);     // an import binding's target (or s itself)
-const Node *fn_node(const Sym *fn);     // the MethodDecl or FnLit of a callable
-Node *fn_params(Ck *c, const Sym *fn);         // its parameters after `self`
-int fn_is_generic(Ck *c, Sym *fn);      // a signature that names a type a call gives
+TypeId value_type(Ck *c, Sym *s);      // the type of a field or module-level value
+TypeId symbol_type(Ck *c, Sym *s);     // a declaration named as a value
+TypeId fn_ret_type(Ck *c, Sym *fn);    // a function's result
+Sym *struct_of(Ck *c, TypeId t);       // the struct of a struct or a pointer to one; else NULL
+Sym *resolve_target(Ck *c, Sym *s);    // an import binding's target (or s itself)
+const Node *fn_node(const Sym *fn);    // the MethodDecl or FnLit of a callable
+Node *fn_params(Ck *c, const Sym *fn); // its parameters after `self`
+int fn_is_generic(Ck *c, Sym *fn);     // a signature that names a type a call gives
 int fits(Ck *c, TypeId from, TypeId to);
 int is_any_ref(Ck *c, TypeId t); // `*any`: any reference is one
 const char *fn_name(const Sym *s);

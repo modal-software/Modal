@@ -128,8 +128,8 @@ char *type_str(const Types *ts, TypeId t, char *buf, size_t cap)
         else if (k == T_PTR || k == T_SLICE || k == T_DYN || k == T_DYN_MUT)
         {
             n += (size_t)snprintf(buf + n, cap - n, "%s",
-                                  k == T_PTR   ? "*"
-                                  : k == T_DYN ? "[..]"
+                                  k == T_PTR       ? "*"
+                                  : k == T_DYN     ? "[..]"
                                   : k == T_DYN_MUT ? "*[..]"
                                                    : "[]");
             t = type_ref(ts, t);
