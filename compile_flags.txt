@@ -1,4 +1,4 @@
 -std=c17
+-D_GNU_SOURCE
 -I.
--Isrc/v1/compiler
 -Isrc
