@@ -1,0 +1,6 @@
+-- a definition that takes every value before a clause with a pattern: the clause never runs
+u8 f(u8 n): n
+u8 f(u8 0): 1
+main(): u8 {
+    return f(7)
+}

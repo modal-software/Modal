@@ -1,0 +1,8 @@
+-- inside a struct, `self` is typed as the struct itself
+point: struct {
+    u8 x,
+    u8 get(self: u16): 1
+}
+main(): u8 {
+    return 0
+}

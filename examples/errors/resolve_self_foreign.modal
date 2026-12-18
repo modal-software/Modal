@@ -1,0 +1,9 @@
+-- `self` must be this module or a struct of this file
+other: struct {
+    u8 a,
+}
+show(self: u8) {
+}
+main(): u8 {
+    return 0
+}

@@ -2,6 +2,7 @@
 #include "v3/ast/ast.h"
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
+#include "v3/sema/resolve.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
@@ -90,7 +91,8 @@ int main(int argc, char **argv)
     {
         CHECK,
         TOKENS,
-        AST
+        AST,
+        RESOLVE
     } mode = CHECK;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
@@ -102,6 +104,14 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--ast") == 0)
         {
             mode = AST;
+        }
+        else if (strcmp(argv[i], "--resolve") == 0)
+        {
+            mode = RESOLVE;
+        }
+        else if (strcmp(argv[i], "--warn") == 0)
+        {
+            diag_warnings = 1;
         }
         else if (argv[i][0] == '-' || path)
         {
@@ -140,6 +150,13 @@ int main(int argc, char **argv)
         Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
         unit_name(path, &u);
         ast_print_unit(&u);
+    }
+    else if (mode == RESOLVE) // (also after a parse error, as v2 does: the tree is what parsed)
+    {
+        Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
+        unit_name(path, &u);
+        Resolver r;
+        resolve_unit(&r, &u, file);
     }
     return diag_status();
 }
