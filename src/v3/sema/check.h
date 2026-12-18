@@ -39,7 +39,9 @@ uint32_t classify_set(const ModuleSet *ms);
 // Prints the categories of `mask`, space separated, in one line ("-" when there are none).
 void classify_print(uint32_t mask);
 
-// Checks the bodies of every unit of the set. Returns the errors reported.
-int check_set(ModuleSet *ms);
+// Checks the declarations and then the bodies of every unit of the set. Returns the errors
+// reported; *out_mask gets the categories met while checking that the stage does not cover.
+// With --sig, the contract is printed after.
+int check_set(ModuleSet *ms, uint32_t *out_mask, int sig);
 
 #endif

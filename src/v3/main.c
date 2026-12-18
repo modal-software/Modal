@@ -153,13 +153,14 @@ int main(int argc, char **argv)
             return diag_status();
         }
         modules_link(&ms);
+        uint32_t out = 0;
         if (mode != RESOLVE && !ms.errors)
         {
-            check_set(&ms);
+            check_set(&ms, &out, mode == SIG && !diag_count());
         }
         if (classify)
         {
-            classify_print(classify_set(&ms));
+            classify_print(classify_set(&ms) | out);
         }
         return diag_status();
     }

@@ -43,6 +43,11 @@ struct Sym
     Scope *members;     // a struct's scope
     Sym *next;          // in its bucket
     Sym *next_overload; // the next definition of the same name (of one `T name(...)`)
+    // what the check learns (types.h): 1 + the index of a struct in the type table (0: none yet);
+    // the type of a module-level value (vstate 0: not read yet, 1: being read, 2: read)
+    uint32_t tref;
+    uint32_t vtype;
+    uint8_t vstate;
 };
 
 struct Scope
