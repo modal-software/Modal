@@ -1,0 +1,9 @@
+// diag.def (v3): every diagnostic, written once. A diagnostic is a value: its code, its status,
+// and a text whose holes ({0}, {1}, ...) are filled from the value's arguments. Nothing else in
+// the compiler builds error text by hand.
+//
+//   DIAG(name, status, "text")
+//
+// status: the process exit status when this is the first error (65 = data error, 66 = no input).
+DIAG(NO_INPUT, 66, "cannot read '{0}'")
+DIAG(USAGE, 64, "usage: modal3 <file.modal>")

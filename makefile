@@ -60,6 +60,16 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 	./src/v2/tools/stencilgen $(NATIVE)/stencils_$*.o $* > $@.tmp && mv $@.tmp $@
 	rm -f $(NATIVE)/stencils_$*.o
 
+# v3 (docs/v3.md): the compiler rewritten in C, built beside v2 as ./modal3 until it replaces it.
+V3_SRCS = $(wildcard ./src/v3/*.c ./src/v3/*/*.c)
+V3_HDRS = $(wildcard ./src/v3/*/*.h ./src/v3/defs/*.def)
+V3_CFLAGS = -Wall -Wextra -Werror -O2 -g -std=c17 -I src -D_GNU_SOURCE
+
+v3: modal3
+
+modal3: $(V3_SRCS) $(V3_HDRS)
+	$(CC) $(V3_CFLAGS) $(V3_SRCS) -o ./modal3
+
 run: modal
 	clear; ./modal --run ./examples/secret.modal
 

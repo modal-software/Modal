@@ -1,0 +1,30 @@
+// vec.h (v3): a growable array that lives in a region. It grows in place when it is the last
+// thing in the region, and moves (once per doubling) otherwise. There is no free: the region is
+// dropped whole with its phase.
+#ifndef MODAL_V3_VEC_H
+#define MODAL_V3_VEC_H
+
+#include "v3/base/region.h"
+#include <string.h>
+
+#define VEC(T)                                                                                     \
+    struct                                                                                         \
+    {                                                                                              \
+        T *data;                                                                                   \
+        uint32_t len, cap;                                                                         \
+    }
+
+void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align);
+
+#define VEC_PUSH(r, v, x)                                                                          \
+    do                                                                                             \
+    {                                                                                              \
+        if ((v)->len == (v)->cap)                                                                  \
+        {                                                                                          \
+            vec_grow_((r), (void **)&(v)->data, &(v)->cap, sizeof(*(v)->data),                     \
+                      _Alignof(__typeof__(*(v)->data)));                                           \
+        }                                                                                          \
+        (v)->data[(v)->len++] = (x);                                                               \
+    } while (0)
+
+#endif
