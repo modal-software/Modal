@@ -4,7 +4,9 @@
 //   modal3-mirx1 --bench    the measurements (best of 5)
 #include "v3/mir/mir.h"
 
+#include <dlfcn.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -104,6 +106,46 @@ static MirFunc optimized(const MirFunc *f)
     return g;
 }
 
+// The C path: emit, compile with gcc -O2 into a shared object, load it.
+typedef int64_t (*CFn)(const int64_t *);
+
+static char tmpdir[256];
+
+static CFn compile_c(const MirFunc *f, const char *name)
+{
+    if (!tmpdir[0])
+    {
+        const char *t = getenv("TMPDIR");
+        snprintf(tmpdir, sizeof(tmpdir), "%s/mirx1-XXXXXX", t ? t : "/tmp");
+        if (!mkdtemp(tmpdir))
+        {
+            perror("mkdtemp");
+            exit(1);
+        }
+    }
+    char src[300], so[300], cmd[800];
+    snprintf(src, sizeof(src), "%s/%s.c", tmpdir, name);
+    snprintf(so, sizeof(so), "%s/%s.so", tmpdir, name);
+    FILE *out = fopen(src, "w");
+    mir_emit_c_prelude(out);
+    mir_emit_c(out, f, name);
+    fclose(out);
+    snprintf(cmd, sizeof(cmd), "gcc -O2 -shared -fPIC -o %s %s", so, src);
+    if (system(cmd) != 0)
+    {
+        printf("FAIL: gcc rejected %s\n", src);
+        exit(1);
+    }
+    void *h = dlopen(so, RTLD_NOW);
+    CFn fn = h ? (CFn)dlsym(h, name) : NULL;
+    if (!fn)
+    {
+        printf("FAIL: cannot load %s\n", so);
+        exit(1);
+    }
+    return fn;
+}
+
 #define N_SUM 1000
 static int64_t array[N_SUM + 1];
 
@@ -135,6 +177,11 @@ int main(int argc, char **argv)
         MirFunc o = optimized(&p->f);
         check(what, "interp after fold+dce", interp_run(&o, cases[c].args), cases[c].want);
         check(what, "fold+dce length", o.len, p->opt_len);
+        char name[64];
+        snprintf(name, sizeof(name), "%s_%zu", p->name, c);
+        check(what, "C emitted, gcc -O2", compile_c(&p->f, name)(cases[c].args), cases[c].want);
+        snprintf(name, sizeof(name), "%s_%zu_opt", p->name, c);
+        check(what, "C emitted after fold+dce", compile_c(&o, name)(cases[c].args), cases[c].want);
         free(o.code);
     }
     printf(failures ? "x1: %d FAILED\n" : "x1: all paths agree\n", failures);
