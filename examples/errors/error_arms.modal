@@ -1,0 +1,15 @@
+-- the arms of a stage on a call that can fail: one pattern each, a type, `error`, or a name
+fails(u8 n): u8, error { return n }
+add(u8 a, u8 b): u8 { return a + b }
+two(u8 n): u8 {
+    return fails(n).((u8, error): 1)
+}
+literal(u8 n): u8 {
+    return fails(n).(300: 1, error: 0)
+}
+function(u8 n): u8 {
+    return fails(n).(u8: add, error: 0)
+}
+main(): u8 {
+    return 0
+}

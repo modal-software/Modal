@@ -8,7 +8,7 @@
 
 // The value of an integer literal: decimal, or hexadecimal after 0x, `_` allowed between digits.
 // 0 if the text is not one (a fraction); *overflow when it does not fit 64 bits.
-static int number_value(const char *s, uint32_t len, uint64_t *out, int *overflow)
+int number_value(const char *s, uint32_t len, uint64_t *out, int *overflow)
 {
     uint64_t v = 0;
     int over = 0, base = 10, any = 0;

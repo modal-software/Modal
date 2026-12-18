@@ -19,6 +19,8 @@ typedef struct
     uint8_t param;   // a parameter, not a local declared in the body
     uint8_t bound;   // bound with `name := value`: immutable (2: a `for`'s name)
     uint64_t below;  // an index in range: a `for` over an array of this many (0: not known)
+    uint8_t side;    // inside an arm that opened this union: 1 + the side that is open (0: none)
+    Sym *err_of;     // `n, e := f()`: the function whose error `e` holds
 } Local;
 
 // What a checked node is known by (the tables of v2's unit->types and unit->refs, only for the
@@ -30,8 +32,12 @@ typedef struct
     TypeId type;
     int64_t value; // a size query (sizeof...): the number it is, when known
     uint8_t known;
+    int8_t side; // a value given where a union is expected, or an arm's pattern: 1 + its side
+    int8_t open; // a name read where a side is open: 1 + that side (its field is `ref`)
 } NodeInfo;
 
+#define CK_COVER_LEVELS 32
+typedef struct ResultUnion ResultUnion;
 typedef struct Ck Ck;
 extern Ck *ck_result; // the checker of the last check_set, for typed.c
 struct Ck
@@ -56,13 +62,36 @@ struct Ck
     // the node table
     NodeInfo *info;
     uint32_t info_cap, info_used;
+    VEC(ResultUnion *) anon_unions; // the unions results made (unions.c)
+    // placement (stage 3b)
+    Sym *placed_owner; // check_register's count of the fields with an offset, of this struct
+    int placed_count;
+    // arms and unions (stage 3b)
+    TypeId arm_want;               // the union a match that is a value is expected to give
+    void *covers[CK_COVER_LEVELS]; // the covers of the matches being checked, by depth
+    int match_depth;               // matches inside arms of matches
+    const Node *handled;           // the call whose error (or nil) the construct around it takes
+    int self_side;                 // in an arm of `if *self { ... }`: 1 + the side open
+    int var_side;                  // in an arm that opened a module's variable: 1 + the side open
+    Sym *open_var;                 // that variable
     // domain configuration read once per module
     uint32_t depth;
 };
 
+typedef enum
+{
+    NAME_MISSING,
+    NAME_LOCAL,
+    NAME_SELF,
+    NAME_BUILTIN,
+    NAME_SYMBOL,
+    NAME_MEMBER,
+    NAME_WILDCARD,
+} NameKind;
+
 // ---- diagnostics
 void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1, const char *a2,
-              const char *a3);
+              const char *a3); // (a code whose status is 0 is a warning: it is not counted)
 const char *ck_text(const Mod *m, uint32_t tok); // the token's text, NUL-terminated
 const char *ck_type(Ck *c, TypeId t);
 const char *ck_text_n(const char *s, uint32_t len); // a type's spelling, NUL-terminated
@@ -96,11 +125,84 @@ const char *fn_name(const Sym *s);
 void check_field_decl(Ck *c, Node *decl, Sym *owner);
 
 // ---- constants (constant.c)
+Exact cv_value(TypeId t, uint64_t v); // clauses_check.c: a value as a cover orders it
+Exact cv_min(TypeId t);
+Exact cv_max(TypeId t);
 int exact_value(Ck *c, Mod *home, const Node *n, Exact *out);
 int in_bounds(Ck *c, const Node *n, TypeId type);
 int check_bounds(Ck *c, const Node *n, TypeId type);
 int length_value(Ck *c, Mod *home, const Node *n, Exact *out);
 int type_range(TypeId t, Exact *lo, Exact *hi, int *bits);
+
+// ---- names and locals (check.c), for the parts of the check kept in their own files
+NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type);
+int local_find(Ck *c, uint32_t tok);
+void push_local(Ck *c, uint32_t tok, TypeId type, int mut);
+TypeId set_type(Ck *c, const Node *n, TypeId t);
+int same_text(const Mod *m, uint32_t a, uint32_t b);
+TypeId self_type(Ck *c);
+int fn_fails(Sym *fn); // the result says `, error`
+int fn_nil(Sym *fn);   // the result says `, nil`
+void ck_note_use(Ck *c, Sym *member);
+void check_return(Ck *c, const Node *at, Node *value);
+TypeId define_with_error(Ck *c, Node *define, TypeId type);
+void error_goes_up(Ck *c, uint32_t at, Sym *fn);
+uint64_t error_id(const Sym *s); // the number of an error's name: unique, never 0
+
+#define OPEN_SELF -2 // a match opened `self` (the local's index otherwise; -1: none)
+#define OPEN_VAR -3  // a match opened a module's variable
+
+// ---- unions, U2 (unions.c)
+int union_sym(const Sym *s);
+int union_type(Ck *c, TypeId t);
+int union_nil(const Sym *st);
+Sym *union_field(Ck *c, Sym *st, int side, int *count);
+int union_sides(Ck *c, Sym *st);
+TypeId side_type(Ck *c, Sym *st, int side);
+void side_text(Ck *c, Sym *st, int side, char *buf, size_t cap);
+void sides_text(Ck *c, Sym *st, char *buf, size_t cap); // `u64, text or nil`
+int side_for(Ck *c, Sym *st, TypeId have);
+void check_union_decl(Ck *c, const Node *decl, Sym *st);
+#define MAX_RESULT_SIDES 8
+TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud);
+TypeId give_side(Ck *c, Node *n, TypeId have, TypeId want);
+TypeId read_open(Ck *c, Node *n, TypeId t, int side);
+Sym *open_union(Ck *c, Node *match, int ns, TypeId *types, int *local, Sym **var);
+int side_named(Ck *c, const Node *pat, Sym *st);
+int is_named_type(Ck *c, const Node *n, TypeId *type); // a name of a type, as a pattern writes it
+
+// ---- arms (arms.c)
+TypeId check_arms(Ck *c, Node *n, TypeId want); // a match, a stage, or what a stage is
+TypeId check_match(Ck *c, Node *n);
+int is_statement(const Node *result); // a block, a return, an assignment, a declaration, a loop
+int call_gives_nil(Ck *c, const Node *call);
+TypeId check_error_match(Ck *c, Node *n);
+int call_fails(Ck *c,
+               Node *call); // a call (not checked yet) of a function that says `, error`/`, nil`
+
+// ---- patterns (clauses_check.c)
+typedef struct
+{
+    enum
+    {
+        PATTERN_VALUE = 1,
+        PATTERN_RANGE,
+        PATTERN_TEXT,
+    } kind;
+    uint64_t lo, hi;
+    uint32_t tok;
+} CkPattern;
+int pattern_check_param(Ck *c, const Node *param, TypeId type); // a clause's pattern, loud
+int arm_pattern(Ck *c, const Node *pat, TypeId type, CkPattern *out);
+int arm_pattern_loud(Ck *c, const Node *pat, TypeId type, CkPattern *out);
+int ends_pattern(Ck *c, const Node *pn, TypeId type, CkPattern *out, int loud);
+int pattern_const(Ck *c, const Node *e, TypeId type, uint64_t *v);
+int ty_signed(TypeId t);
+uint64_t ty_max(TypeId t);
+
+// ---- placement (placement.c)
+void check_register(Ck *c, const Node *decl, Sym *owner, TypeId declared);
+void check_device(Ck *c, const Node *decl, TypeId declared);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

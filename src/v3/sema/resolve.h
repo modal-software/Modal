@@ -73,6 +73,10 @@ Node *callable_params(const Node *decl);
 // The result type of a callable declaration; NULL when it has none.
 Node *callable_ret(const Node *decl);
 
+// A number's value (decimal or hex, `_` allowed); 0 when it is not one. `*overflow` says it does
+// not fit 64 bits (constant.c).
+int number_value(const char *s, uint32_t len, uint64_t *out, int *overflow);
+
 // ---- clause.c
 int clause_has_patterns(const Node *params);
 // Would a definition with parameters `mine` repeat one of the group that starts at `first`?

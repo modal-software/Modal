@@ -67,9 +67,11 @@ first_line() {
 all_lines() {
     grep -a "^\(error\|warning\) \[" "$1" | sed -e 's/^\([a-z]*\) \[\(.*\):\([0-9]*\):[0-9]*\].*$/\1 \2:\3/' | sort
 }
-# the contract's lines up to the marker, effects and errors lines out, kinds cut off
+# the contract's lines up to the marker, effects and errors lines out, kinds cut off (and the lines
+# that say why a kind is what it is, indented deeper than a signature)
 sig_lines() {
-    sed -e '/^== end sig$/,$d' "$1" | grep -a -v '^ *\(effects\|errors\):' | sed -e 's/\([^ ]\)  .*$/\1/'
+    sed -e '/^== end sig$/,$d' "$1" | grep -a -v '^ *\(effects\|errors\):' | grep -a -v '^    ' |
+        sed -e 's/\([^ ]\)  .*$/\1/'
 }
 
 covered=0 out=0

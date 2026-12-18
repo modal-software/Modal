@@ -189,9 +189,8 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
     case AST_TypeApply:
         ck_note_out(c, OUT_TYPEFNS);
         return T_NONE;
-    case AST_TypeUnion:
-        ck_note_out(c, OUT_UNIONS);
-        return T_NONE;
+    case AST_TypeUnion: // `: A, B, nil`
+        return resolve_result_union(c, home, tn, owner, loud);
     case AST_TypeArray: // [N]T: N a literal or a constant, T a number, a bool or a struct
     {
         TypeId elem = resolve_type(c, home, tn->TypeArray.elem, owner, loud);

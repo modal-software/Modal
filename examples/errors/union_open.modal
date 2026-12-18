@@ -1,0 +1,13 @@
+-- a union is opened by name, one value, and not through a reference
+value: u64, text, nil
+text: []u8
+reference(p: *value): u64 {
+    return if p { u64: 1, _: 0 }
+}
+by_name(value v): u64 {
+    u64: 1
+    _: 0
+}
+main(): u8 {
+    return 0
+}

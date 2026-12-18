@@ -1,0 +1,7 @@
+-- places that cannot be: a register's offset, a device that is no register block
+far: struct { u32 dr @ 0x1_0000_0000 }
+count: u32 @ 0x1000
+zero: far @ 0
+main(): u8 {
+    return 0
+}
