@@ -37,7 +37,7 @@ NODE(StructDecl, "struct", TOK, S0, L, members, N, _)
 NODE(FieldDecl, "field", FIELD, S0 | S1, C, type, C, init)
 NODE(MethodDecl, "method", METHOD, S1, L, params, C, sig)
 NODE(Param, "param", FIELD, S0, C, type, C, deflt)
-NODE(Define, "define", TOK, S0, C, value, N, _)
+NODE(Define, "define", TOK, S0, C, value, C, second) // `n, e := f()`: second is the error's name
 NODE(ValDecl, "val", NONE, S0 | S1, L, items, C, source)
 NODE(TypeAlias, "type-alias", NONE, S0, C, type, N, _)
 NODE(TypefnDecl, "type-function-decl", NONE, S0 | S1, L, params, C, body)
@@ -76,7 +76,7 @@ NODE(FieldInit, "field-init", NONE, S0, C, value, N, _)
 NODE(Import, "import", TOK, 0, N, _, N, _)
 NODE(ImportAll, "import-all", NONE, S0, C, chain, N, _)
 NODE(ImportPick, "import-pick", NONE, S0 | S1, C, chain, L, items)
-NODE(ImportItem, "item", ITEM, 0, N, _, N, _)
+NODE(ImportItem, "item", ITEM, 0, C, alias, N, _) // `a as b`: alias is the name b
 
 // ---- control flow: v2 names none of these and shows nothing under them but a loop's body
 NODE(If, "?", NONE, 0, C, cond, C, branches)

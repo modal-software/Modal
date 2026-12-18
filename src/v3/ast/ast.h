@@ -5,6 +5,8 @@
 
 #include "v3/syntax/token.h"
 
+#include <stddef.h>
+
 typedef enum
 {
 #define NODE(name, printed, style, shown, k0, n0, k1, n1) AST_##name,
@@ -89,9 +91,10 @@ struct Node
     uint8_t kind; // AstKind
     uint8_t flags;
     uint16_t aux;
-    uint32_t tok;  // the token the node is named by (an index in the unit's tokens)
-    uint32_t tok2; // a second token some kinds keep: a define's error name, an import item's alias
-    Node *next;    // the next element, when the node is in a list
+    uint32_t tok; // the token the node is named by (an index in the unit's tokens)
+    Node *next;   // the next element, when the node is in a list
+    // The children. A node is allocated with room for the children its kind has (ast_kinds), no
+    // more: a leaf is 16 bytes, a node with one child 24, with two 32.
     union
     {
         Node *kid[2];
@@ -105,17 +108,10 @@ struct Node
     };
 };
 
-Node *node_make(AstKind kind, uint32_t tok, Node *kid0, Node *kid1);
+// Nodes are cut from chunks taken from the parse region: a node costs a pointer bump.
+extern char *node_chunk_at, *node_chunk_end;
+void node_chunk_refill(size_t size);
 
-// new_Name(tok, children...): one constructor per kind, with the children the table gives it.
-#define NODE(name, printed, style, shown, k0, n0, k1, n1)                                          \
-    static inline Node *new_##name(uint32_t tok KID_PARAM_##k0(n0) KID_PARAM_##k1(n1))             \
-    {                                                                                              \
-        Node *kids[4] = {KID_ARG_##k0(n0) KID_ARG_##k1(n1) 0, 0};                                  \
-        return node_make(AST_##name, tok, kids[0], kids[1]);                                       \
-    }
-#include "v3/defs/ast.def"
-#undef NODE
 
 // What the table says about a kind.
 typedef struct
@@ -127,6 +123,35 @@ typedef struct
     uint8_t nkids;
     uint8_t is_list; // bit i: slot i is a list
 } AstKindInfo;
+extern const AstKindInfo ast_kinds[AST__COUNT];
+
+// A node with room for the children its kind has, no more: a leaf is 16 bytes, a node with one
+// child 24, with two 32.
+static inline Node *node_make(AstKind kind, uint32_t tok, Node *kid0, Node *kid1)
+{
+    unsigned nkids = ast_kinds[kind].nkids;
+    size_t size = offsetof(Node, kid) + nkids * sizeof(Node *);
+    if ((size_t)(node_chunk_end - node_chunk_at) < size)
+    {
+        node_chunk_refill(size);
+    }
+    Node *n = (Node *)node_chunk_at;
+    node_chunk_at += size;
+    n->kind = (uint8_t)kind;
+    n->flags = 0;
+    n->aux = 0;
+    n->tok = tok;
+    n->next = NULL;
+    if (nkids > 0)
+    {
+        n->kid[0] = kid0;
+    }
+    if (nkids > 1)
+    {
+        n->kid[1] = kid1;
+    }
+    return n;
+}
 
 enum
 {
@@ -141,7 +166,16 @@ enum
     AST_STYLE_ITEM,
 };
 
-extern const AstKindInfo ast_kinds[AST__COUNT];
+// new_Name(tok, children...): one constructor per kind, with the children the table gives it.
+#define NODE(name, printed, style, shown, k0, n0, k1, n1)                                          \
+    static inline Node *new_##name(uint32_t tok KID_PARAM_##k0(n0) KID_PARAM_##k1(n1))             \
+    {                                                                                              \
+        Node *kids[4] = {KID_ARG_##k0(n0) KID_ARG_##k1(n1) 0, 0};                                  \
+        return node_make(AST_##name, tok, kids[0], kids[1]);                                       \
+    }
+#include "v3/defs/ast.def"
+#undef NODE
+
 extern const char *const ast_flag_printed[AST_F__COUNT]; // by bit
 
 // If `expr` is an import chain (import(x), import(x).a.b, import(x).*, import(x).(a, b)), its

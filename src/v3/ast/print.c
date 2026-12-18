@@ -175,9 +175,9 @@ static unsigned print_visit(const Node *n, unsigned depth, void *ctx)
         break;
     case AST_STYLE_ITEM:
         printf(" %.*s", (int)t->len, text_of_tok);
-        if (n->tok2)
+        if (n->ImportItem.alias)
         {
-            const Token *alias = tok(u, n->tok2);
+            const Token *alias = tok(u, n->ImportItem.alias->tok);
             printf(" as %.*s", (int)alias->len, tok_text(u->src, alias));
         }
         break;

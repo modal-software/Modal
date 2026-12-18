@@ -2,6 +2,8 @@
 #include "v3/ast/ast.h"
 #include "v3/base/region.h"
 
+#include <stddef.h>
+
 const AstKindInfo ast_kinds[AST__COUNT] = {
 #define NODE(name, printed, style, shown, k0, n0, k1, n1)                                          \
     [AST_##name] = {#name,                                                                         \
@@ -20,14 +22,14 @@ const char *const ast_flag_printed[AST_F__COUNT] = {
 #undef FLAG
 };
 
-Node *node_make(AstKind kind, uint32_t tok, Node *kid0, Node *kid1)
+#define NODE_CHUNK ((size_t)1 << 20)
+char *node_chunk_at, *node_chunk_end;
+
+void node_chunk_refill(size_t size)
 {
-    Node *n = REGION_ZNEW(&regions[REGION_PARSE], Node, 1);
-    n->kind = (uint8_t)kind;
-    n->tok = tok;
-    n->kid[0] = kid0;
-    n->kid[1] = kid1;
-    return n;
+    (void)size; // (a node is a few dozen bytes: a chunk always holds it)
+    node_chunk_at = region_alloc(&regions[REGION_PARSE], NODE_CHUNK, _Alignof(Node));
+    node_chunk_end = node_chunk_at + NODE_CHUNK;
 }
 
 static void walk(const Node *n, unsigned depth, AstVisit visit, void *ctx)

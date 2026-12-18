@@ -46,19 +46,19 @@ typedef struct
 
 extern const TokenInfo token_info[TOK__COUNT];
 
-// 16 bytes: a slice of the source and what the parser needs to move fast. Line and column are not
+// 12 bytes: a slice of the source and what the parser needs to move fast. Line and column are not
 // stored: a diagnostic computes them from `start`.
 typedef struct
 {
-    uint32_t start, len;
-    uint8_t kind;  // TokenKind
-    uint8_t nl;    // first token on its line: how statements end without ';'
-    uint16_t pad;
+    uint32_t start;
+    uint32_t len : 24; // a token is at most 16 MB long
+    uint32_t kind : 8; // TokenKind
     // For ( [ { and their closers: the index of the partner, 0 if unbalanced.
-    uint32_t match;
+    uint32_t match : 31;
+    uint32_t nl : 1; // first token on its line: how statements end without ';'
 } Token;
 
-_Static_assert(sizeof(Token) == 16, "Token must stay 16 bytes");
+_Static_assert(sizeof(Token) == 12, "Token must stay 12 bytes");
 
 typedef struct
 {

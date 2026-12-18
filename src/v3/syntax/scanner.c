@@ -22,8 +22,19 @@ const TokenInfo token_info[TOK__COUNT] = {
 #define OP_CANDIDATES 6
 
 static uint8_t word_slot[WORD_SLOTS]; // token kind + 1, 0 empty
+static uint32_t word_first[8];        // bit per byte: some reserved word starts with it
+static uint8_t word_min = 255, word_max;
 static uint8_t op_by_first[256][OP_CANDIDATES]; // token kinds, the longest spelling first
+static uint8_t op_alone[256];                   // token kind + 1 when no longer spelling starts with it
+static uint8_t char_class[256];
 static int tables_ready;
+
+enum
+{
+    C_IDENT_START = 1,
+    C_IDENT = 2, // letters, digits, underscore
+    C_DIGIT = 4,
+};
 
 static uint32_t word_hash(const char *s, size_t n)
 {
@@ -48,6 +59,9 @@ static void tables_init(void)
                 h = (h + 1) & (WORD_SLOTS - 1);
             }
             word_slot[h] = (uint8_t)(k + 1);
+            word_first[(uint8_t)ti->spelling[0] >> 5] |= 1u << ((uint8_t)ti->spelling[0] & 31);
+            word_min = ti->len < word_min ? ti->len : word_min;
+            word_max = ti->len > word_max ? ti->len : word_max;
         }
     }
     // Operators: for each first byte, longer spellings before shorter ones.
@@ -69,11 +83,28 @@ static void tables_init(void)
             c[n] = (uint8_t)k;
         }
     }
+    for (int c = 0; c < 256; c++)
+    {
+        const uint8_t *cand = op_by_first[c];
+        if (cand[0] && !cand[1])
+        {
+            op_alone[c] = (uint8_t)(cand[0] + 1);
+        }
+        int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        int digit = c >= '0' && c <= '9';
+        char_class[c] = (uint8_t)((letter ? C_IDENT_START | C_IDENT : 0) | (digit ? C_IDENT | C_DIGIT : 0));
+    }
     tables_ready = 1;
 }
 
 static TokenKind word_kind(const char *s, size_t n)
 {
+    // Most names are no reserved word: the first byte and the length tell before any hashing.
+    if (n < word_min || n > word_max ||
+        !(word_first[(uint8_t)s[0] >> 5] >> ((uint8_t)s[0] & 31) & 1))
+    {
+        return TOK_IDENTIFIER;
+    }
     uint32_t h = word_hash(s, n) & (WORD_SLOTS - 1);
     while (word_slot[h])
     {
@@ -89,17 +120,17 @@ static TokenKind word_kind(const char *s, size_t n)
 
 // ---- character classes ---------------------------------------------------------------------------
 
-static int is_ident_start(char c)
+static inline int is_ident_start(char c)
 {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+    return char_class[(uint8_t)c] & C_IDENT_START;
 }
-static int is_digit(char c)
+static inline int is_digit(char c)
 {
-    return c >= '0' && c <= '9';
+    return char_class[(uint8_t)c] & C_DIGIT;
 }
-static int is_ident(char c)
+static inline int is_ident(char c)
 {
-    return is_ident_start(c) || is_digit(c);
+    return char_class[(uint8_t)c] & C_IDENT;
 }
 static int is_hex(char c)
 {
@@ -138,6 +169,11 @@ static void scan_error(Scan *s, DiagCode code, const char *at, const char *end, 
 // The bytes of one operator at c, by the table: the longest spelling that matches.
 static TokenKind match_op(const char *c, size_t *len)
 {
+    if (op_alone[(uint8_t)*c])
+    {
+        *len = 1;
+        return (TokenKind)(op_alone[(uint8_t)*c] - 1);
+    }
     const uint8_t *cand = op_by_first[(uint8_t)*c];
     for (int i = 0; i < OP_CANDIDATES && cand[i]; i++)
     {
@@ -164,7 +200,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
     int sp = 0, too_deep = 0;
     Scan s = {file, src, 0};
     const char *c = src;
-    uint8_t nl = 1;
+    uint32_t nl = 1;
 
     for (;;)
     {

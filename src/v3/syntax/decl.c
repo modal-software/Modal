@@ -1107,12 +1107,12 @@ int parse_local(Parser *p, List *into)
 Node *parse_define(Parser *p)
 {
     const Token *name = p->current;
-    uint32_t second = 0;
+    Node *second = NULL;
     parser_advance(p); // name
     if (p->current->kind == TOK_COMMA) // `n, e := f()`: the value and the error
     {
         parser_advance(p);
-        second = tok_idx(p, p->current);
+        second = new_Ident(tok_idx(p, p->current));
         parser_advance(p);
     }
     parser_advance(p); // :=
@@ -1121,9 +1121,7 @@ Node *parse_define(Parser *p)
     {
         return NULL;
     }
-    Node *def = new_Define(tok_idx(p, name), value);
-    def->tok2 = second;
-    return def;
+    return new_Define(tok_idx(p, name), value, second);
 }
 
 // items := item (',' item)*      item := name [ 'as' name ]
@@ -1150,12 +1148,12 @@ Node *parse_import_items(Parser *p, const Token *open)
         if (name->kind == TOK_IDENTIFIER)
         {
             parser_advance(p);
-            item = new_ImportItem(tok_idx(p, name));
+            item = new_ImportItem(tok_idx(p, name), NULL);
             if (parser_match(p, TOK_AS))
             {
                 if (p->current->kind == TOK_IDENTIFIER)
                 {
-                    item->tok2 = tok_idx(p, p->current); // the alias token
+                    item->ImportItem.alias = new_Ident(tok_idx(p, p->current));
                     parser_advance(p);
                 }
                 else

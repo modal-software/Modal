@@ -52,7 +52,7 @@ same=0 reject=0 diffs=()
 
 # the first error's line, for file $1 in stderr file $2
 first_error_line() {
-    grep -m1 -F "error [$1:" "$2" | sed -e 's/^[^[]*\[[^:]*:\([0-9]*\):.*$/\1/'
+    grep -a -m1 -F "error [$1:" "$2" | sed -e 's/^[^[]*\[[^:]*:\([0-9]*\):.*$/\1/'
 }
 
 for f in "${files[@]}"; do

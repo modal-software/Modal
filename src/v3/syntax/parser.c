@@ -20,32 +20,8 @@ const char *tok_str(const Token *t)
     return s;
 }
 
-void parser_advance(Parser *p)
+int parser_consume_failed(Parser *p, DiagCode code)
 {
-    p->previous = p->current;
-    if (p->current->kind != TOK_EOF)
-    {
-        p->current++;
-    }
-}
-
-int parser_match(Parser *p, TokenKind kind)
-{
-    if (p->current->kind == kind)
-    {
-        parser_advance(p);
-        return 1;
-    }
-    return 0;
-}
-
-int parser_consume(Parser *p, TokenKind kind, DiagCode code)
-{
-    if (p->current->kind == kind)
-    {
-        parser_advance(p);
-        return 1;
-    }
     parser_error(p, p->current, code, 0, 0);
     return 0;
 }

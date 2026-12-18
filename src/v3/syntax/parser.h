@@ -62,10 +62,34 @@ static inline const char *text_of(const Token *t)
 }
 int token_is(const Token *t, const char *word); // an identifier spelled `word`
 const char *tok_str(const Token *t);            // the token's text, NUL-terminated (a copy)
-void parser_advance(Parser *p);
-int parser_match(Parser *p, TokenKind kind);
-int parser_consume(Parser *p, TokenKind kind, DiagCode code);
+static inline void parser_advance(Parser *p)
+{
+    p->previous = p->current;
+    if (p->current->kind != TOK_EOF)
+    {
+        p->current++;
+    }
+}
+static inline int parser_match(Parser *p, TokenKind kind)
+{
+    if (p->current->kind == kind)
+    {
+        parser_advance(p);
+        return 1;
+    }
+    return 0;
+}
 void parser_error(Parser *p, const Token *tok, DiagCode code, const char *a0, const char *a1);
+int parser_consume_failed(Parser *p, DiagCode code);
+static inline int parser_consume(Parser *p, TokenKind kind, DiagCode code)
+{
+    if (p->current->kind == kind)
+    {
+        parser_advance(p);
+        return 1;
+    }
+    return parser_consume_failed(p, code);
+}
 void parser_synchronize(Parser *p);
 void parser_skip_one(Parser *p); // one token, or a whole ( ) [ ] { } group
 int parser_enter(Parser *p);     // 0 (and an error) when nesting is too deep

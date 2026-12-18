@@ -59,15 +59,23 @@ static void unit_name(const char *path, Unit *u)
     u->name_len = (uint32_t)(dot ? dot - base : (ptrdiff_t)strlen(base));
 }
 
-// --tokens: one line per token, for checking the scanner.
-static void print_tokens(uint32_t file, const char *src, const TokenList *toks)
+// --tokens: one line per token, for checking the scanner. Lines are counted as the tokens go by.
+static void print_tokens(const char *src, const TokenList *toks)
 {
+    uint32_t line = 1, line_start = 0, at = 0;
     for (uint32_t i = 0; i < toks->len; i++)
     {
         const Token *t = &toks->data[i];
-        uint32_t line, col;
-        diag_position(file, t->start, &line, &col);
-        printf("%u:%u %s%s", line, col, token_info[t->kind].name, t->nl ? " (nl)" : "");
+        for (; at < t->start; at++)
+        {
+            if (src[at] == '\n')
+            {
+                line++;
+                line_start = at + 1;
+            }
+        }
+        printf("%u:%u %s%s", line, t->start - line_start + 1, token_info[t->kind].name,
+               t->nl ? " (nl)" : "");
         if (t->kind != TOK_EOF)
         {
             printf(" \"%.*s\"", (int)t->len, tok_text(src, t));
@@ -123,7 +131,7 @@ int main(int argc, char **argv)
     scan(file, src, len, &toks);
     if (mode == TOKENS)
     {
-        print_tokens(file, src, &toks);
+        print_tokens(src, &toks);
         return diag_status();
     }
     Node *root = parse(file, src, &toks);
