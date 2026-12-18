@@ -173,6 +173,11 @@ static Sym *domain_function(Ck *c, uint32_t tok) // a function of the domain's m
     const Mod *man = c->ms->domains.data[c->m->domain].manifest;
     const Token *t = ck_tok(c->m, tok);
     Sym *s = man && man != c->m ? scope_find(man->r.scope, c->m->unit.src + t->start, t->len) : NULL;
+    if (s && s->kind == SYM_CONST && s->decl->kind == AST_Define && s->decl->Define.value &&
+        s->decl->Define.value->kind != AST_FnLit && !ast_import_root(s->decl->Define.value))
+    {
+        return s; // the domain's configuration: a compile-time value (`max_ram`)
+    }
     return s && s->kind == SYM_METHOD ? s : NULL;
 }
 
@@ -302,6 +307,8 @@ static int is_std_print(Ck *c, Sym *s)
 {
     return is_std_path(c, s, "print", "io");
 }
+
+static void compile_time_value(Ck *c, Sym *s, uint32_t tok);
 
 // ---- members and types ----------------------------------------------------------------------
 
@@ -1110,6 +1117,7 @@ static TypeId check_selector(Ck *c, Node *n)
         if (member && member->kind == SYM_CONST)
         {
             ck_info(c, n, 1)->ref = member;
+            compile_time_value(c, member, name);
             return symbol_type(c, member);
         }
     }
