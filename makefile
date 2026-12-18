@@ -61,7 +61,8 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 	rm -f $(NATIVE)/stencils_$*.o
 
 # v3 (docs/v3.md): the compiler rewritten in C, built beside v2 as ./modal3 until it replaces it.
-V3_SRCS = $(wildcard ./src/v3/*.c ./src/v3/*/*.c)
+# tools/ and tests/ have their own main; mir/stencils_v3.c is generated stencil source for clang.
+V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c))
 V3_HDRS = $(wildcard ./src/v3/*/*.h ./src/v3/defs/*.def)
 V3_CFLAGS = -Wall -Wextra -Werror -O2 -g -std=c17 -I src -D_GNU_SOURCE
 
@@ -69,6 +70,17 @@ v3: modal3
 
 modal3: $(V3_SRCS) $(V3_HDRS)
 	$(CC) $(V3_CFLAGS) $(V3_SRCS) -o ./modal3
+
+# v3 experiment X1 (docs/v3.md §4): mir.def read by four consumers. `make v3-x1` builds and runs
+# the check; `make v3-x1 ARGS=--bench` the measurements.
+V3_X1_SRCS = ./src/v3/tests/mir_x1.c $(filter ./src/v3/mir/%,$(V3_SRCS)) ./src/v3/base/region.c \
+	./src/v3/base/vec.c
+
+modal3-mirx1: $(V3_X1_SRCS) $(V3_HDRS)
+	$(CC) $(V3_CFLAGS) $(V3_X1_SRCS) -ldl -o ./modal3-mirx1
+
+v3-x1: modal3-mirx1
+	./modal3-mirx1 $(ARGS)
 
 run: modal
 	clear; ./modal --run ./examples/secret.modal

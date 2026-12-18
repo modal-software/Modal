@@ -1,0 +1,30 @@
+// mir.def (v3): every MIR instruction, written once (docs/v3.md §3, application 1). The enum,
+// the interpreter, the fold, the dead-code pass, the C emission and the x86-64 stencil bodies
+// are all produced from these lines; adding an instruction is adding a line here.
+//
+//   MIR_INST(name, kind, d, a, b, k, effects, fold, semantics...)
+//
+// An instruction is { op, d, a, b, k }: three register slots and one 64-bit constant slot.
+// The role of each slot:
+//   N  unused
+//   W  register written (only slot d)
+//   R  register read
+//   I  immediate, a signed 32-bit value (the stencil's hole is 32 bits)
+//   Q  immediate, 64 bits
+//   T  branch target: an instruction index (k)
+//
+// kind: VAL  the instruction yields a value: `d = semantics`
+//       CTL  the instruction decides a branch: it jumps to k when `semantics` is true
+// effects: NONE, MEMR (reads memory), MEMW (writes memory), CTRL (changes control flow). A
+//       VAL with NONE or MEMR and an unread result can be deleted; MEMW and CTRL cannot.
+// fold: YES when the result depends only on the operands' values: the fold evaluates the
+//       semantics itself (the same text the interpreter runs) when every R operand is constant.
+//       A CTL always can be folded when its R operands are constant and it is not taken.
+// semantics: a C expression over A, B (the values of the R operands, int64_t) and K (the
+//       constant). Each consumer defines A, B and K as it needs: a register of the frame, a
+//       local, a parameter of a generated function, a slot of a stencil's frame.
+MIR_INST(const, VAL, W, N, N, Q, NONE, YES, K)
+MIR_INST(move, VAL, W, R, N, N, NONE, YES, A)
+MIR_INST(add, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A + (uint64_t)B))
+MIR_INST(load, VAL, W, R, N, I, MEMR, NO, *(const int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(br_if, CTL, N, R, N, T, CTRL, NO, A != 0)
