@@ -1,0 +1,6 @@
+-- two overloads with the same parameter types
+u8 twice(u8 a): a + a
+u8 twice(u8 b): b * 2
+main(): u8 {
+    return twice(1)
+}

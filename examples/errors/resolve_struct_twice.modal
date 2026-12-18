@@ -1,0 +1,8 @@
+-- a struct and a value with one name
+point: struct {
+    u8 x,
+}
+point: u8 = 3
+main(): u8 {
+    return 0
+}

@@ -1,0 +1,10 @@
+-- `name(...): T { }` is defined once; only the type-first form can be overloaded
+twice(a: u8): u8 {
+    return a + a
+}
+twice(a: u16): u16 {
+    return a + a
+}
+main(): u8 {
+    return twice(1)
+}

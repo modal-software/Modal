@@ -1,0 +1,7 @@
+-- two clauses that take the same string, written differently
+u8 f([]u8 "a"): 1
+u8 f([]u8 "\a"): 2
+u8 f([]u8 s): 3
+main(): u8 {
+    return 0
+}
