@@ -15,18 +15,38 @@
 
 Region regions[REGION__COUNT];
 
-static void region_reserve(Region *r)
+// Every region is reserved at once, by one mmap, the first time any is needed.
+// The first HEAD bytes of each region use small pages only: with transparent huge pages "always",
+// the first write would zero a whole 2 MB page (about 0.1 ms) for a file that needs a few KB.
+// Past HEAD the kernel's default stays, so a big file still gets huge pages (fewer page faults).
+#define REGION_HEAD ((size_t)2 << 20)
+
+static void regions_reserve(void)
 {
-    void *p = mmap(NULL, REGION_RESERVE, PROT_READ | PROT_WRITE,
+    size_t total = REGION_RESERVE * REGION__COUNT;
+    char *p = mmap(NULL, total + REGION_HEAD, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED)
     {
-        fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", REGION_RESERVE);
+        fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", total);
         exit(70);
     }
-    r->base = p;
-    r->reserved = REGION_RESERVE;
-    r->used = 0;
+    p = (char *)(((uintptr_t)p + REGION_HEAD - 1) & ~(uintptr_t)(REGION_HEAD - 1));
+    for (int i = 0; i < REGION__COUNT; i++)
+    {
+        regions[i].base = p + (size_t)i * REGION_RESERVE;
+        regions[i].reserved = REGION_RESERVE;
+        regions[i].used = 0;
+#ifdef MADV_NOHUGEPAGE
+        madvise(regions[i].base, REGION_HEAD, MADV_NOHUGEPAGE);
+#endif
+    }
+}
+
+static void region_reserve(Region *r)
+{
+    (void)r;
+    regions_reserve();
 }
 
 void *region_alloc(Region *r, size_t size, size_t align)
