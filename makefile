@@ -82,6 +82,24 @@ modal3-mirx1: $(V3_X1_SRCS) $(V3_HDRS)
 v3-x1: modal3-mirx1
 	./modal3-mirx1 $(ARGS)
 
+# The stencils of mir.def: mirgen writes their C source, clang compiles it (as for the v2
+# stencils above), mirgen turns the object into a header. Both generated files are kept in the
+# tree, so building modal3 needs clang only after mir.def changes.
+V3_MIR = ./src/v3/mir
+
+stencils-v3: $(V3_MIR)/stencils_v3.h
+
+./src/v3/tools/mirgen: ./src/v3/tools/mirgen.c $(V3_MIR)/mir.c $(V3_MIR)/mir.h $(V3_MIR)/stencil.h ./src/v3/defs/mir.def
+	$(CC) $(V3_CFLAGS) ./src/v3/tools/mirgen.c $(V3_MIR)/mir.c -o $@
+
+$(V3_MIR)/stencils_v3.c: ./src/v3/tools/mirgen
+	./src/v3/tools/mirgen stencils-c > $@.tmp && mv $@.tmp $@
+
+$(V3_MIR)/stencils_v3.h: $(V3_MIR)/stencils_v3.c ./src/v3/tools/mirgen
+	$(STENCIL_CC) $(STENCIL_X86_64) $(STENCIL_FLAGS) -c $< -o $(V3_MIR)/stencils_v3.o
+	./src/v3/tools/mirgen header $(V3_MIR)/stencils_v3.o > $@.tmp && mv $@.tmp $@
+	rm -f $(V3_MIR)/stencils_v3.o
+
 run: modal
 	clear; ./modal --run ./examples/secret.modal
 

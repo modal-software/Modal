@@ -182,6 +182,23 @@ int main(int argc, char **argv)
         check(what, "C emitted, gcc -O2", compile_c(&p->f, name)(cases[c].args), cases[c].want);
         snprintf(name, sizeof(name), "%s_%zu_opt", p->name, c);
         check(what, "C emitted after fold+dce", compile_c(&o, name)(cases[c].args), cases[c].want);
+        int64_t regs[32];
+        for (int which = 0; which < 2; which++)
+        {
+            const MirFunc *g = which ? &o : &p->f;
+            MirCode *code = mir_stencil_compile(g);
+            if (!code)
+            {
+                printf("FAIL %s: no stencil code\n", what);
+                failures++;
+                continue;
+            }
+            memset(regs, 0, sizeof(regs));
+            memcpy(regs + 1, cases[c].args, g->nargs * sizeof(int64_t));
+            check(what, which ? "stencil after fold+dce" : "stencil", mir_stencil_run(code, regs),
+                  cases[c].want);
+            mir_stencil_free(code);
+        }
         free(o.code);
     }
     printf(failures ? "x1: %d FAILED\n" : "x1: all paths agree\n", failures);
