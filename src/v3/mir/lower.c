@@ -105,6 +105,11 @@ typedef struct
 
 typedef struct
 {
+    uint32_t off, len; // len 0: the slot is free
+} DataSlot;
+
+typedef struct
+{
     const Typed *t;
     const Types *ts;
     const ModuleSet *ms;
@@ -115,6 +120,8 @@ typedef struct
     VEC(Global) globals;
     uint32_t bss_len;
     VEC(uint8_t) data;
+    DataSlot *data_tab; // the texts in `data`, by hash (open addressing, a power of two)
+    uint32_t data_cap, data_used;
     VEC(const char *) msgs;
     Fn f;
     uint32_t insts;
@@ -423,17 +430,50 @@ static uint32_t slot_addr(Lw *w, TypeId type)
 
 // ---- data ---------------------------------------------------------------------------------------
 
+static uint32_t data_hash(const uint8_t *p, uint32_t n)
+{
+    uint64_t h = 1469598103934665603ULL; // FNV-1a
+    for (uint32_t i = 0; i < n; i++)
+    {
+        h = (h ^ p[i]) * 1099511628211ULL;
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+// The offset in m_data of a text; the same text twice is kept once.
 static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
 {
     if (len == 0)
     {
         return 0; // an empty text has no bytes to keep: any offset serves
     }
-    for (uint32_t at = 0; at + len <= w->data.len; at++) // an earlier string, or a part of one
+    if (w->data_used * 2 >= w->data_cap) // grow, and place the texts again
     {
-        if (!memcmp(w->data.data + at, bytes, len))
+        uint32_t cap = w->data_cap ? w->data_cap * 2 : 64;
+        DataSlot *tab = REGION_NEW(PROG, DataSlot, cap);
+        memset(tab, 0, sizeof(DataSlot) * cap);
+        for (uint32_t i = 0; i < w->data_cap; i++)
         {
-            return at;
+            DataSlot s = w->data_tab[i];
+            if (s.len)
+            {
+                uint32_t k = data_hash(w->data.data + s.off, s.len) & (cap - 1);
+                while (tab[k].len)
+                {
+                    k = (k + 1) & (cap - 1);
+                }
+                tab[k] = s;
+            }
+        }
+        w->data_tab = tab;
+        w->data_cap = cap;
+    }
+    uint32_t k = data_hash(bytes, len) & (w->data_cap - 1);
+    for (; w->data_tab[k].len; k = (k + 1) & (w->data_cap - 1))
+    {
+        if (w->data_tab[k].len == len && !memcmp(w->data.data + w->data_tab[k].off, bytes, len))
+        {
+            return w->data_tab[k].off;
         }
     }
     uint32_t at = w->data.len;
@@ -441,6 +481,8 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
     {
         VEC_PUSH(PROG, &w->data, bytes[i]);
     }
+    w->data_tab[k] = (DataSlot){at, len};
+    w->data_used++;
     return at;
 }
 
