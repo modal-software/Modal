@@ -1,0 +1,51 @@
+// typed.h (v3): what the check knows, read by the lowering. Read only: nothing here reports an
+// error or changes a type; a question the check cannot answer says so (T_NONE, NULL, 0).
+#ifndef MODAL_V3_TYPED_H
+#define MODAL_V3_TYPED_H
+
+#include "v3/sema/module.h"
+#include "v3/sema/types.h"
+
+typedef struct Typed Typed;
+
+// The result of the last check_set (which must have run and reported nothing).
+Typed *typed_open(ModuleSet *ms);
+
+const Types *typed_types(const Typed *t);
+const ModuleSet *typed_set(const Typed *t);
+const Mod *typed_mod(const Typed *t, uint32_t unit);
+
+// ---- nodes
+TypeId typed_type(const Typed *t, const Node *n); // T_NONE: not recorded
+Sym *typed_ref(const Typed *t, const Node *n);    // the declaration a name or a member names
+int typed_known(const Typed *t, const Node *n, int64_t *value); // a size query that was answered
+
+// ---- declarations
+const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
+Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
+int typed_fn_is_generic(const Typed *t, Sym *fn);
+TypeId typed_ret_type(const Typed *t, Sym *fn);
+TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);
+TypeId typed_value_type(const Typed *t, Sym *s); // a field or a module-level value
+TypeId typed_resolve(const Typed *t, const Mod *home, const Node *type_node, Sym *owner);
+Sym *typed_target(const Typed *t, Sym *s);         // through an import binding
+Sym *typed_struct_of(const Typed *t, TypeId type); // a struct, or a pointer to one
+TypeId typed_struct_type(const Typed *t,
+                         Sym *st); // the type of a struct (it exists: the check made it)
+int typed_is_std(const Typed *t, Sym *s, const char *module, const char *member); // std.io.print
+
+// ---- layout and constants
+uint32_t typed_size(const Typed *t, TypeId type); // 0: no layout
+uint32_t typed_align(const Typed *t, TypeId type);
+uint32_t typed_nfields(const Typed *t, Sym *st);
+TypeId typed_field_type(const Typed *t, Sym *st, uint32_t index);
+int typed_field_index(const Typed *t, Sym *st, const Sym *field); // -1: not a field of it
+uint32_t typed_field_offset(const Typed *t, Sym *st, uint32_t index);
+// The exact value of a constant expression (Go's rule); 0 when it is not one or does not fit
+// 64 bits (*neg_big: it is above INT64_MAX, so it is meant as unsigned).
+int typed_exact(const Typed *t, const Mod *home, const Node *n, int64_t *value, int *above_i64);
+// The text of a token of a unit.
+const char *typed_text(const Typed *t, const Mod *m, uint32_t tok, uint32_t *len);
+int typed_tok_is(const Typed *t, const Mod *m, uint32_t tok, const char *word);
+
+#endif
