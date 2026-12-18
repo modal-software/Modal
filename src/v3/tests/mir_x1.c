@@ -76,6 +76,17 @@ static MirInst store_code[] = {
     I(add, 0, 5, 6, 0),    // r0 = r5 + r6
 };
 
+// neg: negative offsets. Arguments: r1 = address of scratch + 16, r2 = x. r0 = x + (-5) + x.
+static MirInst neg_code[] = {
+    I(const, 3, 0, 0, -5), // r3 = -5
+    I(store, 0, 1, 2, -16), // [r1 - 16] = x
+    I(store, 0, 1, 3, -8),  // [r1 - 8] = -5
+    I(load, 4, 1, 0, -16),  // r4 = x
+    I(load, 5, 1, 0, -8),   // r5 = -5
+    I(add, 0, 4, 5, 0),     // r0 = x - 5
+    I(add, 0, 0, 4, 0),     // r0 = 2x - 5
+};
+
 typedef struct
 {
     const char *name;
@@ -93,6 +104,7 @@ static Prog progs[] = {
     PROG("deadbr", deadbr_code, 2, 0, 2),
     PROG("sub", sub_code, 6, 2, 3),
     PROG("store", store_code, 7, 2, 7),
+    PROG("neg", neg_code, 6, 2, 7),
 };
 
 typedef struct
@@ -287,6 +299,7 @@ int main(int argc, char **argv)
         {2, {1, 5}, 5},               {3, {0, 0}, 2},
         {4, {100, 58}, 49}, {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
         {5, {scratch_addr, 10}, 27}, {5, {scratch_addr, -4}, -1},
+        {6, {scratch_addr + 16, 100}, 195}, {6, {scratch_addr + 16, -1}, -7},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
     {

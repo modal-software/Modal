@@ -22,6 +22,13 @@ static int fits(uint8_t kind, uint64_t value)
     return value <= (kind == MIR_RK_ABS32 ? 0xffffffffull : 0x7fffffffull);
 }
 
+// An `I` slot is a signed 32-bit value in a field the CPU sign-extends (mirgen checks that
+// every such stencil uses one): any int32 fits.
+static int fits_signed(int64_t k)
+{
+    return k >= INT32_MIN && k <= INT32_MAX;
+}
+
 static void put32(uint8_t *p, uint32_t v)
 {
     memcpy(p, &v, 4);
@@ -81,11 +88,10 @@ size_t mir_stencil_emit(const MirFunc *f, uint8_t *out, size_t cap)
                 jumps[njumps++] = (Jump){n + rel->offset, rel->addend, (uint32_t)i->k};
                 continue;
             }
-            // a 0..0x7fffffff offset is exact in either field; a low half of a constant needs
-            // a zero-extended field, and a negative offset has no stencil form
-            if ((rel->target == MIR_RT_K && mir_info[i->op].role[3] == MIR_ROLE_I &&
-                 (uint64_t)i->k > 0x7fffffffull) ||
-                !fits(rel->kind, v))
+            // a signed immediate is written as its low 32 bits; the other values (slot offsets,
+            // the halves of a 64-bit constant) must fit the field as unsigned
+            int is_imm = rel->target == MIR_RT_K && mir_info[i->op].role[3] == MIR_ROLE_I;
+            if (is_imm ? !fits_signed(i->k) : !fits(rel->kind, v))
             {
                 fprintf(stderr, "stencil: a value of %s does not fit its hole\n",
                         mir_info[i->op].name);

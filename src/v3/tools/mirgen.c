@@ -62,7 +62,7 @@ static void gen_source(void)
         }
         if (m->role[3] == MIR_ROLE_I)
         {
-            // an offset: 0..0x7fffffff, exact in either kind of 32-bit field
+            // a signed 32-bit immediate (the check in print_stencil wants a sign-extended field)
             printf("#define K ((int64_t)(uintptr_t)H_K)\n");
         }
         else if (m->role[3] == MIR_ROLE_Q)
@@ -105,6 +105,19 @@ static const Elf64_Sym *find_func(const char *name)
         }
     }
     return NULL;
+}
+
+// Whether the instruction's k slot is a signed 32-bit immediate (role I).
+static int h_k_is_signed(const char *name)
+{
+    for (int op = 0; op < MIR__COUNT; op++)
+    {
+        if (strcmp(mir_info[op].name, name) == 0)
+        {
+            return mir_info[op].role[3] == MIR_ROLE_I;
+        }
+    }
+    return 0;
 }
 
 static void print_stencil(const char *name)
@@ -187,6 +200,11 @@ static void print_stencil(const char *name)
             if (!o->target)
             {
                 fail("a call to something that is not a hole", tn);
+            }
+            if (strcmp(tn, "H_K") == 0 && h_k_is_signed(name) &&
+                strcmp(o->kind, "MIR_RK_ABS32S") != 0)
+            {
+                fail("a signed immediate in a field that is not sign-extended", sym);
             }
             int value_hole = o->target[7] != 'C' && o->target[7] != 'J'; // MIR_RT_[CJ]
             if (value_hole == (o->kind[7] == 'R'))
