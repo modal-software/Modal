@@ -8,8 +8,9 @@
 
 typedef struct Typed Typed;
 
-// The result of the last check_set (which must have run and reported nothing).
-Typed *typed_open(ModuleSet *ms);
+// The result of a check_set (which reported nothing): c is the checker it gave back.
+typedef struct Ck Ck;
+Typed *typed_open(Ck *c);
 
 const Types *typed_types(const Typed *t);
 const ModuleSet *typed_set(const Typed *t);

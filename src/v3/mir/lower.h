@@ -19,7 +19,7 @@ typedef struct
     uint32_t reached; // functions the reach pass found before lowering
 } LowerStats;
 
-// Lowers the program the last check_set checked. Returns 0 and fills *out; or 1 when the program
+// Lowers the program a check_set checked (typed_open of its checker). Returns 0 and fills *out; or 1 when the program
 // holds a construct the lowering does not cover yet, with *why naming it (nothing is written).
 int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why);
 

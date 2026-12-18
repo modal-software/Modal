@@ -8,18 +8,14 @@ struct Typed
     Ck *c;
 };
 
-Ck *ck_result; // set by check_set: the checker of the last run
-
-Typed *typed_open(ModuleSet *ms)
+Typed *typed_open(Ck *c)
 {
-    (void)ms;
-    if (!ck_result)
+    Typed *t = c ? REGION_NEW(CHECK, Typed, 1) : NULL;
+    if (t)
     {
-        return NULL;
+        t->c = c;
     }
-    static Typed t;
-    t.c = ck_result;
-    return &t;
+    return t;
 }
 
 const Types *typed_types(const Typed *t)
