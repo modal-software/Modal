@@ -15,6 +15,7 @@
 //
 // kind: VAL  the instruction yields a value: `d = semantics`
 //       CTL  the instruction decides a branch: it jumps to k when `semantics` is true
+//       EFF  the instruction yields nothing and does not branch: `semantics` is a statement
 // effects: NONE, MEMR (reads memory), MEMW (writes memory), CTRL (changes control flow). A
 //       VAL with NONE or MEMR and an unread result can be deleted; MEMW and CTRL cannot.
 // fold: YES when the semantics depends only on the operands' values (no memory): the fold
@@ -29,3 +30,4 @@ MIR_INST(add, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A + (uint64_t)B))
 MIR_INST(load, VAL, W, R, N, I, MEMR, NO, *(const int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
 MIR_INST(br_if, CTL, N, R, N, T, CTRL, YES, A != 0)
 MIR_INST(sub, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A - (uint64_t)B))
+MIR_INST(store, EFF, N, R, R, I, MEMW, NO, *(int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = B)

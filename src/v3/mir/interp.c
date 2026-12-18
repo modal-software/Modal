@@ -12,6 +12,7 @@ int64_t mir_interp(const MirFunc *f, int64_t *regs)
 #define B (regs[i->b])
 #define K (i->k)
 #define MIR_RUN_VAL(...) regs[i->d] = (__VA_ARGS__)
+#define MIR_RUN_EFF(...) __VA_ARGS__
 #define MIR_RUN_CTL(...)                                                                           \
     if (__VA_ARGS__)                                                                               \
     pc = (uint32_t)i->k
@@ -28,6 +29,7 @@ int64_t mir_interp(const MirFunc *f, int64_t *regs)
         }
 #undef MIR_RUN_VAL
 #undef MIR_RUN_CTL
+#undef MIR_RUN_EFF
 #undef A
 #undef B
 #undef K

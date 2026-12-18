@@ -14,6 +14,7 @@
         return (__VA_ARGS__);
 #define MIR_FOLDCASE_VAL_NO(name, ...)
 #define MIR_FOLDCASE_CTL_NO(name, ...)
+#define MIR_FOLDCASE_EFF_NO(name, ...)
 #define MIR_FOLDCASE_CTL_YES(name, ...)
 
 static int64_t fold_eval(MirOp op, int64_t a, int64_t b, int64_t k)
@@ -146,7 +147,7 @@ uint32_t mir_fold(MirFunc *f)
                 known[i->d] = 0;
             }
         }
-        else if (all && info->fold && !fold_taken((MirOp)i->op, a, b, i->k))
+        else if (info->kind == MIR_KIND_CTL && all && info->fold && !fold_taken((MirOp)i->op, a, b, i->k))
         {
             dead[pc] = 1; // never taken: a fall through
         }

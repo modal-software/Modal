@@ -12,8 +12,10 @@ void mir_emit_c_prelude(FILE *out)
     fprintf(out, "#include <stdint.h>\n\n");
 #define MIR_EMIT_RET_VAL(...) "return (" #__VA_ARGS__ ");"
 #define MIR_EMIT_RET_CTL(...) "return (" #__VA_ARGS__ ") != 0;"
+#define MIR_EMIT_RET_EFF(...) #__VA_ARGS__ ";"
 #define MIR_EMIT_TYPE_VAL "int64_t"
 #define MIR_EMIT_TYPE_CTL "int"
+#define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
     fprintf(out,                                                                                   \
             "static inline " MIR_EMIT_TYPE_##kind " mir_op_" #name                                 \
@@ -73,6 +75,10 @@ void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
         if (info->kind == MIR_KIND_VAL)
         {
             fprintf(out, "    r%d = mir_op_%s(%s, %s, %s);\n", i->d, info->name, a, b, k);
+        }
+        else if (info->kind == MIR_KIND_EFF)
+        {
+            fprintf(out, "    mir_op_%s(%s, %s, %s);\n", info->name, a, b, k);
         }
         else
         {

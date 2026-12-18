@@ -64,6 +64,18 @@ static MirInst sub_code[] = {
     I(add, 0, 0, 5, 0),    // r0 += 7
 };
 
+// store: write two words and read them back. Arguments: r1 = address of scratch, r2 = x.
+// r0 = x + (x + 7) = 2x + 7. The stores must survive the dead-code pass (nobody reads them).
+static MirInst store_code[] = {
+    I(store, 0, 1, 2, 0),  // [r1] = x
+    I(const, 3, 0, 0, 7),  // r3 = 7
+    I(add, 4, 2, 3, 0),    // r4 = x + 7
+    I(store, 0, 1, 4, 8),  // [r1 + 8] = r4
+    I(load, 5, 1, 0, 0),   // r5 = [r1]
+    I(load, 6, 1, 0, 8),   // r6 = [r1 + 8]
+    I(add, 0, 5, 6, 0),    // r0 = r5 + r6
+};
+
 typedef struct
 {
     const char *name;
@@ -80,6 +92,7 @@ static Prog progs[] = {
     PROG("branch", branch_code, 4, 2, 4),
     PROG("deadbr", deadbr_code, 2, 0, 2),
     PROG("sub", sub_code, 6, 2, 3),
+    PROG("store", store_code, 7, 2, 7),
 };
 
 typedef struct
@@ -158,6 +171,7 @@ static CFn compile_c(const MirFunc *f, const char *name)
     return fn;
 }
 
+static int64_t scratch[4];
 #define N_SUM 1000
 static int64_t array[N_SUM + 1];
 
@@ -267,10 +281,12 @@ int main(int argc, char **argv)
     }
     // r1 starts at &a[-1] (a = array + 1): the load reads at offset 8
     int64_t base = (int64_t)(uintptr_t)(array + 1) - 8;
+    int64_t scratch_addr = (int64_t)(uintptr_t)scratch;
     Case cases[] = {
         {0, {base, N_SUM}, want_sum}, {1, {0, 0}, 24},  {2, {0, 5}, 105},
         {2, {1, 5}, 5},               {3, {0, 0}, 2},
         {4, {100, 58}, 49}, {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
+        {5, {scratch_addr, 10}, 27}, {5, {scratch_addr, -4}, -1},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
     {

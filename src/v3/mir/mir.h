@@ -21,7 +21,7 @@ enum
 };
 enum
 {
-    MIR_KIND_VAL, MIR_KIND_CTL,
+    MIR_KIND_VAL, MIR_KIND_CTL, MIR_KIND_EFF,
 };
 enum
 {

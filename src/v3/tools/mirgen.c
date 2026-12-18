@@ -73,6 +73,10 @@ static void gen_source(void)
         {
             printf("    SLOT(H_D) = (%s);\n    NEXT;\n", sem[op]);
         }
+        else if (m->kind == MIR_KIND_EFF)
+        {
+            printf("    %s;\n    NEXT;\n", sem[op]);
+        }
         else
         {
             // clang then lays it out as `jne JUMP`, with `jmp CONTINUE` last (dropped when copied)
