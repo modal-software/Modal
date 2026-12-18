@@ -2,7 +2,7 @@
 #include "v3/ast/ast.h"
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
-#include "v3/sema/resolve.h"
+#include "v3/sema/module.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
@@ -11,53 +11,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 static const char *read_file(const char *path, size_t *len)
 {
-    FILE *f = fopen(path, "rb");
-    if (!f)
-    {
-        return NULL;
-    }
-    fseek(f, 0, SEEK_END);
-    long n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n < 0)
-    {
-        fclose(f);
-        return NULL;
-    }
-    // One byte past the end is a 0: the scanner stops on it without a length check.
-    char *buf = REGION_NEW(&regions[REGION_SOURCE], char, (size_t)n + 1);
-    size_t got = fread(buf, 1, (size_t)n, f);
-    fclose(f);
-    buf[got] = 0;
-    *len = got;
-    return buf;
+    return source_read(path, len, NULL, NULL);
 }
 
-// The module's name: the file's name without its extension, or its folder's for a mod.modal.
+// std's folder, as v2 finds it: $MODAL_STD, or `std` next to the executable; it must hold a
+// mod.modal. NULL: there is none, and only what the compiler itself provides is there.
+static const char *std_folder(const char *argv0)
+{
+    static char dir[PATH_MAX];
+    const char *env = getenv("MODAL_STD");
+    if (env && *env)
+    {
+        snprintf(dir, sizeof(dir), "%s", env);
+    }
+    else
+    {
+        char exe[PATH_MAX - 8];
+        if (!realpath(argv0, exe))
+        {
+            return NULL;
+        }
+        char *slash = strrchr(exe, '/');
+        if (!slash)
+        {
+            return NULL;
+        }
+        *slash = 0;
+        snprintf(dir, sizeof(dir), "%s/std", exe);
+    }
+    char probe[PATH_MAX + 16];
+    snprintf(probe, sizeof(probe), "%s/mod.modal", dir);
+    return access(probe, R_OK) == 0 ? dir : NULL;
+}
+
+// The module's name: from the one place that makes a unit's canonical path.
 static void unit_name(const char *path, Unit *u)
 {
-    static char canon[PATH_MAX];
-    const char *full = realpath(path, canon) ? canon : path;
-    const char *base = strrchr(full, '/');
-    base = base ? base + 1 : full;
-    if (strcmp(base, "mod.modal") == 0 && base > full + 1)
-    {
-        const char *dir_end = base - 1; // the '/' before it
-        const char *dir = dir_end;
-        while (dir > full && dir[-1] != '/')
-        {
-            dir--;
-        }
-        u->name = dir;
-        u->name_len = (uint32_t)(dir_end - dir);
-        return;
-    }
-    const char *dot = strrchr(base, '.');
-    u->name = base;
-    u->name_len = (uint32_t)(dot ? dot - base : (ptrdiff_t)strlen(base));
+    ModuleSet ms = {0};
+    char canon[PATH_MAX];
+    static char kept[PATH_MAX];
+    size_t n = path_normalize(&ms, path, canon, sizeof(canon));
+    memcpy(kept, canon, n + 1);
+    unit_name_of(n ? kept : path, &u->name, &u->name_len);
 }
 
 // --tokens: one line per token, for checking the scanner. Lines are counted as the tokens go by.
@@ -128,6 +127,18 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
+    if (mode == RESOLVE) // (also after a parse error, as v2 does: the tree is what parsed)
+    {
+        ModuleSet ms;
+        modules_init(&ms, std_folder(argv[0]));
+        if (!module_load(&ms, path))
+        {
+            diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});
+            return diag_status();
+        }
+        modules_link(&ms);
+        return diag_status();
+    }
     size_t len = 0;
     const char *src = read_file(path, &len);
     if (!src)
@@ -150,13 +161,6 @@ int main(int argc, char **argv)
         Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
         unit_name(path, &u);
         ast_print_unit(&u);
-    }
-    else if (mode == RESOLVE) // (also after a parse error, as v2 does: the tree is what parsed)
-    {
-        Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
-        unit_name(path, &u);
-        Resolver r;
-        resolve_unit(&r, &u, file);
     }
     return diag_status();
 }

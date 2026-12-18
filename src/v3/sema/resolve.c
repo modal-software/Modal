@@ -81,6 +81,7 @@ static Sym *sym_new(Resolver *r, SymKind kind, uint8_t flags, uint32_t tok, Sym 
     s->kind = (uint8_t)kind;
     s->flags = flags;
     s->id = r->syms.len;
+    s->unit = r->unit;
     s->tok = tok;
     s->name = r->u->src + t->start;
     s->len = t->len;
@@ -165,7 +166,7 @@ typedef struct
 {
     Scope *scope; // NULL: it has no home (an error was reported, or it waits for a type.each)
     Sym *owner;   // the struct it is a member of, or NULL for the module
-    int each;     // it waits for the struct `type.each` makes (r->each_methods)
+    Node *each;   // it waits for the struct `type.each` makes: the binding (r->each_methods)
 } Home;
 
 static int tok_equals(const Resolver *r, uint32_t a, uint32_t b)
@@ -180,25 +181,25 @@ static int tok_is(const Resolver *r, uint32_t tok, const char *word, size_t n)
     return t->len == n && memcmp(r->u->src + t->start, word, n) == 0;
 }
 
-// `grid := type.each(...)` bound in this file under the name at token `name`.
-static int bound_to_each(const Resolver *r, uint32_t name)
+// The `grid := type.each(...)` bound in this file under the name at token `name`, or NULL.
+static Node *bound_to_each(const Resolver *r, uint32_t name)
 {
-    for (const Node *d = r->u->root->Module.decls; d; d = d->next)
+    for (Node *d = r->u->root->Module.decls; d; d = d->next)
     {
         const Node *v = d->kind == AST_Define ? d->Define.value : NULL;
         if (v && v->kind == AST_Call && v->Call.callee->kind == AST_Selector &&
             tok_equals(r, d->tok, name) && tok_is(r, v->Call.callee->tok, "each", 4))
         {
-            return 1;
+            return d;
         }
     }
-    return 0;
+    return NULL;
 }
 
 // Where does a top-level callable live? On an error, the scope is NULL.
 static Home callable_home(Resolver *r, Node *params)
 {
-    Home home = {r->scope, NULL, 0};
+    Home home = {r->scope, NULL, NULL};
     if (!params || !is_self_name(r, params->tok) || !params->Param.type)
     {
         return home; // no self, or a bare `self`: the module owns it
@@ -211,13 +212,14 @@ static Home callable_home(Resolver *r, Node *params)
         Sym *target = find_tok(r, r->scope, type->tok);
         if (target && target->kind == SYM_STRUCT)
         {
-            return (Home){target->members, target, 0};
+            return (Home){target->members, target, NULL};
         }
         // `show(self: grid)` with `grid := type.each(...)` bound in this file: the struct is made
         // after every file is declared, and the method is attached to it then.
-        if (bound_to_each(r, type->tok))
+        Node *binding = bound_to_each(r, type->tok);
+        if (binding)
         {
-            return (Home){NULL, NULL, 1};
+            return (Home){NULL, NULL, binding};
         }
         const Token *t = res_tok(r, type->tok);
         if (is_self_name(r, type->tok) ||
@@ -228,7 +230,7 @@ static Home callable_home(Resolver *r, Node *params)
         }
     }
     resolve_error(r, DIAG_SELF_TYPE_FOREIGN, type->tok, NULL, NULL);
-    return (Home){NULL, NULL, 0};
+    return (Home){NULL, NULL, NULL};
 }
 
 // Inside a struct body, `self` may be left bare or typed with the struct's own name.
@@ -349,32 +351,15 @@ static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
     }
 }
 
-// The name of the folder the file is in: `self: <folder>` names the module too.
-static void domain_of(Resolver *r, const char *path)
+int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
+                 const char *domain, uint32_t domain_len)
 {
-    static char canon[PATH_MAX];
-    const char *full = realpath(path, canon) ? canon : path;
-    const char *base = strrchr(full, '/');
-    r->domain = "";
-    r->domain_len = 0;
-    if (!base || base == full)
-    {
-        return;
-    }
-    const char *end = base; // the '/' before the file's name
-    const char *start = end;
-    while (start > full && start[-1] != '/')
-    {
-        start--;
-    }
-    r->domain = start;
-    r->domain_len = (uint32_t)(end - start);
-}
-
-int resolve_unit(Resolver *r, const Unit *u, uint32_t file)
-{
-    *r = (Resolver){.u = u, .file = file};
-    domain_of(r, u->path);
+    *r = (Resolver){.u = u,
+                    .ms = ms,
+                    .unit = unit,
+                    .file = file,
+                    .domain = domain,
+                    .domain_len = domain_len};
     r->scope = scope_new(CHECK, NULL, bucket_count(u->root->Module.decls, 16));
 
     // Pass 1: structs, so that `name(self: T)` can attach to a T declared further down.
@@ -411,7 +396,7 @@ int resolve_unit(Resolver *r, const Unit *u, uint32_t file)
             }
             else if (home.each)
             {
-                VEC_PUSH(CHECK, &r->each_methods, ((EachMethod){d, NULL}));
+                VEC_PUSH(CHECK, &r->each_methods, ((EachMethod){d, home.each}));
             }
             break;
         }

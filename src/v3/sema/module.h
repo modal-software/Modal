@@ -1,0 +1,109 @@
+// module.h (v3): files, domains and visibility (the port of what v2's sema/module.c does before
+// any body is checked).
+//
+//   example/john.modal   module `john`, in domain `example`
+//   example/mod.modal    the domain's configuration, and the modules that form its face
+//
+// A ModuleSet holds every unit a program reaches: the entry, the files its imports name, each
+// folder's mod.modal, build.modal beside the entry and the part of std that is wanted by name.
+// Every unit is declared (resolve.c) as it is loaded; modules_link then binds the imports, reads
+// the manifests and checks the module paths of the top level.
+#ifndef MODAL_V3_MODULE_H
+#define MODAL_V3_MODULE_H
+
+#include "v3/sema/resolve.h"
+
+#include <limits.h>
+
+typedef struct Mod Mod;
+typedef struct ModuleSet ModuleSet;
+
+struct Mod
+{
+    Unit unit;
+    Resolver r;
+    uint32_t id;     // the order of loading
+    uint32_t file;   // the diagnostics' id of the file
+    uint32_t domain; // the folder, an index in ModuleSet.domains
+    const char *canon;
+    uint32_t canon_len;
+    uint64_t dev, ino; // the file's identity: a link to a loaded file is that unit (0: made from text)
+    uint8_t is_manifest; // mod.modal
+    uint8_t in_std;
+    uint8_t is_build; // build.modal beside the entry
+    uint8_t broken;   // it had errors when it was declared: nothing is read through it
+    uint8_t bound;    // a module its folder's mod.modal binds
+    uint8_t provided; // made by the compiler (`import("target")`): part of no face
+    int errors;
+    // What each `import` of the file leads to, in the order they were found (NULL: nothing, as
+    // for the compiler's own namespaces). Import.aux is 1 + the index here.
+    VEC(Mod *) imports;
+};
+
+typedef struct
+{
+    const char *dir; // the folder's normalized path
+    uint32_t dir_len;
+    const char *name; // its last component
+    uint32_t name_len;
+    Mod *manifest;       // its mod.modal, once loaded
+    uint8_t manifest_tried;
+} Domain;
+
+typedef struct
+{
+    uint32_t *slot; // 1 + a position (0: empty), open addressing, a power of two at least 2x entries
+    uint32_t cap;
+} PosIndex;
+
+struct ModuleSet
+{
+    VEC(Mod *) mods;
+    VEC(Domain) domains;
+    PosIndex by_path, by_inode, domain_by_path;
+    const char *std_dir; // the normalized folder of std, or NULL
+    char cwd[PATH_MAX];
+    size_t cwd_len;
+    uint32_t linked; // the units below this are bound
+    int errors;
+    // std's face is loaded by name: see module.c
+    Mod *std_face;
+    int std_all;
+    uint64_t std_done;
+    uint32_t std_nwant;
+    struct
+    {
+        const char *name;
+        uint32_t len;
+    } std_want[32];
+};
+
+void modules_init(ModuleSet *ms, const char *std_dir);
+// The file at `path`, loaded and declared; the unit already loaded for it; NULL if it cannot be
+// read. A new unit's parse and declaration errors are reported as it is made.
+Mod *module_load(ModuleSet *ms, const char *path);
+// Binds every unit loaded: imports, manifests, std's face; then the module paths of the top level.
+// Returns the errors found by the whole set.
+int modules_link(ModuleSet *ms);
+
+// ---- paths: the one place a unit's canonical name is made
+// The absolute form of `path` with `.`, `..` and repeated slashes removed (lexical).
+size_t path_normalize(ModuleSet *ms, const char *path, char *out, size_t cap);
+// The module's name: the file's name without its extension, or its folder's for a mod.modal. Points
+// into `canon`.
+void unit_name_of(const char *canon, const char **name, uint32_t *len);
+// The folder's name of a canonical path: `self: <folder>` names the module too.
+void domain_name_of(const char *canon, const char **name, uint32_t *len);
+// Reads a regular file into REGION_SOURCE (NUL after its end); identity through dev/ino.
+const char *source_read(const char *path, size_t *len, uint64_t *dev, uint64_t *ino);
+
+static inline Mod *mod_at(const ModuleSet *ms, uint32_t id)
+{
+    return ms->mods.data[id];
+}
+
+// What a binding names (`point := import("./geo").point`), through re-exports; NULL if it names no
+// declaration.
+Sym *module_binding_target(ModuleSet *ms, Sym *binding);
+
+#endif

@@ -22,6 +22,7 @@ enum
 {
     SYM_F_MUT = 1u << 0, // a mutable field or variable; for a method, type-first: overloadable
     SYM_F_REGISTERS = 1u << 1, // a struct with a field placed at an offset (`u32 dr @ 0x00`)
+    SYM_F_PUBLIC = 1u << 2,    // another domain uses it: it is part of its domain's face
 };
 
 typedef struct Scope Scope;
@@ -32,6 +33,7 @@ struct Sym
     uint8_t kind; // SymKind
     uint8_t flags;
     uint32_t id;      // the order of declaration
+    uint32_t unit;    // the unit (ModuleSet index) it is declared in
     uint32_t tok;     // the token that names it
     uint32_t hash;    // of the name
     const char *name; // in the source, not NUL-terminated
