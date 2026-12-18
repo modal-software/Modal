@@ -131,3 +131,17 @@ DIAG(FACE_LINE, 1, "a struct needs no face line: its members are public as soon 
 DIAG(CLAUSES_OVERLAP, 1, "this clause takes values the clause at line {0} takes too: clauses take disjoint values; narrow one of the patterns")
 DIAG(CLAUSES_NO_CATCHALL, 1, "'{0}' with {1} argument(s) has clauses with patterns but none after them that takes every value: add one last, e.g. `T {0}(T n): ...`")
 DIAG(CLAUSES_NO_CATCHALL_WARNING, 0, "'{0}' with {1} argument(s): no clause takes the other values, so a call with one does nothing (`nil {0}(T n) {}` last says so)")
+
+// ---- modules: the files a program reaches, their imports and what a domain shows
+DIAG(MODULE_NO_NAME, 1, "import needs a module name: `import(\"./geo\")` or `import(geo)`")
+DIAG(MODULE_NOT_FOUND_FILE, 1, "cannot find module {0}: there is no file at {1}; check the path, or create the file")
+DIAG(MODULE_NOT_FOUND, 1, "cannot find module {0}: looked for {1} and {2}{3}; check the name, or create one of them")
+DIAG(DOMAIN_INTERNAL, 1, "domain '{0}' is internal to '{1}': import it from '{1}' or from inside it, or reach it through {1}/mod.modal")
+DIAG(NO_MEMBER, 1, "'{0}' has no member '{1}': check the name, or declare it there")
+DIAG(CONFIG_NOT_FACE, 1, "'{0}' is configuration of domain '{1}', not part of its face: to share a value, declare it in a module of the domain")
+DIAG(CONFIG_FN_NOT_FACE, 1, "'{0}' is a function of {1}'s mod.modal: it runs in the compiler for domain '{1}' only; to share it, define it in a module of the domain")
+DIAG(CHAIN_TOO_LONG, 1, "import chain is too long (limit is {0}): bind part of it to a name")
+DIAG(CONFIG_BUILD_KEY, 1, "'{0}' is the build's, not the domain's: write it in build.modal, beside the entry file")
+DIAG(CONFIG_EXPECTS, 1, "'{0}' expects {1}")
+DIAG(CONFIG_UNKNOWN, 1, "'{0}' is not a known configuration of a domain (known: implicit_self, nil_return, profile, version; the build's own go in build.modal)")
+DIAG(SELF_TYPE_NOT_EACH, 1, "`self: {0}` names a binding that is not std's type.each: attach the method to a struct of this file, to the module, or to a struct made with `{0} := type.each(...)` (type from std)")

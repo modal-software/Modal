@@ -25,10 +25,13 @@ typedef struct
 } EachMethod;
 
 typedef struct ClauseEntry ClauseEntry;
+typedef struct ModuleSet ModuleSet;
 
 typedef struct
 {
     const Unit *u;
+    ModuleSet *ms;      // the set it is a unit of (NULL: declared alone)
+    uint32_t unit;      // its index in the set
     uint32_t file;      // the diagnostics' id of the file
     const char *domain; // the folder's name: `self: <folder>` is the module too
     uint32_t domain_len;
@@ -43,7 +46,8 @@ typedef struct
 
 // Declares the file `u` (diagnostics file id `file`) into the REGION_CHECK region; returns the
 // number of errors reported.
-int resolve_unit(Resolver *r, const Unit *u, uint32_t file);
+int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
+                 const char *domain, uint32_t domain_len);
 
 // ---- shared by resolve.c and clause.c
 void resolve_error(Resolver *r, DiagCode code, uint32_t tok, const char *a0, const char *a1);
