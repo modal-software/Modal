@@ -302,3 +302,4 @@ DIAG(DEVICE_ALIGN, 1, "address 0x{0} is not a multiple of {1}, the alignment of 
 DIAG(RESULT_TOO_MANY_SIDES, 1, "a result has at most 8 sides: declare the union, `name: A, B, ...`, and say `: name`")
 DIAG(RESULT_ERROR_LAST, 1, "`error` is the last of a result's sides")
 DIAG(RESULT_SAME_TYPE, 1, "two sides of one type: a side is told by its type. Give one of them a struct of its own")
+DIAG(STRUCT_HOLDS_ITSELF, 1, "this holds a '{0}' inside a '{1}', which has no end: hold a reference to it, `*{2}`")

@@ -985,6 +985,22 @@ static int array_like(Ck *c, TypeId t)
            (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
 }
 
+// The functions of std's array.modal and bytes.modal, which `xs.(each(f))` and `xs.(find: f)` reach
+// by their names (until std's units are looked up by the checker, in 3d).
+static int std_array_name(Ck *c, uint32_t tok)
+{
+    static const char *const names[] = {"each", "each_at", "each_from", "find", "find_from",
+                                        "fold", "map",     "map_into",  "walk", "walk_from"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if (ck_tok_is(c->m, tok, names[i]))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // `xs.(each(f))`: a stage that is a call, its function no free one but an array's method, is that
 // method on the stage's value, `each(xs, f)` (3d). Returns 1 when it is one: its type is *type.
 static int stage_method(Ck *c, Node *m, TypeId *type)
@@ -1002,7 +1018,8 @@ static int stage_method(Ck *c, Node *m, TypeId *type)
     }
     Sym *sym;
     TypeId ft;
-    if (find_name(c, call->Call.callee->tok, &sym, &ft) != NAME_MISSING)
+    if (find_name(c, call->Call.callee->tok, &sym, &ft) != NAME_MISSING ||
+        !std_array_name(c, call->Call.callee->tok))
     {
         return 0;
     }
@@ -1055,11 +1072,20 @@ static int stage_call_arm(Ck *c, Node *m, TypeId *type, Node **rest)
         {
             return 0;
         }
-        if (!array_like(c, check_expr(c, value)))
+        // a std function by its name alone: the value is not checked here, since an arm after it
+        // may be what takes its error (`parse(s).(error: 5)`)
+        int std_fn = std_array_name(c, pn->Pattern.lo->tok);
+        if (!std_fn && value->kind != AST_Ident && value->kind != AST_Selector)
         {
             return 0;
         }
-        ck_note_out(c, OUT_ARRAY_METHODS);
+        TypeId vt = check_expr(c, value);
+        if (!std_fn &&
+            vt != T_EXTERN) // (a value of a type made by a type function: `xs.(push: v)`)
+        {
+            return 0;
+        }
+        ck_note_out(c, std_fn ? OUT_ARRAY_METHODS : OUT_TYPEFNS);
         check_expr(c, arm->Arm.result);
         *type = T_EXTERN;
         return 1;

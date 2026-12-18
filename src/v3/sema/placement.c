@@ -67,7 +67,7 @@ void check_register(Ck *c, const Node *decl, Sym *owner, TypeId declared)
         return;
     }
     Layout l = layout_of(&c->lay, declared);
-    if (off % l.align)
+    if (l.align && off % l.align)
     {
         ck_error(c, DIAG_REGISTER_ALIGN, at->tok, decimal(off), decimal(l.align),
                  ck_type(c, declared), NULL);
@@ -118,7 +118,7 @@ void check_device(Ck *c, const Node *decl, TypeId declared)
     {
         ck_error(c, DIAG_DEVICE_ADDRESS, where->tok, NULL, NULL, NULL, NULL);
     }
-    else if (at % l.align)
+    else if (l.align && at % l.align)
     {
         char *hex = REGION_NEW(CHECK, char, 24);
         snprintf(hex, 24, "%llx", (unsigned long long)at);

@@ -2250,6 +2250,71 @@ static Sym *decl_symbol(Ck *c, Sym *owner, const Node *decl)
     return NULL;
 }
 
+// Does the expression `n` hold a call (and, with `list`, any of the ones that follow it)? A
+// module-level `print(f())` runs f in the compiler.
+static int holds_call(const Node *n, int list)
+{
+    for (; n; n = list ? n->next : NULL)
+    {
+        if (n->kind == AST_Call)
+        {
+            return 1;
+        }
+        const AstKindInfo *k = &ast_kinds[n->kind];
+        for (unsigned i = 0; i < k->nkids; i++)
+        {
+            if (holds_call(n->kid[i], (k->is_list >> i) & 1))
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// A struct that holds itself by value has no size: each is walked once (vstate: 1 being walked, 2
+// done), and a field that leads back to one being walked closes the circle.
+static void check_holds(Ck *c, Sym *st)
+{
+    if (st->vstate)
+    {
+        return;
+    }
+    st->vstate = 1;
+    Mod *home = mod_at(c->ms, st->unit);
+    for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
+    {
+        if (m->kind != AST_FieldDecl)
+        {
+            continue;
+        }
+        const Token *name = ck_tok(home, m->tok);
+        Sym *f = scope_find(st->members, home->unit.src + name->start, name->len);
+        TypeId t = f ? value_type(c, f) : T_NONE;
+        while (type_kind(&c->ts, t) == T_ARRAY)
+        {
+            t = type_ref(&c->ts, t);
+        }
+        if (type_kind(&c->ts, t) != T_STRUCT)
+        {
+            continue;
+        }
+        Sym *in = type_symbol(&c->ts, t);
+        if (in->vstate == 1)
+        {
+            const char *held = ck_text_n(in->name, in->len);
+            Mod *saved = c->m;
+            c->m = home;
+            ck_error(c, DIAG_STRUCT_HOLDS_ITSELF, m->tok, held, ck_text_n(st->name, st->len), held,
+                     NULL);
+            c->m = saved;
+            continue;
+        }
+        check_holds(c, in);
+    }
+    st->vstate = 2;
+}
+
 // The declarations of a unit that are not bodies: module values, fields, aliases, the statements.
 static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
 {
@@ -2299,6 +2364,7 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
             {
                 check_union_decl(c, decl, self);
             }
+            check_holds(c, self);
         }
         break;
     }
@@ -2323,7 +2389,8 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
     case AST_Call:
         if (!(decl->Call.callee->kind == AST_Ident &&
               (ck_tok(c->m, decl->Call.callee->tok)->kind == TOK_WRITE ||
-               ck_tok_is(c->m, decl->Call.callee->tok, "print"))))
+               ck_tok_is(c->m, decl->Call.callee->tok, "print"))) ||
+            holds_call(decl->Call.args, 1))
         {
             ck_note_out(c, OUT_COMPTIME_CALL); // run by the compiler: a call that can fail
         }
