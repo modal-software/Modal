@@ -742,7 +742,6 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     if (fn_fails(fn) && c->handled != call)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
-        ck_note_out(c, OUT_ERROR_SETS);
     }
     if (fn_nil(fn) && c->handled != call)
     {
@@ -1663,10 +1662,6 @@ void check_return(Ck *c, const Node *at, Node *value)
             return;
         }
     }
-    if (value && got == T_ERROR && (c->fails || c->ret == T_ERROR))
-    {
-        ck_note_out(c, OUT_ERROR_SETS); // which error it holds: the set of the function (3e)
-    }
     if (c->fails && got == T_ERROR && c->ret != T_ERROR)
     {
         return; // `return bad_input` in `parse(...): u64, error` (guards.md §5)
@@ -2147,7 +2142,6 @@ TypeId check_expr(Ck *c, Node *n)
             if (si && si->ref && !fn_fails(si->ref))
             {
                 error_goes_up(c, s->tok, si->ref); // `run()` alone: its error goes up
-                ck_note_out(c, OUT_ERROR_SETS);
             }
         }
         c->locals.len = saved; // a block's locals end with the block

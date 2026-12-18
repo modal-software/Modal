@@ -328,3 +328,121 @@ Sym *open_union(Ck *c, Node *m, int ns, TypeId *types, int *local, Sym **var)
     }
     return st;
 }
+
+// ---- a result's union: `f(): u64, text, nil` ---------------------------------------------------
+//
+// The sides of a result that are not `error` and not a lone `nil` make a union of their own, the
+// one struct for the same list of types. It is a struct declared here, as if the program had written
+// `u64, text, nil` after a name (parse_union): a field per side, then the side word.
+
+struct ResultUnion
+{
+    int n;
+    TypeId types[MAX_RESULT_SIDES];
+    Sym *made;
+};
+
+static Node *clone_type_name(const Node *t)
+{
+    Node *x = node_make((AstKind)t->kind, t->tok, NULL, NULL);
+    x->flags = t->flags;
+    x->aux = t->aux;
+    return x;
+}
+
+static Sym *new_member(Ck *c, Sym *owner, uint32_t unit, uint32_t tok, const Token *t, SymKind kind,
+                       Node *decl, uint32_t src_unit)
+{
+    Sym *s = REGION_ZNEW(CHECK, Sym, 1);
+    const Mod *m = mod_at(c->ms, src_unit);
+    s->kind = (uint8_t)kind;
+    s->flags = SYM_F_MUT;
+    s->id = (uint32_t)c->anon_unions.len + 0x800000u;
+    s->unit = unit;
+    s->tok = tok;
+    s->name = m->unit.src + t->start;
+    s->len = t->len;
+    s->hash = (uint32_t)sym_hash(s->name, s->len, 0);
+    s->owner = owner;
+    s->decl = decl;
+    return s;
+}
+
+TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
+{
+    TypeId sides[MAX_RESULT_SIDES];
+    uint32_t k = 0;
+    for (const Node *a = tn->TypeUnion.sides; a; a = a->next, k++)
+    {
+        TypeId at = ck_tok_is(home, a->tok, "nil") ? T_NIL : resolve_type(c, home, a, owner, loud);
+        DiagCode why = k == MAX_RESULT_SIDES ? DIAG_RESULT_TOO_MANY_SIDES
+                       : at == T_ERROR       ? DIAG_RESULT_ERROR_LAST
+                                             : 0;
+        for (uint32_t j = 0; !why && j < k; j++)
+        {
+            why = sides[j] == at ? DIAG_RESULT_SAME_TYPE : 0;
+        }
+        if (why && loud)
+        {
+            Mod *saved = c->m;
+            c->m = home;
+            ck_error(c, why, a->tok, NULL, NULL, NULL, NULL);
+            c->m = saved;
+        }
+        if (why || at == T_NONE)
+        {
+            return T_NONE;
+        }
+        sides[k] = at;
+    }
+    for (uint32_t i = 0; i < c->anon_unions.len; i++)
+    {
+        const ResultUnion *u = c->anon_unions.data[i];
+        if ((uint32_t)u->n == k && !memcmp(u->types, sides, k * sizeof(TypeId)))
+        {
+            return type_sym(&c->ts, T_STRUCT, u->made);
+        }
+    }
+    // the declaration: a field per side (nil has none), then the side word
+    Node *list = NULL, **tail = &list;
+    int nil_at = -1, count = 0;
+    char *text = REGION_NEW(CHECK, char, 256);
+    size_t len = 0;
+    text[0] = 0;
+    for (const Node *a = tn->TypeUnion.sides; a; a = a->next, count++)
+    {
+        const Token *t = ck_tok(home, a->tok);
+        len += (size_t)snprintf(text + len, 256 - len, "%s%.*s", count ? ", " : "", (int)t->len,
+                                home->unit.src + t->start);
+        if (ck_tok_is(home, a->tok, "nil"))
+        {
+            nil_at = count;
+            continue;
+        }
+        Node *f = new_FieldDecl(a->tok, clone_type_name(a), NULL);
+        f->flags |= AST_F_MUT;
+        *tail = f;
+        tail = &f->next;
+    }
+    *tail = new_FieldDecl(tn->tok, new_Side(tn->tok), NULL);
+    Node *decl = new_StructDecl(tn->tok, list);
+    decl->aux = (uint16_t)(DECL_UNION | (nil_at + 1));
+    const Token *name_tok = ck_tok(home, tn->tok);
+    Sym *st = new_member(c, NULL, home->id, tn->tok, name_tok, SYM_STRUCT, decl, home->id);
+    st->name = text;
+    st->len = (uint32_t)len;
+    st->hash = (uint32_t)sym_hash(st->name, st->len, 0);
+    st->flags = 0;
+    st->members = scope_new(CHECK, st, 8);
+    for (Node *f = list; f; f = f->next)
+    {
+        Sym *m = new_member(c, st, home->id, f->tok, ck_tok(home, f->tok), SYM_FIELD, f, home->id);
+        scope_insert(st->members, m);
+    }
+    ResultUnion *u = REGION_ZNEW(CHECK, ResultUnion, 1);
+    u->n = (int)k;
+    memcpy(u->types, sides, k * sizeof(TypeId));
+    u->made = st;
+    VEC_PUSH(CHECK, &c->anon_unions, u);
+    return type_sym(&c->ts, T_STRUCT, st);
+}

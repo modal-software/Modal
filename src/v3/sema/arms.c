@@ -588,7 +588,6 @@ TypeId check_error_match(Ck *c, Node *m)
     else if (!gives_nil && !errors_taken && c->handled != m && fn)
     {
         error_goes_up(c, m->tok, fn);
-        ck_note_out(c, OUT_ERROR_SETS);
     }
     if (!value_arms || (m->aux & MATCH_STATEMENT))
     {

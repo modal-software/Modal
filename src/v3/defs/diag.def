@@ -299,3 +299,6 @@ DIAG(DEVICE_NOT_STRUCT, 1, "only a register block can be placed at an address: a
 DIAG(DEVICE_NOT_BLOCK, 1, "'{0}' is placed at an address, so it is a device: give each field of {0} its offset (`u32 dr @ 0x00`)")
 DIAG(DEVICE_ADDRESS, 1, "a device's address is a whole number other than 0")
 DIAG(DEVICE_ALIGN, 1, "address 0x{0} is not a multiple of {1}, the alignment of {2}")
+DIAG(RESULT_TOO_MANY_SIDES, 1, "a result has at most 8 sides: declare the union, `name: A, B, ...`, and say `: name`")
+DIAG(RESULT_ERROR_LAST, 1, "`error` is the last of a result's sides")
+DIAG(RESULT_SAME_TYPE, 1, "two sides of one type: a side is told by its type. Give one of them a struct of its own")

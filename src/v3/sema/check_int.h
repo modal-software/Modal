@@ -37,6 +37,7 @@ typedef struct
 } NodeInfo;
 
 #define CK_COVER_LEVELS 32
+typedef struct ResultUnion ResultUnion;
 typedef struct Ck Ck;
 struct Ck
 {
@@ -60,6 +61,7 @@ struct Ck
     // the node table
     NodeInfo *info;
     uint32_t info_cap, info_used;
+    VEC(ResultUnion *) anon_unions; // the unions results made (unions.c)
     // placement (stage 3b)
     Sym *placed_owner; // check_register's count of the fields with an offset, of this struct
     int placed_count;
@@ -160,6 +162,8 @@ void side_text(Ck *c, Sym *st, int side, char *buf, size_t cap);
 void sides_text(Ck *c, Sym *st, char *buf, size_t cap); // `u64, text or nil`
 int side_for(Ck *c, Sym *st, TypeId have);
 void check_union_decl(Ck *c, const Node *decl, Sym *st);
+#define MAX_RESULT_SIDES 8
+TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud);
 TypeId give_side(Ck *c, Node *n, TypeId have, TypeId want);
 TypeId read_open(Ck *c, Node *n, TypeId t, int side);
 Sym *open_union(Ck *c, Node *match, int ns, TypeId *types, int *local, Sym **var);
