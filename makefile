@@ -65,11 +65,18 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c))
 V3_HDRS = $(wildcard ./src/v3/*/*.h ./src/v3/defs/*.def)
 V3_CFLAGS = -Wall -Wextra -Werror -O2 -g -std=c17 -I src -D_GNU_SOURCE
+# Linked static where libc.a exists, as v2: no ld.so to run (hello --resolve 0.33 -> 0.22 ms).
+V3_LDFLAGS =
+ifeq ($(shell uname -s),Linux)
+ifneq ($(shell $(CC) -print-file-name=libc.a),libc.a)
+V3_LDFLAGS += -static
+endif
+endif
 
 v3: modal3
 
 modal3: $(V3_SRCS) $(V3_HDRS)
-	$(CC) $(V3_CFLAGS) $(V3_SRCS) -o ./modal3
+	$(CC) $(V3_CFLAGS) $(V3_SRCS) $(V3_LDFLAGS) -o ./modal3
 
 # v3 experiment X1 (docs/v3.md §4): mir.def read by four consumers. `make v3-x1` builds and runs
 # the check; `make v3-x1 ARGS=--bench` the measurements.
