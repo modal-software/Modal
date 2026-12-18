@@ -86,3 +86,27 @@ void st_sub(char *f)
 #undef K
 }
 
+void st_store(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+#define K ((int64_t)(uintptr_t)H_K)
+    *(int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = B;
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_jump(char *f)
+{
+    if (!(1))
+    {
+        NEXT;
+    }
+    GO;
+#undef A
+#undef B
+#undef K
+}
+

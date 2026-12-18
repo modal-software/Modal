@@ -1,6 +1,7 @@
 // fold.c (v3): constant folding and a minimal dead-code pass over one function. What folds,
 // what reads and writes a register, and what may be deleted all come from defs/mir.def; the
-// only instruction named here is `const`, the form a folded value takes.
+// only instructions named here are `const`, the form a folded value takes, and `jump`, the form
+// of a branch that is always taken.
 #include "v3/mir/mir.h"
 
 #include <stdlib.h>
@@ -14,6 +15,7 @@
         return (__VA_ARGS__);
 #define MIR_FOLDCASE_VAL_NO(name, ...)
 #define MIR_FOLDCASE_CTL_NO(name, ...)
+#define MIR_FOLDCASE_EFF_NO(name, ...)
 #define MIR_FOLDCASE_CTL_YES(name, ...)
 
 static int64_t fold_eval(MirOp op, int64_t a, int64_t b, int64_t k)
@@ -113,6 +115,7 @@ uint32_t mir_fold(MirFunc *f)
             is_target[f->code[pc].k] = 1;
         }
     }
+    int unreachable = 0; // after a branch that is always taken, up to the next target
     for (uint32_t pc = 0; pc < f->len; pc++)
     {
         MirInst *i = &f->code[pc];
@@ -120,6 +123,12 @@ uint32_t mir_fold(MirFunc *f)
         if (is_target[pc])
         {
             memset(known, 0, f->nregs); // other paths arrive here
+            unreachable = 0;
+        }
+        if (unreachable)
+        {
+            dead[pc] = 1;
+            continue;
         }
         int32_t reg[3] = {i->d, i->a, i->b};
         int all = 1;
@@ -146,9 +155,17 @@ uint32_t mir_fold(MirFunc *f)
                 known[i->d] = 0;
             }
         }
-        else if (all && info->fold && !fold_taken((MirOp)i->op, a, b, i->k))
+        else if (info->kind == MIR_KIND_CTL && all && info->fold)
         {
-            dead[pc] = 1; // never taken: a fall through
+            if (!fold_taken((MirOp)i->op, a, b, i->k))
+            {
+                dead[pc] = 1; // never taken: a fall through
+            }
+            else
+            {
+                *i = (MirInst){MIR_jump, 0, 0, 0, i->k}; // always taken: what follows is dead
+                unreachable = 1;
+            }
         }
     }
     uint32_t n = compact(f, dead);

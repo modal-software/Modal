@@ -68,6 +68,25 @@ static const MirReloc relocs_sub[] = {
 };
 #define STENCIL_sub {code_sub, 21, 3, relocs_sub}
 
+static const uint8_t code_store[] = {
+    0x48,0x8b,0x87,0x00,0x00,0x00,0x00,0x48,0x8b,0x8f,0x00,0x00,0x00,0x00,0x48,0x89,
+    0x81,0x00,0x00,0x00,0x00,
+};
+static const MirReloc relocs_store[] = {
+    {3, MIR_RK_ABS32S, 0, MIR_RT_B},
+    {10, MIR_RK_ABS32S, 0, MIR_RT_A},
+    {17, MIR_RK_ABS32S, 0, MIR_RT_K},
+};
+#define STENCIL_store {code_store, 21, 3, relocs_store}
+
+static const uint8_t code_jump[] = {
+    0xe9,0x00,0x00,0x00,0x00,
+};
+static const MirReloc relocs_jump[] = {
+    {1, MIR_RK_REL32, -4, MIR_RT_JUMP},
+};
+#define STENCIL_jump {code_jump, 5, 1, relocs_jump}
+
 static const MirStencil mir_stencil_ret = STENCIL_ret;
 
 static const MirStencil mir_stencils[MIR__COUNT] = {
@@ -77,4 +96,6 @@ static const MirStencil mir_stencils[MIR__COUNT] = {
     [MIR_load] = STENCIL_load,
     [MIR_br_if] = STENCIL_br_if,
     [MIR_sub] = STENCIL_sub,
+    [MIR_store] = STENCIL_store,
+    [MIR_jump] = STENCIL_jump,
 };
