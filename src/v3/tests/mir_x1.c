@@ -104,7 +104,7 @@ typedef struct
     uint32_t opt_len; // the length the fold and dead-code passes must reach
 } Prog;
 
-#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args}, opt}
+#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args, 0, 0}, opt}
 
 static Prog progs[] = {
     PROG("sum", sum_code, 7, 2, 9),       PROG("fold", fold_code, 5, 0, 1),

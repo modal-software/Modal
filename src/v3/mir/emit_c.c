@@ -1,15 +1,21 @@
 // emit_c.c (v3): the C emission of MIR. Each instruction of defs/mir.def becomes a `static
 // inline` function whose body is the table's expression; a MIR function becomes a C function
 // that calls them, one per instruction. The C compiler inlines and allocates the registers.
+//
+// The instructions that need their program (effects *_RT) name things only a whole program
+// has: m_data and m_bss (its data and its variables), m_ab and m_fn (the arguments of a call and
+// the functions), m_msgs and m_trap (a stop), m_write_* (its output). mir_emit_c_program writes
+// those before the functions.
 #include "v3/mir/mir.h"
 
 #include <stdlib.h>
 
+#define MIR_FX_(e) MIR_FX_##e
+
 // The text of the semantics: here A, B and K are the parameters of the generated function, so
 // they are not macros and the expression is printed as the table wrote it.
-void mir_emit_c_prelude(FILE *out)
+static void emit_ops(FILE *out, int rt)
 {
-    fprintf(out, "#include <stdint.h>\n\n");
 #define MIR_EMIT_RET_VAL(...) "return (" #__VA_ARGS__ ");"
 #define MIR_EMIT_RET_CTL(...) "return (" #__VA_ARGS__ ") != 0;"
 #define MIR_EMIT_RET_EFF(...) #__VA_ARGS__ ";"
@@ -17,14 +23,23 @@ void mir_emit_c_prelude(FILE *out)
 #define MIR_EMIT_TYPE_CTL "int"
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
-    fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                             \
-            " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "        \
-                             "(void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n");
+    if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt)                                                    \
+    {                                                                                              \
+        fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
+                " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "    \
+                "(void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n");                      \
+    }
 #include "v3/defs/mir.def"
 #undef MIR_INST
 }
 
-void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
+void mir_emit_c_prelude(FILE *out)
+{
+    fprintf(out, "#include <stdint.h>\n\n");
+    emit_ops(out, 0);
+}
+
+static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage)
 {
     uint8_t *is_target = calloc((size_t)f->len + 1, 1);
     for (uint32_t pc = 0; pc < f->len; pc++)
@@ -34,12 +49,20 @@ void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
             is_target[f->code[pc].k] = 1;
         }
     }
-    fprintf(out, "int64_t %s(const int64_t *args)\n{\n", name);
+    fprintf(out, "%sint64_t %s(const int64_t *args)\n{\n", storage, name);
+    if (f->nframe)
+    {
+        fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
+    }
     for (uint32_t r = 0; r < f->nregs; r++)
     {
         if (r >= 1 && r <= f->nargs)
         {
             fprintf(out, "    int64_t r%u = args[%u];\n", r, r - 1);
+        }
+        else if (f->nframe && r == f->fp)
+        {
+            fprintf(out, "    int64_t r%u = (int64_t)(uintptr_t)fr;\n", r);
         }
         else
         {
@@ -87,4 +110,100 @@ void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
     }
     fprintf(out, "    return r0;\n}\n");
     free(is_target);
+}
+
+void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
+{
+    emit_fn(out, f, name, "");
+}
+
+// What a program needs around its functions: the output (buffered, as v2's runtime does it,
+// flushed before a stop), and the stop.
+static const char runtime_text[] =
+    "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\n"
+    "static uint8_t mrt_buf[4096];\nstatic size_t mrt_len;\n"
+    "static void mrt_out(int fd, const uint8_t *p, size_t n)\n{\n"
+    "    while (n) { ssize_t k = write(fd, p, n); if (k <= 0) return; p += k; n -= (size_t)k; "
+    "}\n}\n"
+    "static void mrt_flush(void) { mrt_out(1, mrt_buf, mrt_len); mrt_len = 0; }\n"
+    "static void m_write_str(const uint8_t *p, uint64_t n)\n{\n"
+    "    if (n > sizeof(mrt_buf) - mrt_len)\n    {\n        mrt_flush();\n"
+    "        if (n > sizeof(mrt_buf)) { mrt_out(1, p, n); return; }\n    }\n"
+    "    memcpy(mrt_buf + mrt_len, p, n);\n    mrt_len += n;\n}\n"
+    "static void m_write_ch(uint8_t c) { m_write_str(&c, 1); }\n"
+    "static void m_write_uint(uint64_t n)\n{\n    uint8_t b[24];\n    int i = 24;\n"
+    "    do { b[--i] = (uint8_t)('0' + n % 10); n /= 10; } while (n);\n"
+    "    m_write_str(b + i, (uint64_t)(24 - i));\n}\n"
+    "static void m_write_int(int64_t n)\n{\n"
+    "    if (n < 0) { m_write_ch('-'); m_write_uint(0 - (uint64_t)n); }\n"
+    "    else m_write_uint((uint64_t)n);\n}\n"
+    "static void m_write_bool(int b) { b ? m_write_str((const uint8_t *)\"true\", 4) : "
+    "m_write_str((const uint8_t *)\"false\", 5); }\n"
+    "static void m_trap(const char *m) __attribute__((noreturn));\n"
+    "static void m_trap(const char *m)\n{\n    mrt_flush();\n"
+    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
+
+static void emit_c_string(FILE *out, const char *s)
+{
+    fputc('"', out);
+    for (; *s; s++)
+    {
+        unsigned char c = (unsigned char)*s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == ' ' || c == ':' || c == '.' || c == '/' || c == '(' || c == ')' || c == '_' ||
+            c == '-' || c == '\'' || c == ',')
+        {
+            fputc(c, out);
+        }
+        else
+        {
+            fprintf(out, "\\%03o", c);
+        }
+    }
+    fputc('"', out);
+}
+
+void mir_emit_c_program(FILE *out, const MirProgram *p)
+{
+    fputs("// Generated by modal3 from MIR. Do not edit.\n", out);
+    fputs(runtime_text, out);
+    fprintf(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
+    for (uint32_t i = 0; i < p->data_init; i++)
+    {
+        fprintf(out, "%s%u,", i % 24 ? "" : "\n", p->data[i]);
+    }
+    fputs("};\n", out);
+    fprintf(out, "static uint8_t m_bss[%u];\n", p->bss_len ? p->bss_len : 1);
+    fputs("static const char *const m_msgs[] = {", out);
+    for (uint32_t i = 0; i < p->nmsgs; i++)
+    {
+        emit_c_string(out, p->msgs[i]);
+        fputs(",", out);
+    }
+    fputs("0};\nstatic int64_t m_ab[64];\n", out);
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        fprintf(out, "static int64_t f%u(const int64_t *args);\n", i);
+    }
+    fputs("static int64_t (*const m_fn[])(const int64_t *) = {", out);
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        fprintf(out, "f%u,", i);
+    }
+    fputs("0};\n\n", out);
+    emit_ops(out, 0);
+    emit_ops(out, 1);
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        char name[24];
+        snprintf(name, sizeof(name), "f%u", i);
+        emit_fn(out, &p->funcs[i], name, "static ");
+    }
+    fputs("\nint main(void)\n{\n", out);
+    if (p->init != UINT32_MAX)
+    {
+        fprintf(out, "    f%u(m_ab);\n", p->init);
+    }
+    fprintf(out, "    int status = (int)f%u(m_ab);\n    mrt_flush();\n    return status;\n}\n",
+            p->entry);
 }

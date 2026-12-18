@@ -33,6 +33,7 @@ typedef struct
 } NodeInfo;
 
 typedef struct Ck Ck;
+extern Ck *ck_result; // the checker of the last check_set, for typed.c
 struct Ck
 {
     ModuleSet *ms;

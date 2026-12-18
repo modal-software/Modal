@@ -2505,7 +2505,7 @@ static void begin_unit(Ck *c, Mod *m)
 
 int check_set(ModuleSet *ms, uint32_t *out, int sig)
 {
-    Ck *c = check_new(ms);
+    Ck *c = ck_result = check_new(ms);
     uint32_t n = ms->mods.len;
     // every file's declarations first (load order), then the bodies: callees' files first
     for (uint32_t i = 0; i < n; i++)

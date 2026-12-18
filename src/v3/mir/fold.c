@@ -70,6 +70,26 @@ static int fold_taken(MirOp op, int64_t a, int64_t b, int64_t k)
 #undef K
 }
 
+int mir_fold_value(MirOp op, int64_t a, int64_t b, int64_t k, int64_t *out)
+{
+    if (mir_info[op].kind != MIR_KIND_VAL || !mir_info[op].fold)
+    {
+        return 0;
+    }
+    *out = fold_eval(op, a, b, k);
+    return 1;
+}
+
+int mir_fold_taken(MirOp op, int64_t a, int64_t b, int64_t k, int *taken)
+{
+    if (mir_info[op].kind != MIR_KIND_CTL || !mir_info[op].fold)
+    {
+        return 0;
+    }
+    *taken = fold_taken(op, a, b, k);
+    return 1;
+}
+
 // ---- the passes --------------------------------------------------------------------------------
 
 // Delete the marked instructions; branch targets move to the next one that stays.

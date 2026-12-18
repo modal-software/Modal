@@ -18,6 +18,10 @@
 //       EFF  the instruction yields nothing and does not branch: `semantics` is a statement
 // effects: NONE, MEMR (reads memory), MEMW (writes memory), CTRL (changes control flow). A
 //       VAL with NONE or MEMR and an unread result can be deleted; MEMW and CTRL cannot.
+//       A name ending in _RT (NONE_RT, MEMW_RT, CTRL_RT) says the semantics needs the program
+//       it runs in: its data, its functions, its output, its stop. Only the C emission has those
+//       (it names them: m_data, m_fn, m_ab, m_msgs, m_write_*, m_trap); the interpreter and the
+//       stencils skip these lines until their consumers have a program to run them in.
 // fold: YES when the semantics depends only on the operands' values (no memory): the fold
 //       evaluates it itself, the same text the interpreter runs, when every R operand is
 //       constant. A VAL becomes a `const`; a CTL that is not taken is deleted.
@@ -32,3 +36,45 @@ MIR_INST(br_if, CTL, N, R, N, T, CTRL, YES, A != 0)
 MIR_INST(sub, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A - (uint64_t)B))
 MIR_INST(store, EFF, N, R, R, I, MEMW, NO, *(int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = B)
 MIR_INST(jump, CTL, N, N, N, T, CTRL, YES, 1)
+// ---- arithmetic: a register holds a value of its type, widened to 64 bits (sext/zext put a
+// result back in its type). Division is total here; the check that stops the program is a
+// branch (br_ifz + trap) before it, so a constant fold never divides by zero.
+MIR_INST(addi, VAL, W, R, N, Q, NONE, YES, (int64_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(mul, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A * (uint64_t)B))
+MIR_INST(divu, VAL, W, R, R, N, NONE, YES, (int64_t)(B ? (uint64_t)A / (uint64_t)B : 0))
+MIR_INST(divs, VAL, W, R, R, N, NONE, YES, B == 0 ? 0 : B == -1 ? (int64_t)(0 - (uint64_t)A) : A / B)
+MIR_INST(not, VAL, W, R, N, N, NONE, YES, A == 0)
+MIR_INST(eq, VAL, W, R, R, N, NONE, YES, A == B)
+MIR_INST(ne, VAL, W, R, R, N, NONE, YES, A != B)
+MIR_INST(lts, VAL, W, R, R, N, NONE, YES, A < B)
+MIR_INST(ltu, VAL, W, R, R, N, NONE, YES, (uint64_t)A < (uint64_t)B)
+MIR_INST(les, VAL, W, R, R, N, NONE, YES, A <= B)
+MIR_INST(leu, VAL, W, R, R, N, NONE, YES, (uint64_t)A <= (uint64_t)B)
+MIR_INST(sext, VAL, W, R, N, Q, NONE, YES, (int64_t)((uint64_t)A << (64 - K)) >> (64 - K))
+MIR_INST(zext, VAL, W, R, N, Q, NONE, YES, (int64_t)((uint64_t)A << (64 - K) >> (64 - K)))
+// ---- branches
+MIR_INST(br_ifz, CTL, N, R, N, T, CTRL, YES, A == 0)
+MIR_INST(br_geu, CTL, N, R, R, T, CTRL, YES, (uint64_t)A >= (uint64_t)B)
+// ---- memory of 1, 2 and 4 bytes (`load` and `store` are the 8)
+MIR_INST(ld8u, VAL, W, R, N, I, MEMR, NO, *(const uint8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(ld8s, VAL, W, R, N, I, MEMR, NO, *(const int8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(ld16u, VAL, W, R, N, I, MEMR, NO, *(const uint16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(ld16s, VAL, W, R, N, I, MEMR, NO, *(const int16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(ld32u, VAL, W, R, N, I, MEMR, NO, *(const uint32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(ld32s, VAL, W, R, N, I, MEMR, NO, *(const int32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K))
+MIR_INST(st8, EFF, N, R, R, I, MEMW, NO, *(uint8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint8_t)B)
+MIR_INST(st16, EFF, N, R, R, I, MEMW, NO, *(uint16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint16_t)B)
+MIR_INST(st32, EFF, N, R, R, I, MEMW, NO, *(uint32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint32_t)B)
+// ---- the program: its data (strings, module variables), its functions, its output, its stop
+MIR_INST(data, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_data + K))
+MIR_INST(bss, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_bss + K))
+MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, m_ab[K] = A)
+MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, m_fn[K](m_ab))
+MIR_INST(copy, EFF, N, R, R, I, MEMW_RT, NO, __builtin_memcpy((void *)(uintptr_t)A, (const void *)(uintptr_t)B, (size_t)K))
+MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t)A, 0, (size_t)K))
+MIR_INST(trap, EFF, N, N, N, I, CTRL_RT, NO, m_trap(m_msgs[K]))
+MIR_INST(wr_uint, EFF, N, R, N, N, MEMW_RT, NO, m_write_uint((uint64_t)A))
+MIR_INST(wr_int, EFF, N, R, N, N, MEMW_RT, NO, m_write_int(A))
+MIR_INST(wr_bool, EFF, N, R, N, N, MEMW_RT, NO, m_write_bool(A != 0))
+MIR_INST(wr_str, EFF, N, R, R, N, MEMW_RT, NO, m_write_str((const uint8_t *)(uintptr_t)A, (uint64_t)B))
+MIR_INST(wr_ch, EFF, N, N, N, I, MEMW_RT, NO, m_write_ch((uint8_t)K))

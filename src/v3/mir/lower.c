@@ -1,0 +1,2113 @@
+// lower.c (v3): the checked syntax tree to MIR (see lower.h).
+//
+// What a value is in MIR: a number, a bool or a pointer is a register that holds it widened to
+// 64 bits (a u8 is zero-extended, an i32 sign-extended, so a result goes back into its type with
+// one sext/zext); a struct, an array or a slice is memory, and its register holds its address (a
+// slice is two words, the address and the length). Locals that are numbers live in registers;
+// the others, and the arguments being passed, in the function's frame. Everything a call needs
+// is in the argument area (`arg`) and the result register.
+//
+// The reach pass decides which functions are made before any is: a walk of the bodies from
+// `main` that finds the calls. Nothing else is lowered, and so nothing is emitted for it.
+#include "v3/mir/lower.h"
+
+#include "v3/base/diag.h"
+#include "v3/base/region.h"
+#include "v3/base/vec.h"
+
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LOWER (&regions[REGION_LOWER])
+#define PROG (&regions[REGION_EMIT])
+
+typedef struct
+{
+    int64_t pos;    // the instruction it stands at (-1: not placed yet)
+    int64_t chain;  // the last instruction that names it, each holding the one before in k
+    uint32_t nrefs; // how many instructions jump to it
+    uint32_t first; // the first of them (UINT32_MAX: none)
+} Label;
+
+typedef struct
+{
+    int64_t val; // what the register holds, when known
+    uint32_t at; // where the fact was made: the length of the code just after it
+    uint8_t known;
+    uint8_t mut; // written more than once: what is known of it ends at a join
+} RegInfo;
+
+typedef struct
+{
+    uint32_t tok;
+    TypeId type;
+    uint32_t reg; // a number: the register; anything in memory: the register of its address
+    uint8_t mem;
+    uint8_t mut;
+} Var;
+
+typedef struct
+{
+    TypeId type;
+    uint32_t reg;
+    uint8_t fresh; // a value in memory that only this expression holds: it may be taken, not copied
+} Val;
+
+typedef struct
+{
+    uint8_t reg; // 1: a variable in a register (reg); 0: memory at reg + off
+    uint32_t r;
+    int64_t off;
+    TypeId type;
+} Place;
+
+typedef struct
+{
+    Sym *sym;
+    const Mod *m;
+    MirFunc mf;
+    uint8_t done;
+} FnEntry;
+
+typedef struct
+{
+    Sym *sym;
+    TypeId type;
+    uint32_t off; // in m_bss
+} Global;
+
+typedef struct Trap Trap;
+struct Trap
+{
+    Label l;
+    uint32_t msg;
+    Trap *next;
+};
+
+typedef struct
+{
+    const Mod *m; // the unit the body is in
+    Sym *sym;
+    Sym *owner;
+    TypeId ret;
+    VEC(MirInst) code;
+    VEC(RegInfo) regs;
+    VEC(uint32_t) muts; // the registers with mut set
+    VEC(Var) vars;
+    uint32_t scope_base;
+    uint32_t nframe, fp, nargs, nouts, sret;
+    int dead; // what follows cannot run: nothing is emitted
+    Label end;
+    Trap *traps;
+} Fn;
+
+typedef struct
+{
+    const Typed *t;
+    const Types *ts;
+    const ModuleSet *ms;
+    int fold;
+    jmp_buf bail;
+    const char *why;
+    VEC(FnEntry) fns;
+    VEC(Global) globals;
+    uint32_t bss_len;
+    VEC(uint8_t) data;
+    VEC(const char *) msgs;
+    Fn f;
+    uint32_t insts;
+} Lw;
+
+// ---- stopping at what is not covered ------------------------------------------------------------
+
+static _Noreturn void unsupported(Lw *w, const char *what)
+{
+    w->why = what;
+    longjmp(w->bail, 1);
+}
+
+// ---- types --------------------------------------------------------------------------------------
+
+static int is_mem(const Lw *w, TypeId t)
+{
+    if (t == T_STR)
+    {
+        return 1;
+    }
+    TypeKind k = type_kind(w->ts, t);
+    return k == T_STRUCT || k == T_ARRAY || k == T_SLICE || k == T_DYN || k == T_DYN_MUT;
+}
+
+static int is_slice(const Lw *w, TypeId t)
+{
+    return t == T_STR || type_kind(w->ts, t) == T_DYN || type_kind(w->ts, t) == T_DYN_MUT ||
+           type_kind(w->ts, t) == T_SLICE;
+}
+
+static int is_scalar(const Lw *w, TypeId t)
+{
+    return (type_is_int(t) && t != T_INT_LIT) || t == T_BOOL || type_kind(w->ts, t) == T_PTR;
+}
+
+static int is_signed(TypeId t)
+{
+    return t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64 || t == T_INT;
+}
+
+static int bits_of(TypeId t)
+{
+    switch (t)
+    {
+    case T_BOOL:
+    case T_U8:
+    case T_I8:
+        return 8;
+    case T_U16:
+    case T_I16:
+        return 16;
+    case T_U32:
+    case T_I32:
+    case T_INT:
+        return 32;
+    default:
+        return 64;
+    }
+}
+
+static uint32_t size_of(Lw *w, TypeId t)
+{
+    uint32_t n = typed_size(w->t, t);
+    if (!n)
+    {
+        unsupported(w, "a type with no size");
+    }
+    return n;
+}
+
+// ---- the function being built -------------------------------------------------------------------
+
+static uint32_t reg_new(Lw *w)
+{
+    VEC_PUSH(LOWER, &w->f.regs, ((RegInfo){0}));
+    return w->f.regs.len - 1;
+}
+
+static void reg_mut(Lw *w, uint32_t r)
+{
+    if (!w->f.regs.data[r].mut)
+    {
+        w->f.regs.data[r].mut = 1;
+        VEC_PUSH(LOWER, &w->f.muts, r);
+    }
+}
+
+static int known(const Lw *w, uint32_t r)
+{
+    return (w->fold & 1) && w->f.regs.data[r].known;
+}
+
+static int64_t value_of(const Lw *w, uint32_t r)
+{
+    return w->f.regs.data[r].val;
+}
+
+// What is known of a register from here on.
+static void fact(Lw *w, uint32_t r, int is_known, int64_t v)
+{
+    RegInfo *ri = &w->f.regs.data[r];
+    ri->known = (uint8_t)is_known;
+    ri->val = v;
+    ri->at = w->f.code.len;
+}
+
+static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t k)
+{
+    if (w->f.dead)
+    {
+        return -1;
+    }
+    VEC_PUSH(LOWER, &w->f.code, ((MirInst){(uint16_t)op, (int32_t)d, (int32_t)a, (int32_t)b, k}));
+    return (int64_t)w->f.code.len - 1;
+}
+
+static uint32_t konst(Lw *w, int64_t v)
+{
+    uint32_t d = reg_new(w);
+    emit(w, MIR_const, d, 0, 0, v);
+    fact(w, d, 1, v);
+    return d;
+}
+
+// A value computed by `op` from registers: a constant when all it reads is known (fold).
+static uint32_t op_val(Lw *w, MirOp op, uint32_t a, uint32_t b, int64_t k)
+{
+    const MirInfo *mi = &mir_info[op];
+    if ((w->fold & 1) && mi->fold && mi->kind == MIR_KIND_VAL &&
+        (mi->role[1] != MIR_ROLE_R || known(w, a)) && (mi->role[2] != MIR_ROLE_R || known(w, b)))
+    {
+        int64_t v;
+        if (mir_fold_value(op, mi->role[1] == MIR_ROLE_R ? value_of(w, a) : 0,
+                           mi->role[2] == MIR_ROLE_R ? value_of(w, b) : 0, k, &v))
+        {
+            return konst(w, v);
+        }
+    }
+    uint32_t d = reg_new(w);
+    emit(w, op, d, a, b, k);
+    return d;
+}
+
+// Writes `src` into the variable register `dst`.
+static void assign(Lw *w, uint32_t dst, uint32_t src)
+{
+    if (dst == src)
+    {
+        return;
+    }
+    if (known(w, src))
+    {
+        emit(w, MIR_const, dst, 0, 0, value_of(w, src));
+        fact(w, dst, 1, value_of(w, src));
+        return;
+    }
+    emit(w, MIR_move, dst, src, 0, 0);
+    fact(w, dst, 0, 0);
+}
+
+static void label_init(Label *l)
+{
+    l->pos = -1;
+    l->chain = -1;
+    l->nrefs = 0;
+    l->first = UINT32_MAX;
+}
+
+static void label_ref(Lw *w, Label *l, int64_t at)
+{
+    if (at < 0)
+    {
+        return;
+    }
+    l->nrefs++;
+    if ((uint32_t)at < l->first)
+    {
+        l->first = (uint32_t)at;
+    }
+    if (l->pos >= 0)
+    {
+        w->f.code.data[at].k = l->pos;
+    }
+    else
+    {
+        w->f.code.data[at].k = l->chain;
+        l->chain = at;
+    }
+}
+
+static void jump(Lw *w, Label *l)
+{
+    label_ref(w, l, emit(w, MIR_jump, 0, 0, 0, 0));
+    w->f.dead = 1;
+}
+
+// A branch on registers, to `l`: with all it reads known, either never or always (fold).
+static void branch(Lw *w, MirOp op, uint32_t a, uint32_t b, Label *l)
+{
+    const MirInfo *mi = &mir_info[op];
+    if ((w->fold & 1) && mi->fold && (mi->role[1] != MIR_ROLE_R || known(w, a)) &&
+        (mi->role[2] != MIR_ROLE_R || known(w, b)))
+    {
+        int taken;
+        if (mir_fold_taken(op, mi->role[1] == MIR_ROLE_R ? value_of(w, a) : 0,
+                           mi->role[2] == MIR_ROLE_R ? value_of(w, b) : 0, 0, &taken))
+        {
+            if (taken)
+            {
+                jump(w, l);
+            }
+            return;
+        }
+    }
+    label_ref(w, l, emit(w, op, 0, a, b, 0));
+}
+
+// Here the label's position is set. What is known of a register written more than once stays
+// when it was made before the first jump to this label (every way here has it, and nothing
+// wrote the register since: a write makes a fact of its own, later); at the head of a loop the
+// back edge brings what the body wrote, so none stays.
+static void place_as(Lw *w, Label *l, int loop)
+{
+    Fn *f = &w->f;
+    int fall = !f->dead;
+    if (f->code.len && f->code.data[f->code.len - 1].op == MIR_jump &&
+        l->chain == (int64_t)f->code.len - 1)
+    {
+        l->chain = f->code.data[f->code.len - 1].k; // a jump to the next instruction: not needed
+        l->nrefs--;
+        f->code.len--;
+        fall = 1;
+    }
+    l->pos = f->code.len;
+    for (int64_t c = l->chain; c >= 0;)
+    {
+        int64_t next = f->code.data[c].k;
+        f->code.data[c].k = l->pos;
+        c = next;
+    }
+    l->chain = -1;
+    f->dead = !(fall || l->nrefs > 0);
+    for (uint32_t i = 0; i < f->muts.len; i++)
+    {
+        RegInfo *ri = &f->regs.data[f->muts.data[i]];
+        if (loop || ri->at > l->first)
+        {
+            ri->known = 0;
+        }
+    }
+}
+
+static void place(Lw *w, Label *l)
+{
+    place_as(w, l, 0);
+}
+
+// A stop: the check jumps to a stub at the end of the function that says why.
+static Label *trap_label(Lw *w, const char *text)
+{
+    Trap *t = REGION_NEW(LOWER, Trap, 1);
+    label_init(&t->l);
+    t->msg = w->msgs.len;
+    VEC_PUSH(PROG, &w->msgs, text);
+    t->next = w->f.traps;
+    w->f.traps = t;
+    return &t->l;
+}
+
+// "path:line:col: what\n" for the token `tok` of the unit being lowered.
+static const char *site_text(Lw *w, uint32_t tok, const char *what)
+{
+    const Mod *m = w->f.m;
+    uint32_t line, col;
+    diag_position(m->file, m->unit.toks[tok].start, &line, &col);
+    size_t n = strlen(m->unit.path) + strlen(what) + 32;
+    char *s = REGION_NEW(PROG, char, n);
+    snprintf(s, n, "%s:%u:%u: %s\n", m->unit.path, line, col, what);
+    return s;
+}
+
+static uint32_t frame_alloc(Lw *w, uint32_t size, uint32_t align)
+{
+    Fn *f = &w->f;
+    if (align < 1)
+    {
+        align = 1;
+    }
+    f->nframe = (f->nframe + align - 1) / align * align;
+    uint32_t off = f->nframe;
+    f->nframe += size;
+    if (f->nframe >= 0x7fffffffu)
+    {
+        unsupported(w, "a frame over 2 GB");
+    }
+    return off;
+}
+
+// The address of a new slot of the frame for a value of `type`.
+static uint32_t slot_addr(Lw *w, TypeId type)
+{
+    uint32_t off = frame_alloc(w, size_of(w, type), typed_align(w->t, type));
+    return op_val(w, MIR_addi, w->f.fp, 0, off);
+}
+
+// ---- data ---------------------------------------------------------------------------------------
+
+static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
+{
+    for (uint32_t at = 0; at + len <= w->data.len; at++) // an earlier string, or a part of one
+    {
+        if (!memcmp(w->data.data + at, bytes, len))
+        {
+            return at;
+        }
+    }
+    uint32_t at = w->data.len;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        VEC_PUSH(PROG, &w->data, bytes[i]);
+    }
+    return at;
+}
+
+// ---- values -------------------------------------------------------------------------------------
+
+static MirOp load_op(TypeId t)
+{
+    switch (t)
+    {
+    case T_BOOL:
+    case T_U8:
+        return MIR_ld8u;
+    case T_I8:
+        return MIR_ld8s;
+    case T_U16:
+        return MIR_ld16u;
+    case T_I16:
+        return MIR_ld16s;
+    case T_U32:
+        return MIR_ld32u;
+    case T_I32:
+    case T_INT:
+        return MIR_ld32s;
+    default:
+        return MIR_load;
+    }
+}
+
+static MirOp store_op(uint32_t size)
+{
+    return size == 1 ? MIR_st8 : size == 2 ? MIR_st16 : size == 4 ? MIR_st32 : MIR_store;
+}
+
+// A result computed in 64 bits, put back in its type.
+static uint32_t fit_to(Lw *w, uint32_t r, TypeId t)
+{
+    int bits = bits_of(t);
+    if (bits >= 64 || !type_is_int(t))
+    {
+        return r;
+    }
+    return op_val(w, is_signed(t) ? MIR_sext : MIR_zext, r, 0, bits);
+}
+
+static Place place_reg(uint32_t r, TypeId t)
+{
+    return (Place){1, r, 0, t};
+}
+
+static Place place_mem(uint32_t r, int64_t off, TypeId t)
+{
+    return (Place){0, r, off, t};
+}
+
+static uint32_t place_addr(Lw *w, Place p)
+{
+    if (p.reg)
+    {
+        unsupported(w, "the address of a variable in a register");
+    }
+    return p.off ? op_val(w, MIR_addi, p.r, 0, p.off) : p.r;
+}
+
+static void check_offset(Lw *w, int64_t off)
+{
+    if (off < -0x7fffffff || off > 0x7fffffff)
+    {
+        unsupported(w, "an offset over 2 GB");
+    }
+}
+
+static Val place_load(Lw *w, Place p)
+{
+    if (p.reg)
+    {
+        return (Val){p.type, p.r, 0};
+    }
+    if (is_mem(w, p.type))
+    {
+        return (Val){p.type, place_addr(w, p), 0};
+    }
+    check_offset(w, p.off);
+    uint32_t d = reg_new(w);
+    emit(w, load_op(p.type), d, p.r, 0, p.off);
+    return (Val){p.type, d, 0};
+}
+
+static void copy_mem(Lw *w, uint32_t dst, uint32_t src, uint32_t size)
+{
+    if (size)
+    {
+        emit(w, MIR_copy, 0, dst, src, size);
+    }
+}
+
+static void place_store(Lw *w, Place p, Val v)
+{
+    if (p.reg)
+    {
+        assign(w, p.r, v.reg);
+        return;
+    }
+    if (is_mem(w, p.type))
+    {
+        copy_mem(w, place_addr(w, p), v.reg, size_of(w, p.type));
+        return;
+    }
+    check_offset(w, p.off);
+    emit(w, store_op(size_of(w, p.type)), 0, p.r, v.reg, p.off);
+}
+
+static Val void_val(void)
+{
+    return (Val){T_VOID, 0, 0};
+}
+
+// ---- names --------------------------------------------------------------------------------------
+
+static int same_tok(Lw *w, const Mod *m, uint32_t a, uint32_t b)
+{
+    uint32_t la, lb;
+    const char *x = typed_text(w->t, m, a, &la), *y = typed_text(w->t, m, b, &lb);
+    return la == lb && !memcmp(x, y, la);
+}
+
+static Var *var_find(Lw *w, uint32_t tok)
+{
+    for (int i = (int)w->f.vars.len - 1; i >= 0; i--)
+    {
+        if (same_tok(w, w->f.m, w->f.vars.data[i].tok, tok))
+        {
+            return &w->f.vars.data[i];
+        }
+    }
+    return NULL;
+}
+
+static int is_word(Lw *w, uint32_t tok, const char *word)
+{
+    return typed_tok_is(w->t, w->f.m, tok, word);
+}
+
+static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
+{
+    VEC_PUSH(LOWER, &w->f.vars, ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut}));
+    if (mut)
+    {
+        reg_mut(w, reg);
+    }
+    return &w->f.vars.data[w->f.vars.len - 1];
+}
+
+// ---- constants ----------------------------------------------------------------------------------
+
+static Val konst_val(Lw *w, int64_t v, TypeId t)
+{
+    return (Val){t, konst(w, v), 0};
+}
+
+// The value of an expression the check typed as an unsized constant, as the type it is used as.
+static Val const_expr(Lw *w, const Node *n, TypeId want)
+{
+    int64_t v;
+    int above = 0;
+    if (!typed_exact(w->t, w->f.m, n, &v, &above))
+    {
+        unsupported(w, "an unsized constant over 64 bits");
+    }
+    TypeId t = want;
+    if (!type_is_int(t) || t == T_INT_LIT)
+    {
+        t = above ? T_U64 : T_I64;
+    }
+    return konst_val(w, v, t);
+}
+
+// The text of a string literal as bytes (escapes read), in the region of the program.
+static uint8_t *string_bytes(Lw *w, const Node *n, uint32_t *len)
+{
+    uint32_t tl;
+    const char *s = typed_text(w->t, w->f.m, n->tok, &tl);
+    uint8_t *out = REGION_NEW(PROG, uint8_t, tl + 1);
+    uint32_t k = 0;
+    for (uint32_t i = 1; i + 1 < tl; i++)
+    {
+        char c = s[i];
+        if (c == '\\' && i + 2 < tl + 1)
+        {
+            char e = s[++i];
+            c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == '0' ? 0 : e;
+        }
+        out[k++] = (uint8_t)c;
+    }
+    *len = k;
+    return out;
+}
+
+static uint32_t data_addr(Lw *w, uint32_t off)
+{
+    uint32_t d = reg_new(w);
+    emit(w, MIR_data, d, 0, 0, off);
+    return d;
+}
+
+static uint32_t bss_addr(Lw *w, uint32_t off)
+{
+    uint32_t d = reg_new(w);
+    emit(w, MIR_bss, d, 0, 0, off);
+    return d;
+}
+
+// A string literal as a slice in a new slot of the frame.
+static Val string_val(Lw *w, const Node *n)
+{
+    uint32_t len;
+    uint8_t *bytes = string_bytes(w, n, &len);
+    uint32_t off = data_intern(w, bytes, len);
+    uint32_t slot = slot_addr(w, T_STR);
+    emit(w, MIR_store, 0, slot, data_addr(w, off), 0);
+    emit(w, MIR_store, 0, slot, konst(w, len), 8);
+    return (Val){T_STR, slot, 1};
+}
+
+// ---- the functions the program holds ------------------------------------------------------------
+
+static uint32_t fn_index(Lw *w, Sym *s)
+{
+    for (uint32_t i = 0; i < w->fns.len; i++)
+    {
+        if (w->fns.data[i].sym == s)
+        {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
+static uint32_t fn_add(Lw *w, Sym *s)
+{
+    uint32_t i = fn_index(w, s);
+    if (i != UINT32_MAX)
+    {
+        return i;
+    }
+    VEC_PUSH(PROG, &w->fns, ((FnEntry){s, typed_mod(w->t, s->unit), {0}, 0}));
+    return w->fns.len - 1;
+}
+
+static int count_nodes(const Node *n)
+{
+    int k = 0;
+    for (; n; n = n->next)
+    {
+        k++;
+    }
+    return k;
+}
+
+static int least_args(const Node *params)
+{
+    int n = 0, k = 0;
+    for (const Node *p = params; p; p = p->next)
+    {
+        k++;
+        if (!p->Param.deflt || (p->flags & AST_F_PATTERN))
+        {
+            n = k;
+        }
+    }
+    return n;
+}
+
+static int takes_count(Lw *w, Sym *fn, int argc)
+{
+    const Node *params = typed_fn_params(w->t, fn);
+    int arity = count_nodes(params);
+    return argc == arity || (argc < arity && argc >= least_args(params));
+}
+
+// The definition a call names: the first of its overloads that takes that many arguments.
+static Sym *pick_overload(Lw *w, Sym *first, int argc)
+{
+    Sym *found = NULL;
+    for (Sym *s = first; s; s = s->next_overload)
+    {
+        if (s->kind == SYM_METHOD && takes_count(w, s, argc))
+        {
+            if (found)
+            {
+                unsupported(w, "overloads told apart by their types");
+            }
+            found = s;
+        }
+    }
+    return found;
+}
+
+typedef enum
+{
+    CALL_FN,
+    CALL_PRINT,
+    CALL_WRITE,
+    CALL_CONVERT,
+    CALL_OTHER
+} CallKind;
+
+typedef struct
+{
+    CallKind kind;
+    Sym *fn;
+    const Node *recv; // the value a method is called on (NULL: a function)
+    TypeId to;        // a conversion: the type
+} Callee;
+
+static TypeId int_type_named(Lw *w, uint32_t tok)
+{
+    static const struct
+    {
+        const char *name;
+        TypeId t;
+    } names[] = {{"u8", T_U8},   {"u16", T_U16}, {"u32", T_U32}, {"u64", T_U64}, {"i8", T_I8},
+                 {"i16", T_I16}, {"i32", T_I32}, {"i64", T_I64}, {"int", T_INT}};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+    {
+        if (is_word(w, tok, names[i].name))
+        {
+            return names[i].t;
+        }
+    }
+    return T_NONE;
+}
+
+// What a call is: one place decides it, for the reach pass and for the lowering alike.
+static Callee callee_of(Lw *w, const Node *call)
+{
+    const Node *c = call->Call.callee;
+    int argc = count_nodes(call->Call.args);
+    Callee r = {CALL_OTHER, NULL, NULL, T_NONE};
+    if (c->kind == AST_Ident)
+    {
+        if (w->f.m->unit.toks[c->tok].kind == TOK_WRITE)
+        {
+            r.kind = CALL_WRITE;
+            return r;
+        }
+        Sym *s = typed_ref(w->t, c);
+        if (!s)
+        {
+            r.to = int_type_named(w, c->tok);
+            if (r.to != T_NONE)
+            {
+                r.kind = CALL_CONVERT;
+            }
+            return r;
+        }
+        if (typed_is_std(w->t, s, "io", "print"))
+        {
+            r.kind = CALL_PRINT;
+            return r;
+        }
+        Sym *target = typed_target(w->t, s);
+        if (target && target->kind == SYM_METHOD)
+        {
+            r.fn = pick_overload(w, target, argc);
+            r.kind = r.fn ? CALL_FN : CALL_OTHER;
+        }
+        return r;
+    }
+    if (c->kind == AST_Selector)
+    {
+        Sym *s = typed_ref(w->t, c);
+        if (s && s->kind == SYM_METHOD)
+        {
+            r.fn = pick_overload(w, s, argc);
+            r.kind = r.fn ? CALL_FN : CALL_OTHER;
+            if (r.fn && r.fn->owner && (typed_fn_node(r.fn)->flags & AST_F_SELF))
+            {
+                r.recv = c->Selector.target;
+            }
+        }
+    }
+    return r;
+}
+
+// ---- the reach pass -----------------------------------------------------------------------------
+
+typedef struct
+{
+    Lw *w;
+    int bad;
+} ReachCtx;
+
+static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    ReachCtx *rc = ctx;
+    if (n->kind == AST_Call)
+    {
+        Callee c = callee_of(rc->w, n);
+        if (c.kind == CALL_FN)
+        {
+            fn_add(rc->w, c.fn);
+        }
+    }
+    return 0;
+}
+
+static void reach(Lw *w, Sym *main_fn)
+{
+    fn_add(w, main_fn);
+    for (uint32_t i = 0; i < w->fns.len; i++)
+    {
+        Sym *s = w->fns.data[i].sym;
+        const Node *f = typed_fn_node(s);
+        if (!f->kid[1])
+        {
+            continue;
+        }
+        w->f.m = w->fns.data[i].m;
+        ReachCtx rc = {w, 0};
+        ast_walk(f->kid[1], reach_visit, &rc);
+    }
+}
+
+// ---- expressions --------------------------------------------------------------------------------
+
+static Val lower_expr(Lw *w, const Node *n, TypeId want);
+static Place lower_place(Lw *w, const Node *n);
+static void lower_jump(Lw *w, const Node *cond, int when, Label *l);
+
+static Val coerce_literal(Lw *w, const Node *n, TypeId want)
+{
+    return const_expr(w, n, want);
+}
+
+static Global *global_of(Lw *w, Sym *s)
+{
+    for (uint32_t i = 0; i < w->globals.len; i++)
+    {
+        if (w->globals.data[i].sym == s)
+        {
+            return &w->globals.data[i];
+        }
+    }
+    TypeId t = typed_value_type(w->t, s);
+    if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_INT_LIT || t == T_MODULE)
+    {
+        unsupported(w, "a module-level value that is not a variable");
+    }
+    uint32_t size = size_of(w, t), align = typed_align(w->t, t);
+    w->bss_len = (w->bss_len + align - 1) / align * align;
+    VEC_PUSH(PROG, &w->globals, ((Global){s, t, w->bss_len}));
+    w->bss_len += size;
+    return &w->globals.data[w->globals.len - 1];
+}
+
+// A module-level name read or written: where it lives.
+static Place global_place(Lw *w, Sym *s)
+{
+    Global *g = global_of(w, s);
+    return place_mem(bss_addr(w, g->off), 0, g->type);
+}
+
+// An immutable module-level number or bool with a literal value is that value, not memory.
+static int global_literal(Lw *w, Sym *s, Val *out)
+{
+    const Node *init = s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
+                       : s->decl->kind == AST_Define  ? s->decl->Define.value
+                                                      : NULL;
+    if (!init || (s->flags & SYM_F_MUT) || s->owner)
+    {
+        return 0;
+    }
+    TypeId t = typed_value_type(w->t, s);
+    if (!is_scalar(w, t) || type_kind(w->ts, t) == T_PTR)
+    {
+        return 0;
+    }
+    const Mod *home = typed_mod(w->t, s->unit);
+    int64_t v;
+    int above;
+    if (init->kind == AST_NumberLit && typed_exact(w->t, home, init, &v, &above))
+    {
+        *out = konst_val(w, v, t);
+        return 1;
+    }
+    return 0;
+}
+
+static Val lower_ident(Lw *w, const Node *n, TypeId want)
+{
+    Var *v = var_find(w, n->tok);
+    if (v)
+    {
+        return (Val){v->type, v->reg, 0};
+    }
+    if (is_word(w, n->tok, "true") || is_word(w, n->tok, "false"))
+    {
+        return konst_val(w, is_word(w, n->tok, "true"), T_BOOL);
+    }
+    (void)want;
+    Sym *s = typed_ref(w->t, n);
+    if (!s)
+    {
+        unsupported(w, "a name the check did not resolve");
+    }
+    Sym *target = typed_target(w->t, s);
+    if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD))
+    {
+        unsupported(w, "a function or a type used as a value");
+    }
+    if (target->owner)
+    {
+        unsupported(w, "a bare member name (implicit self)");
+    }
+    Val lit;
+    if (global_literal(w, target, &lit))
+    {
+        return lit;
+    }
+    return place_load(w, global_place(w, target));
+}
+
+static TypeId elem_type(Lw *w, TypeId base)
+{
+    if (type_kind(w->ts, base) == T_PTR)
+    {
+        base = (TypeId)type_ref(w->ts, base);
+    }
+    if (base == T_STR)
+    {
+        return T_U8;
+    }
+    return (TypeId)type_ref(w->ts, base);
+}
+
+// The address of the struct a member is taken from: the struct itself, or what a pointer holds.
+static Place struct_base(Lw *w, const Node *target)
+{
+    TypeId tt = typed_type(w->t, target);
+    if (type_kind(w->ts, tt) == T_PTR)
+    {
+        Val p = lower_expr(w, target, T_NONE);
+        return place_mem(p.reg, 0, (TypeId)type_ref(w->ts, tt));
+    }
+    return lower_place(w, target);
+}
+
+static Place field_place(Lw *w, const Node *n)
+{
+    Sym *field = typed_ref(w->t, n);
+    if (!field || field->kind != SYM_FIELD || !field->owner)
+    {
+        unsupported(w, "a member that is not a field");
+    }
+    Place b = struct_base(w, n->Selector.target);
+    int idx = typed_field_index(w->t, field->owner, field);
+    if (idx < 0)
+    {
+        unsupported(w, "a field the struct does not hold");
+    }
+    uint32_t off = typed_field_offset(w->t, field->owner, (uint32_t)idx);
+    TypeId ft = typed_field_type(w->t, field->owner, (uint32_t)idx);
+    if (off == UINT32_MAX || ft == T_NONE)
+    {
+        unsupported(w, "a field with no layout");
+    }
+    if (b.reg)
+    {
+        unsupported(w, "a field of a variable in a register");
+    }
+    return place_mem(b.r, b.off + off, ft);
+}
+
+// The length of an array, a slice or a string, and the address its elements start at.
+typedef struct
+{
+    uint32_t ptr, len;
+    int len_known; // the length is a constant: len_const
+    uint64_t len_const;
+    TypeId elem;
+    const char *what; // for the message of a stop
+} Elems;
+
+static Elems elems_of(Lw *w, const Node *target)
+{
+    TypeId tt = typed_type(w->t, target);
+    Elems e = {0, 0, 0, 0, T_NONE, NULL};
+    TypeId base = tt;
+    if (type_kind(w->ts, tt) == T_PTR)
+    {
+        base = (TypeId)type_ref(w->ts, tt);
+    }
+    e.elem = elem_type(w, base);
+    if (type_kind(w->ts, base) == T_ARRAY)
+    {
+        Place p;
+        if (base == tt)
+        {
+            p = lower_place(w, target);
+        }
+        else
+        {
+            Val v = lower_expr(w, target, T_NONE);
+            p = place_mem(v.reg, 0, base);
+        }
+        e.ptr = place_addr(w, p);
+        e.len_known = 1;
+        e.len_const = type_len(w->ts, base);
+        e.len = konst(w, (int64_t)e.len_const);
+        e.what = NULL;
+        return e;
+    }
+    if (is_slice(w, base))
+    {
+        Place p;
+        if (base == tt)
+        {
+            p = lower_place(w, target);
+        }
+        else
+        {
+            Val v = lower_expr(w, target, T_NONE);
+            p = place_mem(v.reg, 0, base);
+        }
+        uint32_t d = place_addr(w, p);
+        e.ptr = reg_new(w);
+        emit(w, MIR_load, e.ptr, d, 0, 0);
+        e.len = reg_new(w);
+        emit(w, MIR_load, e.len, d, 0, 8);
+        e.what = base == T_STR ? "index out of range (past the string's end)"
+                               : "index out of range (past the array's length)";
+        return e;
+    }
+    unsupported(w, "indexing a value of this type");
+}
+
+static Place index_place(Lw *w, const Node *n)
+{
+    if (n->aux & (INDEX_FROM | INDEX_TO))
+    {
+        unsupported(w, "a slice of a slice (xs[a..])");
+    }
+    Elems e = elems_of(w, n->Index.target);
+    Val i = lower_expr(w, n->Index.index, T_U64);
+    char what[96];
+    const char *text = e.what;
+    if (!text)
+    {
+        snprintf(what, sizeof(what), "index out of range (0 to %llu)",
+                 (unsigned long long)e.len_const - 1);
+        text = what;
+    }
+    // (an unsigned compare: a negative index is a huge one)
+    Label *stop = trap_label(w, site_text(w, n->tok, text));
+    branch(w, MIR_br_geu, i.reg, e.len, stop);
+    uint32_t esize = size_of(w, e.elem);
+    uint32_t scaled = esize == 1 ? i.reg : op_val(w, MIR_mul, i.reg, konst(w, esize), 0);
+    uint32_t addr = op_val(w, MIR_add, e.ptr, scaled, 0);
+    return place_mem(addr, 0, e.elem);
+}
+
+static Place lower_place(Lw *w, const Node *n)
+{
+    switch (n->kind)
+    {
+    case AST_ParenGroup:
+        return lower_place(w, n->ParenGroup.expr);
+    case AST_Ident:
+    {
+        Var *v = var_find(w, n->tok);
+        if (v)
+        {
+            return v->mem ? place_mem(v->reg, 0, v->type) : place_reg(v->reg, v->type);
+        }
+        Sym *s = typed_ref(w->t, n);
+        Sym *target = s ? typed_target(w->t, s) : NULL;
+        if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD) || target->owner)
+        {
+            unsupported(w, "a place that is not a variable");
+        }
+        return global_place(w, target);
+    }
+    case AST_Selector:
+    {
+        Sym *ref = typed_ref(w->t, n);
+        if (ref && ref->kind == SYM_CONST && !ref->owner) // `util.counter`: another module's
+        {
+            return global_place(w, ref);
+        }
+        return field_place(w, n);
+    }
+    case AST_Index:
+        return index_place(w, n);
+    case AST_UnaryOp:
+        if (w->f.m->unit.toks[n->tok].kind == TOK_STAR)
+        {
+            Val p = lower_expr(w, n->UnaryOp.operand, T_NONE);
+            TypeId pt = typed_type(w->t, n);
+            return place_mem(p.reg, 0, pt);
+        }
+        break;
+    default:
+        break;
+    }
+    Val v = lower_expr(w, n, T_NONE);
+    if (!is_mem(w, v.type))
+    {
+        unsupported(w, "a place that is not memory");
+    }
+    return place_mem(v.reg, 0, v.type);
+}
+
+static Val zero_value(Lw *w, TypeId t)
+{
+    if (is_scalar(w, t))
+    {
+        return konst_val(w, 0, t);
+    }
+    if (!is_mem(w, t))
+    {
+        unsupported(w, "a zero value of this type");
+    }
+    uint32_t slot = slot_addr(w, t);
+    emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
+    return (Val){t, slot, 1};
+}
+
+static Val lower_struct_lit(Lw *w, const Node *n)
+{
+    TypeId t = typed_type(w->t, n);
+    Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
+    if (!st || n->aux == 1 || n->aux == 2)
+    {
+        unsupported(w, "a struct literal of this kind");
+    }
+    uint32_t slot = slot_addr(w, t);
+    emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
+    for (const Node *f = n->StructLit.inits; f; f = f->next)
+    {
+        if (f->aux == 2)
+        {
+            unsupported(w, "a nameless field");
+        }
+        // the field named by the token, among the struct's own
+        uint32_t tl;
+        const char *name = typed_text(w->t, w->f.m, f->tok, &tl);
+        Sym *field = NULL;
+        for (Sym *x = scope_find(st->members, name, tl); x; x = x->next)
+        {
+            if (x->kind == SYM_FIELD && x->owner == st && x->len == tl &&
+                !memcmp(x->name, name, tl))
+            {
+                field = x;
+                break;
+            }
+        }
+        int idx = field ? typed_field_index(w->t, st, field) : -1;
+        if (idx < 0)
+        {
+            unsupported(w, "a field the check did not find");
+        }
+        uint32_t off = typed_field_offset(w->t, st, (uint32_t)idx);
+        TypeId ft = typed_field_type(w->t, st, (uint32_t)idx);
+        Val v = lower_expr(w, f->FieldInit.value, ft);
+        place_store(w, place_mem(slot, off, ft), v);
+    }
+    return (Val){t, slot, 1};
+}
+
+static Val lower_unary(Lw *w, const Node *n, TypeId want)
+{
+    TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
+    TypeId t = typed_type(w->t, n);
+    if (op == TOK_MINUS)
+    {
+        Val x = lower_expr(w, n->UnaryOp.operand, t != T_NONE ? t : want);
+        uint32_t zero = konst(w, 0);
+        return (Val){x.type, fit_to(w, op_val(w, MIR_sub, zero, x.reg, 0), x.type), 0};
+    }
+    if (op == TOK_BANG)
+    {
+        Val x = lower_expr(w, n->UnaryOp.operand, T_BOOL);
+        return (Val){T_BOOL, op_val(w, MIR_not, x.reg, 0, 0), 0};
+    }
+    if (op == TOK_STAR)
+    {
+        Val p = lower_expr(w, n->UnaryOp.operand, T_NONE);
+        if (t == T_NONE)
+        {
+            unsupported(w, "a dereference of unknown type");
+        }
+        return place_load(w, place_mem(p.reg, 0, t));
+    }
+    unsupported(w, "taking a reference (&)");
+}
+
+// A condition as a value, 0 or 1.
+static Val bool_value(Lw *w, const Node *n)
+{
+    uint32_t r = reg_new(w);
+    reg_mut(w, r);
+    Label no, end;
+    label_init(&no);
+    label_init(&end);
+    lower_jump(w, n, 0, &no);
+    emit(w, MIR_const, r, 0, 0, 1);
+    fact(w, r, 0, 0);
+    jump(w, &end);
+    place(w, &no);
+    emit(w, MIR_const, r, 0, 0, 0);
+    place(w, &end);
+    return (Val){T_BOOL, r, 0};
+}
+
+static Val lower_binary(Lw *w, const Node *n, TypeId want)
+{
+    TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
+    if (op == TOK_AND || op == TOK_OR)
+    {
+        return bool_value(w, n);
+    }
+    const Node *ln = n->BinOp.left, *rn = n->BinOp.right;
+    TypeId lt = typed_type(w->t, ln), rt = typed_type(w->t, rn);
+    int compare = op == TOK_CMP || op == TOK_NEQ || op == TOK_LT || op == TOK_GT || op == TOK_LE ||
+                  op == TOK_GE;
+    TypeId lw = compare ? (lt == T_INT_LIT ? rt : lt) : (want != T_NONE ? want : T_NONE);
+    TypeId rw = compare ? (rt == T_INT_LIT ? lt : rt) : lw;
+    if (!compare)
+    {
+        TypeId result = typed_type(w->t, n);
+        lw = rw = result;
+    }
+    else if (lt == T_INT_LIT && rt == T_INT_LIT) // two unsized constants: compared exactly
+    {
+        int64_t a, b;
+        int above_a = 0, above_b = 0;
+        if (!typed_exact(w->t, w->f.m, ln, &a, &above_a) ||
+            !typed_exact(w->t, w->f.m, rn, &b, &above_b))
+        {
+            unsupported(w, "an unsized constant over 64 bits");
+        }
+        __int128 x = above_a ? (__int128)(uint64_t)a : (__int128)a;
+        __int128 y = above_b ? (__int128)(uint64_t)b : (__int128)b;
+        int r = op == TOK_CMP   ? x == y
+                : op == TOK_NEQ ? x != y
+                : op == TOK_LT  ? x < y
+                : op == TOK_GT  ? x > y
+                : op == TOK_LE  ? x <= y
+                                : x >= y;
+        return konst_val(w, r, T_BOOL);
+    }
+    if ((compare && (is_mem(w, lw) || is_mem(w, rw))) || lw == T_STR)
+    {
+        unsupported(w, "== or != on two views or structs");
+    }
+    Val l = lower_expr(w, ln, lw), r = lower_expr(w, rn, rw);
+    if (compare)
+    {
+        int uns = !is_signed(l.type) && !is_signed(r.type);
+        if ((l.type == T_U64 || r.type == T_U64) && !uns)
+        {
+            unsupported(w, "comparing a u64 with a signed number");
+        }
+        if (type_kind(w->ts, l.type) == T_PTR || l.type == T_NIL)
+        {
+            unsupported(w, "comparing references");
+        }
+        MirOp lt_op = uns ? MIR_ltu : MIR_lts, le_op = uns ? MIR_leu : MIR_les;
+        uint32_t d;
+        switch (op)
+        {
+        case TOK_CMP:
+            d = op_val(w, MIR_eq, l.reg, r.reg, 0);
+            break;
+        case TOK_NEQ:
+            d = op_val(w, MIR_ne, l.reg, r.reg, 0);
+            break;
+        case TOK_LT:
+            d = op_val(w, lt_op, l.reg, r.reg, 0);
+            break;
+        case TOK_GT:
+            d = op_val(w, lt_op, r.reg, l.reg, 0);
+            break;
+        case TOK_LE:
+            d = op_val(w, le_op, l.reg, r.reg, 0);
+            break;
+        default:
+            d = op_val(w, le_op, r.reg, l.reg, 0);
+            break;
+        }
+        return (Val){T_BOOL, d, 0};
+    }
+    TypeId t = l.type;
+    uint32_t d;
+    switch (op)
+    {
+    case TOK_PLUS:
+        d = op_val(w, MIR_add, l.reg, r.reg, 0);
+        break;
+    case TOK_MINUS:
+        d = op_val(w, MIR_sub, l.reg, r.reg, 0);
+        break;
+    case TOK_STAR:
+        d = op_val(w, MIR_mul, l.reg, r.reg, 0);
+        break;
+    case TOK_SLASH:
+    {
+        Label *stop = trap_label(w, site_text(w, n->tok, "division by zero"));
+        branch(w, MIR_br_ifz, r.reg, 0, stop);
+        d = op_val(w, is_signed(t) ? MIR_divs : MIR_divu, l.reg, r.reg, 0);
+        break;
+    }
+    default:
+        unsupported(w, "this operator");
+    }
+    return (Val){t, fit_to(w, d, t), 0};
+}
+
+static Val lower_selector(Lw *w, const Node *n)
+{
+    Sym *ref = typed_ref(w->t, n);
+    TypeId tt = typed_type(w->t, n->Selector.target);
+    TypeId base = type_kind(w->ts, tt) == T_PTR ? (TypeId)type_ref(w->ts, tt) : tt;
+    if (!ref && (is_slice(w, base) || type_kind(w->ts, base) == T_ARRAY))
+    {
+        if (is_word(w, n->tok, "len") && type_kind(w->ts, base) == T_ARRAY)
+        {
+            return konst_val(w, type_len(w->ts, base), T_U64);
+        }
+        Place p;
+        if (base == tt)
+        {
+            p = lower_place(w, n->Selector.target);
+        }
+        else
+        {
+            Val v = lower_expr(w, n->Selector.target, T_NONE);
+            p = place_mem(v.reg, 0, base);
+        }
+        if (is_word(w, n->tok, "len"))
+        {
+            return place_load(w, place_mem(place_addr(w, p), 8, T_U64));
+        }
+        if (is_word(w, n->tok, "at"))
+        {
+            return place_load(w, place_mem(place_addr(w, p), 0, T_U64));
+        }
+        unsupported(w, "this member of a collection");
+    }
+    return place_load(w, lower_place(w, n));
+}
+
+static void lower_print(Lw *w, const Node *call, int newline);
+
+// A value as the memory a callee may take and write: a copy, unless it is already one's own.
+static uint32_t owned_copy(Lw *w, Val v)
+{
+    if (v.fresh)
+    {
+        return v.reg;
+    }
+    uint32_t size = size_of(w, v.type);
+    uint32_t slot = slot_addr(w, v.type);
+    copy_mem(w, slot, v.reg, size);
+    return slot;
+}
+
+// The register that carries `v` as the parameter of type `pt`.
+static uint32_t as_argument(Lw *w, Val v, TypeId pt)
+{
+    if (!is_mem(w, pt))
+    {
+        return v.reg;
+    }
+    if (is_slice(w, pt))
+    {
+        if (type_kind(w->ts, v.type) == T_ARRAY)
+        {
+            uint32_t slot = slot_addr(w, T_STR);
+            emit(w, MIR_store, 0, slot, v.reg, 0);
+            emit(w, MIR_store, 0, slot, konst(w, type_len(w->ts, v.type)), 8);
+            return slot;
+        }
+        return v.reg; // a slice is only read by what it is given to
+    }
+    return owned_copy(w, v);
+}
+
+static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
+{
+    (void)want;
+    Sym *fn = c.fn;
+    uint32_t id = fn_index(w, fn);
+    if (id == UINT32_MAX)
+    {
+        unsupported(w, "a call the reach pass did not find");
+    }
+    TypeId ret = typed_ret_type(w->t, fn);
+    if (ret == T_NONE || ret == T_EXTERN || ret == T_NIL || ret == T_ERROR)
+    {
+        unsupported(w, "a result this stage does not cover");
+    }
+    uint32_t args[64], n = 0;
+    Val result = void_val();
+    if (is_mem(w, ret))
+    {
+        result = (Val){ret, slot_addr(w, ret), 1};
+        args[n++] = result.reg;
+    }
+    if (c.recv) // the method's `self`: the address of the struct it is called on
+    {
+        TypeId rt = typed_type(w->t, c.recv);
+        if (type_kind(w->ts, rt) == T_PTR)
+        {
+            args[n++] = lower_expr(w, c.recv, T_NONE).reg;
+        }
+        else
+        {
+            args[n++] = place_addr(w, lower_place(w, c.recv));
+        }
+    }
+    const Node *params = typed_fn_params(w->t, fn);
+    const Node *a = call->Call.args;
+    for (const Node *p = params; p; p = p->next)
+    {
+        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        {
+            unsupported(w, "a parameter that is a pattern or a context");
+        }
+        TypeId pt = typed_param_type(w->t, fn, p);
+        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
+        {
+            unsupported(w, "a parameter type this stage does not cover");
+        }
+        Val v;
+        if (a)
+        {
+            v = lower_expr(w, a, pt);
+            a = a->next;
+        }
+        else // a default: written in the callee's file
+        {
+            const Mod *caller = w->f.m;
+            w->f.m = typed_mod(w->t, fn->unit);
+            v = lower_expr(w, p->Param.deflt, pt);
+            w->f.m = caller;
+        }
+        if (n >= 60)
+        {
+            unsupported(w, "a call with more than 60 values");
+        }
+        args[n++] = as_argument(w, v, pt);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        emit(w, MIR_arg, 0, args[i], 0, i);
+    }
+    if (n > w->f.nouts)
+    {
+        w->f.nouts = n;
+    }
+    uint32_t d = reg_new(w);
+    emit(w, MIR_call, d, 0, 0, id);
+    if (is_mem(w, ret))
+    {
+        return result;
+    }
+    if (ret == T_VOID)
+    {
+        return void_val();
+    }
+    return (Val){ret, d, 0};
+}
+
+static Val lower_convert(Lw *w, const Node *call, Callee c)
+{
+    const Node *arg = call->Call.args;
+    Val v = lower_expr(w, arg, c.to);
+    if (!type_is_int(v.type) && v.type != T_BOOL)
+    {
+        unsupported(w, "a conversion of this value");
+    }
+    return (Val){c.to, fit_to(w, v.reg, c.to), 0};
+}
+
+static Val lower_call(Lw *w, const Node *n, TypeId want)
+{
+    Callee c = callee_of(w, n);
+    switch (c.kind)
+    {
+    case CALL_PRINT:
+        lower_print(w, n, 1);
+        return void_val();
+    case CALL_WRITE:
+        lower_print(w, n, 0);
+        return void_val();
+    case CALL_CONVERT:
+        return lower_convert(w, n, c);
+    case CALL_FN:
+        return lower_call_fn(w, n, c, want);
+    default:
+        unsupported(w, "a call to something that is not a function of the program");
+    }
+}
+
+static Val lower_expr(Lw *w, const Node *n, TypeId want)
+{
+    TypeId nt = typed_type(w->t, n);
+    if (nt == T_INT_LIT || (nt == T_NONE && n->kind == AST_NumberLit)) // (a default is not typed)
+    {
+        return coerce_literal(w, n, want);
+    }
+    switch (n->kind)
+    {
+    case AST_ParenGroup:
+        return lower_expr(w, n->ParenGroup.expr, want);
+    case AST_StringLit:
+        return string_val(w, n);
+    case AST_Ident:
+        return lower_ident(w, n, want);
+    case AST_Selector:
+        return lower_selector(w, n);
+    case AST_Index:
+        return place_load(w, index_place(w, n));
+    case AST_UnaryOp:
+        return lower_unary(w, n, want);
+    case AST_BinOp:
+        return lower_binary(w, n, want);
+    case AST_Call:
+        return lower_call(w, n, want);
+    case AST_StructLit:
+        if (n->aux == 3) // `{}`: the zero of the type it is given to
+        {
+            return zero_value(w, nt != T_NONE ? nt : want);
+        }
+        return lower_struct_lit(w, n);
+    case AST_NumberLit:
+        unsupported(w, "a number that is not an integer");
+    default:
+        unsupported(w, "this kind of expression");
+    }
+}
+
+// Jumps to `l` when the condition is `when`; falls through otherwise.
+static void lower_jump(Lw *w, const Node *cond, int when, Label *l)
+{
+    if (cond->kind == AST_ParenGroup)
+    {
+        lower_jump(w, cond->ParenGroup.expr, when, l);
+        return;
+    }
+    TokenKind op = cond->kind == AST_BinOp ? (TokenKind)w->f.m->unit.toks[cond->tok].kind : TOK_EOF;
+    if (op == TOK_AND || op == TOK_OR)
+    {
+        int is_and = op == TOK_AND;
+        if (is_and != when) // `and` jumping on false, `or` jumping on true: either side decides
+        {
+            lower_jump(w, cond->BinOp.left, when, l);
+            lower_jump(w, cond->BinOp.right, when, l);
+        }
+        else
+        {
+            Label skip;
+            label_init(&skip);
+            lower_jump(w, cond->BinOp.left, !when, &skip);
+            lower_jump(w, cond->BinOp.right, when, l);
+            place(w, &skip);
+        }
+        return;
+    }
+    if (cond->kind == AST_UnaryOp && w->f.m->unit.toks[cond->tok].kind == TOK_BANG)
+    {
+        lower_jump(w, cond->UnaryOp.operand, !when, l);
+        return;
+    }
+    Val v = lower_expr(w, cond, T_BOOL);
+    branch(w, when ? MIR_br_if : MIR_br_ifz, v.reg, 0, l);
+}
+
+// ---- print --------------------------------------------------------------------------------------
+
+static void write_value(Lw *w, const Node *a)
+{
+    TypeId t = typed_type(w->t, a);
+    if (a->kind == AST_StringLit)
+    {
+        uint32_t len;
+        uint8_t *bytes = string_bytes(w, a, &len);
+        if (len)
+        {
+            emit(w, MIR_wr_str, 0, data_addr(w, data_intern(w, bytes, len)), konst(w, len), 0);
+        }
+        return;
+    }
+    Val v = lower_expr(w, a, T_NONE);
+    t = v.type;
+    if (t == T_STR)
+    {
+        uint32_t ptr = reg_new(w), len = reg_new(w);
+        emit(w, MIR_load, ptr, v.reg, 0, 0);
+        emit(w, MIR_load, len, v.reg, 0, 8);
+        emit(w, MIR_wr_str, 0, ptr, len, 0);
+    }
+    else if (t == T_BOOL)
+    {
+        emit(w, MIR_wr_bool, 0, v.reg, 0, 0);
+    }
+    else if (t == T_U64)
+    {
+        emit(w, MIR_wr_uint, 0, v.reg, 0, 0);
+    }
+    else if (type_is_int(t))
+    {
+        emit(w, MIR_wr_int, 0, v.reg, 0, 0);
+    }
+    else
+    {
+        unsupported(w, "printing a value of this type");
+    }
+}
+
+static void lower_print(Lw *w, const Node *call, int newline)
+{
+    for (int i = (int)w->f.vars.len - 1; i >= 0; i--)
+    {
+        if (is_word(w, w->f.vars.data[i].tok, "out"))
+        {
+            unsupported(w, "print to an `out` of the program");
+        }
+    }
+    Sym *declared = scope_find(w->f.m->r.scope, "out", 3);
+    if (declared && declared->kind == SYM_STRUCT)
+    {
+        unsupported(w, "print to an `out` of the program");
+    }
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        if (newline && a != call->Call.args)
+        {
+            emit(w, MIR_wr_ch, 0, 0, 0, ' ');
+        }
+        write_value(w, a);
+    }
+    if (newline)
+    {
+        emit(w, MIR_wr_ch, 0, 0, 0, '\n');
+    }
+}
+
+// ---- statements ---------------------------------------------------------------------------------
+
+static void lower_stmt(Lw *w, const Node *n);
+
+static void lower_block(Lw *w, const Node *block)
+{
+    uint32_t saved = w->f.vars.len;
+    for (const Node *s = block->Block.stmts; s; s = s->next)
+    {
+        lower_stmt(w, s);
+    }
+    w->f.vars.len = saved;
+}
+
+// A name bound to a value: a number takes the register of a temporary (a copy of a variable's),
+// anything in memory takes the slot it is in (a copy of memory somebody else holds).
+static void bind(Lw *w, uint32_t tok, TypeId type, Val v, int mut)
+{
+    if (is_mem(w, type))
+    {
+        uint32_t addr = owned_copy(w, v);
+        var_push(w, tok, type, addr, 1, mut);
+        return;
+    }
+    uint32_t r = v.reg;
+    if (w->f.regs.data[r].mut || mut)
+    {
+        r = reg_new(w);
+        assign(w, r, v.reg);
+    }
+    var_push(w, tok, type, r, 0, mut);
+}
+
+static void lower_define(Lw *w, const Node *n)
+{
+    if (n->Define.second)
+    {
+        unsupported(w, "a result with an error side");
+    }
+    TypeId t = typed_type(w->t, n);
+    if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL || t == T_ERROR)
+    {
+        unsupported(w, "a local of this type");
+    }
+    Val v = lower_expr(w, n->Define.value, t);
+    bind(w, n->tok, t, v, 0);
+}
+
+static void lower_local(Lw *w, const Node *n)
+{
+    TypeId t = typed_resolve(w->t, w->f.m, n->FieldDecl.type, w->f.owner);
+    if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL || type_kind(w->ts, t) == T_FUNC)
+    {
+        unsupported(w, "a local of this type");
+    }
+    int mut = (n->flags & AST_F_MUT) != 0;
+    const Node *init = n->FieldDecl.init;
+    Val v = init && !(init->kind == AST_StructLit && init->aux == 3) ? lower_expr(w, init, t)
+                                                                     : zero_value(w, t);
+    bind(w, n->tok, t, v, mut);
+}
+
+static void lower_assign(Lw *w, const Node *n)
+{
+    const Node *target = n->Assign.target;
+    Place p = lower_place(w, target);
+    Val v = lower_expr(w, n->Assign.value, p.type);
+    place_store(w, p, v);
+}
+
+static void lower_if(Lw *w, const Node *n)
+{
+    const Node *br = n->If.branches;
+    Label other, end;
+    label_init(&other);
+    label_init(&end);
+    lower_jump(w, n->If.cond, 0, &other);
+    lower_stmt(w, br->Branch.then);
+    if (br->Branch.other)
+    {
+        jump(w, &end);
+        place(w, &other);
+        lower_stmt(w, br->Branch.other);
+        place(w, &end);
+    }
+    else
+    {
+        place(w, &other);
+    }
+}
+
+static void lower_for(Lw *w, const Node *n)
+{
+    const Node *what = n->For.head->ForHead.walked;
+    int names = n->aux;
+    uint32_t first = n->tok + 1, second = n->tok + 3;
+    uint32_t saved = w->f.vars.len;
+    Label head, exit;
+    label_init(&head);
+    label_init(&exit);
+    int range = what->kind == AST_BinOp && w->f.m->unit.toks[what->tok].kind == TOK_DOTDOT;
+    if (range) // `lo..hi`, both included: out after hi, before the index could wrap
+    {
+        TypeId lo_t = typed_type(w->t, what->BinOp.left),
+               hi_t = typed_type(w->t, what->BinOp.right);
+        TypeId t = lo_t != T_INT_LIT ? lo_t : hi_t != T_INT_LIT ? hi_t : T_U64;
+        if (lo_t == T_INT_LIT && hi_t == T_INT_LIT)
+        {
+            int64_t v;
+            int above;
+            if ((typed_exact(w->t, w->f.m, what->BinOp.left, &v, &above) && v < 0 && !above) ||
+                (typed_exact(w->t, w->f.m, what->BinOp.right, &v, &above) && v < 0 && !above))
+            {
+                t = T_I64;
+            }
+        }
+        if (!type_is_int(t))
+        {
+            unsupported(w, "a range of this type");
+        }
+        Val lo = lower_expr(w, what->BinOp.left, t), hi = lower_expr(w, what->BinOp.right, t);
+        uint32_t hi_reg = reg_new(w), i = reg_new(w);
+        reg_mut(w, i);
+        assign(w, hi_reg, hi.reg);
+        assign(w, i, lo.reg);
+        uint32_t some = op_val(w, is_signed(t) ? MIR_les : MIR_leu, i, hi_reg, 0);
+        branch(w, MIR_br_ifz, some, 0, &exit);
+        var_push(w, first, t, i, 0, 1);
+        place_as(w, &head, 1);
+        lower_stmt(w, n->For.body);
+        uint32_t more = op_val(w, MIR_ne, i, hi_reg, 0);
+        branch(w, MIR_br_ifz, more, 0, &exit);
+        emit(w, MIR_addi, i, i, 0, 1);
+        fact(w, i, 0, 0);
+        jump(w, &head);
+    }
+    else
+    {
+        Elems e = elems_of(w, what);
+        uint32_t idx = reg_new(w), len = reg_new(w);
+        reg_mut(w, idx);
+        assign(w, len, e.len);
+        emit(w, MIR_const, idx, 0, 0, 0);
+        fact(w, idx, 1, 0);
+        place_as(w, &head, 1);
+        uint32_t c = op_val(w, MIR_ltu, idx, len, 0);
+        branch(w, MIR_br_ifz, c, 0, &exit);
+        if (names == 2)
+        {
+            var_push(w, first, T_U64, idx, 0, 1);
+        }
+        uint32_t esize = size_of(w, e.elem);
+        uint32_t scaled = esize == 1 ? idx : op_val(w, MIR_mul, idx, konst(w, esize), 0);
+        Place ep = place_mem(op_val(w, MIR_add, e.ptr, scaled, 0), 0, e.elem);
+        Val ev = place_load(w, ep);
+        bind(w, names == 2 ? second : first, e.elem, ev, 0);
+        lower_stmt(w, n->For.body);
+        emit(w, MIR_addi, idx, idx, 0, 1);
+        fact(w, idx, 0, 0);
+        jump(w, &head);
+    }
+    place(w, &exit);
+    w->f.vars.len = saved;
+}
+
+static void lower_return(Lw *w, const Node *n)
+{
+    const Node *value = n->Return.value;
+    if (value)
+    {
+        Val v = lower_expr(w, value, w->f.ret);
+        if (is_mem(w, w->f.ret))
+        {
+            copy_mem(w, w->f.sret, v.reg, size_of(w, w->f.ret));
+        }
+        else
+        {
+            assign(w, 0, v.reg);
+        }
+    }
+    jump(w, &w->f.end);
+}
+
+static void lower_stmt(Lw *w, const Node *n)
+{
+    if (w->f.dead) // nothing here can run: not lowered (and no string, no slot, no call is made)
+    {
+        return;
+    }
+    switch (n->kind)
+    {
+    case AST_Block:
+        lower_block(w, n);
+        break;
+    case AST_Define:
+        lower_define(w, n);
+        break;
+    case AST_FieldDecl:
+        lower_local(w, n);
+        break;
+    case AST_Assign:
+        lower_assign(w, n);
+        break;
+    case AST_If:
+        lower_if(w, n);
+        break;
+    case AST_For:
+        lower_for(w, n);
+        break;
+    case AST_Return:
+        lower_return(w, n);
+        break;
+    case AST_Call:
+        lower_expr(w, n, T_NONE);
+        break;
+    default:
+        unsupported(w, "this kind of statement");
+    }
+}
+
+// ---- functions ----------------------------------------------------------------------------------
+
+static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
+{
+    Fn *f = &w->f;
+    memset(f, 0, sizeof(*f));
+    f->m = m;
+    f->sym = sym;
+    f->owner = sym ? sym->owner : NULL;
+    f->nargs = nargs;
+    reg_new(w); // r0: the result
+    for (uint32_t i = 0; i < nargs; i++)
+    {
+        reg_new(w);
+    }
+    f->fp = reg_new(w);
+    label_init(&f->end);
+    reg_mut(w, 0);
+}
+
+// The end of the body: the stops it made, then the label every return jumps to.
+static MirFunc finish(Lw *w)
+{
+    Fn *f = &w->f;
+    if (f->traps)
+    {
+        if (!f->dead)
+        {
+            jump(w, &f->end);
+        }
+        for (Trap *t = f->traps; t; t = t->next)
+        {
+            place(w, &t->l);
+            emit(w, MIR_trap, 0, 0, 0, t->msg);
+            f->dead = 1;
+        }
+    }
+    place(w, &f->end);
+    MirFunc mf = {0};
+    mf.len = f->code.len;
+    mf.code = REGION_NEW(PROG, MirInst, f->code.len ? f->code.len : 1);
+    if (f->code.len)
+    {
+        memcpy(mf.code, f->code.data, sizeof(MirInst) * f->code.len);
+    }
+    mf.nregs = f->regs.len;
+    mf.nargs = f->nargs;
+    mf.nframe = f->nframe;
+    mf.fp = f->fp;
+    if (w->fold & 2)
+    {
+        mir_fold(&mf);
+        mir_dce(&mf);
+    }
+    w->insts += mf.len;
+    return mf;
+}
+
+static void lower_function(Lw *w, uint32_t id)
+{
+    Sym *sym = w->fns.data[id].sym;
+    const Mod *m = w->fns.data[id].m;
+    const Node *f = typed_fn_node(sym);
+    const Node *sig = f->kid[1];
+    TypeId ret = typed_ret_type(w->t, sym);
+    if (ret == T_NONE || ret == T_EXTERN || ret == T_NIL || ret == T_ERROR ||
+        type_kind(w->ts, ret) == T_FUNC)
+    {
+        unsupported(w, "a result type this stage does not cover");
+    }
+    int has_recv = sym->owner != NULL && (f->flags & AST_F_SELF);
+    int is_sret = is_mem(w, ret);
+    const Node *params = typed_fn_params(w->t, sym);
+    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params));
+    if (nargs > 60)
+    {
+        unsupported(w, "a function with more than 60 parameters");
+    }
+    RegionMark mark = region_mark(LOWER);
+    begin(w, m, sym, nargs);
+    w->f.ret = ret;
+    uint32_t next = 1;
+    if (is_sret)
+    {
+        w->f.sret = next++;
+    }
+    if (has_recv) // `self`: the address of the struct the method is called on
+    {
+        var_push(w, f->kid[0]->tok, typed_struct_type(w->t, sym->owner), next++, 1, 0);
+    }
+    for (const Node *p = params; p; p = p->next)
+    {
+        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        {
+            unsupported(w, "a parameter that is a pattern or a context");
+        }
+        TypeId pt = typed_param_type(w->t, sym, p);
+        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
+        {
+            unsupported(w, "a parameter type this stage does not cover");
+        }
+        var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
+    }
+    const Node *body = sig ? sig->Sig.body : NULL;
+    if (body && (f->flags & AST_F_ONELINE))
+    {
+        if (ret == T_VOID)
+        {
+            lower_expr(w, body, T_NONE);
+        }
+        else
+        {
+            Val v = lower_expr(w, body, ret);
+            if (is_mem(w, ret))
+            {
+                copy_mem(w, w->f.sret, v.reg, size_of(w, ret));
+            }
+            else
+            {
+                assign(w, 0, v.reg);
+            }
+        }
+    }
+    else if (body)
+    {
+        lower_stmt(w, body);
+    }
+    w->fns.data[id].mf = finish(w);
+    region_release(LOWER, mark);
+}
+
+// What runs before `main`: the initial value of every module variable the program reads.
+static uint32_t lower_init(Lw *w, const Mod *entry)
+{
+    RegionMark mark = region_mark(LOWER);
+    begin(w, entry, NULL, 0);
+    uint32_t any = 0;
+    for (uint32_t i = 0; i < w->globals.len; i++)
+    {
+        Sym *s = w->globals.data[i].sym;
+        const Node *init = s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
+                           : s->decl->kind == AST_Define  ? s->decl->Define.value
+                                                          : NULL;
+        if (!init || (init->kind == AST_StructLit && init->aux == 3))
+        {
+            continue; // zero: m_bss starts so
+        }
+        w->f.m = typed_mod(w->t, s->unit);
+        Val v = lower_expr(w, init, w->globals.data[i].type);
+        Global g = w->globals.data[i]; // (lowering the value may have made more of them)
+        place_store(w, place_mem(bss_addr(w, g.off), 0, g.type), v);
+        any = 1;
+    }
+    MirFunc mf = finish(w);
+    region_release(LOWER, mark);
+    if (!any)
+    {
+        return UINT32_MAX;
+    }
+    FnEntry e = {NULL, entry, mf, 1};
+    VEC_PUSH(PROG, &w->fns, e);
+    return w->fns.len - 1;
+}
+
+int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why)
+{
+    static Lw w;
+    memset(&w, 0, sizeof(w));
+    w.t = t;
+    w.ts = typed_types(t);
+    w.ms = typed_set(t);
+    w.fold = fold;
+    if (setjmp(w.bail))
+    {
+        *why = w.why;
+        return 1;
+    }
+    const Mod *entry = typed_mod(t, 0);
+    Sym *main_fn = scope_find(entry->r.scope, "main", 4);
+    if (!main_fn || main_fn->kind != SYM_METHOD || typed_fn_params(t, main_fn))
+    {
+        unsupported(&w, "a program without a main() to start from");
+    }
+    w.f.m = entry;
+    reach(&w, main_fn);
+    uint32_t reached = w.fns.len;
+    for (uint32_t i = 0; i < reached; i++)
+    {
+        lower_function(&w, i);
+    }
+    uint32_t init = lower_init(&w, entry);
+    MirFunc *funcs = REGION_NEW(PROG, MirFunc, w.fns.len);
+    for (uint32_t i = 0; i < w.fns.len; i++)
+    {
+        funcs[i] = w.fns.data[i].mf;
+    }
+    *out = (MirProgram){funcs,      w.fns.len,  init,      0,           w.data.data,
+                        w.data.len, w.data.len, w.bss_len, w.msgs.data, w.msgs.len};
+    if (stats)
+    {
+        *stats = (LowerStats){w.fns.len, w.insts, reached};
+    }
+    return 0;
+}

@@ -52,6 +52,12 @@ size_t mir_stencil_emit(const MirFunc *f, uint8_t *out, size_t cap)
     {
         const MirInst *i = pc < f->len ? &f->code[pc] : NULL;
         const MirStencil *s = i ? &mir_stencils[i->op] : &mir_stencil_ret;
+        if (!s->code) // an instruction that needs its program (effects *_RT): no stencil yet
+        {
+            fprintf(stderr, "stencil: %s has no stencil\n", mir_info[i->op].name);
+            ok = 0;
+            break;
+        }
         if (n + s->size > cap)
         {
             ok = 0;

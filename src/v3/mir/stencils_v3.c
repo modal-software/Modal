@@ -110,3 +110,274 @@ void st_jump(char *f)
 #undef K
 }
 
+void st_addi(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)((uint64_t)(uintptr_t)H_K | ((uint64_t)(uintptr_t)H_KH << 32)))
+    SLOT(H_D) = ((int64_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_mul(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((int64_t)((uint64_t)A * (uint64_t)B));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_divu(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((int64_t)(B ? (uint64_t)A / (uint64_t)B : 0));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_divs(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = (B == 0 ? 0 : B == -1 ? (int64_t)(0 - (uint64_t)A) : A / B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_not(char *f)
+{
+#define A SLOT(H_A)
+    SLOT(H_D) = (A == 0);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_eq(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = (A == B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ne(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = (A != B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_lts(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = (A < B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ltu(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((uint64_t)A < (uint64_t)B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_les(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = (A <= B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_leu(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((uint64_t)A <= (uint64_t)B);
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_sext(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)((uint64_t)(uintptr_t)H_K | ((uint64_t)(uintptr_t)H_KH << 32)))
+    SLOT(H_D) = ((int64_t)((uint64_t)A << (64 - K)) >> (64 - K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_zext(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)((uint64_t)(uintptr_t)H_K | ((uint64_t)(uintptr_t)H_KH << 32)))
+    SLOT(H_D) = ((int64_t)((uint64_t)A << (64 - K) >> (64 - K)));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_br_ifz(char *f)
+{
+#define A SLOT(H_A)
+    if (!(A == 0))
+    {
+        NEXT;
+    }
+    GO;
+#undef A
+#undef B
+#undef K
+}
+
+void st_br_geu(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    if (!((uint64_t)A >= (uint64_t)B))
+    {
+        NEXT;
+    }
+    GO;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld8u(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const uint8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld8s(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const int8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld16u(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const uint16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld16s(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const int16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld32u(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const uint32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_ld32s(char *f)
+{
+#define A SLOT(H_A)
+#define K ((int64_t)(uintptr_t)H_K)
+    SLOT(H_D) = (*(const int32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_st8(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+#define K ((int64_t)(uintptr_t)H_K)
+    *(uint8_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint8_t)B;
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_st16(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+#define K ((int64_t)(uintptr_t)H_K)
+    *(uint16_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint16_t)B;
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_st32(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+#define K ((int64_t)(uintptr_t)H_K)
+    *(uint32_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = (uint32_t)B;
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+

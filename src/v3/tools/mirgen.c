@@ -52,6 +52,10 @@ static void gen_source(void)
     for (int op = 0; op < MIR__COUNT; op++)
     {
         const MirInfo *m = &mir_info[op];
+        if (m->fx & MIR_FX_RT)
+        {
+            continue; // needs its program: no stencil yet
+        }
         printf("void st_%s(char *f)\n{\n", m->name);
         if (m->role[1] == MIR_ROLE_R)
         {
@@ -286,13 +290,19 @@ static void gen_header(const char *path)
     print_stencil("ret");
     for (int op = 0; op < MIR__COUNT; op++)
     {
-        print_stencil(mir_info[op].name);
+        if (!(mir_info[op].fx & MIR_FX_RT))
+        {
+            print_stencil(mir_info[op].name);
+        }
     }
     printf("static const MirStencil mir_stencil_ret = STENCIL_ret;\n\n"
            "static const MirStencil mir_stencils[MIR__COUNT] = {\n");
     for (int op = 0; op < MIR__COUNT; op++)
     {
-        printf("    [MIR_%s] = STENCIL_%s,\n", mir_info[op].name, mir_info[op].name);
+        if (!(mir_info[op].fx & MIR_FX_RT))
+        {
+            printf("    [MIR_%s] = STENCIL_%s,\n", mir_info[op].name, mir_info[op].name);
+        }
     }
     printf("};\n");
 }

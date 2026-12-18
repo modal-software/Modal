@@ -1,0 +1,45 @@
+-- arrays of structs and of numbers: indexing, copies by value, whole values through calls
+print := import("std").io.print
+item: struct {
+    u16 id
+    u8 qty
+    price(self): u32 { return u32(self.id) * u32(self.qty) }
+}
+u32 worth([4]item xs) {
+    u32 t = 0
+    for x: xs { t = t + x.price() }
+    return t
+}
+bump([4]item xs) {
+    xs[0].qty = 99
+}
+[4]u8 shifted([4]u8 a) {
+    [4]u8 r
+    for i: 0..3 { r[i] = a[3 - i] + 1 }
+    return r
+}
+item best([4]item xs) {
+    item b = xs[0]
+    for x: xs {
+        if x.price() > b.price() { b = x }
+    }
+    return b
+}
+main(): u8 {
+    [4]item xs
+    for i: 0..3 {
+        xs[i].id = u16(i + 1) * 10
+        xs[i].qty = u8(i) + 1
+    }
+    print(worth(xs), xs[2].price(), xs[3].id)
+    bump(xs)
+    print(xs[0].qty)
+    [4]u8 a
+    a[0] = 1
+    a[3] = 250
+    [4]u8 b = shifted(a)
+    print(b[0], b[3], a[0])
+    item top = best(xs)
+    print(top.id, top.qty)
+    return 0
+}
