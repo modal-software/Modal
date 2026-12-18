@@ -2,8 +2,10 @@
 #include "v3/ast/ast.h"
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
+#include "v3/mir/lower.h"
 #include "v3/sema/check.h"
 #include "v3/sema/module.h"
+#include "v3/sema/typed.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
@@ -12,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static const char *read_file(const char *path, size_t *len)
@@ -60,6 +63,67 @@ static void unit_name(const char *path, Unit *u)
     unit_name_of(n ? kept : path, &u->name, &u->name_len);
 }
 
+// --emit-c and --run: the program lowered to MIR and written as C. A construct the lowering does
+// not cover yet is said on the error output, as `modal3: unsupported: <it>`, with status 78.
+static int emit_and_run(const char *c_path, int run, int fold, int stats)
+{
+    MirProgram prog;
+    LowerStats ls = {0};
+    const char *why = NULL;
+    Typed *typed = typed_open(NULL);
+    if (!typed || lower_program(typed, fold, &prog, &ls, &why))
+    {
+        fprintf(stderr, "modal3: unsupported: %s\n",
+                why ? why : "a program the check did not keep");
+        return 78;
+    }
+    if (stats)
+    {
+        fprintf(stderr, "mir: %u functions reached, %u lowered, %u instructions\n", ls.reached,
+                ls.funcs, ls.insts);
+    }
+    if (!run)
+    {
+        mir_emit_c_program(stdout, &prog);
+        return 0;
+    }
+    char dir[] = "/tmp/modal3-XXXXXX";
+    if (!mkdtemp(dir))
+    {
+        perror("modal3: mkdtemp");
+        return 70;
+    }
+    char src[PATH_MAX], exe[PATH_MAX], cmd[3 * PATH_MAX];
+    snprintf(src, sizeof(src), "%s/prog.c", dir);
+    snprintf(exe, sizeof(exe), "%s/prog", dir);
+    FILE *out = fopen(src, "w");
+    if (!out)
+    {
+        perror("modal3: cannot write the C file");
+        return 70;
+    }
+    mir_emit_c_program(out, &prog);
+    fclose(out);
+    (void)c_path;
+    snprintf(cmd, sizeof(cmd), "${CC:-cc} -O1 -w -o '%s' '%s'", exe, src);
+    int status = system(cmd);
+    int code;
+    if (status != 0)
+    {
+        fprintf(stderr, "modal3: the C compiler rejected the program (kept in %s)\n", dir);
+        return 70;
+    }
+    fflush(stdout);
+    status = system(exe);
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    if (system(cmd) != 0)
+    {
+        return 70;
+    }
+    return code;
+}
+
 // --tokens: one line per token, for checking the scanner. Lines are counted as the tokens go by.
 static void print_tokens(const char *src, const TokenList *toks)
 {
@@ -94,9 +158,11 @@ int main(int argc, char **argv)
         AST,
         RESOLVE,
         CHECKBODIES,
-        SIG
+        SIG,
+        EMITC,
+        RUN
     } mode = CHECK;
-    int classify = 0;
+    int classify = 0, fold = 1, stats = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
     {
@@ -119,6 +185,22 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--sig") == 0)
         {
             mode = SIG;
+        }
+        else if (strcmp(argv[i], "--emit-c") == 0)
+        {
+            mode = EMITC;
+        }
+        else if (strcmp(argv[i], "--run") == 0)
+        {
+            mode = RUN;
+        }
+        else if (strcmp(argv[i], "--no-fold") == 0)
+        {
+            fold = 0;
+        }
+        else if (strcmp(argv[i], "--stats") == 0)
+        {
+            stats = 1;
         }
         else if (strcmp(argv[i], "--classify") == 0)
         {
@@ -143,7 +225,7 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == EMITC || mode == RUN)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         modules_init(&ms, std_folder(argv[0]));
@@ -161,6 +243,10 @@ int main(int argc, char **argv)
         if (classify)
         {
             classify_print(classify_set(&ms) | out);
+        }
+        if ((mode == EMITC || mode == RUN) && !diag_status())
+        {
+            return emit_and_run(path, mode == RUN, fold, stats);
         }
         return diag_status();
     }
