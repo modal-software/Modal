@@ -125,8 +125,7 @@ Node *parse_expression(Parser *p)
 {
     Node *e = parse_precedence(p, P_NONE);
     // The earlier `value: { arms }`: say what a match is now.
-    if (e && p->current->kind == TOK_COLON && p->current[1].kind == TOK_LBRACE &&
-        !p->current[1].nl)
+    if (e && p->current->kind == TOK_COLON && p->current[1].kind == TOK_LBRACE && !p->current[1].nl)
     {
         parser_error(p, p->current, DIAG_OLD_MATCH_FORM, 0, 0);
         return NULL;
@@ -235,7 +234,8 @@ static Node *nud_ident(Parser *p)
         close->start + 1 == close[1].start && name->start + name->len == next->start)
     {
         // `pair(u8){ a: 1, b: 2 }`: a literal of the struct a type function makes (the brace right
-        // after the `)`, as after a name); its type, `pair(u8)`, is kept as the literal's second child
+        // after the `)`, as after a name); its type, `pair(u8)`, is kept as the literal's second
+        // child
         parser_advance(p); // '('
         List args = {0};
         while (p->current->kind != TOK_RPAREN && p->current->kind != TOK_EOF)
@@ -482,8 +482,8 @@ static Node *led_call(Parser *p, Node *left)
             }
             // `F: [1024]F`: a literal whose body is a type, a rule from a type to a type; no
             // expression starts with '['
-            Node *body = p->current->kind == TOK_LBRACKET ? parse_type(p)
-                                                          : parse_precedence(p, P_ASSIGN);
+            Node *body =
+                p->current->kind == TOK_LBRACKET ? parse_type(p) : parse_precedence(p, P_ASSIGN);
             if (!body)
             {
                 break;

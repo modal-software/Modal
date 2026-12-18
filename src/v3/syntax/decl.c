@@ -132,7 +132,8 @@ int type_starts_at(const Token *t)
     }
 }
 
-// type := '[' ']' type | '[' length ']' type | '*' type | 'struct' '{' members '}' | name ('.' name)*
+// type := '[' ']' type | '[' length ']' type | '*' type | 'struct' '{' members '}' | name ('.'
+// name)*
 Node *parse_type(Parser *p)
 {
     const Token *t = p->current;
@@ -480,9 +481,9 @@ Node *parse_params(Parser *p, int *has_self)
                    (p->current[2].kind == TOK_COMMA || p->current[2].kind == TOK_RPAREN))
             {
                 const Token *k = p->current + 1;
-                while (k[1].kind == TOK_COMMA && k[2].kind == TOK_IDENTIFIER &&
-                       (k[3].kind == TOK_COMMA || k[3].kind == TOK_COLON ||
-                        k[3].kind == TOK_RPAREN))
+                while (
+                    k[1].kind == TOK_COMMA && k[2].kind == TOK_IDENTIFIER &&
+                    (k[3].kind == TOK_COMMA || k[3].kind == TOK_COLON || k[3].kind == TOK_RPAREN))
                 {
                     k += 2;
                 }
@@ -723,7 +724,8 @@ static Node *parse_method(Parser *p, const Token *name, Node *ret, uint8_t flags
         if (!p->panic && ret && ret->kind == AST_TypeStruct && !is_body_start(p->current) &&
             !fails && !gives_nil)
         {
-            // `vec(T: type): struct { ... }`: no body, the struct is what it gives (a type function)
+            // `vec(T: type): struct { ... }`: no body, the struct is what it gives (a type
+            // function)
             return new_TypefnDecl(tok_idx(p, name), params, ret);
         }
 
@@ -1064,7 +1066,8 @@ int parse_local(Parser *p, List *into)
             parser_advance(p);
             list_push(into, more);
         }
-        if (into->count - first > 1 && (p->current->kind == TOK_EQ || p->current->kind == TOK_COMMA))
+        if (into->count - first > 1 &&
+            (p->current->kind == TOK_EQ || p->current->kind == TOK_COMMA))
         {
             parser_error(p, p->current, DIAG_LOCALS_START_AT_ZERO, 0, 0);
             list_truncate(into, first);
@@ -1108,7 +1111,7 @@ Node *parse_define(Parser *p)
 {
     const Token *name = p->current;
     Node *second = NULL;
-    parser_advance(p); // name
+    parser_advance(p);                 // name
     if (p->current->kind == TOK_COMMA) // `n, e := f()`: the value and the error
     {
         parser_advance(p);

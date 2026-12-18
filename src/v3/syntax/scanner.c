@@ -16,7 +16,8 @@ const TokenInfo token_info[TOK__COUNT] = {
 #undef TOK
 };
 
-// ---- matchers built from the table ---------------------------------------------------------------
+// ---- matchers built from the table
+// ---------------------------------------------------------------
 
 #define WORD_SLOTS 128 // a power of two, more than twice the words
 #define OP_CANDIDATES 6
@@ -25,7 +26,7 @@ static uint8_t word_slot[WORD_SLOTS]; // token kind + 1, 0 empty
 static uint32_t word_first[8];        // bit per byte: some reserved word starts with it
 static uint8_t word_min = 255, word_max;
 static uint8_t op_by_first[256][OP_CANDIDATES]; // token kinds, the longest spelling first
-static uint8_t op_alone[256];                   // token kind + 1 when no longer spelling starts with it
+static uint8_t op_alone[256]; // token kind + 1 when no longer spelling starts with it
 static uint8_t char_class[256];
 static int tables_ready;
 
@@ -92,7 +93,8 @@ static void tables_init(void)
         }
         int letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
         int digit = c >= '0' && c <= '9';
-        char_class[c] = (uint8_t)((letter ? C_IDENT_START | C_IDENT : 0) | (digit ? C_IDENT | C_DIGIT : 0));
+        char_class[c] =
+            (uint8_t)((letter ? C_IDENT_START | C_IDENT : 0) | (digit ? C_IDENT | C_DIGIT : 0));
     }
     tables_ready = 1;
 }
@@ -118,7 +120,8 @@ static TokenKind word_kind(const char *s, size_t n)
     return TOK_IDENTIFIER;
 }
 
-// ---- character classes ---------------------------------------------------------------------------
+// ---- character classes
+// ---------------------------------------------------------------------------
 
 static inline int is_ident_start(char c)
 {
@@ -148,7 +151,8 @@ static void closer_text(char *out, TokenKind opener)
     out[1] = 0;
 }
 
-// ---- the scan ------------------------------------------------------------------------------------
+// ---- the scan
+// ------------------------------------------------------------------------------------
 
 typedef struct
 {

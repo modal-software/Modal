@@ -143,7 +143,7 @@ static int is_name_token(const Token *t)
 
 static int is_builtin_type(const Token *t)
 {
-    static const char *const names[] = {"u8",  "u16", "u32",  "u64", "i8", "i16",
+    static const char *const names[] = {"u8",  "u16", "u32", "u64",  "i8", "i16",
                                         "i32", "i64", "int", "bool", "nil"};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
     {
@@ -213,9 +213,10 @@ static int pattern_len(const Token *t)
     if (is_name_token(t) && t[1].kind == TOK_DOTDOT) // `lo..`, `lo..hi`, `lo..9`
     {
         const Token *h = t + 2;
-        return 2 + (is_name_token(h) || h->kind == TOK_NUMBER                              ? 1
-                    : h->kind == TOK_MINUS && (h[1].kind == TOK_NUMBER || is_name_token(h + 1)) ? 2
-                                                                                                : 0);
+        return 2 + (is_name_token(h) || h->kind == TOK_NUMBER ? 1
+                    : h->kind == TOK_MINUS && (h[1].kind == TOK_NUMBER || is_name_token(h + 1))
+                        ? 2
+                        : 0);
     }
     if (is_name_token(t) && t[1].kind == TOK_LPAREN) // `fieldsof(T)`: a constant made by a call
     {
@@ -405,9 +406,10 @@ static Node *parse_pattern(Parser *p)
     {
         const Token *k = t;
         int named = is_name_token(k) || (k->kind == TOK_MINUS && is_name_token(k + 1));
-        int lo_len = is_name_token(k)                                                   ? 1
-                     : (k->kind == TOK_MINUS && (k[1].kind == TOK_NUMBER || named)) ? 2
-                                                                                        : k->kind == TOK_NUMBER;
+        int lo_len = is_name_token(k) ? 1
+                     : (k->kind == TOK_MINUS && (k[1].kind == TOK_NUMBER || named))
+                         ? 2
+                         : k->kind == TOK_NUMBER;
         if (lo_len && k[lo_len].kind == TOK_DOTDOT)
         {
             const Token *h = k + lo_len + 1;
@@ -437,7 +439,8 @@ static Node *parse_pattern(Parser *p)
             }
         }
     }
-    if (is_name_token(t) && t[1].kind == TOK_LPAREN) // `fieldsof(T)`: the value of a call, a constant
+    if (is_name_token(t) &&
+        t[1].kind == TOK_LPAREN) // `fieldsof(T)`: the value of a call, a constant
     {
         Node *call = parse_expression(p);
         if (!call)

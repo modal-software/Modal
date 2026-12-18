@@ -20,16 +20,16 @@ typedef struct
     const Token *toks;
     const Token *current;
     const Token *previous;
-    const Token *err_tok; // where the last error was reported
-    int panic;            // set by an error, cleared by synchronising: one report per mistake
-    int depth;            // recursion guard
-    int else_if;          // how many `else if` are open on this path
-    int chain_max;        // the deepest expression tree parsed so far inside the one being parsed
-    int paren_depth;      // > 0 inside ( ) or [ ]: newlines do not end the expression there
+    const Token *err_tok;   // where the last error was reported
+    int panic;              // set by an error, cleared by synchronising: one report per mistake
+    int depth;              // recursion guard
+    int else_if;            // how many `else if` are open on this path
+    int chain_max;          // the deepest expression tree parsed so far inside the one being parsed
+    int paren_depth;        // > 0 inside ( ) or [ ]: newlines do not end the expression there
     const Token *cond_open; // the `(` that starts an `if`'s value: a grouping, never a literal
     int if_then;            // > 0 while parsing an `if`'s branch: an `else` after arms is that if's
     int no_literal;         // parsing an `if`'s values: `name {` there is the value then its block
-    int untyped_params;     // a function literal's parameters: one with no type is typed by the callee
+    int untyped_params; // a function literal's parameters: one with no type is typed by the callee
 } Parser;
 
 // A list being built: its elements are chained by `next` as they are pushed.
@@ -105,8 +105,8 @@ static inline int is_self(const Token *t)
 // ---- decl.c
 int parse_declaration(Parser *p, DeclContext ctx, List *into);
 Node *parse_define(Parser *p);
-int local_decl_at(const Token *t);          // a statement here declares a local
-int parse_local(Parser *p, List *into);     // `name: T = v`, `T name [= v]`, onto `into`
+int local_decl_at(const Token *t);      // a statement here declares a local
+int parse_local(Parser *p, List *into); // `name: T = v`, `T name [= v]`, onto `into`
 Node *parse_type(Parser *p);
 Node *parse_params(Parser *p, int *has_self);
 Node *parse_import_items(Parser *p, const Token *open); // after a '(': the items, up to the ')'

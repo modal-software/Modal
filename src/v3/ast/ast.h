@@ -52,10 +52,11 @@ enum
     PAT_ENDS = 1u << 7,   // a range with a name at an end: lo, hi are expressions
     PAT_COND = 1u << 8,   // a condition: the arm is taken when it is true
 };
-#define DECL_UNION 0x8000u // StructDecl: a union (`a: A, B, nil`); the low byte is where nil is, plus 1
+// StructDecl: a union (`a: A, B, nil`); the low byte is where nil is, plus 1
+#define DECL_UNION 0x8000u
 #define MAX_SIDES 60
-#define SIG_FAILS 1 // Sig: the result is `T, error`
-#define SIG_NIL 2   // Sig: the result is `T, nil`
+#define SIG_FAILS 1  // Sig: the result is `T, error`
+#define SIG_NIL 2    // Sig: the result is `T, nil`
 #define INDEX_FROM 2 // Index: `xs[a..]`
 #define INDEX_TO 4   // Index: `xs[..b]`
 #define FIELD_BODY 1 // FieldDecl: a struct's nameless field
@@ -111,7 +112,6 @@ struct Node
 // Nodes are cut from chunks taken from the parse region: a node costs a pointer bump.
 extern char *node_chunk_at, *node_chunk_end;
 void node_chunk_refill(size_t size);
-
 
 // What the table says about a kind.
 typedef struct
@@ -198,7 +198,8 @@ typedef struct
     Node *root;
 } Unit;
 
-// Prints the tree as `modal --ast` does for one file (the `== ast:` header, the tree, a blank line).
+// Prints the tree as `modal --ast` does for one file (the `== ast:` header, the tree, a blank
+// line).
 void ast_print_unit(const Unit *u);
 
 #endif
