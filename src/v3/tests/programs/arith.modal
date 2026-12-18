@@ -1,0 +1,46 @@
+-- numbers of every width: they wrap in their own type, compare by value, convert by cast
+print := import("std").io.print
+u8 add8(u8 a, u8 b): a + b
+u8 sub8(u8 a, u8 b): a - b
+u8 mul8(u8 a, u8 b): a * b
+i8 neg8(i8 a): -a
+i16 mul16(i16 a, i16 b): a * b
+u16 wrap16(u16 a): a * 300
+i32 big32(i32 a): a * 100000
+u32 big32u(u32 a): a * 100000
+i64 big64(i64 a): a * 4000000000
+u64 big64u(u64 a): a * 4000000000
+i32 div32(i32 a, i32 b): a / b
+i8 div8(i8 a, i8 b): a / b
+u64 div64(u64 a, u64 b): a / b
+bool lt(i32 a, u8 b): a < b
+bool ge(u32 a, i64 b): a >= b
+bool same(u8 a, u8 b): a == b
+bool both(bool a, bool b): a and b
+bool either(bool a, bool b): a or b
+bool not_(bool a): !a
+u8 narrow(u32 a): u8(a)
+i8 sign(u8 a): i8(a)
+u64 widen(i32 a): u64(a)
+i32 cmp3(i32 a, i32 b) {
+    if a < b { return -1 }
+    if a > b { return 1 }
+    return 0
+}
+main(): u8 {
+    print(add8(250, 10), sub8(3, 5), mul8(20, 20), neg8(-128), neg8(5))
+    print(mul16(300, 300), wrap16(1000), big32(30000), big32u(50000))
+    print(big64(3000000000), big64u(9000000000000000000))
+    print(div32(-7, 2), div32(7, -2), div32(-2147483647 - 1, -1), div8(-128, -1))
+    print(div64(18446744073709551615, 3), div64(7, 2))
+    print(lt(-1, 3), lt(5, 5), ge(4294967295, -1), ge(0, 0), same(3, 3), same(3, 4))
+    print(both(true, false), either(true, false), not_(false), not_(true))
+    print(narrow(300), narrow(65536 + 7), sign(200), sign(100), widen(-1))
+    print(cmp3(1, 2), cmp3(2, 2), cmp3(3, 2))
+    u64 x = 5
+    x = x - 6
+    print(x, x + 1)
+    i64 y = 0 - 5
+    print(y * y, y / 2, -y)
+    return 0
+}

@@ -577,7 +577,7 @@ static Val const_expr(Lw *w, const Node *n, TypeId want)
     int above = 0;
     if (!typed_exact(w->t, w->f.m, n, &v, &above))
     {
-        unsupported(w, "an unsized constant that is not a number");
+        unsupported(w, "an unsized constant over 64 bits");
     }
     TypeId t = want;
     if (!type_is_int(t) || t == T_INT_LIT)
@@ -1244,9 +1244,24 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
         TypeId result = typed_type(w->t, n);
         lw = rw = result;
     }
-    else if (lt == T_INT_LIT && rt == T_INT_LIT)
+    else if (lt == T_INT_LIT && rt == T_INT_LIT) // two unsized constants: compared exactly
     {
-        lw = rw = T_I64;
+        int64_t a, b;
+        int above_a = 0, above_b = 0;
+        if (!typed_exact(w->t, w->f.m, ln, &a, &above_a) ||
+            !typed_exact(w->t, w->f.m, rn, &b, &above_b))
+        {
+            unsupported(w, "an unsized constant over 64 bits");
+        }
+        __int128 x = above_a ? (__int128)(uint64_t)a : (__int128)a;
+        __int128 y = above_b ? (__int128)(uint64_t)b : (__int128)b;
+        int r = op == TOK_CMP   ? x == y
+                : op == TOK_NEQ ? x != y
+                : op == TOK_LT  ? x < y
+                : op == TOK_GT  ? x > y
+                : op == TOK_LE  ? x <= y
+                                : x >= y;
+        return konst_val(w, r, T_BOOL);
     }
     if ((compare && (is_mem(w, lw) || is_mem(w, rw))) || lw == T_STR)
     {

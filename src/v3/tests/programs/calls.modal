@@ -1,0 +1,43 @@
+-- calls: recursion, mutual recursion, many arguments, results of every kind
+print := import("std").io.print
+u64 fib(u64 n) {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+bool is_even(u64 n) {
+    if n == 0 { return true }
+    return is_odd(n - 1)
+}
+bool is_odd(u64 n) {
+    if n == 0 { return false }
+    return is_even(n - 1)
+}
+u64 many(u64 a, u64 b, u64 c, u64 d, u64 e, u64 f, u64 g, u64 h) {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8
+}
+u8 clamp(u8 v, u8 lo = 10, u8 hi = 20) {
+    if v < lo { return lo }
+    if v > hi { return hi }
+    return v
+}
+nothing() {
+    print("side effect")
+}
+i32 fact(i32 n) {
+    if n <= 1 { return 1 }
+    return n * fact(n - 1)
+}
+u64 ackermann(u64 m, u64 n) {
+    if m == 0 { return n + 1 }
+    if n == 0 { return ackermann(m - 1, 1) }
+    return ackermann(m - 1, ackermann(m, n - 1))
+}
+main(): u8 {
+    print(fib(20), is_even(10), is_odd(7), is_even(7))
+    print(many(1, 2, 3, 4, 5, 6, 7, 8))
+    print(clamp(5), clamp(15), clamp(50), clamp(50, 1, 99), clamp(0, 3))
+    nothing()
+    print(fact(12), fact(13))
+    print(ackermann(2, 3))
+    return u8(fib(5))
+}

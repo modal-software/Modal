@@ -1,0 +1,32 @@
+-- what the lowering can know: constants, branches on them, dead code after a return
+print := import("std").io.print
+u32 scale(u32 x) {
+    u32 k = 4
+    u32 m = k * 3 + 1
+    if m == 13 { return x * m }
+    return 0
+}
+u8 pick(u8 n) {
+    bool debug = false
+    if debug { print("debug") }
+    if n > 3 and n < 9 { return 1 }
+    if n == 0 or n == 100 { return 2 }
+    return 3
+}
+u64 steps() {
+    u64 t = 0
+    for i: 0..4 {
+        t = t + i
+        if t > 100 { return 99 }
+    }
+    return t
+}
+main(): u8 {
+    print(scale(5), pick(0), pick(5), pick(100), pick(50), steps())
+    [5]u8 xs
+    xs[4] = 3
+    u8 sum = 0
+    for i: 0..4 { sum = sum + xs[i] }
+    print(sum)
+    return 0
+}
