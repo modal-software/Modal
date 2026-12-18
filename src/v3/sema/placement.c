@@ -53,7 +53,8 @@ void check_register(Ck *c, const Node *decl, Sym *owner, TypeId declared)
         }
         return;
     }
-    if (!(type_is_int(declared) && declared != T_INT_LIT && declared != T_INT) && declared != T_BOOL)
+    if (!(type_is_int(declared) && declared != T_INT_LIT && declared != T_INT) &&
+        declared != T_BOOL)
     {
         ck_error(c, DIAG_REGISTER_TYPE, decl->tok, ck_type(c, declared), NULL, NULL, NULL);
         return;
@@ -80,7 +81,8 @@ void check_register(Ck *c, const Node *decl, Sym *owner, TypeId declared)
         if (m->kind == AST_FieldDecl && (m->flags & AST_F_PLACED) &&
             place_value(home, m->FieldDecl.init, &pos))
         {
-            Layout fl = layout_of(&c->lay, resolve_type(c, (Mod *)home, m->FieldDecl.type, owner, 0));
+            Layout fl =
+                layout_of(&c->lay, resolve_type(c, (Mod *)home, m->FieldDecl.type, owner, 0));
             end = pos + fl.size;
         }
     }

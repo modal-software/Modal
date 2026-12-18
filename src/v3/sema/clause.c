@@ -452,42 +452,6 @@ typedef struct
     uint32_t tok; // the literal of a string
 } Pattern;
 
-// A number's value (decimal or hex, `_` allowed); 0 when it is not one. `*overflow` says it does
-// not fit 64 bits.
-static int number_value(const char *s, uint32_t len, uint64_t *out, int *overflow)
-{
-    uint64_t v = 0;
-    int over = 0, base = 10, any = 0;
-    uint32_t i = 0;
-    if (len > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X'))
-    {
-        base = 16;
-        i = 2;
-    }
-    for (; i < len; i++)
-    {
-        char ch = s[i];
-        if (ch == '_')
-        {
-            continue;
-        }
-        int d = ch >= '0' && ch <= '9'                 ? ch - '0'
-                : base == 16 && ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
-                : base == 16 && ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
-                                                       : -1;
-        if (d < 0)
-        {
-            return 0;
-        }
-        over |= v > (UINT64_MAX - (uint64_t)d) / (uint64_t)base;
-        v = v * (uint64_t)base + (uint64_t)d;
-        any = 1;
-    }
-    *out = v;
-    *overflow = over;
-    return any;
-}
-
 // One number of a pattern, at token `tok` (negative: a `-` before it), checked against the
 // parameter's type. 0 when it does not fit, or the type is not an integer.
 static int pattern_number(const Resolver *r, uint32_t tok, int negative, PatType type,

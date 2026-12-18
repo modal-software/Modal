@@ -79,7 +79,10 @@ static void sides_list(Ck *c, Sym *st, const char *last, char *buf, size_t cap)
     {
         char one[64];
         side_text(c, st, k, one, sizeof(one));
-        len += (size_t)snprintf(buf + len, cap - len, "%s%s", !k ? "" : k == n - 1 ? last : ", ",
+        len += (size_t)snprintf(buf + len, cap - len, "%s%s",
+                                !k           ? ""
+                                : k == n - 1 ? last
+                                             : ", ",
                                 one);
     }
 }
@@ -267,7 +270,6 @@ int side_named(Ck *c, const Node *pat, Sym *st)
     return -1;
 }
 
-
 // A match on a union, whose values were checked: its arms name sides from here on, and the value
 // is the side word. The local the value is the name of is in *local (-1: none, OPEN_SELF: self,
 // OPEN_VAR: a module's variable). Returns the union, NULL when the value is not one.
@@ -282,8 +284,7 @@ Sym *open_union(Ck *c, Node *m, int ns, TypeId *types, int *local, Sym **var)
         if (type_kind(ts, types[k]) == T_PTR && union_type(c, type_ref(ts, types[k])) &&
             m->Match.subject)
         {
-            ck_error(c, DIAG_UNION_REFERENCE_OPENED, m->Match.subject->tok, NULL, NULL, NULL,
-                     NULL);
+            ck_error(c, DIAG_UNION_REFERENCE_OPENED, m->Match.subject->tok, NULL, NULL, NULL, NULL);
             types[k] = T_NONE;
         }
     }
@@ -294,8 +295,8 @@ Sym *open_union(Ck *c, Node *m, int ns, TypeId *types, int *local, Sym **var)
     Sym *st = type_symbol(ts, types[at]);
     if (ns != 1 || !m->Match.subject)
     {
-        ck_error(c, m->Match.subject ? DIAG_UNION_OPENED_ALONE : DIAG_UNION_OPENED_BY_NAME,
-                 m->tok, NULL, NULL, NULL, NULL);
+        ck_error(c, m->Match.subject ? DIAG_UNION_OPENED_ALONE : DIAG_UNION_OPENED_BY_NAME, m->tok,
+                 NULL, NULL, NULL, NULL);
         types[at] = T_NONE;
         return NULL;
     }
@@ -309,7 +310,7 @@ Sym *open_union(Ck *c, Node *m, int ns, TypeId *types, int *local, Sym **var)
     if (name->kind == AST_Ident && !(ni && ni->ref))
     {
         *local = ck_tok_is(c->m, name->tok, "self") && c->has_self ? OPEN_SELF
-                                                                  : local_find(c, name->tok);
+                                                                   : local_find(c, name->tok);
     }
     else if (name->kind == AST_Ident && ni->ref->kind == SYM_CONST)
     {
@@ -332,8 +333,8 @@ Sym *open_union(Ck *c, Node *m, int ns, TypeId *types, int *local, Sym **var)
 // ---- a result's union: `f(): u64, text, nil` ---------------------------------------------------
 //
 // The sides of a result that are not `error` and not a lone `nil` make a union of their own, the
-// one struct for the same list of types. It is a struct declared here, as if the program had written
-// `u64, text, nil` after a name (parse_union): a field per side, then the side word.
+// one struct for the same list of types. It is a struct declared here, as if the program had
+// written `u64, text, nil` after a name (parse_union): a field per side, then the side word.
 
 struct ResultUnion
 {

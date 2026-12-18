@@ -27,8 +27,9 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
     case AST_FieldDecl:
     case AST_Define:
     {
-        Node *value = n->kind == AST_Define ? n->Define.value
-                            : (n->flags & AST_F_PLACED) ? NULL : n->FieldDecl.init;
+        Node *value = n->kind == AST_Define       ? n->Define.value
+                      : (n->flags & AST_F_PLACED) ? NULL
+                                                  : n->FieldDecl.init;
         if (depth == 1 && value && value->kind == AST_FnLit)
         {
             c->skip = value;

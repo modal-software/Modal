@@ -15,12 +15,12 @@ int ty_signed(TypeId t)
 
 uint64_t ty_max(TypeId t)
 {
-    return t == T_U8    ? 0xff
-           : t == T_U16 ? 0xffff
-           : t == T_U32 ? 0xffffffffu
-           : t == T_U64 ? UINT64_MAX
-           : t == T_I8  ? 0x7f
-           : t == T_I16 ? 0x7fff
+    return t == T_U8                  ? 0xff
+           : t == T_U16               ? 0xffff
+           : t == T_U32               ? 0xffffffffu
+           : t == T_U64               ? UINT64_MAX
+           : t == T_I8                ? 0x7f
+           : t == T_I16               ? 0x7fff
            : t == T_I32 || t == T_INT ? 0x7fffffff
                                       : 0x7fffffffffffffffull;
 }
@@ -43,8 +43,7 @@ Exact cv_max(TypeId t)
 
 // One number of a pattern, at token `tok` (negative: a `-` before it), checked against the type.
 // 0 after reporting (loud) when it does not fit.
-static int pattern_number(Ck *c, uint32_t tok, int negative, TypeId type, uint64_t *value,
-                          int loud)
+static int pattern_number(Ck *c, uint32_t tok, int negative, TypeId type, uint64_t *value, int loud)
 {
     const Token *t = ck_tok(c->m, tok);
     uint64_t v = 0;
@@ -100,8 +99,7 @@ static int pattern_from(Ck *c, const Node *n, TypeId type, CkPattern *out, int l
         {
             if (loud)
             {
-                ck_error(c, DIAG_PATTERN_NOT_BOOL, n->tok, ck_text(c->m, n->tok), NULL, NULL,
-                         NULL);
+                ck_error(c, DIAG_PATTERN_NOT_BOOL, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
             }
             return 0;
         }
@@ -192,7 +190,7 @@ int pattern_const(Ck *c, const Node *e, TypeId type, uint64_t *v)
     if (s->kind == SYM_CONST) // `limit: u8 = 50`: its value, exactly
     {
         const Node *d = s->decl;
-        const Node *init = d->kind == AST_Define ? d->Define.value
+        const Node *init = d->kind == AST_Define      ? d->Define.value
                            : d->kind == AST_FieldDecl ? d->FieldDecl.init
                                                       : NULL;
         if (init && exact_value(c, mod_at(c->ms, s->unit), init, &x))
@@ -240,8 +238,7 @@ int ends_pattern(Ck *c, const Node *pn, TypeId type, CkPattern *out, int loud)
         {
             if (loud)
             {
-                ck_error(c, DIAG_PATTERN_END_FIT, ends[e]->tok, ck_type(c, type), NULL, NULL,
-                         NULL);
+                ck_error(c, DIAG_PATTERN_END_FIT, ends[e]->tok, ck_type(c, type), NULL, NULL, NULL);
             }
             return 0;
         }

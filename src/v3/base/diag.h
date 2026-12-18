@@ -43,7 +43,7 @@ void diag_report(const Diag *d);
 void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col);
 extern int diag_warnings; // print the diagnostics whose status is 0 (warnings); they never fail
 int diag_is_warning(DiagCode code); // its status is 0
-int diag_status(void);    // 0 when nothing was reported
+int diag_status(void);              // 0 when nothing was reported
 int diag_count(void);
 
 #endif

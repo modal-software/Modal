@@ -1,9 +1,9 @@
-// arms.c (v3): matches (docs/std.md §8). `if v { 0: a, 1..9: b, _: c }` tests one value (or, written
-// without a value, the parameters of the function whose body it is) against patterns, in order. What
-// is checked here is what the program would do wrongly or never: an arm that cannot run, arms that
-// overlap, values no arm takes, arms that give other types; and, for a union, that its sides are
-// named (unions.c). A stage on a call that can fail (`f(x).(error: 0, u64: v)`) takes its value or
-// its error, each arm on one side (check_error_match).
+// arms.c (v3): matches (docs/std.md §8). `if v { 0: a, 1..9: b, _: c }` tests one value (or,
+// written without a value, the parameters of the function whose body it is) against patterns, in
+// order. What is checked here is what the program would do wrongly or never: an arm that cannot
+// run, arms that overlap, values no arm takes, arms that give other types; and, for a union, that
+// its sides are named (unions.c). A stage on a call that can fail (`f(x).(error: 0, u64: v)`) takes
+// its value or its error, each arm on one side (check_error_match).
 #include "v3/sema/check_int.h"
 
 #include <stdio.h>
@@ -174,8 +174,8 @@ static int cover_take(Ck *c, Cover *cv, const Node *pat, char *overlap, size_t c
 
 static int cover_full(const Cover *cv)
 {
-    return cv->all || (cv->type != T_STR && !cv->overflow &&
-                       cover_has(cv, cv_min(cv->type), cover_top(cv)));
+    return cv->all ||
+           (cv->type != T_STR && !cv->overflow && cover_has(cv, cv_min(cv->type), cover_top(cv)));
 }
 
 // "10..255, 300": the values no arm takes (the first few gaps).
@@ -609,7 +609,8 @@ TypeId check_error_match(Ck *c, Node *m)
 
 // ---- the match ----------------------------------------------------------------------------------
 
-// `u64: double` on a union: the arm's function is given the side's value. Checked as the call it is.
+// `u64: double` on a union: the arm's function is given the side's value. Checked as the call it
+// is.
 static TypeId check_side_call(Ck *c, Node *r, TypeId side_ty)
 {
     Node *given = new_Side(r->tok);
@@ -683,7 +684,8 @@ TypeId check_match(Ck *c, Node *m)
     }
     TypeId result = T_NONE;
     int value_arms = 1, all_names_last = 0;
-    uint32_t takes_all = 0; // the arm with `_` in each place (or `else:`): an arm after it never runs
+    uint32_t takes_all =
+        0; // the arm with `_` in each place (or `else:`): an arm after it never runs
     const Node *takes_all_arm = NULL;
     Node *last_arm = NULL;
     for (Node *arm = m->Match.arms; arm; arm = arm->next)
@@ -705,8 +707,7 @@ TypeId check_match(Ck *c, Node *m)
                 TypeId ct = check_expr(c, pat->Pattern.lo);
                 if (ct != T_BOOL && ct != T_NONE)
                 {
-                    ck_error(c, DIAG_ARM_COND_NOT_BOOL, pat->tok, ck_type(c, ct), NULL, NULL,
-                             NULL);
+                    ck_error(c, DIAG_ARM_COND_NOT_BOOL, pat->tok, ck_type(c, ct), NULL, NULL, NULL);
                 }
                 runtime++; // tested when the program runs: it takes no values the compiler counts
                 continue;
@@ -726,7 +727,8 @@ TypeId check_match(Ck *c, Node *m)
             }
             else if (pat->aux & PAT_ENDS)
             {
-                for (Node *e = pat->Pattern.lo; e; e = e == pat->Pattern.lo ? pat->Pattern.hi : NULL)
+                for (Node *e = pat->Pattern.lo; e;
+                     e = e == pat->Pattern.lo ? pat->Pattern.hi : NULL)
                 {
                     check_expr(c, e);
                 }
@@ -810,8 +812,8 @@ TypeId check_match(Ck *c, Node *m)
                 }
                 else if (took == 2)
                 {
-                    ck_error(c, DIAG_ARM_OVERLAP, arm->tok, ck_text_n(overlap, (uint32_t)strlen(overlap)),
-                             NULL, NULL, NULL);
+                    ck_error(c, DIAG_ARM_OVERLAP, arm->tok,
+                             ck_text_n(overlap, (uint32_t)strlen(overlap)), NULL, NULL, NULL);
                 }
             }
         }
@@ -905,7 +907,8 @@ TypeId check_match(Ck *c, Node *m)
     {
         ck_note_out(c, OUT_ERROR_SETS); // what `f` can raise is a fact of the call graph
     }
-    else if (!full && opened) // every side, also in a statement or a stage: a side left out is not seen
+    else if (!full &&
+             opened) // every side, also in a statement or a stage: a side left out is not seen
     {
         char *gaps = REGION_NEW(CHECK, char, 256);
         gaps[0] = 0;
@@ -929,8 +932,8 @@ TypeId check_match(Ck *c, Node *m)
             if (ns != 1 || !(fits(c, types[0], result) ||
                              (types[0] == T_INT_LIT && fits(c, T_INT_LIT, result))))
             {
-                ck_error(c, DIAG_MATCH_STAGE_PASS, m->tok, ck_type(c, types[0]),
-                         ck_type(c, result), NULL, NULL);
+                ck_error(c, DIAG_MATCH_STAGE_PASS, m->tok, ck_type(c, types[0]), ck_type(c, result),
+                         NULL, NULL);
             }
         }
     }
@@ -944,8 +947,8 @@ TypeId check_match(Ck *c, Node *m)
         }
         if (gaps[0])
         {
-            ck_error(c, warning ? DIAG_MATCH_UNTAKEN_GAPS_WARNING : DIAG_MATCH_UNTAKEN_GAPS,
-                     m->tok, gaps, NULL, NULL, NULL);
+            ck_error(c, warning ? DIAG_MATCH_UNTAKEN_GAPS_WARNING : DIAG_MATCH_UNTAKEN_GAPS, m->tok,
+                     gaps, NULL, NULL, NULL);
         }
         else
         {
@@ -961,7 +964,8 @@ TypeId check_match(Ck *c, Node *m)
     return value_arms ? (result == T_NONE ? T_NONE : result) : T_VOID;
 }
 
-// ---- stages that are calls ------------------------------------------------------------------------
+// ---- stages that are calls
+// ------------------------------------------------------------------------
 
 static Node *copy_node(const Node *n)
 {

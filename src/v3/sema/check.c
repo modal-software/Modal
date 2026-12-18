@@ -319,41 +319,6 @@ void ck_note_use(Ck *c, Sym *member)
     }
 }
 
-static const Node *fn_sig(const Sym *fn)
-{
-    return fn && fn->kind == SYM_METHOD && fn->decl ? fn_node(fn)->kid[1] : NULL;
-}
-
-int fn_fails(Sym *fn)
-{
-    const Node *sig = fn_sig(fn);
-    return sig && (sig->aux & SIG_FAILS);
-}
-
-int fn_nil(Sym *fn)
-{
-    const Node *sig = fn_sig(fn);
-    return sig && (sig->aux & SIG_NIL);
-}
-
-// An error that is not handled here goes up: the function must say so.
-void error_goes_up(Ck *c, uint32_t at, Sym *fn)
-{
-    if (c->fails || c->ret == T_ERROR || !c->in_body)
-    {
-        return;
-    }
-    const char *name = ck_text_n(fn->name, fn->len);
-    ck_error(c, DIAG_ERROR_GOES_UP, at, name, c->fn ? ck_text_n(c->fn->name, c->fn->len) : "",
-             NULL, NULL);
-}
-
-// The number of an error's name: unique in the program, and never 0 (nil: no error).
-uint64_t error_id(const Sym *s)
-{
-    return ((uint64_t)s->unit << 24 | s->id) + 1;
-}
-
 static Sym *find_member(Ck *c, Sym *st, uint32_t tok, int is_call)
 {
     const Token *t = ck_tok(c->m, tok);
@@ -1640,7 +1605,8 @@ void check_return(Ck *c, const Node *at, Node *value)
     const Node *saved_handled = c->handled;
     if (c->gives_nil && value && value->kind == AST_Call && call_gives_nil(c, value))
     {
-        c->handled = value; // `return find(k)` in a function that says `, nil`: its nil passes through
+        c->handled =
+            value; // `return find(k)` in a function that says `, nil`: its nil passes through
     }
     c->expect = value ? c->ret : T_NONE;
     TypeId got = value ? check_expr(c, value) : T_VOID;
@@ -1933,37 +1899,7 @@ static TypeId check_define(Ck *c, Node *n)
     c->handled = saved_handled;
     if (n->Define.second) // `n, e := f()`: the value, then the error (guards.md §5)
     {
-        const char *second = ck_text(c->m, n->Define.second->tok);
-        const NodeInfo *vi = ck_info(c, value, 0);
-        Sym *callee = vi && (value->kind == AST_Call || value->kind == AST_Match) ? vi->ref : NULL;
-        if (!callee || callee->kind != SYM_METHOD)
-        {
-            ck_error(c, DIAG_DEFINE_ERROR_NOT_CALL, n->Define.second->tok, second, NULL, NULL, NULL);
-        }
-        else if (fn_nil(callee))
-        {
-            ck_error(c, DIAG_DEFINE_ERROR_NIL, n->Define.second->tok,
-                     ck_text_n(callee->name, callee->len), second, NULL, NULL);
-        }
-        else if (type == T_ERROR && !fn_fails(callee))
-        {
-            ck_error(c, DIAG_DEFINE_ERROR_ONLY, n->Define.second->tok, second, NULL, NULL, NULL);
-        }
-        if (type == T_INT_LIT)
-        {
-            type = T_INT;
-        }
-        push_local(c, name, type == T_VOID ? T_NONE : type, 0);
-        c->locals.data[c->locals.len - 1].bound = 1;
-        push_local(c, n->Define.second->tok, T_ERROR, 0);
-        Local *e = &c->locals.data[c->locals.len - 1];
-        e->bound = 1;
-        e->err_of = callee && value->kind == AST_Call ? callee : NULL;
-        if (callee && value->kind == AST_Call && !fn_fails(callee))
-        {
-            ck_note_out(c, OUT_ERROR_SETS); // what the call can raise: a fact of the call graph
-        }
-        return type;
+        return define_with_error(c, n, type);
     }
     if (type != T_NONE && value->kind == AST_Call && called_bare_later(c, name))
     {
@@ -2199,9 +2135,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         if (p->flags & AST_F_PATTERN)
         {
             // a pattern binds no name: only its fit is checked
-            pattern_check_param(c, p,
-                                p->Param.type ? resolve_type(c, c->m, p->Param.type, owner, 0)
-                                              : T_NONE);
+            pattern_check_param(
+                c, p, p->Param.type ? resolve_type(c, c->m, p->Param.type, owner, 0) : T_NONE);
             continue;
         }
         if (ck_tok_is(c->m, p->tok, "self"))

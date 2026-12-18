@@ -66,13 +66,13 @@ struct Ck
     Sym *placed_owner; // check_register's count of the fields with an offset, of this struct
     int placed_count;
     // arms and unions (stage 3b)
-    TypeId arm_want;      // the union a match that is a value is expected to give
+    TypeId arm_want;               // the union a match that is a value is expected to give
     void *covers[CK_COVER_LEVELS]; // the covers of the matches being checked, by depth
-    int match_depth;      // matches inside arms of matches
-    const Node *handled;  // the call whose error (or nil) the construct around it takes
-    int self_side;        // in an arm of `if *self { ... }`: 1 + the side open
-    int var_side;         // in an arm that opened a module's variable: 1 + the side open
-    Sym *open_var;        // that variable
+    int match_depth;               // matches inside arms of matches
+    const Node *handled;           // the call whose error (or nil) the construct around it takes
+    int self_side;                 // in an arm of `if *self { ... }`: 1 + the side open
+    int var_side;                  // in an arm that opened a module's variable: 1 + the side open
+    Sym *open_var;                 // that variable
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -124,7 +124,6 @@ const char *fn_name(const Sym *s);
 void check_field_decl(Ck *c, Node *decl, Sym *owner);
 
 // ---- constants (constant.c)
-int number_value(const char *s, uint32_t len, uint64_t *out, int *overflow);
 Exact cv_value(TypeId t, uint64_t v); // clauses_check.c: a value as a cover orders it
 Exact cv_min(TypeId t);
 Exact cv_max(TypeId t);
@@ -145,6 +144,7 @@ int fn_fails(Sym *fn); // the result says `, error`
 int fn_nil(Sym *fn);   // the result says `, nil`
 void ck_note_use(Ck *c, Sym *member);
 void check_return(Ck *c, const Node *at, Node *value);
+TypeId define_with_error(Ck *c, Node *define, TypeId type);
 void error_goes_up(Ck *c, uint32_t at, Sym *fn);
 uint64_t error_id(const Sym *s); // the number of an error's name: unique, never 0
 
@@ -176,7 +176,8 @@ TypeId check_match(Ck *c, Node *n);
 int is_statement(const Node *result); // a block, a return, an assignment, a declaration, a loop
 int call_gives_nil(Ck *c, const Node *call);
 TypeId check_error_match(Ck *c, Node *n);
-int call_fails(Ck *c, Node *call); // a call (not checked yet) of a function that says `, error`/`, nil`
+int call_fails(Ck *c,
+               Node *call); // a call (not checked yet) of a function that says `, error`/`, nil`
 
 // ---- patterns (clauses_check.c)
 typedef struct
