@@ -1,68 +1,93 @@
 #!/bin/bash
 # ast_diff.sh: the v3 parser against the v2 oracle on every examples/**/*.modal.
 #
-#   src/v3/tests/ast_diff.sh [-v] [files...]     (from the repository root, after `make && make v3`)
+#   src/v3/tests/ast_diff.sh [-v] [files...]     (from the repository root, after `make v3`)
 #
-# For each file F:
-#   - v3 accepts F: its `--ast` output must equal v2's section for F (the lines from `== ast: F` to
-#     the next header). v3 does not resolve imports, so v2's `  -> path` after an import is cut.
-#   - v3 rejects F: v2 must reject F too (status 1, as v3), and its first error in F must be on the
-#     same line as v3's first. (The message text may differ: v3's are written to say what to write.)
-# Files v3 accepts but v2 reports an error in (a check error, not a parse one) are listed apart.
-# Prints the counts and the list of differences; exits 1 if there is any.
-V2=${V2:-./modal}
+# v2's `--ast` prints the tree after its checker has rewritten it (it adds `site` nodes and the
+# `out` of a print, fills in defaults, drops a `= {}`), so it is not a parse tree. The oracle is
+# therefore a copy of v2 built in $ORACLE_DIR with one hook (the HOOK below): right after a file is
+# parsed, it prints that tree and how many errors the parse had. The sources of src/v2 are not
+# touched; the copy is rebuilt when src/v2 is newer than it.
+#
+# For each file F, v3's `--ast F` (status, first error line, tree) against the oracle's parse of F:
+#   - the trees must be equal (after an error too: both recover the same way);
+#   - v3 rejects F exactly when the parse had errors, with status 1, and its first error is on the
+#     same line as the oracle's. (The message text may differ: v3's say what to write instead.)
+# Prints the counts and the differences; exits 1 if there is any.
 V3=${V3:-./modal3}
+ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-oracle}
+ORACLE=$ORACLE_DIR/modal
 verbose=0
 [ "$1" = "-v" ] && { verbose=1; shift; }
 files=("$@")
 [ ${#files[@]} -eq 0 ] && mapfile -t files < <(find examples -name '*.modal' | sort)
 
+HOOK='    if (getenv("MODAL_AST_AFTER_PARSE"))
+    {
+        printf("== parsed: %s errors %d\n", u->path, u->errors);
+        ast.print(u);
+        printf("== end\n");
+        fflush(stdout);
+    }'
+
+build_oracle() {
+    local src=$ORACLE_DIR/tree
+    rm -rf "$ORACLE_DIR"; mkdir -p "$src"
+    cp -a src makefile "$src"/ # (-a: the stencil headers stay newer than their sources)
+    printf '%s\n' "$HOOK" >"$ORACLE_DIR/hook.c"
+    awk -v hook="$ORACLE_DIR/hook.c" '{ print } /u->root = parse_program\(&parser\);/ { while ((getline l < hook) > 0) print l }' \
+        src/v2/compiler/sema/module.c >"$src/src/v2/compiler/sema/module.c"
+    sed -i '1i #include <stdlib.h>\n#include <stdio.h>' "$src/src/v2/compiler/sema/module.c"
+    (cd "$src" && make modal CFLAGS='-O1 -std=c17 -I src -D_GNU_SOURCE -w' LDFLAGS= >/dev/null 2>&1) \
+        && mv "$src/modal" "$ORACLE" || { echo "cannot build the oracle in $ORACLE_DIR" >&2; exit 2; }
+    rm -rf "$src"
+}
+if [ ! -x "$ORACLE" ] || [ -n "$(find src/v2 -newer "$ORACLE" -name '*.[ch]' | head -1)" ]; then
+    build_oracle
+fi
+
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-same=0 reject=0 note=0 diffs=()
-notes=()
+same=0 reject=0 diffs=()
 
-# v2's section for file $1 out of its output $2, with the import links cut
-section() {
-    awk -v h="== ast: $1" '
-        $0 == h { on = 1; next }
-        /^== ast: / { on = 0 }
-        /^== (symbols|sig)/ { on = 0 }
-        on { print }' "$2" | sed -e '/^ *import /s/  -> .*$//'
-}
-
-# the line number of the first `error [F:L:C]` in file $2 for file $1
+# the first error's line, for file $1 in stderr file $2
 first_error_line() {
     grep -m1 -F "error [$1:" "$2" | sed -e 's/^[^[]*\[[^:]*:\([0-9]*\):.*$/\1/'
 }
 
 for f in "${files[@]}"; do
-    timeout 30 "$V2" --ast "$f" >"$tmp/v2.out" 2>"$tmp/v2.err"; s2=$?
-    timeout 30 "$V3" --ast "$f" >"$tmp/v3.out" 2>"$tmp/v3.err"; s3=$?
-    section "$f" "$tmp/v2.out" >"$tmp/v2.ast"
-    { cat "$tmp/v3.out" | sed -e '1d'; } >"$tmp/v3.ast"
-    if [ $s3 -ne 0 ]; then
-        l2=$(first_error_line "$f" "$tmp/v2.err")
-        l3=$(first_error_line "$f" "$tmp/v3.err")
-        if [ $s2 -eq $s3 ] && [ -n "$l3" ] && [ "$l2" = "$l3" ]; then
-            reject=$((reject + 1))
-        else
-            diffs+=("$f: v3 rejects (status $s3, line ${l3:-?}), v2 status $s2, first error line ${l2:-none}")
-        fi
-    elif ! diff -q "$tmp/v2.ast" "$tmp/v3.ast" >/dev/null; then
-        diffs+=("$f: the trees differ ($(diff "$tmp/v2.ast" "$tmp/v3.ast" | grep -c '^[<>]') lines)")
-        [ $verbose -eq 1 ] && diff "$tmp/v2.ast" "$tmp/v3.ast" | head -10
+    MODAL_STD=$PWD/std MODAL_AST_AFTER_PARSE=1 timeout 10 "$ORACLE" --ast --eager "$f" \
+        >"$tmp/o.out" 2>"$tmp/o.err"
+    # the oracle's parse of F: the lines between `== parsed: F errors N` and the next `== end`
+    n2=$(awk -v h="== parsed: $f errors " 'index($0, h) == 1 { print substr($0, length(h) + 1); exit }' "$tmp/o.out")
+    awk -v h="== parsed: $f errors " 'index($0, h) == 1 { on = 1; next } /^== end$/ { if (on) exit } on' \
+        "$tmp/o.out" >"$tmp/o.ast"
+    timeout 60 "$V3" --ast "$f" >"$tmp/v3.out" 2>"$tmp/v3.err"; s3=$?
+    sed -e '1d' -e '$d' "$tmp/v3.out" >"$tmp/v3.ast" # without the `== ast:` header and the closing blank line
+    if [ -z "$n2" ]; then
+        diffs+=("$f: the oracle did not parse it")
+        continue
+    fi
+    why=
+    if ! diff -q "$tmp/o.ast" "$tmp/v3.ast" >/dev/null; then
+        why="the trees differ ($(diff "$tmp/o.ast" "$tmp/v3.ast" | grep -c '^[<>]') lines)"
+    elif [ "$n2" -gt 0 ] && [ $s3 -ne 1 ]; then
+        why="the parse has $n2 errors, v3 status $s3"
+    elif [ "$n2" -eq 0 ] && [ $s3 -ne 0 ]; then
+        why="v2 parses it, v3 status $s3"
+    elif [ "$n2" -gt 0 ] && [ "$(first_error_line "$f" "$tmp/o.err")" != "$(first_error_line "$f" "$tmp/v3.err")" ]; then
+        why="first error: v2 line $(first_error_line "$f" "$tmp/o.err"), v3 line $(first_error_line "$f" "$tmp/v3.err")"
+    fi
+    if [ -n "$why" ]; then
+        diffs+=("$f: $why")
+        [ $verbose -eq 1 ] && diff "$tmp/o.ast" "$tmp/v3.ast" | head -10
+    elif [ "$n2" -gt 0 ]; then
+        reject=$((reject + 1))
     else
         same=$((same + 1))
-        if [ -n "$(first_error_line "$f" "$tmp/v2.err")" ]; then
-            note=$((note + 1)); notes+=("$f: same tree; v2 reports an error in it that is not a parse error")
-        fi
     fi
 done
 
-total=${#files[@]}
-echo "ast_diff: $total files: $same same tree, $reject same rejection, ${#diffs[@]} different"
-echo "          ($note of the same-tree files have a check error in v2, which v3 does not look for)"
+echo "ast_diff: ${#files[@]} files: $same same tree, $reject same rejection (and tree), ${#diffs[@]} different"
 for d in "${diffs[@]}"; do echo "  DIFF $d"; done
-[ $verbose -eq 1 ] && for d in "${notes[@]}"; do echo "  note $d"; done
 [ ${#diffs[@]} -eq 0 ]
