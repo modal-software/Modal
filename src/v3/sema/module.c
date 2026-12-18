@@ -1244,8 +1244,9 @@ int modules_link(ModuleSet *ms)
             const EachMethod *e = &m->r.each_methods.data[k];
             if (!std_each_call(ms, m, e->binding))
             {
-                mod_error(m, DIAG_SELF_TYPE_FOREIGN, e->method->MethodDecl.params->Param.type->tok,
-                          NULL, NULL, NULL, NULL);
+                uint32_t tok = e->method->MethodDecl.params->Param.type->tok;
+                mod_error(m, DIAG_SELF_TYPE_NOT_EACH, tok, str_n(tok_chars(m, tok), tok_len(m, tok)),
+                          NULL, NULL, NULL);
             }
         }
     }

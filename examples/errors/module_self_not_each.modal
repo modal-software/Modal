@@ -1,0 +1,10 @@
+-- `self: g` names a binding that is not std's type.each: a method can only be attached to a
+-- struct of this file, to the module, or to a struct that std's type.each makes here.
+point: struct {
+    x: u8,
+}
+g := point.each(F: u16)
+nil show(self: g) {}
+main(): u8 {
+    return 0
+}

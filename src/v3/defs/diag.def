@@ -144,3 +144,4 @@ DIAG(CHAIN_TOO_LONG, 1, "import chain is too long (limit is {0}): bind part of i
 DIAG(CONFIG_BUILD_KEY, 1, "'{0}' is the build's, not the domain's: write it in build.modal, beside the entry file")
 DIAG(CONFIG_EXPECTS, 1, "'{0}' expects {1}")
 DIAG(CONFIG_UNKNOWN, 1, "'{0}' is not a known configuration of a domain (known: implicit_self, nil_return, profile, version; the build's own go in build.modal)")
+DIAG(SELF_TYPE_NOT_EACH, 1, "`self: {0}` names a binding that is not std's type.each: attach the method to a struct of this file, to the module, or to a struct made with `{0} := type.each(...)` (type from std)")
