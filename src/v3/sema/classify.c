@@ -22,46 +22,18 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
 {
     Classify *c = ctx;
     const Unit *u = c->u;
-    if (n->flags & AST_F_PLACED)
-    {
-        c->mask |= OUT_PLACEMENT;
-    }
-    if (n->flags & AST_F_PATTERN)
-    {
-        c->mask |= OUT_CLAUSES;
-    }
     switch (n->kind)
     {
-    case AST_Match:
-    case AST_Arm:
-    case AST_Pattern:
-        c->mask |= OUT_ARMS;
-        break;
-    case AST_TypeUnion:
-        c->mask |= OUT_UNIONS;
-        break;
-    case AST_StructDecl:
-        if (n->aux & DECL_UNION)
-        {
-            c->mask |= OUT_UNIONS;
-        }
-        break;
-    case AST_Sig:
-        if (n->aux & (SIG_FAILS | SIG_NIL))
-        {
-            c->mask |= OUT_UNIONS;
-        }
-        break;
+    case AST_FieldDecl:
     case AST_Define:
-        if (n->Define.second)
+    {
+        Node *value = n->kind == AST_Define ? n->Define.value
+                            : (n->flags & AST_F_PLACED) ? NULL : n->FieldDecl.init;
+        if (depth == 1 && value && value->kind == AST_FnLit)
         {
-            c->mask |= OUT_UNIONS; // `n, e := f()`: the error side of a result
+            c->skip = value;
         }
-        if (depth == 1 && n->Define.value && n->Define.value->kind == AST_FnLit)
-        {
-            c->skip = n->Define.value;
-        }
-        else if (depth == 1 && n->Define.value && !ast_import_root(n->Define.value))
+        else if (depth == 1 && value && !ast_import_root(value))
         {
             // a module value computed by a call: the compiler runs the call (comptime)
             struct
@@ -70,7 +42,7 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
             } has = {0};
             const Node *stack[64];
             int sp = 0;
-            stack[sp++] = n->Define.value;
+            stack[sp++] = value;
             while (sp)
             {
                 const Node *x = stack[--sp];
@@ -94,6 +66,7 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
             }
         }
         break;
+    }
     case AST_FnLit:
         if (n != c->skip)
         {

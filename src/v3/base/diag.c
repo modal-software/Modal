@@ -118,6 +118,11 @@ void diag_report(const Diag *d)
     }
 }
 
+int diag_is_warning(DiagCode code)
+{
+    return diag_table[code].status == 0;
+}
+
 int diag_status(void)
 {
     return first_status;
