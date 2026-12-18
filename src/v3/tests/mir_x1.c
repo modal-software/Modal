@@ -43,27 +43,45 @@ static MirInst branch_code[] = {
     I(add, 0, 0, 3, 0),     // r0 += r3
 };
 
+// deadbr: a branch that is never taken (its flag is the constant 0): the fold deletes it.
+static MirInst deadbr_code[] = {
+    I(const, 1, 0, 0, 0), // r1 = 0
+    I(br_if, 0, 1, 0, 3), // if r1 goto 3 (never)
+    I(const, 0, 0, 0, 1), // r0 = 1
+    I(add, 0, 0, 0, 0),   // r0 += r0           <- the target
+};
+
 typedef struct
 {
     const char *name;
     MirFunc f;
+    uint32_t opt_len; // the length the fold and dead-code passes must reach
 } Prog;
 
-#define PROG(n, code, regs, args) {n, {code, sizeof(code) / sizeof(code[0]), regs, args}}
+#define PROG(n, code, regs, args, opt)                                                             \
+    {n, {code, sizeof(code) / sizeof(code[0]), regs, args}, opt}
 
 static Prog progs[] = {
-    PROG("sum", sum_code, 7, 2),
-    PROG("fold", fold_code, 5, 0),
-    PROG("branch", branch_code, 4, 2),
+    PROG("sum", sum_code, 7, 2, 9),
+    PROG("fold", fold_code, 5, 0, 1),
+    PROG("branch", branch_code, 4, 2, 4),
+    PROG("deadbr", deadbr_code, 2, 0, 2),
 };
+
+typedef struct
+{
+    int prog;
+    int64_t args[2];
+    int64_t want;
+} Case;
 
 static int failures;
 
-static void check(const char *prog, const char *path, int64_t got, int64_t want)
+static void check(const char *what, const char *path, int64_t got, int64_t want)
 {
     if (got != want)
     {
-        printf("FAIL %s via %s: got %lld, want %lld\n", prog, path, (long long)got,
+        printf("FAIL %s via %s: got %lld, want %lld\n", what, path, (long long)got,
                (long long)want);
         failures++;
     }
@@ -74,6 +92,16 @@ static int64_t interp_run(const MirFunc *f, const int64_t *args)
     int64_t regs[32] = {0};
     memcpy(regs + 1, args, f->nargs * sizeof(int64_t));
     return mir_interp(f, regs);
+}
+
+static MirFunc optimized(const MirFunc *f)
+{
+    MirFunc g = *f;
+    g.code = malloc(f->len * sizeof(MirInst));
+    memcpy(g.code, f->code, f->len * sizeof(MirInst));
+    mir_fold(&g);
+    mir_dce(&g);
+    return g;
 }
 
 #define N_SUM 1000
@@ -92,15 +120,23 @@ int main(int argc, char **argv)
         array[i + 1] = (int64_t)i * 3 - 7;
         want_sum += array[i + 1];
     }
-    // array[0] is never read: r1 starts at &a[-1] where a = array + 1
-    int64_t *a = array + 1;
-    int64_t sum_args[2] = {(int64_t)(uintptr_t)a - 8, N_SUM};
-    int64_t branch0[2] = {0, 5}, branch1[2] = {1, 5};
-
-    check("sum", "interp", interp_run(&progs[0].f, sum_args), want_sum);
-    check("fold", "interp", interp_run(&progs[1].f, NULL), 24);
-    check("branch/0", "interp", interp_run(&progs[2].f, branch0), 105);
-    check("branch/1", "interp", interp_run(&progs[2].f, branch1), 5);
+    // r1 starts at &a[-1] (a = array + 1): the load reads at offset 8
+    int64_t base = (int64_t)(uintptr_t)(array + 1) - 8;
+    Case cases[] = {
+        {0, {base, N_SUM}, want_sum}, {1, {0, 0}, 24},  {2, {0, 5}, 105},
+        {2, {1, 5}, 5},               {3, {0, 0}, 2},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
+    {
+        const Prog *p = &progs[cases[c].prog];
+        char what[64];
+        snprintf(what, sizeof(what), "%s#%zu", p->name, c);
+        check(what, "interp", interp_run(&p->f, cases[c].args), cases[c].want);
+        MirFunc o = optimized(&p->f);
+        check(what, "interp after fold+dce", interp_run(&o, cases[c].args), cases[c].want);
+        check(what, "fold+dce length", o.len, p->opt_len);
+        free(o.code);
+    }
     printf(failures ? "x1: %d FAILED\n" : "x1: all paths agree\n", failures);
     return failures != 0;
 }
