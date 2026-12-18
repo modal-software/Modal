@@ -75,7 +75,8 @@ static void gen_source(void)
         }
         else
         {
-            printf("    if (%s)\n    {\n        GO;\n    }\n    NEXT;\n", sem[op]);
+            // clang then lays it out as `jne JUMP`, with `jmp CONTINUE` last (dropped when copied)
+            printf("    if (!(%s))\n    {\n        NEXT;\n    }\n    GO;\n", sem[op]);
         }
         printf("#undef A\n#undef B\n#undef K\n}\n\n");
     }

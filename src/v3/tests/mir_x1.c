@@ -6,6 +6,7 @@
 
 #include <dlfcn.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -149,14 +150,105 @@ static CFn compile_c(const MirFunc *f, const char *name)
 #define N_SUM 1000
 static int64_t array[N_SUM + 1];
 
+// ---- measurements: best of 5 ---------------------------------------------------------------
+
+static double now(void)
+{
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e9 + (double)t.tv_nsec;
+}
+
+static volatile int64_t sink;
+
+#define BEST_OF(var, body)                                                                         \
+    double var = 1e30;                                                                             \
+    for (int rep_ = 0; rep_ < 5; rep_++)                                                           \
+    {                                                                                              \
+        double t0_ = now();                                                                        \
+        body;                                                                                      \
+        double t1_ = now() - t0_;                                                                  \
+        if (t1_ < var)                                                                             \
+            var = t1_;                                                                             \
+    }
+
+static void bench(const int64_t *sum_args, int64_t want, const char *dump)
+{
+    MirFunc *sum = &progs[0].f;
+    const int reps = 20000; // each: 1000 iterations of 5 instructions
+    const double insts = (double)reps * (4 + 5.0 * N_SUM);
+    int64_t regs[32];
+
+    BEST_OF(t_interp, for (int r = 0; r < reps; r++) sink = interp_run(sum, sum_args));
+    printf("interpreter      %8.2f ns/instruction   (%.0f instructions, %.1f ms)\n",
+           t_interp / insts, insts, t_interp / 1e6);
+
+    MirCode *code = mir_stencil_compile(sum);
+    BEST_OF(t_sten, for (int r = 0; r < reps; r++) {
+        memset(regs, 0, 8 * 8);
+        memcpy(regs + 1, sum_args, 16);
+        sink = mir_stencil_run(code, regs);
+    });
+    printf("stencil code     %8.2f ns/instruction   (%zu bytes for %u instructions)\n",
+           t_sten / insts, mir_stencil_size(code), sum->len);
+    if (dump)
+    {
+        FILE *d = fopen(dump, "wb");
+        if (!d)
+        {
+            perror(dump);
+            exit(1);
+        }
+        uint8_t buf[1024];
+        size_t n = mir_stencil_emit(sum, buf, sizeof(buf));
+        fwrite(buf, 1, n, d);
+        fclose(d);
+    }
+    mir_stencil_free(code);
+
+    CFn cfn = compile_c(sum, "bench_sum");
+    BEST_OF(t_c, for (int r = 0; r < reps; r++) sink = cfn(sum_args));
+    printf("C, gcc -O2       %8.2f ns/iteration of the loop (stencil %.2f, interpreter %.2f)\n",
+           t_c / ((double)reps * N_SUM), t_sten / ((double)reps * N_SUM),
+           t_interp / ((double)reps * N_SUM));
+    printf("                 stencil is %.1fx the time of gcc -O2; the interpreter %.1fx\n",
+           t_sten / t_c, t_interp / t_c);
+    check("bench sum", "C", cfn(sum_args), want);
+
+    // emission: copy-and-patch into a buffer, and the whole thing with mmap and mprotect
+    uint8_t buf[4096];
+    const int emits = 200000;
+    BEST_OF(t_emit, for (int r = 0; r < emits; r++) sink = (int64_t)mir_stencil_emit(sum, buf, sizeof(buf)));
+    printf("stencil emission %8.2f ns/instruction   (%.0f ns per function of %u instructions)\n",
+           t_emit / ((double)emits * sum->len), t_emit / emits, sum->len);
+    const int maps = 20000;
+    BEST_OF(t_map, for (int r = 0; r < maps; r++) mir_stencil_free(mir_stencil_compile(sum)));
+    printf("  with mmap+mprotect+munmap: %.0f ns per function\n", t_map / maps);
+
+    // fold + dce
+    const int folds = 100000;
+    BEST_OF(t_fold, for (int r = 0; r < folds; r++) {
+        MirInst copy[16];
+        MirFunc g = *sum;
+        memcpy(copy, sum->code, sum->len * sizeof(MirInst));
+        g.code = copy;
+        mir_fold(&g);
+        mir_dce(&g);
+        sink = g.len;
+    });
+    printf("fold + dce       %8.2f ns/instruction   (%.0f ns per function, with malloc)\n",
+           t_fold / ((double)folds * sum->len), t_fold / folds);
+
+    // the cost of the C path, for scale: emit text, then gcc
+    double t0 = now();
+    compile_c(sum, "bench_sum2");
+    printf("emit C + gcc -O2 %8.2f ms per function (process start included)\n",
+           (now() - t0) / 1e6);
+}
+
 int main(int argc, char **argv)
 {
-    (void)argv;
-    if (argc > 1)
-    {
-        return 0;
-    }
-    int64_t want_sum = 0;
+    int64_t want_sum = 0; /* sum of the array */
     for (int i = 0; i < N_SUM; i++)
     {
         array[i + 1] = (int64_t)i * 3 - 7;
@@ -200,6 +292,10 @@ int main(int argc, char **argv)
             mir_stencil_free(code);
         }
         free(o.code);
+    }
+    if (argc > 1 && strncmp(argv[1], "--bench", 7) == 0)
+    {
+        bench(cases[0].args, want_sum, argv[1][7] == '=' ? argv[1] + 8 : NULL);
     }
     printf(failures ? "x1: %d FAILED\n" : "x1: all paths agree\n", failures);
     return failures != 0;

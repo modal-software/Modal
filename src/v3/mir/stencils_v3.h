@@ -49,15 +49,13 @@ static const MirReloc relocs_load[] = {
 #define STENCIL_load {code_load, 21, 3, relocs_load}
 
 static const uint8_t code_br_if[] = {
-    0x48,0x83,0xbf,0x00,0x00,0x00,0x00,0x00,0x0f,0x84,0x00,0x00,0x00,0x00,0xe9,0x00,
-    0x00,0x00,0x00,
+    0x48,0x83,0xbf,0x00,0x00,0x00,0x00,0x00,0x0f,0x85,0x00,0x00,0x00,0x00,
 };
 static const MirReloc relocs_br_if[] = {
     {3, MIR_RK_ABS32S, 0, MIR_RT_A},
-    {10, MIR_RK_REL32, -4, MIR_RT_CONTINUE},
-    {15, MIR_RK_REL32, -4, MIR_RT_JUMP},
+    {10, MIR_RK_REL32, -4, MIR_RT_JUMP},
 };
-#define STENCIL_br_if {code_br_if, 19, 3, relocs_br_if}
+#define STENCIL_br_if {code_br_if, 14, 2, relocs_br_if}
 
 static const MirStencil mir_stencil_ret = STENCIL_ret;
 

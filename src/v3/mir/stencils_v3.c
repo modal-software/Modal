@@ -65,11 +65,11 @@ void st_load(char *f)
 void st_br_if(char *f)
 {
 #define A SLOT(H_A)
-    if (A != 0)
+    if (!(A != 0))
     {
-        GO;
+        NEXT;
     }
-    NEXT;
+    GO;
 #undef A
 #undef B
 #undef K
