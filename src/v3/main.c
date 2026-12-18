@@ -2,6 +2,7 @@
 #include "v3/ast/ast.h"
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
+#include "v3/sema/check.h"
 #include "v3/sema/module.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
@@ -91,8 +92,11 @@ int main(int argc, char **argv)
         CHECK,
         TOKENS,
         AST,
-        RESOLVE
+        RESOLVE,
+        CHECKBODIES,
+        SIG
     } mode = CHECK;
+    int classify = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
     {
@@ -107,6 +111,18 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--resolve") == 0)
         {
             mode = RESOLVE;
+        }
+        else if (strcmp(argv[i], "--check") == 0)
+        {
+            mode = CHECKBODIES;
+        }
+        else if (strcmp(argv[i], "--sig") == 0)
+        {
+            mode = SIG;
+        }
+        else if (strcmp(argv[i], "--classify") == 0)
+        {
+            classify = 1;
         }
         else if (strcmp(argv[i], "--warn") == 0)
         {
@@ -127,8 +143,8 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE) // (also after a parse error, as v2 does: the tree is what parsed)
-    {
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG)
+    { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         modules_init(&ms, std_folder(argv[0]));
         if (!module_load(&ms, path))
@@ -137,6 +153,15 @@ int main(int argc, char **argv)
             return diag_status();
         }
         modules_link(&ms);
+        uint32_t out = 0;
+        if (mode != RESOLVE && !ms.errors)
+        {
+            check_set(&ms, &out, mode == SIG && !diag_count());
+        }
+        if (classify)
+        {
+            classify_print(classify_set(&ms) | out);
+        }
         return diag_status();
     }
     size_t len = 0;

@@ -921,7 +921,7 @@ static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mod
     return cur;
 }
 
-static Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
+Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
 {
     Target t = chain_eval(ms, m, base, CHAIN_SILENT, 0);
     if (!t.known || !t.scope)
