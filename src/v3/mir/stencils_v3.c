@@ -98,3 +98,15 @@ void st_store(char *f)
 #undef K
 }
 
+void st_jump(char *f)
+{
+    if (!(1))
+    {
+        NEXT;
+    }
+    GO;
+#undef A
+#undef B
+#undef K
+}
+

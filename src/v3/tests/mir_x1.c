@@ -87,6 +87,16 @@ static MirInst neg_code[] = {
     I(add, 0, 0, 4, 0),     // r0 = 2x - 5
 };
 
+// constbr: a branch whose condition is the constant 1 is always taken: the fold makes it a jump
+// and deletes the two instructions it skips (E9); the dead-code pass then drops the const r1.
+static MirInst constbr_code[] = {
+    I(const, 1, 0, 0, 1),    // r1 = 1
+    I(br_if, 0, 1, 0, 4),    // if r1 goto 4 (always)
+    I(const, 0, 0, 0, 111),  // unreachable
+    I(add, 0, 0, 0, 0),      // unreachable
+    I(const, 0, 0, 0, 7),    // r0 = 7      <- the target
+};
+
 typedef struct
 {
     const char *name;
@@ -105,6 +115,7 @@ static Prog progs[] = {
     PROG("sub", sub_code, 6, 2, 3),
     PROG("store", store_code, 7, 2, 7),
     PROG("neg", neg_code, 6, 2, 7),
+    PROG("constbr", constbr_code, 2, 0, 2),
 };
 
 typedef struct
@@ -300,6 +311,7 @@ int main(int argc, char **argv)
         {4, {100, 58}, 49}, {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
         {5, {scratch_addr, 10}, 27}, {5, {scratch_addr, -4}, -1},
         {6, {scratch_addr + 16, 100}, 195}, {6, {scratch_addr + 16, -1}, -7},
+        {7, {0, 0}, 7},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
     {

@@ -31,3 +31,4 @@ MIR_INST(load, VAL, W, R, N, I, MEMR, NO, *(const int64_t *)(uintptr_t)((uint64_
 MIR_INST(br_if, CTL, N, R, N, T, CTRL, YES, A != 0)
 MIR_INST(sub, VAL, W, R, R, N, NONE, YES, (int64_t)((uint64_t)A - (uint64_t)B))
 MIR_INST(store, EFF, N, R, R, I, MEMW, NO, *(int64_t *)(uintptr_t)((uint64_t)A + (uint64_t)K) = B)
+MIR_INST(jump, CTL, N, N, N, T, CTRL, YES, 1)
