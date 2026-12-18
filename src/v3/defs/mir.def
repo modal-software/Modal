@@ -68,8 +68,8 @@ MIR_INST(st32, EFF, N, R, R, I, MEMW, NO, *(uint32_t *)(uintptr_t)((uint64_t)A +
 // ---- the program: its data (strings, module variables), its functions, its output, its stop
 MIR_INST(data, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_data + K))
 MIR_INST(bss, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_bss + K))
-MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, m_ab[K] = A)
-MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, m_fn[K](m_ab))
+MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, (void)0) // emit_c.c writes arg and call itself:
+MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, 0) // a direct C call f<k>(the args since the last call)
 MIR_INST(copy, EFF, N, R, R, I, MEMW_RT, NO, __builtin_memcpy((void *)(uintptr_t)A, (const void *)(uintptr_t)B, (size_t)K))
 MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t)A, 0, (size_t)K))
 MIR_INST(trap, EFF, N, N, N, I, CTRL_RT, NO, m_trap(m_msgs[K]))

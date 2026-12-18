@@ -3,12 +3,14 @@
 // that calls them, one per instruction. The C compiler inlines and allocates the registers.
 //
 // The instructions that need their program (effects *_RT) name things only a whole program
-// has: m_data and m_bss (its data and its variables), m_ab and m_fn (the arguments of a call and
-// the functions), m_msgs and m_trap (a stop), m_write_* (its output). mir_emit_c_program writes
-// those before the functions.
+// has: m_data and m_bss (its data and its variables), m_msgs and m_trap (a stop), m_write_*
+// (its output). mir_emit_c_program writes those before the functions. A call is not one of
+// them: `arg` and `call` become a direct C call, f7(r3, r4), to a function whose parameters
+// are its registers 1..nargs (emit_fn writes them itself).
 #include "v3/mir/mir.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define MIR_FX_(e) MIR_FX_##e
 
@@ -23,7 +25,8 @@ static void emit_ops(FILE *out, int rt)
 #define MIR_EMIT_TYPE_CTL "int"
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
-    if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt)                                                    \
+    if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt && strcmp(#name, "arg") != 0 &&                     \
+        strcmp(#name, "call") != 0)                                                                \
     {                                                                                              \
         fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "    \
@@ -39,7 +42,27 @@ void mir_emit_c_prelude(FILE *out)
     emit_ops(out, 0);
 }
 
-static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage)
+// `self` is the function's index in its program (UINT32_MAX: none); `callee_self` is the name
+// its calls to itself use: a recursion is written as a pair, f and m2_f, each inline and each
+// calling the other, so the C compiler unrolls it one level (as v2 does).
+static void emit_params(FILE *out, const MirFunc *f, int names)
+{
+    for (uint32_t r = 1; r <= f->nargs; r++)
+    {
+        if (names)
+        {
+            fprintf(out, "%sint64_t r%u", r > 1 ? ", " : "", r);
+        }
+        else
+        {
+            fprintf(out, "%sint64_t", r > 1 ? ", " : "");
+        }
+    }
+    fprintf(out, "%s)", f->nargs ? "" : "void");
+}
+
+static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
+                    uint32_t self, const char *callee_self, int by_pointer)
 {
     uint8_t *is_target = calloc((size_t)f->len + 1, 1);
     for (uint32_t pc = 0; pc < f->len; pc++)
@@ -49,7 +72,18 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             is_target[f->code[pc].k] = 1;
         }
     }
-    fprintf(out, "%sint64_t %s(const int64_t *args)\n{\n", storage, name);
+    fprintf(out, "%sint64_t %s(", storage, name);
+    if (by_pointer) // the stand-alone function of X1 takes its arguments as an array
+    {
+        fputs("const int64_t *args)", out);
+    }
+    else
+    {
+        emit_params(out, f, 1);
+    }
+    fputs("\n{\n", out);
+    const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
+    uint32_t npend = 0;
     if (f->nframe)
     {
         fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
@@ -58,9 +92,13 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     {
         if (r >= 1 && r <= f->nargs)
         {
-            fprintf(out, "    int64_t r%u = args[%u];\n", r, r - 1);
+            if (by_pointer)
+            {
+                fprintf(out, "    int64_t r%u = args[%u];\n", r, r - 1);
+            }
+            continue;
         }
-        else if (f->nframe && r == f->fp)
+        if (f->nframe && r == f->fp)
         {
             fprintf(out, "    int64_t r%u = (int64_t)(uintptr_t)fr;\n", r);
         }
@@ -81,6 +119,32 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         }
         const MirInst *i = &f->code[pc];
         const MirInfo *info = &mir_info[i->op];
+        if (i->op == MIR_arg)
+        {
+            if (npend < 64)
+            {
+                pend[npend++] = i;
+            }
+            continue;
+        }
+        if (i->op == MIR_call)
+        {
+            if ((uint32_t)i->k == self)
+            {
+                fprintf(out, "    r%d = %s(", i->d, callee_self);
+            }
+            else
+            {
+                fprintf(out, "    r%d = f%u(", i->d, (unsigned)i->k);
+            }
+            for (uint32_t n = 0; n < npend; n++)
+            {
+                fprintf(out, "%sr%d", n ? ", " : "", pend[n]->a);
+            }
+            fprintf(out, ");\n");
+            npend = 0;
+            continue;
+        }
         char a[24] = "0", b[24] = "0", k[40] = "0";
         if (info->role[1] == MIR_ROLE_R)
         {
@@ -114,7 +178,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
 
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
 {
-    emit_fn(out, f, name, "");
+    emit_fn(out, f, name, "", UINT32_MAX, "", 1);
 }
 
 // What a program needs around its functions: the output (buffered, as v2's runtime does it,
@@ -180,30 +244,49 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         emit_c_string(out, p->msgs[i]);
         fputs(",", out);
     }
-    fputs("0};\nstatic int64_t m_ab[64];\n", out);
+    fputs("0};\n", out);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        fprintf(out, "static int64_t f%u(const int64_t *args);\n", i);
+        fprintf(out, "static int64_t f%u(", i);
+        emit_params(out, &p->funcs[i], 0);
+        fputs(";\n", out);
     }
-    fputs("static int64_t (*const m_fn[])(const int64_t *) = {", out);
-    for (uint32_t i = 0; i < p->nfuncs; i++)
-    {
-        fprintf(out, "f%u,", i);
-    }
-    fputs("0};\n\n", out);
+    fputc('\n', out);
     emit_ops(out, 0);
     emit_ops(out, 1);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        char name[24];
+        const MirFunc *f = &p->funcs[i];
+        char name[24], twin[28];
         snprintf(name, sizeof(name), "f%u", i);
-        emit_fn(out, &p->funcs[i], name, "static ");
+        snprintf(twin, sizeof(twin), "m2_f%u", i);
+        int recursive = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
+        }
+        // (a function the C compiler may inline; the entry and the init stay out of line)
+        const char *storage = i == p->entry || i == p->init ? "static " : "static inline ";
+        if (recursive)
+        {
+            fprintf(out, "%sint64_t %s(", storage, twin);
+            emit_params(out, f, 0);
+            fputs(";\n", out);
+            emit_fn(out, f, name, storage, i, twin, 0);
+            fputc('\n', out);
+            emit_fn(out, f, twin, storage, i, name, 0);
+        }
+        else
+        {
+            emit_fn(out, f, name, storage, UINT32_MAX, "", 0);
+        }
+        fputc('\n', out);
     }
     fputs("\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {
-        fprintf(out, "    f%u(m_ab);\n", p->init);
+        fprintf(out, "    f%u();\n", p->init);
     }
-    fprintf(out, "    int status = (int)f%u(m_ab);\n    mrt_flush();\n    return status;\n}\n",
+    fprintf(out, "    int status = (int)f%u();\n    mrt_flush();\n    return status;\n}\n",
             p->entry);
 }
