@@ -75,3 +75,14 @@ void st_br_if(char *f)
 #undef K
 }
 
+void st_sub(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((int64_t)((uint64_t)A - (uint64_t)B));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+

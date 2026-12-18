@@ -54,6 +54,16 @@ static MirInst deadbr_code[] = {
     I(add, 0, 0, 0, 0),   // r0 += r0           <- the target
 };
 
+// sub: r0 = x - y, and a folded 10 - 3. Arguments: r1 = x, r2 = y. (Added after the other
+// four: the line in mir.def is all that `sub` needed anywhere else.)
+static MirInst sub_code[] = {
+    I(sub, 0, 1, 2, 0),    // r0 = x - y
+    I(const, 3, 0, 0, 10), // r3 = 10
+    I(const, 4, 0, 0, 3),  // r4 = 3
+    I(sub, 5, 3, 4, 0),    // r5 = 7
+    I(add, 0, 0, 5, 0),    // r0 += 7
+};
+
 typedef struct
 {
     const char *name;
@@ -69,6 +79,7 @@ static Prog progs[] = {
     PROG("fold", fold_code, 5, 0, 1),
     PROG("branch", branch_code, 4, 2, 4),
     PROG("deadbr", deadbr_code, 2, 0, 2),
+    PROG("sub", sub_code, 6, 2, 3),
 };
 
 typedef struct
@@ -259,6 +270,7 @@ int main(int argc, char **argv)
     Case cases[] = {
         {0, {base, N_SUM}, want_sum}, {1, {0, 0}, 24},  {2, {0, 5}, 105},
         {2, {1, 5}, 5},               {3, {0, 0}, 2},
+        {4, {100, 58}, 49}, {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)
     {
