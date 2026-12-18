@@ -425,6 +425,10 @@ static uint32_t slot_addr(Lw *w, TypeId type)
 
 static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
 {
+    if (len == 0)
+    {
+        return 0; // an empty text has no bytes to keep: any offset serves
+    }
     for (uint32_t at = 0; at + len <= w->data.len; at++) // an earlier string, or a part of one
     {
         if (!memcmp(w->data.data + at, bytes, len))
