@@ -1,0 +1,7 @@
+-- a result has at most 8 sides, its sides are different types, and error comes last
+many(): u8, u16, u32, u64, i8, i16, i32, i64, bool, nil { return 0 }
+twice(): u8, u8 { return 0 }
+first(): error, u8 { return 0 }
+main(): u8 {
+    return 0
+}
