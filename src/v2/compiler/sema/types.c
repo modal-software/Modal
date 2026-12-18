@@ -1,6 +1,7 @@
 #include "v2/compiler/sema/types.h"
 #include "v2/compiler/cx.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 // Interning table: open addressing over (kind, ref, len), holding TypeIds. 0 = empty slot. The
@@ -92,14 +93,66 @@ static TypeId type_intern(TypeKind kind, uint32_t ref, uint32_t len)
     return id;
 }
 
+static TypeId *touched;
+static size_t ntouched, touched_cap;
+static uint32_t *touched_in; // per type: the body that asked for it last
+static size_t touched_in_cap;
+static uint32_t touching; // the body being checked (0: none is followed)
+
+size_t types_touched_begin(void)
+{
+    touching++;
+    return ntouched;
+}
+
+TypeId types_touched(size_t i)
+{
+    return i < ntouched ? touched[i] : T_NONE;
+}
+
+static TypeId type_touch(TypeId t)
+{
+    if (!touching || (t < touched_in_cap && touched_in[t] == touching))
+    {
+        return t;
+    }
+    if (t >= touched_in_cap)
+    {
+        size_t cap = touched_in_cap ? touched_in_cap : 256;
+        while (cap <= t)
+        {
+            cap *= 2;
+        }
+        touched_in = (uint32_t *)realloc(touched_in, cap * sizeof(uint32_t));
+        if (touched_in)
+        {
+            memset(touched_in + touched_in_cap, 0, (cap - touched_in_cap) * sizeof(uint32_t));
+        }
+        touched_in_cap = cap;
+    }
+    if (ntouched == touched_cap)
+    {
+        touched_cap = touched_cap ? touched_cap * 2 : 256;
+        touched = (TypeId *)realloc(touched, touched_cap * sizeof(TypeId));
+    }
+    if (!touched || !touched_in)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    touched_in[t] = touching;
+    touched[ntouched++] = t;
+    return t;
+}
+
 TypeId type_make(TypeKind kind, uint32_t ref)
 {
-    return type_intern(kind, ref, 0);
+    return type_touch(type_intern(kind, ref, 0));
 }
 
 TypeId type_array(TypeId elem, uint32_t len)
 {
-    return type_intern(T_ARRAY, elem, len);
+    return type_touch(type_intern(T_ARRAY, elem, len));
 }
 
 uint32_t type_len(TypeId t)

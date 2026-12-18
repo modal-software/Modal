@@ -240,6 +240,14 @@ int mir_next_helper(MirFunc *out);
 int mir_clause_hold(const MirFunc *f);
 int mir_clause_merge(const MirFunc *g, MirFunc *out);
 int mir_clause_release(MirFunc *out);
+// For the cache (registry.c): the clause held last as bytes, each function it calls by ref(callee)
+// (*out: malloc'd), and held again from them; the same bytes with each index replaced by its symbol.
+size_t mir_clause_export(uint32_t (*ref)(SymId), uint8_t **out);
+int mir_clause_import(SymId fn, const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t));
+size_t mir_clause_named(const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t), uint8_t **out);
+SymId mir_clause_waiting(SymId fn); // the held clause mir_clause_merge would join fn to (0: none)
+void mir_clause_joined(SymId fn);   // it was, by code put back: it waits no more
+int mir_clause_full(void);          // no more clauses can be held
 
 // Module-level variables live at the bottom of the value stack: how many there are (for the
 // entry, which puts main's frame after them).

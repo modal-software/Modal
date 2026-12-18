@@ -8,8 +8,8 @@ io := import("std").io.*
 file_and_print := import("std").io.(file, print)
 
 val (
-    new as make_john,
-    add_normal as add
+    new,
+    add_normal
 ): import("./example").john.john_nested_class
 
 print(input: []u8): nil {
@@ -22,7 +22,7 @@ start := () int {
 }
 
 main(): u8 {
-    john := make_john()
+    john := make_new()
     total := add(john, 3)
     file_and_print.print(total)
     return 0

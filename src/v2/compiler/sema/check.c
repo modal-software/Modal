@@ -325,6 +325,7 @@ typedef struct
     int fails;             // the function being checked says `, error`: an error may go up
     int gives_nil;         // ... says `, nil`: `return nil` is its nil side
     SymId body_owner;      // the function whose body (its tokens and nodes) is being checked
+    uint32_t nliterals;    // the literals of it met so far (a build's: their names across runs)
     SymId lits[16];        // the literals being checked, outermost first, and each one's first local:
     int lit_base[16];      // a local below a literal's base is one it captures (context.md §60)
     int nlits;
@@ -1258,8 +1259,14 @@ typedef struct
 static ErrMatch *err_matches;
 static uint32_t nerr_matches, err_matches_cap;
 
+static uint8_t *pw_check_reached(size_t *nunknown);
 void sema_errors_finish(void)
 {
+    if (nerr_matches && opt.cache)
+    {
+        size_t nunknown;
+        free(pw_check_reached(&nunknown)); // (what they call in a file skipped without cards)
+    }
     effects_close();
     for (uint32_t m = 0; m < nerr_matches; m++)
     {
@@ -1313,7 +1320,7 @@ void sema_errors_finish(void)
         const char *level = em->value ? "error" : "warning";
         if (!complete || any)
         {
-            diag_tok(u, &em->at, !complete && opt.cache ? "warning" : level, // (--cache: a file not checked again)
+            diag_tok(u, &em->at, level,
                     "not every error of '%.*s' is known here (%s): end with `_: ...`", len, fname,
                     any ? "it returns an error it holds" : "it calls a function not checked yet");
         }
@@ -1333,6 +1340,18 @@ void sema_errors_finish(void)
 // declared in mod.modal, "run time" when it or a function it calls prints, touches a device
 // register or reads or writes a mutable module variable, "both" otherwise.
 static int capture_mir; // check_callable hands the function to comptime_capture, not the backend
+
+// What the bodies checked so far asked for, in order, while code is generated with the cache: the
+// specializations, and the fields `==` reads (cards, below).
+typedef struct
+{
+    SymId st;
+    NodeId member;
+} CardCompared;
+static SymId *card_asks;
+static size_t card_nasks, card_asks_cap;
+static CardCompared *card_compared;
+static size_t card_ncompared, card_compared_cap;
 
 static void check_tables_reset(void);
 static uint8_t *walked; // per struct: check_holds
@@ -5375,26 +5394,146 @@ static uint32_t generic_body_token(SymId fn)
 
 static void check_spec(Spec *sp);
 
-// Is a specialization made for a function literal waiting? (Its literal lives in the body that
-// made it: it must be checked before that body is released.)
-static SymId *lit_owner;
-static size_t lit_owner_cap;
-
-static void lit_owner_set(SymId lit, SymId owner)
+// ---- function literals by the function that holds them ------------------------------------------
+//
+// A literal lives in the body that holds it, and so do its nodes. What the cache keeps names it by that
+// function and its turn there (cache.c: hash_decl).
+typedef struct
 {
-    if (lit >= lit_owner_cap)
+    SymId owner;    // a literal's: the function whose body holds it
+    uint32_t turn;  // its place among that one's literals, from 1; 0: it has no name across runs
+    SymId next;     // the literal of its owner named before it
+    SymId last;     // a function's: the literal of its body named last
+    uint8_t stands; // a literal put back with its function, whose body was not read: it has no nodes
+    uint8_t lost;   // a function's: something made for a literal of it cannot be put back by the next build
+} Literal;
+static Literal *literals; // by symbol
+static size_t literals_cap;
+
+static Literal *literal_at(SymId s)
+{
+    if (s >= literals_cap)
     {
-        size_t cap = lit_owner_cap ? lit_owner_cap : 256;
-        while (cap <= lit)
+        size_t cap = literals_cap ? literals_cap : 256;
+        while (cap <= s)
         {
             cap *= 2;
         }
-        SymId *grown = (SymId *)realloc(lit_owner, cap * sizeof(SymId));
-        memset(grown + lit_owner_cap, 0, (cap - lit_owner_cap) * sizeof(SymId));
-        lit_owner = grown;
-        lit_owner_cap = cap;
+        literals = (Literal *)grow_or_die(literals, cap * sizeof(Literal));
+        memset(literals + literals_cap, 0, (cap - literals_cap) * sizeof(Literal));
+        literals_cap = cap;
     }
-    lit_owner[lit] = owner;
+    return &literals[s];
+}
+
+SymId sema_literal_owner(SymId lit)
+{
+    return lit < literals_cap ? literals[lit].owner : 0;
+}
+
+int sema_literal_place(SymId lit, SymId *owner, uint32_t *turn)
+{
+    if (lit >= literals_cap || !literals[lit].turn)
+    {
+        return 0;
+    }
+    *owner = literals[lit].owner;
+    *turn = literals[lit].turn;
+    return 1;
+}
+
+static SymId literal_of(SymId owner, uint32_t turn)
+{
+    SymId l = literal_at(owner)->last;
+    while (l && literals[l].turn > turn) // (the last named first: a new one is found missing at once)
+    {
+        l = literals[l].next;
+    }
+    return l && literals[l].turn == turn ? l : 0;
+}
+
+// The symbol of the literal at `decl`, the turn-th of owner's body (0: one with no name). One that stood
+// for it already, when the body could not be put back after all, is it: what was asked for it stays.
+static SymId literal_symbol(Unit *u, SymId owner, uint32_t turn, uint32_t tok, NodeId decl)
+{
+    SymId was = turn ? literal_of(owner, turn) : 0;
+    if (was && literals[was].stands)
+    {
+        literals[was].stands = 0;
+        SYM(was)->tok = tok;
+        SYM(was)->decl = decl;
+        SYM(was)->flags = SYM_F_LITERAL;
+        return was;
+    }
+    cx.syms_made++;
+    SymId lit = symbol_new(u, SYM_METHOD, SYM_F_LITERAL, tok, 0, decl);
+    literal_at(lit > owner ? lit : owner);
+    literals[lit] = (Literal){.owner = owner};
+    if (turn && !was)
+    {
+        literals[lit].turn = turn;
+        literals[lit].next = literals[owner].last;
+        literals[owner].last = lit;
+    }
+    return lit;
+}
+
+SymId sema_spec_literal(SymId fn, uint32_t *at)
+{
+    const Spec *sp = spec_of(fn);
+    while (sp && *at < sp->n)
+    {
+        uint32_t k = (*at)++;
+        SymId s = SPEC_IS_VALUE(sp, k) == 2 ? (SymId)sp->values[k] : 0;
+        if (!SPEC_IS_VALUE(sp, k))
+        {
+            TypeId t = sp->types[k];
+            while (t >= T__PRIM_COUNT && type_kind(t) != T_STRUCT && type_kind(t) != T_TYPE && type_kind(t) != T_FUNC)
+            {
+                t = type_ref(t);
+            }
+            s = t >= T__PRIM_COUNT && type_kind(t) == T_FUNC ? (SymId)type_ref(t) : 0;
+        }
+        if (s && (SYM(s)->flags & SYM_F_LITERAL))
+        {
+            return s;
+        }
+    }
+    return 0;
+}
+
+// Is fn made for a literal whose body was not read? Then it can only be put back too.
+static int for_unread_literal(SymId fn)
+{
+    SymId lit;
+    for (uint32_t at = 0; (lit = sema_spec_literal(fn, &at));)
+    {
+        if (lit < literals_cap && literals[lit].stands)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// fn's check ended, and that of what was made for its literals. A function is put back with all that was
+// made for its literals, or not at all: their nodes are in its body.
+static void literals_settle(SymId fn)
+{
+    if (fn < literals_cap && literals[fn].lost)
+    {
+        cache_card_drop(fn);
+    }
+    uint32_t at = 0;
+    SymId lit = sema_spec_literal(fn, &at);
+    if (!lit || cache_card_kept(fn))
+    {
+        return;
+    }
+    for (; lit; lit = sema_spec_literal(fn, &at))
+    {
+        literal_at(sema_literal_owner(lit))->lost = 1;
+    }
 }
 
 // Is a specialization made for a literal of fn's body waiting? (It must be checked before that
@@ -5412,7 +5551,7 @@ static int literal_specs_waiting(SymId fn)
         for (uint32_t k = 0; k < sp->n; k++)
         {
             SymId l = SPEC_IS_VALUE(sp, k) == 2 ? (SymId)sp->values[k] : 0;
-            if (l && (SYM(l)->flags & SYM_F_LITERAL) && l < lit_owner_cap && lit_owner[l] == fn)
+            if (l && (SYM(l)->flags & SYM_F_LITERAL) && sema_literal_owner(l) == fn)
             {
                 return 1;
             }
@@ -6054,9 +6193,15 @@ static SymId spec_made(Check *c, SymId fn, uint32_t at, const int *index, const 
         spec_insert(sp); // found from here on, as a nested specialize found it in the table before
         spec_type_exprs(c, sp, at);
         Unit *home = &cx.units[SYM(fn)->unit];
+        cx.syms_made++;
         sp->fn = symbol_new(home, SYM_METHOD, SYM(fn)->flags, SYM(fn)->tok, SYM(fn)->owner, SYM(fn)->decl);
         spec_sym(sp->fn)->spec = sp->index + 1;
         SYM(sp->fn)->flags |= SYM_F_SPEC;
+    }
+    if (opt.code_cache && !capture_mir)
+    {
+        card_asks = (SymId *)grow(card_asks, &card_asks_cap, card_nasks + 1, sizeof(SymId));
+        card_asks[card_nasks++] = sp->fn; // (a body put back from the cache asks for them again)
     }
     if (!sp->generated && !sp->queued && !capture_mir)
     {
@@ -7211,6 +7356,12 @@ static TypeId struct_eq_refusal(TypeId t, char *path, size_t size, int *owner)
         if (bad == T_NONE)
         {
             layout_member_compared(st, m);
+            if (opt.code_cache && !capture_mir)
+            {
+                card_compared = (CardCompared *)grow(card_compared, &card_compared_cap, card_ncompared + 1,
+                                                     sizeof(CardCompared));
+                card_compared[card_ncompared++] = (CardCompared){st, m};
+            }
         }
         if (bad != T_NONE)
         {
@@ -8818,12 +8969,16 @@ static Local *vw_local(Check *c, NodeId arg, TypeId pt, int by_ref)
 static void vw_arg(Check *c, NodeId arg, SymId fn, NodeId p, uint32_t bit, int conds)
 {
     Unit *u = c->u;
-    const Unit *home = &cx.units[SYM(fn)->unit];
+    Unit *home = &cx.units[SYM(fn)->unit];
     TypeId pt = u->types[arg]; // (it fits the parameter's: a kind of its own is what is read)
     int by_ref = !p;
     if (p && type_kind(pt) == T_ARRAY && (NODE(home, p)->flags & AST_F_MUT))
     {
-        return; // `[3]u8 a`: its own copy, nothing of the caller's
+        TypeId taken = sema_param_type(home, fn, p); // (`[]u8 s`: a view of the array, as any slice)
+        if (taken == T_NONE || type_kind(taken) == T_ARRAY)
+        {
+            return; // `[3]u8 a`: its own copy, nothing of the caller's
+        }
     }
     if (!by_ref && !vw_carries(pt) && type_kind(pt) != T_ARRAY)
     {
@@ -11991,6 +12146,23 @@ static int writable_slice(Check *c, NodeId id)
     return 0;
 }
 
+static void card_note(SymId fn, SymId owner, int literal);
+static int body_put_back(Check *c, SymId sym);
+// Where each table of facts was when the check of a body began: the card of that body is what it noted
+// after (card_keep).
+enum
+{
+    CR_EDGES, CR_IDS, CR_WHERE, CR_OWN, CR_GIVES, CR_VIEWS, CR_TABLES
+};
+typedef struct
+{
+    size_t from[CR_TABLES];
+    size_t asks, compared, types;
+    uint32_t nunits, outputs;
+    int warnings, ran; // ran: the compiler ran it before, and some effects of it are noted already
+} CardMark;
+static CardMark card_begin(SymId fn);
+static void card_keep(SymId fn, const CardMark *from, uint32_t nliterals);
 static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
 {
     Unit *u = c->u;
@@ -12014,9 +12186,30 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     uint8_t flags = NODE(u, fn)->flags;
     uint8_t kind = NODE(u, fn)->kind;
     int records = sym && kind != AST_FN_LIT && !capture_mir && !u->is_manifest && SYM(sym)->kind == SYM_METHOD;
+    int carded = records && opt.code_cache && !cx.quiet;
+    CardMark card_from = {0};
+    if (carded && body_put_back(c, sym))
+    {
+        if (sym < literals_cap && literals[sym].last && literal_specs_waiting(sym))
+        {
+            sema_drain_specs(); // in their turn, as after its check
+        }
+        binding = saved_binding;
+        return; // its card and its code, as the last build left them (CACHE-03)
+    }
+    if (carded && for_unread_literal(sym))
+    {
+        diag_again();
+        binding = saved_binding;
+        return;
+    }
     if (records)
     {
         codegen_check_begin(u, sym); // its product's log, from its check (the cache, F2)
+    }
+    if (carded)
+    {
+        card_from = card_begin(sym);
     }
     NodeId params = NODE(u, fn)->a;
     NodeId ret_node = fn_ret_node(u, fn);
@@ -12105,8 +12298,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     c->literal = kind == AST_FN_LIT ? sym : 0;
     c->fn_base = c->nlocals;
     SymId saved_body_owner = c->body_owner;
+    uint32_t saved_nliterals = c->nliterals;
     if (kind != AST_FN_LIT)
     {
+        c->nliterals = 0;
         c->body_owner = sym;
     }
     int pushed_lit = kind == AST_FN_LIT && c->nlits < 16;
@@ -12310,12 +12505,23 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
     {
         codegen_check_end(sym);
     }
+    if (carded && (!c->nliterals || (flags & AST_F_LAZY)))
+    {
+        // (a body written in its declaration stays, and its literals with it: what the compiler runs
+        // later finds them there, so it is read by every build)
+        card_keep(sym, &card_from, c->nliterals);
+    }
     c->body_owner = saved_body_owner;
+    c->nliterals = kind == AST_FN_LIT ? c->nliterals : saved_nliterals;
     if (kind != AST_FN_LIT && !capture_mir && literal_specs_waiting(sym))
     {
         // a specialization made for a literal of this body (`apply(u64, 5, x: x * limit)`) is
         // checked now, while the literal's nodes are here: once the body is released they are gone
         sema_drain_specs();
+    }
+    if (opt.cache && sym && !capture_mir)
+    {
+        card_note(sym, c->body_owner, kind == AST_FN_LIT); // its facts are its file's, kept for the next run
     }
     if ((opt.cache || opt.code_cache) && sym && kind != AST_FN_LIT && body)
     {
@@ -12323,6 +12529,10 @@ static void check_callable(Check *c, NodeId fn, SymId owner, SymId sym)
         // the call graph a function's machine code is kept under (a callee's body can be in its
         // code: inlined, or run by the optimizer for a call it folds)
         cache_note_body(u, body, sema_fn_origin(sym));
+    }
+    if (carded)
+    {
+        literals_settle(sym);
     }
     if (flags & AST_F_LAZY)
     {
@@ -13645,8 +13855,9 @@ static TypeId check_expr(Check *c, NodeId id)
             type = type_make(T_FUNC, u->refs[id]); // checked already (an argument checked again)
             break;
         }
-        SymId lit = symbol_new(u, SYM_METHOD, SYM_F_LITERAL, name_tok, 0, id);
-        lit_owner_set(lit, c->body_owner); // the body that holds it: released after its specializations
+        // (one of a body checked for the compiler to run is that run's only)
+        uint32_t turn = opt.code_cache && c->body_owner && !capture_mir && !cx.quiet ? ++c->nliterals : 0;
+        SymId lit = literal_symbol(u, c->body_owner, turn, name_tok, id);
         u->refs[id] = lit;
         type = type_make(T_FUNC, lit);
         int bare = 0; // a pattern alone as a parameter: typed by the first call, checked then
@@ -15283,7 +15494,7 @@ static void pw_close(const uint8_t *unknown, size_t nunknown)
     }
 }
 
-// The functions the forks call, and those they call in turn, that no check saw (a file the cache
+// The functions the forks and the `if e`s call, and those they call in turn, that no check saw (a file the cache
 // skipped): checked now, quietly, for their facts. Those that cannot be are unknown[f].
 static uint8_t *pw_check_reached(size_t *nunknown)
 {
@@ -15304,6 +15515,10 @@ static uint8_t *pw_check_reached(size_t *nunknown)
         for (size_t k = 0; k < pw_nforks; k++)
         {
             reach[pw_forks[k].callee] = 1;
+        }
+        for (uint32_t k = 0; k < nerr_matches; k++)
+        {
+            reach[err_matches[k].callee] = 1;
         }
         for (int changed = 1; changed;)
         {
@@ -16280,6 +16495,977 @@ size_t sema_fn_text(Unit *u, SymId fn, char *buf, size_t cap)
     return n < cap ? n : cap ? cap - 1 : 0;
 }
 
+// ---- cards: the facts of checked bodies, kept by the cache (study §5.3, R106) --------------------
+//
+// A file the cache skips has no body checked, so nothing is known of what its functions do: what they
+// can raise, print or allocate, whom they call, what they write through their parameters and what
+// their results view. Those facts are asked about at the end, when an `if e` is held to the errors
+// of a call, a fork to what its branches write, and a domain to its limit. A card is a body's own
+// facts (never its callees': the closure over the calls is made again in every run), kept with its
+// file's entry and put back when the file is skipped and something will ask.
+//
+// A card is a sequence of words. Functions and errors are named by their declarations; a
+// specialization, which a skipped file does not make, by its declaration and bindings; and what has
+// no name that outlives the run (a literal, a specialization for one) by its place in the cards.
+// The last two are put back as symbols that only carry facts. A place in the text is kept as a
+// distance from the declaration: a comment above it moves both. What cannot be named refuses the
+// file's cards as a whole, and the file is checked where they are needed.
+enum
+{
+    CARD_DECL, // a declaration: its file, node and kind
+    CARD_SPEC, // a specialization: its file, its generic's node, and the hash of both and its bindings
+    CARD_OWN,  // a literal, or a specialization made for one: its file and the declaration it is in
+    CARD_REF_WORDS = 8,
+    CARD_HEAD_WORDS = 3,
+};
+#define CARD_NONE UINT32_MAX
+
+// The bodies checked in this run, outside the compiler's own evaluation, in order.
+typedef struct
+{
+    SymId fn, base; // base: the declaration its text is in (itself; for a literal, the function's)
+    uint32_t maker; // the file being checked when it was
+} CardFn;
+static CardFn *card_fns;
+static size_t card_nfns, card_fns_cap;
+
+static void card_note(SymId fn, SymId owner, int literal)
+{
+    card_fns = (CardFn *)grow(card_fns, &card_fns_cap, card_nfns + 1, sizeof(CardFn));
+    CacheRef r;
+    SymId base = literal && !cache_ref_of(fn, &r) ? owner : fn;
+    card_fns[card_nfns++] = (CardFn){fn, base, cache_maker()};
+}
+
+// Is there something to hold to the facts, once every body is checked (but for the limits)?
+int sema_facts_asked(void)
+{
+    return nerr_matches || pw_nforks || pw_nimms || pw_nrelays || vw_nesc;
+}
+
+// The rows of one table by function, in the order noted: the first of each, and the next of each row.
+typedef struct
+{
+    uint32_t *first, *next; // plus one; 0: none
+} CardRows;
+
+static CardRows card_rows(const void *rows, size_t n, size_t size)
+{
+    CardRows r = {(uint32_t *)calloc(cx.syms.size + 1, sizeof(uint32_t)),
+                  (uint32_t *)malloc((n + 1) * sizeof(uint32_t))};
+    if (!r.first || !r.next)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t k = n; k-- > 0;)
+    {
+        SymId fn; // (the first field of every one of them)
+        memcpy(&fn, (const uint8_t *)rows + k * size, sizeof(fn));
+        r.next[k] = r.first[fn];
+        r.first[fn] = (uint32_t)k + 1;
+    }
+    return r;
+}
+
+static void card_rows_free(CardRows *r)
+{
+    free(r->first);
+    free(r->next);
+}
+
+typedef struct
+{
+    uint32_t *w;
+    size_t n, cap;
+} Words;
+
+static void word(Words *o, uint32_t v)
+{
+    o->w = (uint32_t *)grow(o->w, &o->cap, o->n + 1, sizeof(uint32_t));
+    o->w[o->n++] = v;
+}
+
+static void word2(Words *o, uint64_t v)
+{
+    word(o, (uint32_t)v);
+    word(o, (uint32_t)(v >> 32));
+}
+
+// The cards being made: the names used, the cards, and the functions they are of.
+static struct
+{
+    Words refs, body;
+    uint32_t *ref_of;  // per symbol: its reference, plus one
+    size_t ref_cap;
+    uint32_t *row_of;  // per symbol: its row in card_fns, plus one
+    SymId *named;      // the symbols with a reference (ref_of is emptied through it)
+    size_t nnamed, named_cap;
+    SymId *todo;       // the functions whose cards are made
+    size_t ntodo, todo_cap;
+    uint8_t *taken;    // per symbol: it is in todo
+    int refused;
+} cards;
+
+static void card_want(SymId fn)
+{
+    if (!cards.taken[fn])
+    {
+        cards.taken[fn] = 1;
+        cards.todo = (SymId *)grow(cards.todo, &cards.todo_cap, cards.ntodo + 1, sizeof(SymId));
+        cards.todo[cards.ntodo++] = fn;
+    }
+}
+
+// The reference to s. A specialization or a literal has its card here too, whichever file made it: the
+// one that did may not be there, or make it, in the run that reads this.
+static uint32_t card_ref(SymId s)
+{
+    if (!s)
+    {
+        return CARD_NONE;
+    }
+    if (cards.ref_of[s])
+    {
+        return cards.ref_of[s] - 1;
+    }
+    const Symbol *y = SYM(s);
+    CacheRef r;
+    int named = cache_ref_of(s, &r) && r.kind == CREF_DECL;
+    int spec = (y->flags & SYM_F_SPEC) != 0, kind = spec ? CARD_SPEC : CARD_DECL;
+    SymId base = spec ? sema_fn_origin(s) : s;
+    if (!named)
+    {
+        uint32_t row = cards.row_of ? cards.row_of[s] : 0;
+        kind = CARD_OWN;
+        base = row ? sema_fn_origin(card_fns[row - 1].base) : 0;
+        if (!(spec || (y->flags & SYM_F_LITERAL)) || !base || !cache_ref_of(base, &r))
+        {
+            cards.refused = 1; // no name, or a body that was not checked here
+            return CARD_NONE;
+        }
+    }
+    uint8_t flags = y->flags & (SYM_F_LITERAL | SYM_F_MUT);
+    word(&cards.refs, (uint32_t)kind);
+    word(&cards.refs, y->kind);
+    word(&cards.refs, flags);
+    // (a named literal's node moves with the order the bodies are read in, and its name does without it)
+    word(&cards.refs, named && (y->flags & SYM_F_LITERAL) ? 0 : SYM(base)->decl);
+    word2(&cards.refs, r.path);
+    word2(&cards.refs, r.id);
+    cards.named = (SymId *)grow(cards.named, &cards.named_cap, cards.nnamed + 1, sizeof(SymId));
+    cards.named[cards.nnamed++] = s;
+    cards.ref_of[s] = (uint32_t)cards.nnamed;
+    if (kind != CARD_DECL && cards.taken && pw_seen(s))
+    {
+        card_want(s);
+    }
+    return (uint32_t)cards.nnamed - 1;
+}
+
+static uint32_t decl_start(SymId base)
+{
+    const Unit *u = &cx.units[SYM(base)->unit];
+    return (uint32_t)(TSTART(TOK(u, NODE(u, SYM(base)->decl)->tok)) - u->src);
+}
+
+// A place in a body of `base`'s text, as a distance from its declaration (modulo 2^32).
+static uint32_t card_place(uint32_t unit, uint32_t at, SymId base)
+{
+    cards.refused |= unit != SYM(base)->unit;
+    return at - decl_start(base);
+}
+
+// Where the rows of the body whose card is made start (with no rows by function).
+static CardMark card_mark;
+
+// The next row of fn in table t after row k (0: the first), plus one; 0: no more.
+static uint32_t card_row(const CardRows *rows, int t, SymId fn, uint32_t k)
+{
+    if (rows)
+    {
+        return k ? rows[t].next[k - 1] : rows[t].first[fn];
+    }
+    size_t n = t == CR_EDGES   ? ef_nedges
+               : t == CR_IDS   ? ef_nids
+               : t == CR_WHERE ? fx_nwhere
+               : t == CR_OWN   ? pw_nown
+               : t == CR_GIVES ? pw_nedges
+                               : vw_nfacts;
+    for (size_t i = k ? k : card_mark.from[t]; i < n; i++)
+    {
+        SymId of = t == CR_EDGES   ? ef_edges[i].from
+                   : t == CR_IDS   ? ef_ids[i].fn
+                   : t == CR_WHERE ? fx_where[i].fn
+                   : t == CR_OWN   ? pw_own[i].fn
+                   : t == CR_GIVES ? pw_edges[i].from
+                                   : vw_facts[i].fn;
+        if (of == fn)
+        {
+            return (uint32_t)i + 1;
+        }
+    }
+    return 0;
+}
+
+// fn's card: its facts in the rows by function, or (rows NULL) in those noted since card_mark.
+static void card_of(SymId fn, const CardRows *rows)
+{
+    Words *o = &cards.body;
+    uint32_t row = cards.row_of ? cards.row_of[fn] : 0;
+    SymId owner = opt.code_cache ? sema_literal_owner(fn) : 0; // (a literal's places are its function's)
+    SymId base = row ? card_fns[row - 1].base : sema_fn_origin(owner ? owner : fn);
+    if (!base || !SYM(base)->decl)
+    {
+        cards.refused = 1;
+        return;
+    }
+    word(o, card_ref(fn));
+    size_t length = o->n;
+    word(o, 0);
+    word(o, (uint32_t)ef_panics[fn] | (uint32_t)ef_flags[fn] << 8 | (uint32_t)ef_fx[fn] << 16 |
+                (uint32_t)(SYM(fn)->flags & (owner ? SYM_F_LOOPS | SYM_F_CAPTURES : SYM_F_LOOPS)) << 24);
+    size_t counts = o->n;
+    for (int t = 0; t < CR_TABLES; t++)
+    {
+        word(o, 0);
+    }
+#define EACH(t, k) for (uint32_t k = card_row(rows, t, fn, 0); k && ++o->w[counts + (t)]; k = card_row(rows, t, fn, k))
+    EACH(CR_EDGES, k)
+    {
+        word(o, card_ref(ef_edges[k - 1].to));
+        word(o, ef_edges[k - 1].flags);
+    }
+    EACH(CR_IDS, k)
+    {
+        uint64_t id = ef_ids[k - 1].id;
+        word(o, id >= ERROR_FIRST);
+        word(o, id >= ERROR_FIRST ? card_ref((SymId)(id - ERROR_FIRST)) : (uint32_t)id);
+    }
+    EACH(CR_WHERE, k)
+    {
+        word(o, card_place(fx_where[k - 1].unit, fx_where[k - 1].at, base));
+        word(o, fx_where[k - 1].fx);
+    }
+    EACH(CR_OWN, k)
+    {
+        word(o, pw_own[k - 1].bits);
+        word(o, card_place(pw_own[k - 1].unit, pw_own[k - 1].at, base));
+        word(o, pw_own[k - 1].kind);
+    }
+    EACH(CR_GIVES, k)
+    {
+        word(o, card_ref(pw_edges[k - 1].to));
+        word(o, pw_edges[k - 1].bits);
+        word(o, pw_edges[k - 1].param);
+        word(o, card_place(pw_edges[k - 1].unit, pw_edges[k - 1].at, base));
+        word(o, (uint32_t)pw_edges[k - 1].field);
+    }
+    EACH(CR_VIEWS, k)
+    {
+        const VwFact *f = &vw_facts[k - 1];
+        VwCond calls[VW_MAXC];
+        int n = vw_chain_calls(f->calls, calls);
+        word(o, f->bit);
+        word(o, f->to);
+        word(o, f->own);
+        word(o, (uint32_t)n);
+        for (int i = 0; i < n; i++)
+        {
+            word(o, card_ref(calls[i].fn));
+            word(o, calls[i].param);
+            word(o, calls[i].to);
+            word(o, calls[i].own);
+        }
+    }
+#undef EACH
+    o->w[length] = (uint32_t)(o->n - length - 1);
+}
+
+static void *card_table(size_t size)
+{
+    void *p = calloc(cx.syms.size + 1, size);
+    if (!p)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    return p;
+}
+
+// Every body is checked: the cards of each file recorded as checked in this run go to its entry.
+// (A file with no body has none of them: that is kept too, so it is known.)
+void sema_cards_keep(void)
+{
+    CardRows rows[CR_TABLES] = {
+        [CR_EDGES] = card_rows(ef_edges, ef_nedges, sizeof(ErrEdge)),
+        [CR_IDS] = card_rows(ef_ids, ef_nids, sizeof(ErrId)),
+        [CR_WHERE] = card_rows(fx_where, fx_nwhere, sizeof(FxWhere)),
+        [CR_OWN] = card_rows(pw_own, pw_nown, sizeof(PwOwn)),
+        [CR_GIVES] = card_rows(pw_edges, pw_nedges, sizeof(PwEdge)),
+        [CR_VIEWS] = card_rows(vw_facts, vw_nfacts, sizeof(VwFact)),
+    };
+    free(cards.ref_of);
+    cards.ref_of = (uint32_t *)card_table(sizeof(uint32_t));
+    cards.ref_cap = cx.syms.size + 1;
+    cards.row_of = (uint32_t *)card_table(sizeof(uint32_t));
+    cards.taken = (uint8_t *)card_table(1);
+    for (size_t k = 0; k < card_nfns; k++)
+    {
+        cards.row_of[card_fns[k].fn] = (uint32_t)k + 1;
+    }
+    uint32_t *first = (uint32_t *)calloc((size_t)cx.nunits + 1, sizeof(uint32_t)); // the bodies by maker
+    uint32_t *next = (uint32_t *)malloc((card_nfns + 1) * sizeof(uint32_t));
+    if (!first || !next)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t k = card_nfns; k-- > 0;)
+    {
+        uint32_t m = card_fns[k].maker < cx.nunits ? card_fns[k].maker : cx.nunits;
+        next[k] = first[m];
+        first[m] = (uint32_t)k + 1;
+    }
+    for (uint32_t m = 0; m < cx.nunits; m++)
+    {
+        if (!cache_cards_wanted(&cx.units[m]))
+        {
+            continue;
+        }
+        cards.refs.n = cards.body.n = cards.nnamed = cards.ntodo = 0;
+        cards.refused = 0;
+        for (uint32_t k = first[m]; k; k = next[k - 1])
+        {
+            card_want(card_fns[k - 1].fn);
+        }
+        for (size_t k = 0; k < cards.ntodo && !cards.refused; k++)
+        {
+            card_of(cards.todo[k], rows);
+        }
+        if (!cards.refused)
+        {
+            uint32_t head[CARD_HEAD_WORDS] = {(uint32_t)cards.nnamed, (uint32_t)cards.ntodo, (uint32_t)cards.body.n};
+            cache_cards_put(&cx.units[m], head, sizeof(head), cards.refs.w, cards.refs.n * sizeof(uint32_t),
+                            cards.body.w, cards.body.n * sizeof(uint32_t));
+        }
+        for (size_t k = 0; k < cards.nnamed; k++)
+        {
+            cards.ref_of[cards.named[k]] = 0;
+        }
+        for (size_t k = 0; k < cards.ntodo; k++)
+        {
+            cards.taken[cards.todo[k]] = 0;
+        }
+    }
+    for (int t = 0; t < CR_TABLES; t++)
+    {
+        card_rows_free(&rows[t]);
+    }
+    free(first);
+    free(next);
+    free(cards.row_of);
+    free(cards.taken);
+    cards.row_of = NULL;
+    cards.taken = NULL;
+}
+
+// The symbols put back for specializations, by their hash: one for every card that names it.
+typedef struct
+{
+    uint64_t path, id;
+    SymId fn;
+} CardGhost;
+static CardGhost *ghosts;
+static size_t nghosts, ghosts_cap;
+
+static SymId card_sym(const uint32_t *r)
+{
+    CacheRef ref = {r[4] | (uint64_t)r[5] << 32, r[6] | (uint64_t)r[7] << 32, CREF_DECL, r[1]};
+    SymId s = r[0] == CARD_OWN ? 0 : cache_ref_sym(&ref);
+    for (uint32_t k = 0; !s && r[0] == CARD_DECL && k <= SYM_TYPEFN; k++)
+    {
+        ref.aux = k; // (what a name is bound to is decided by the check of its file's declarations)
+        s = cache_ref_sym(&ref);
+    }
+    uint32_t unit;
+    if (s || r[0] == CARD_DECL || opt.code_cache || !cache_unit_of(ref.path, &unit))
+    {
+        return s; // (where code is generated, a specialization is made, not stood for)
+    }
+    for (size_t k = 0; r[0] == CARD_SPEC && k < nghosts; k++)
+    {
+        if (ghosts[k].id == ref.id && ghosts[k].path == ref.path)
+        {
+            return ghosts[k].fn;
+        }
+    }
+    Unit *u = &cx.units[unit];
+    if (!r[3] || r[3] >= u->nodes.size)
+    {
+        return 0;
+    }
+    // (no SYM_F_SPEC: it has no bindings, and nothing but its facts is asked of it)
+    cx.syms_made++;
+    s = symbol_new(u, (SymKind)r[1], (uint8_t)r[2], NODE(u, r[3])->tok, 0, r[3]);
+    if (r[0] == CARD_SPEC)
+    {
+        ghosts = (CardGhost *)grow(ghosts, &ghosts_cap, nghosts + 1, sizeof(CardGhost));
+        ghosts[nghosts++] = (CardGhost){ref.path, ref.id, s};
+    }
+    return s;
+}
+
+// The words of a card being read: 0 past the end.
+typedef struct
+{
+    const uint32_t *at, *end;
+    SymId *syms;
+    uint32_t nsyms;
+    const uint32_t *refs; // where a symbol not found yet is looked for again (one made meanwhile); NULL: no
+} CardReader;
+
+static uint32_t next_word(CardReader *r)
+{
+    return r->at < r->end ? *r->at++ : 0;
+}
+
+static SymId next_sym(CardReader *r)
+{
+    uint32_t v = next_word(r);
+    if (v < r->nsyms && !r->syms[v] && r->refs)
+    {
+        r->syms[v] = card_sym(r->refs + v * CARD_REF_WORDS);
+    }
+    return v < r->nsyms ? r->syms[v] : 0;
+}
+
+// One function's facts, as check_callable noted them.
+static void card_put(CardReader *r, SymId fn)
+{
+    uint32_t own = next_word(r), count[CR_TABLES], unit = SYM(fn)->unit;
+    uint32_t start = decl_start(fn); // (a literal's is the declaration it is in)
+    for (int t = 0; t < CR_TABLES; t++)
+    {
+        count[t] = next_word(r);
+    }
+    uint8_t had = fn < ef_cap ? ef_fx[fn] : 0; // (what the compiler ran of it was noted then)
+    note_seen(fn);
+    SYM(fn)->flags |= (uint8_t)(own >> 24);
+    ef_panics[fn] |= (uint8_t)own;
+    ef_flags[fn] |= (uint8_t)(own >> 8);
+    ef_fx[fn] |= (uint8_t)(own >> 16);
+    for (uint32_t i = 0; i < count[CR_EDGES] && r->at < r->end; i++)
+    {
+        ErrEdge e = {.from = fn, .to = next_sym(r)};
+        e.flags = (uint8_t)next_word(r);
+        ef_edges = (ErrEdge *)grow(ef_edges, &ef_edges_cap, ef_nedges + 1, sizeof(ErrEdge));
+        ef_edges[ef_nedges++] = e;
+    }
+    for (uint32_t i = 0; i < count[CR_IDS] && r->at < r->end; i++)
+    {
+        uint64_t id = next_word(r) ? ERROR_FIRST + (uint64_t)next_sym(r) : next_word(r);
+        ef_ids = (ErrId *)grow(ef_ids, &ef_ids_cap, ef_nids + 1, sizeof(ErrId));
+        ef_ids[ef_nids++] = (ErrId){fn, id};
+    }
+    for (uint32_t i = 0; i < count[CR_WHERE] && r->at < r->end; i++)
+    {
+        FxWhere w = {.fn = fn, .unit = unit, .at = start + next_word(r)};
+        w.fx = (uint8_t)next_word(r);
+        if (had & w.fx)
+        {
+            continue;
+        }
+        fx_where = (FxWhere *)grow(fx_where, &fx_where_cap, fx_nwhere + 1, sizeof(FxWhere));
+        fx_where[fx_nwhere++] = w;
+    }
+    for (uint32_t i = 0; i < count[CR_OWN] && r->at < r->end; i++)
+    {
+        PwOwn w = {.fn = fn, .unit = unit, .bits = next_word(r)};
+        w.at = start + next_word(r);
+        w.kind = (uint8_t)next_word(r);
+        pw_own = (PwOwn *)grow(pw_own, &pw_own_cap, pw_nown + 1, sizeof(PwOwn));
+        pw_own[pw_nown++] = w;
+    }
+    for (uint32_t i = 0; i < count[CR_GIVES] && r->at < r->end; i++)
+    {
+        PwEdge e = {.from = fn, .unit = unit, .to = next_sym(r)};
+        e.bits = next_word(r);
+        e.param = next_word(r);
+        e.at = start + next_word(r);
+        e.field = (int)next_word(r);
+        pw_edges = (PwEdge *)grow(pw_edges, &pw_edges_cap, pw_nedges + 1, sizeof(PwEdge));
+        pw_edges[pw_nedges++] = e;
+    }
+    for (uint32_t i = 0; i < count[CR_VIEWS] && r->at < r->end; i++)
+    {
+        VwFact f = {.fn = fn, .bit = next_word(r)};
+        f.to = next_word(r);
+        f.own = next_word(r);
+        for (uint32_t n = next_word(r); n && r->at < r->end; n--)
+        {
+            VwCond k = {.fn = next_sym(r)};
+            k.param = next_word(r);
+            k.to = next_word(r);
+            k.own = next_word(r);
+            f.calls = vw_chain(f.calls, k);
+        }
+        vw_facts = (VwFact *)grow(vw_facts, &vw_facts_cap, vw_nfacts + 1, sizeof(VwFact));
+        vw_facts[vw_nfacts++] = f;
+    }
+    ef_changes++;
+}
+
+// The cards of a skipped file, put back. 0: one names what this program does not have, and nothing was
+// put back (the file must be checked).
+int sema_cards_put(const uint32_t *w, size_t n)
+{
+    if (n < CARD_HEAD_WORDS || w[0] > n / CARD_REF_WORDS || w[2] != n - CARD_HEAD_WORDS - w[0] * CARD_REF_WORDS)
+    {
+        return 0;
+    }
+    uint32_t nrefs = w[0], ncards = w[1];
+    const uint32_t *refs = w + CARD_HEAD_WORDS;
+    SymId *syms = (SymId *)grow_or_die(NULL, (nrefs + 1) * sizeof(SymId));
+    for (uint32_t k = 0; k < nrefs; k++)
+    {
+        syms[k] = card_sym(refs + k * CARD_REF_WORDS);
+        if (!syms[k])
+        {
+            free(syms);
+            return 0;
+        }
+    }
+    CardReader r = {refs + nrefs * CARD_REF_WORDS, w + n, syms, nrefs, NULL};
+    while (ncards-- && r.at < r.end)
+    {
+        SymId fn = next_sym(&r);
+        uint32_t len = next_word(&r);
+        const uint32_t *next = len <= (size_t)(r.end - r.at) ? r.at + len : r.end;
+        if (fn && !pw_seen(fn)) // (seen: a specialization another file's cards gave, or made in this run)
+        {
+            card_put(&r, fn);
+        }
+        r.at = next;
+    }
+    free(syms);
+    return 1;
+}
+
+// ---- a body put back from the cache (study §6, stage F: CACHE-03, R107) --------------------------
+//
+// Where code is generated, a function's card is kept with its machine code, in its product: under the
+// key of what the function reaches, with the log of what its check and its lowering asked (registry.c).
+// When both hold, its body is not read: its facts are noted, what it asked the checker to do is asked
+// again (the specializations it uses, in its order; the fields its `==` read; its calls in the graph
+// the keys are made of), and its code is put. What was held to its facts at the end held then (an
+// `if e`, a fork, a view): the key covers everything those asked. After the card come those requests.
+//
+// A struct a type function makes (`vec([]u8)`), or a result's union, may not be there yet when the body
+// is put back: the first type of a card that names one says what it is made from, and it is made there,
+// in its turn among the types.
+#define CARD_MAKE 0x100u // with a type's kind: what its struct is made from follows
+
+static void card_type(Words *o, TypeId t);
+
+static void card_made(Words *o, const MadeFrom *from)
+{
+    word(o, card_ref(from->fn));
+    word(o, from->n);
+    for (uint32_t i = 0; i < from->n; i++)
+    {
+        card_type(o, from->types[i]);
+    }
+    if (from->fn)
+    {
+        return;
+    }
+    cards.refused |= cx.units[from->home].made != 0; // (a file with no name of its own)
+    word2(o, cx.units[from->home].path_hash);
+    for (uint32_t i = 0; i < from->n; i++)
+    {
+        const Name *side = name_at(from->names[i]);
+        word(o, side->len);
+        for (uint32_t k = 0; k < side->len; k += 4)
+        {
+            uint32_t part = 0;
+            memcpy(&part, side->start + k, side->len - k < 4 ? side->len - k : 4);
+            word(o, part);
+        }
+    }
+}
+
+static void card_type(Words *o, TypeId t)
+{
+    for (; t >= T__PRIM_COUNT; t = type_ref(t))
+    {
+        TypeKind kind = type_kind(t);
+        if (kind == T_STRUCT || kind == T_TYPE || kind == T_FUNC)
+        {
+            SymId s = (SymId)type_ref(t);
+            MadeFrom from;
+            int first = !cards.ref_of[s] && kind != T_FUNC && module_made_from(&cx.units[SYM(s)->unit], &from);
+            word(o, first ? kind | CARD_MAKE : kind);
+            word(o, card_ref(s));
+            if (first && !cards.refused)
+            {
+                card_made(o, &from);
+            }
+            return;
+        }
+        word(o, kind);
+        word(o, kind == T_ARRAY ? type_len(t) : 0);
+    }
+    word(o, t);
+}
+
+static TypeId next_type(CardReader *r, int depth);
+
+// The struct described next (card_made), found or made. 0: it cannot be.
+static SymId next_made(CardReader *r, int depth)
+{
+    uint32_t has_fn = r->at < r->end && *r->at != CARD_NONE, n;
+    SymId fn = next_sym(r);
+    TypeId types[8];
+    int ok = fn || !has_fn;
+    n = next_word(r);
+    if (n > 8)
+    {
+        r->at = r->end;
+        return 0;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        types[i] = next_type(r, depth + 1);
+        ok &= types[i] != T_NONE;
+    }
+    if (has_fn)
+    {
+        return ok && SYM(fn)->kind == SYM_TYPEFN ? module_type_fn(&cx.units[SYM(fn)->unit], SYM(fn)->tok, fn, types, n)
+                                                 : 0;
+    }
+    uint64_t path = next_word(r);
+    path |= (uint64_t)next_word(r) << 32;
+    NameId names[8];
+    for (uint32_t i = 0; i < n; i++)
+    {
+        uint32_t len = next_word(r), words = len / 4 + (len % 4 != 0);
+        if (words > (size_t)(r->end - r->at))
+        {
+            r->at = r->end;
+            return 0;
+        }
+        char *side = (char *)arena_alloc(len + 1); // (a name's text stays where it is)
+        memcpy(side, r->at, len);
+        names[i] = name_intern(side, len);
+        r->at += words;
+    }
+    uint32_t home;
+    return ok && cache_unit_of(path, &home) ? module_union(&cx.units[home], names, types, n) : 0;
+}
+
+static TypeId next_type(CardReader *r, int depth)
+{
+    uint32_t kind = next_word(r);
+    if (kind < T__PRIM_COUNT || depth > 64)
+    {
+        return (TypeId)kind;
+    }
+    if (kind & CARD_MAKE)
+    {
+        uint32_t v = next_word(r);
+        SymId s = next_made(r, depth);
+        if (v < r->nsyms)
+        {
+            r->syms[v] = s;
+        }
+        return s ? type_make((TypeKind)(kind & ~CARD_MAKE), s) : T_NONE;
+    }
+    if (kind == T_STRUCT || kind == T_TYPE || kind == T_FUNC)
+    {
+        SymId s = next_sym(r);
+        return s ? type_make((TypeKind)kind, s) : T_NONE;
+    }
+    uint32_t len = next_word(r);
+    TypeId of = next_type(r, depth + 1);
+    return of == T_NONE ? T_NONE : kind == T_ARRAY ? type_array(of, len) : type_make((TypeKind)kind, of);
+}
+
+static CardMark card_begin(SymId fn)
+{
+    size_t gives = pw_nedges; // (pw_body_facts does not note again what the compiler's own check of it just noted)
+    while (gives && pw_nedges - gives < 32 && pw_edges[gives - 1].from == fn)
+    {
+        gives--;
+    }
+    return (CardMark){.from = {ef_nedges, ef_nids, fx_nwhere, pw_nown, gives, vw_nfacts},
+                      .asks = card_nasks,
+                      .compared = card_ncompared,
+                      .types = types_touched_begin(),
+                      .nunits = module_files(),
+                      .outputs = cache_outputs(),
+                      .warnings = cx.warnings,
+                      .ran = fn < ef_cap && ef_fx[fn]};
+}
+
+// The card of fn, whose check just ended, as words (*out; they stay until the next one). 0: it did what
+// cannot be asked again (it reported, or printed while compiling; it brought in a file), or names what has
+// no name that outlives the run.
+static size_t card_finish(SymId fn, uint32_t nliterals, const uint32_t **out)
+{
+    if (cx.warnings != card_mark.warnings || module_files() != card_mark.nunits || cache_outputs() != card_mark.outputs ||
+        (SYM(fn)->flags & SYM_F_LOCAL_HEAP)) // (a `[n]T` local has the backend declare std's local_take)
+    {
+        return 0;
+    }
+    if (cards.ref_cap <= cx.syms.size)
+    {
+        size_t cap = cx.syms.size * 2;
+        cards.ref_of = (uint32_t *)grow_or_die(cards.ref_of, cap * sizeof(uint32_t));
+        memset(cards.ref_of + cards.ref_cap, 0, (cap - cards.ref_cap) * sizeof(uint32_t));
+        cards.ref_cap = cap;
+    }
+    cards.refs.n = cards.body.n = cards.nnamed = 0;
+    cards.refused = 0;
+    for (uint32_t k = 0; k < CARD_HEAD_WORDS; k++)
+    {
+        word(&cards.refs, 0);
+    }
+    for (size_t k = card_mark.ran ? card_mark.from[CR_WHERE] : 0; k-- > 0;)
+    {
+        if (fx_where[k].fn == fn)
+        {
+            card_mark.from[CR_WHERE] = k; // the compiler ran it first: where its effects are was noted then
+        }
+    }
+    Words *o = &cards.body;
+    card_of(fn, NULL);
+    uint32_t left = nliterals;
+    for (SymId lit = left ? literal_at(fn)->last : 0; lit && left && pw_seen(lit); lit = literals[lit].next, left--)
+    {
+        card_of(lit, NULL);
+    }
+    cards.refused |= left != 0; // (one has no name, or was never called and its parameter's type is not known)
+    size_t at = o->n;
+    word(o, 0);
+    for (TypeId t; (t = types_touched(card_mark.types + o->w[at])) != T_NONE; o->w[at]++)
+    {
+        card_type(o, t);
+    }
+    at = o->n;
+    word(o, 0);
+    for (size_t k = card_mark.asks; k < card_nasks; k++)
+    {
+        const Spec *sp = spec_of(card_asks[k]);
+        int asked = 0;
+        for (size_t j = card_mark.asks; j < k && !asked; j++)
+        {
+            asked = card_asks[j] == card_asks[k];
+        }
+        if (asked)
+        {
+            continue;
+        }
+        o->w[at]++;
+        word(o, card_ref(sp->of));
+        word(o, sp->depth);
+        word(o, sp->n);
+        for (uint32_t i = 0; i < sp->n; i++)
+        {
+            uint32_t kind = SPEC_IS_VALUE(sp, i);
+            word(o, kind);
+            if (kind == 1)
+            {
+                word2(o, sp->values[i]);
+            }
+            else if (kind == 2)
+            {
+                word(o, card_ref((SymId)sp->values[i]));
+            }
+            else
+            {
+                card_type(o, sp->types[i]);
+            }
+        }
+    }
+    word(o, (uint32_t)(card_ncompared - card_mark.compared));
+    for (size_t k = card_mark.compared; k < card_ncompared; k++)
+    {
+        word(o, card_ref(card_compared[k].st));
+        word(o, card_compared[k].member);
+    }
+    for (size_t k = 0; k < cards.nnamed; k++)
+    {
+        cards.ref_of[cards.named[k]] = 0;
+    }
+    if (cards.refused)
+    {
+        return 0;
+    }
+    Words *w = &cards.refs; // the head and the names, then the rest
+    w->w[0] = (uint32_t)cards.nnamed;
+    w->w[1] = 1 + nliterals; // the functions with facts here
+    w->w[2] = (uint32_t)o->n;
+    w->w = (uint32_t *)grow(w->w, &w->cap, w->n + o->n, sizeof(uint32_t));
+    memcpy(w->w + w->n, o->w, o->n * sizeof(uint32_t));
+    *out = w->w;
+    return w->n + o->n;
+}
+
+static void card_keep(SymId fn, const CardMark *from, uint32_t nliterals)
+{
+    const uint32_t *words;
+    card_mark = *from;
+    size_t n = cx.errors ? 0 : card_finish(fn, nliterals, &words);
+    if (n)
+    {
+        codegen_card_keep(fn, words, n);
+    }
+}
+
+// The specializations a card asks for, found or made and queued as its body's check did. 0: one
+// names what this program does not have.
+static int card_ask_specs(Check *c, CardReader *r)
+{
+    uint32_t tok = NODE(c->u, SYM(c->fn)->decl)->tok;
+    for (uint32_t n = next_word(r); n; n--)
+    {
+        SymId of = next_sym(r);
+        uint32_t depth = next_word(r), k = next_word(r);
+        const int *index;
+        const NameId *names;
+        int ntypes;
+        if (!of || k > (size_t)(r->end - r->at) || (uint32_t)compile_params(of, &index, &names, &ntypes) != k)
+        {
+            return 0;
+        }
+        TypeId *types = (TypeId *)grow_or_die(NULL, (k + 1) * sizeof(TypeId));
+        uint64_t *values = (uint64_t *)grow_or_die(NULL, (k + 1) * sizeof(uint64_t));
+        for (uint32_t i = 0; i < k; i++)
+        {
+            uint32_t kind = next_word(r);
+            types[i] = T_NONE;
+            values[i] = 0;
+            if (kind == 1)
+            {
+                values[i] = next_word(r);
+                values[i] |= (uint64_t)next_word(r) << 32;
+            }
+            else if (kind == 2)
+            {
+                values[i] = next_sym(r);
+            }
+            else
+            {
+                types[i] = next_type(r, 0);
+            }
+        }
+        SymId made = spec_made(c, of, tok, index, names, ntypes, (int)k, types, values, depth);
+        free(types);
+        free(values);
+        if (!made)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// sym's body, about to be checked, put back instead. 0: it has no product that holds, and what was asked
+// already (its specializations) is what its check asks, in the same order.
+static int body_put_back(Check *c, SymId sym)
+{
+    const uint32_t *w;
+    size_t n = codegen_card(c->u, sym, &w);
+    if (n < CARD_HEAD_WORDS || w[0] > n / CARD_REF_WORDS || w[2] != n - CARD_HEAD_WORDS - w[0] * CARD_REF_WORDS ||
+        !w[1] || w[1] > w[2])
+    {
+        return 0;
+    }
+    uint32_t nrefs = w[0], nliterals = w[1] - 1;
+    if (nliterals && opt.read_literals)
+    {
+        return 0;
+    }
+    const uint32_t *refs = w + CARD_HEAD_WORDS;
+    for (uint32_t k = 1; k <= nliterals; k++) // its literals stand for what its body holds
+    {
+        SymId lit = literal_symbol(c->u, sym, k, NODE(c->u, SYM(sym)->decl)->tok, SYM(sym)->decl);
+        literals[lit].stands = 1;
+    }
+    SymId *syms = (SymId *)grow_or_die(NULL, (nrefs + 1) * sizeof(SymId));
+    for (uint32_t k = 0; k < nrefs; k++)
+    {
+        syms[k] = refs[k * CARD_REF_WORDS] == CARD_DECL ? card_sym(refs + k * CARD_REF_WORDS) : 0;
+    }
+    CardReader card = {refs + nrefs * CARD_REF_WORDS, w + n, syms, nrefs, refs};
+    CardReader asks = card;
+    for (uint32_t k = 0; k <= nliterals; k++) // past its facts, and its literals'
+    {
+        next_word(&asks);
+        uint32_t len = next_word(&asks);
+        asks.at = len <= (size_t)(asks.end - asks.at) ? asks.at + len : asks.end;
+    }
+    card.end = asks.at;
+    CardReader types = asks;
+    for (uint32_t k = next_word(&asks); k; k--)
+    {
+        next_type(&asks, 0); // in its order: their numbers are that order
+    }
+    SymId saved = c->fn;
+    c->fn = sym;
+    spec_next_clause(c, sym);
+    int ok = card_ask_specs(c, &asks);
+    c->fn = saved;
+    for (uint32_t k = next_word(&types); k; k--)
+    {
+        next_type(&types, 0); // (one of a specialization just made)
+    }
+    for (uint32_t k = 0; k < nrefs && ok; k++) // the specializations are there now
+    {
+        syms[k] = syms[k] ? syms[k] : card_sym(refs + k * CARD_REF_WORDS);
+        ok = syms[k] != 0;
+    }
+    if (ok)
+    {
+        for (uint32_t k = 0; k <= nliterals; k++)
+        {
+            SymId of = next_sym(&card);
+            next_word(&card);
+            card_put(&card, of);
+        }
+        // (before its code: the log may ask for the errors it gives)
+        ok = codegen_put_back(sym);
+    }
+    if (ok)
+    {
+        for (uint32_t k = next_word(&asks); k; k--)
+        {
+            SymId st = next_sym(&asks);
+            layout_member_compared(st, next_word(&asks));
+        }
+    }
+    free(syms);
+    return ok;
+}
+
+// A specialization put back by a card, and made after it by a file that was checked: one function, so
+// the calls of both are the made one's (a limit names each function it refuses once).
+void sema_cards_settle(void)
+{
+    for (size_t k = 0; k < nghosts; k++)
+    {
+        CacheRef ref = {ghosts[k].path, ghosts[k].id, CREF_DECL, SYM(ghosts[k].fn)->kind};
+        SymId made = cache_ref_sym(&ref);
+        for (size_t e = 0; made && e < ef_nedges; e++)
+        {
+            ef_edges[e].to = ef_edges[e].to == ghosts[k].fn ? made : ef_edges[e].to;
+        }
+        ef_changes += made != 0;
+    }
+    nghosts = 0;
+}
+
 static void check_tables_reset(void)
 {
     if (mv_memo) // the symbols are made again: what is an owner is decided again
@@ -16321,6 +17507,7 @@ static void check_tables_reset(void)
         memset(ef_fx, 0, ef_cap);
     }
     ef_nedges = ef_nids = 0;
+    card_nfns = nghosts = card_nasks = card_ncompared = 0;
     ef_seen_count = 0;
     fx_nwhere = fx_sorted = 0;
     ef_changes++;
@@ -16338,9 +17525,9 @@ static void check_tables_reset(void)
     {
         memset(generic_cache, 0, generic_cap);
     }
-    if (lit_owner)
+    if (literals)
     {
-        memset(lit_owner, 0, lit_owner_cap * sizeof(SymId));
+        memset(literals, 0, literals_cap * sizeof(Literal));
     }
     npending_lits = 0;
     placed_owner = 0;

@@ -1090,12 +1090,18 @@ def _(c):
         f.write('t := import("./util")\nv := t.used(1)\nw := t.k\n' + heavy +
                 "main(): u8 { return u8(v + w) }\n")
     env = {"MODAL_CACHE": os.path.join(d, "cache")}
-    st, _, cold = check_ms(d, env, ["main.modal"])
+    # The fastest of a few runs: one run alone is at the mercy of what else the machine does.
+    def fastest(before):
+        runs = []
+        for i in range(5):
+            before(i)
+            runs.append(check_ms(d, env, ["main.modal"]))
+        return max(r[0] for r in runs), min(r[2] for r in runs)
+    st, cold = fastest(lambda i: shutil.rmtree(env["MODAL_CACHE"], ignore_errors=True))
     c.eq("frio: status", 0, st)
-    st, _, warm = check_ms(d, env, ["main.modal"])
+    st, warm = fastest(lambda i: None)
     c.at_least("quente, sem edição: check frio/quente", 5, cold / max(warm, 0.001))
-    write_util(other="u64 other(u64 x) { return x + 8 }\n")
-    st, _, after = check_ms(d, env, ["main.modal"])
+    st, after = fastest(lambda i: write_util(other="u64 other(u64 x) { return x + %d }\n" % (8 + i)))
     c.eq("corpo que main não alcança editado: status", 0, st)
     c.at_least("corpo que main não alcança editado: main fica em cache (frio/depois)", 5, cold / max(after, 0.001))
     write_util(helper="u64 helper(u64 x) { return 10 / (x - 1) }\n")
@@ -1105,8 +1111,7 @@ def _(c):
     write_util()
     st, _, _ = check_ms(d, env, ["main.modal"])
     c.eq("de volta: status", 0, st)
-    write_util(calc="u64 calc() { return 6 }\n")
-    st, log, after = check_ms(d, env, ["main.modal"])
+    st, after = fastest(lambda i: write_util(calc="u64 calc() { return %d }\n" % (6 + i)))
     c.eq("corpo alcançado por um valor de módulo (k := calc()) editado: status", 0, st)
     c.at_most("k := calc(): main é checado de novo (frio/depois)", 3, cold / max(after, 0.001))
 
@@ -1496,10 +1501,11 @@ def _(c):
             build(["-o", "xy", p + ".modal"], {}, True)
             wrong += open(os.path.join(d, "xy"), "rb").read() != refs[p]
     c.eq("dois programas no mesmo -o ao mesmo tempo, 10 vezes: executáveis errados depois", 0, wrong)
-    # what it saves: 400 functions, the repetition against a build that reuses every function
+    # what it saves: 2,000 functions, the repetition against a build that reuses every function
+    # (with 400 both last about what starting a process varies by)
     put("big.modal", 'print := import("std").io.print\n' +
-        "".join("f%d(u64 x): u64 { return x * %d + 1 }\n" % (i, i + 3) for i in range(400)) +
-        "main(): u8 {\n    u64 s = 0\n" + "".join("    s = s + f%d(s)\n" % i for i in range(400)) +
+        "".join("f%d(u64 x): u64 { return x * %d + 1 }\n" % (i, i + 3) for i in range(2000)) +
+        "main(): u8 {\n    u64 s = 0\n" + "".join("    s = s + f%d(s)\n" % i for i in range(2000)) +
         "    print(s)\n    return 0\n}\n")
     def best(argv, n=15):
         times = []
@@ -1511,7 +1517,7 @@ def _(c):
     build(["-o", "big", "big.modal"], {}, True)
     skipped = best(["-o", "big", "big.modal"])
     reused = best(["--stats", "-o", "big", "big.modal"]) # (--stats prints: never skipped)
-    c.at_least("400 funções: repetição pulada contra a que reaproveita cada função", 3, reused / skipped)
+    c.at_least("2.000 funções: repetição pulada contra a que reaproveita cada função", 3, reused / skipped)
 
 
 @proof("cache-comptime", "§5.3, §6 (etapa F: F1)",
@@ -2219,6 +2225,412 @@ def _(c):
     c.eq("saída antes do erro tardio", (1, 1), (plain[0], plain[1].splitlines().count("before late error")))
     for i in range(2):
         c.eq("saída e diagnóstico com cache, tentativa %d" % (i + 1), True, sh([BIN, "--cache", src]) == plain)
+
+
+# --- cards: what a body not read does (CACHE-02, CACHE-03) -------------------------------------
+
+CARD_FILES = {
+    "net/mod.modal": 'version := "0.1.0"\n',
+    "net/wire.modal": 'type := import("std").type\nu64 calls\n[]u8 kept = "x"\nbad: error\nworse: error\n'
+                      "arena: struct {\n    u64 used,\n}\nstart(self: arena): self {\n    self.used = 0\n"
+                      "    return &self\n}\nput(arena: arena, u64 n) {\n    arena.used = arena.used + n\n}\n"
+                      "u64 half(u64 n): n + 1\n"
+                      "take(u64 n): u64, error {\n    if n {\n        9: return bad\n        _: return n\n    }\n}\n"
+                      "look(s: []u8): u64 {\n    return s.len\n}\n"
+                      "T twice(T: type, n: T): n + n\n"
+                      "u64 ping(u64 n) {\n    if n {\n        0: return half(0)\n        _: return pong(n - 1)\n    }\n}\n"
+                      "u64 pong(u64 n) {\n    if n {\n        0: return 1\n        _: return ping(n - 1)\n    }\n}\n",
+    "a.modal": 'w := import("./net/wire")\nu64 up(u64 n): w.twice(u64, n) + w.ping(n)\n'
+               "u64 lent() {\n    [4]u8 xs = {}\n    return w.look(xs)\n}\n"
+               "u64 read(u64 n) {\n    k, e := w.take(n)\n    return if e { nil: k, w.bad: 1 }\n}\n",
+    "main.modal": 'print := import("std").io.print\na := import("./a")\nu64 seed = 2\nmain(): u8 {\n'
+                  "    print(a.up(seed), a.lent(), a.read(seed))\n    return 0\n}\n",
+    "limits.modal": 'some(): []u8 {\n    return "error"\n}\n',
+    "build.modal": 'build := import("std").build\nlimit := import("std").build.limit\nl := import("./limits")\n'
+                   'limit mine([]u8 domain) {\n    return build.domain(domain).allow(l.some())\n}\nnet := mine("net")\n',
+}
+# One body of net/wire.modal (or a file build.modal imports) edited; the callers are other files.
+CARD_EDITS = (
+    ("leitura vira escrita, por uma especialização", "net/wire.modal", "T twice(T: type, n: T): n + n",
+     "T twice(T: type, n: T) {\n    calls = calls + 1\n    return n + n\n}", "does not allow global: 'twice'"),
+    ("pode parar, dentro de um ciclo de chamadas", "net/wire.modal", "u64 half(u64 n): n + 1", "u64 half(u64 n): 8 / n",
+     "does not allow stops: 'ping'"),
+    ("um erro a mais", "net/wire.modal", "9: return bad", "9: return bad\n        8: return worse",
+     "'take' can also give worse"),
+    ("passa a guardar o que recebe", "net/wire.modal", "    return s.len", "    kept = s\n    return s.len",
+     "keeps its parameter 's' in a module's variable"),
+    ("passa a alocar", "net/wire.modal", "    return s.len", "    arena := arena.start()\n    put(8)\n    return s.len",
+     "does not allow allocates: 'look'"),
+    ("uma função que o build.modal chama", "limits.modal", '"error"', '"prints"', "does not allow error: 'take'"),
+)
+
+
+def card_project(name):
+    d = os.path.join(WORK, name)
+    shutil.rmtree(d, ignore_errors=True)
+    for f, text in CARD_FILES.items():
+        write(name + "/" + f, text)
+    return d
+
+
+@proof("cache-cards", "§2.1, §6 (etapas C e F: CACHE-02)",
+       "Com `--cache`, a ficha de cada função de um arquivo pulado (o que ela faz, os erros que dá, o que "
+       "escreve, guarda e devolve, e suas chamadas) fica no cache, uma por especialização. O limite do "
+       "`build.modal`, um `if e` e um empréstimo são conferidos contra ela. Mudar um corpo de leitura para "
+       "escrita, parada, erro novo ou guarda do parâmetro dá o mesmo erro, no mesmo lugar, de uma execução "
+       "sem cache, com os outros arquivos pulados. Um valor do `build.modal` calculado por função de outro "
+       "arquivo entra na chave.")
+def _(c):
+    d = card_project("cards")
+    env = {"MODAL_CACHE": os.path.join(d, "cache")}
+    def run(*flags):
+        return sh([BIN] + list(flags) + ["main.modal"], cwd=d, env=env)
+    def both(what):
+        plain, cached = run(), run("--cache")
+        c.eq(what + ": igual a sem cache", True, plain == cached)
+        m = re.search(r"^cache: (\d+) of (\d+) files skipped", run("--cache", "--stats")[1], re.M)
+        return plain, int(m.group(1)) if m else 0
+    (st, log), _n = both("primeira vez")
+    c.eq("o programa está dentro do limite", 0, st)
+    for what, f, old, text, error in CARD_EDITS:
+        write("cards/" + f, CARD_FILES[f].replace(old, text))
+        (st, log), skipped = both(what)
+        c.eq(what + ": é erro", 1, st)
+        c.has(what + ": o erro", error, log)
+        c.eq(what + ": os outros arquivos são pulados", True, skipped >= 3)
+        write("cards/" + f, CARD_FILES[f])
+        (st, log), skipped = both(what + ", desfeito")
+        c.eq(what + ", desfeito: compila", 0, st)
+
+
+# A build in folder `at`, with what it left: (status, errors, [executable, traps]), and how many bodies
+# were checked and put back.
+def cache_build(at, out, *flags, **extra):
+    for x in (out, out + ".traps"):
+        if os.path.exists(os.path.join(at, x)):
+            os.remove(os.path.join(at, x))
+    st, log = sh([BIN, "--backend", "native", "--stats"] + list(flags) + ["-o", out, "main.modal"], cwd=at,
+                 env=dict(extra, MODAL_CACHE="cache"))
+    files = []
+    for x in (out, out + ".traps"):
+        path = os.path.join(at, x)
+        files.append(open(path, "rb").read() if os.path.exists(path) else None)
+    m = re.search(r"^check: (\d+) function bodies checked, (\d+) put back", log, re.M)
+    errors = log[log.find("error ["):] if st else ""
+    return (st, errors[:errors.find("files ")] if "files " in errors else errors, files), \
+        (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+
+
+@proof("cache-bodies", "§5.3, §6 (etapa F: CACHE-03)",
+       "No build nativo com `--cache`, o corpo de uma função cujo produto vale não é lido: sua ficha e seu "
+       "código são repostos, e o checker não passa por ele (`--stats` conta os corpos checados e os "
+       "repostos). Depois de editar um corpo, deslocar linhas ou mover a pasta, o executável, o mapa de "
+       "traps, o status e os diagnósticos são iguais aos de um build sem cache. Um erro faz o programa ser "
+       "compilado de novo com todos os corpos checados, e o cache fica como estava.")
+def _(c):
+    d = card_project("bodies")
+    build = cache_build
+    def same(what, at=d):
+        plain, _n = build(at, "out")
+        cached, counts = build(at, "out", "--cache")
+        c.eq(what + ": executável, traps, status e erros iguais", True, plain == cached)
+        return plain[0], counts
+    _st, cold = same("frio")
+    c.eq("frio: nenhum corpo reposto", 0, cold[1])
+    _st, warm = same("sem edição")
+    c.eq("sem edição: só o main e o que não tem produto é checado", True, warm[0] <= cold[0] // 2 and warm[1] >= 6)
+    write("bodies/main.modal", CARD_FILES["main.modal"].replace("print(a.up", "print(7, a.up"))
+    _st, edited = same("main editado")
+    c.eq("main editado: os mesmos corpos repostos", warm, edited)
+    for what, f, old, text, _error in CARD_EDITS:
+        write("bodies/" + f, CARD_FILES[f].replace(old, text))
+        st, _n = same(what)
+        c.eq(what + ": é erro", 1, st)
+        write("bodies/" + f, CARD_FILES[f])
+        st, back = same(what + ", desfeito")
+        c.eq(what + ", desfeito: o cache não se perdeu", True, st == 0 and back[1] == warm[1])
+    write("bodies/a.modal", "-- a line above\n\n" + CARD_FILES["a.modal"])
+    same("linhas deslocadas")
+    checked, _n = build(d, "out", "--cache", MODAL_CACHE_VERIFY="1")
+    c.eq("MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo", 0, checked[0])
+    moved = d + "_moved"
+    shutil.rmtree(moved, ignore_errors=True)
+    shutil.copytree(d, moved)
+    _st, there = same("pasta movida", moved)
+    c.eq("pasta movida: corpos repostos", warm[1], there[1])
+
+
+# Structs a type function makes, unions with no name, and functions written by clauses: none of them has
+# a declaration of its own in a file, or code of its own (CACHE-04).
+MADE_FILES = {
+    "kit.modal": """vec := import("std").vec
+type := import("std").type
+text: []u8
+pair(T: type): struct {
+    T a
+    T b
+}
+holder(T: type): struct {
+    T v
+    u32 n
+}
+u64 first(p: pair(u64)): p.a
+T left(T: type, p: pair(T)): p.a
+u64 depth(h: holder(pair(u8))): u64(h.v.a) + u64(h.n)
+pick(u64 n): u64, text, nil {
+    if n {
+        0: return nil
+        1: return "one"
+        _: return n
+    }
+}
+""",
+    "a.modal": """k := import("./kit")
+pair := import("./kit").pair
+holder := import("./kit").holder
+text: []u8
+u64 sum(u64 n) {
+    p: pair(u64) = {}
+    p.a = n
+    return k.first(p) + p.b
+}
+u64 wide(u8 n) {
+    h: holder(pair(u8)) = {}
+    h.v.a = n
+    h.n = 4
+    return k.depth(h)
+}
+give(u64 n): u64, text, nil {
+    if n {
+        3: return "three"
+        _: return k.pick(n)
+    }
+}
+""",
+    "b.modal": """vec := import("std").vec
+k := import("./kit")
+pair := import("./kit").pair
+u64 words(a: []u8, b: []u8) {
+    vec([]u8) xs = {}
+    xs.(push: a)
+    xs.(push: b)
+    n := xs[0].len + xs[1].len * 10
+    xs.(free)
+    return n
+}
+u64 bytes(u8 n) {
+    vec(u8) xs = {}
+    xs.(push: n)
+    xs.(push: n)
+    t := u64(xs[0]) + xs.len
+    xs.(free)
+    return t
+}
+text: []u8
+other(u64 n): text, u64 {
+    if n {
+        0: return "zero"
+        _: return n * 2
+    }
+}
+u64 plain(u64 n): n
+""",
+    "c.modal": """print := import("std").io.print
+u64 calls
+bad: error
+u64 fib(u64 0): 0
+u64 fib(u64 1): 1
+u64 fib(u64 n): fib(n - 1) + fib(n - 2)
+u64 sum(u64 0, u64 acc): acc
+u64 sum(u64 n, u64 acc): sum(n - 1, acc + n)
+u64 at(xs: []u32, u64 0): u64(xs[0])
+u64 at(xs: []u32, u64 1): u64(xs[1]) + 100
+u64 at(xs: []u32, u64 k): at(xs, k - 2) + u64(xs[k - k / xs.len * xs.len])
+nil walk(xs: []u32, u64 0): print("walked", xs.len)
+nil walk(xs: []u32, u64 k): walk(xs, k - 1)
+u64 plain(u64 n): n + 1
+u64 name(s: []u8, u64 0): s.len
+u64 name(s: []u8, u64 3..7) {
+    calls = calls + 1
+    return u64(s[1]) + calls
+}
+u64 name(s: []u8, u64 n): 100 / n
+nil say(u8 0): print("zero")
+nil say(u8 1..3): print("small")
+u64 ping(u64 0): 5
+u64 ping(u64 n) {
+    print("ping", n)
+    return pong(n - 1)
+}
+u64 pong(u64 0): 6
+u64 pong(u64 n): ping(n - 1)
+""",
+    "main.modal": """print := import("std").io.print
+a := import("./a")
+b := import("./b")
+c := import("./c")
+u64 show(u64 n) {
+    v := a.give(n)
+    return if v { u64: v, text: v.len + 100, nil: 7 }
+}
+text: []u8
+main(): u8 {
+    [3]u32 xs
+    xs[0] = 1
+    xs[1] = 2
+    xs[2] = 3
+    print(a.sum(5), a.wide(3), b.words("ab", "cde"), b.bytes(9), show(0), show(3), show(9))
+    print(c.fib(12), c.sum(1000, 3), c.at(xs, 1), c.at(xs, 8), c.name("abc", 4), c.ping(4))
+    c.walk(xs, 10)
+    c.say(2)
+    c.say(9)
+    return 0
+}
+""",
+}
+# (what, file, the text edited, its new text)
+MADE_EDITS = [
+    ("ordem dos imports trocada: as structs são feitas noutra ordem", "main.modal",
+     'a := import("./a")\nb := import("./b")\n', 'b := import("./b")\na := import("./a")\n'),
+    ("campo novo na struct da função de tipo", "kit.modal", "    T a\n    T b\n", "    T a\n    u16 gap\n    T b\n"),
+    ("outro tipo dado, antes dos outros", "b.modal", "    vec([]u8) xs = {}\n",
+     "    vec(u16) zs = {}\n    zs.(push: 5)\n    zs.(free)\n    vec([]u8) xs = {}\n"),
+    ("um lado a mais usado na união", "a.modal", '3: return "three"', "3: return nil"),
+    ("primeira cláusula editada", "c.modal", "sum(u64 0, u64 acc): acc", "sum(u64 0, u64 acc): acc + 1"),
+    ("última cláusula editada", "c.modal", "sum(n - 1, acc + n)", "sum(n - 1, acc + n * 2)"),
+    ("cláusula do meio editada, feita por tamanho", "c.modal", "u64(xs[1]) + 100", "u64(xs[1]) + 7"),
+    ("cláusula nova no meio", "c.modal", "u64 fib(u64 1): 1\n", "u64 fib(u64 1): 1\nu64 fib(u64 2): 1\n"),
+    ("um trap novo antes das cláusulas: os números mudam", "c.modal", "u64 fib(u64 0): 0", "u64 fib(u64 0): 0 / (calls + 1)"),
+]
+
+
+@proof("cache-made", "§5.3, §6 (etapa F: CACHE-04)",
+       "No build nativo com `--cache`, uma função que usa uma struct feita por função de tipo (`vec([]u8)`) ou "
+       "uma união sem nome, e uma função escrita por cláusulas, também são repostas. A struct é pedida de novo "
+       "pela função de tipo e pelos tipos dados, e não pela ordem em que foi feita. Uma cláusula editada é "
+       "juntada de novo com a seguinte. O executável, o mapa de traps e os erros são os de um build sem cache.")
+def _(c):
+    for f, text in MADE_FILES.items():
+        write("made/" + f, text)
+    d = os.path.join(WORK, "made")
+    shutil.rmtree(os.path.join(d, "cache"), ignore_errors=True)
+    def same(what):
+        plain, _n = cache_build(d, "out")
+        cached, counts = cache_build(d, "out", "--cache")
+        c.eq(what + ": executável, traps, status e erros iguais", True, plain == cached)
+        return plain[0], counts
+    st, cold = same("frio")
+    c.eq("frio: compila", 0, st)
+    _st, warm = same("sem edição")
+    c.eq("sem edição: só o main e o corpo que avisa são checados (checados, repostos)", (2, cold[0] - 2), warm)
+    for what, f, old, text in MADE_EDITS:
+        assert old in MADE_FILES[f], what
+        write("made/" + f, MADE_FILES[f].replace(old, text))
+        st, n = same(what)
+        c.eq(what + ": compila, e há corpos repostos", True, st == 0 and n[1] >= 5)
+        write("made/" + f, MADE_FILES[f])
+        same(what + ", desfeito")
+    cached, _n = cache_build(d, "out", "--cache", MODAL_CACHE_VERIFY="1")
+    c.eq("MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo", 0, cached[0])
+
+
+# A trap put before the others by the edit of one body renumbers those after it: the machine code kept for
+# what `guarded` makes holds its number, and the body of `guarded` does not.
+LITERAL_FILES = {
+    "kit.modal": """u64 apply(u64 v, f: function(u64): u64): f(v)
+u64 twice(u64 v, f: function(u64): u64): apply(apply(v, f), f)
+u64 over(u64 n, f: function(u64): u64) {
+    return 100 / n + f(n)
+}
+""",
+    "main.modal": """print := import("std").io.print
+k := import("./kit")
+u64 early(u64 n) {
+    return n + 1
+}
+u64 caps(u64 n) {
+    u64 lim = n + 2
+    a := k.apply(5, x: x * lim)
+    return a * 100 + k.twice(n, x: x + 9)
+}
+u64 nested(u64 n) {
+    outer := (a: u64): u64 {
+        inner := (b: u64): b + n
+        return inner(a) + 1
+    }
+    return outer(5)
+}
+u64 guarded(u64 n) {
+    return k.over(n, x: x * 3)
+}
+u64 line(u64 n): k.over(n, x: x + n)
+main(): u8 {
+    print(early(1), caps(2), nested(3), guarded(4), line(5))
+    return 0
+}
+"""}
+# How many bodies at least are put back after each (a line more moves what comes after it: read again).
+LITERAL_EDITS = [
+    (5, "o corpo do literal", "main.modal", "x: x * lim", "x: x * lim + 1"),
+    (1, "um literal antes de outro", "main.modal", "    a := k", "    b := k.apply(n, x: x + lim)\n    lim = b\n    a := k"),
+    (5, "o que o literal captura", "main.modal", "u64 lim = n + 2", "u64 lim = n * 7"),
+    (8, "um literal aninhado", "main.modal", "b + n", "b * n"),
+    (0, "a função que recebe o literal", "kit.modal", "apply(apply(v, f), f)", "apply(v, f)"),
+    (0, "as linhas deslocadas", "main.modal", "u64 early", "-- uma linha\nu64 early"),
+    (3, "uma guarda nova antes das outras", "main.modal", "return n + 1\n", "return 50 / n\n"),
+]
+
+
+@proof("cache-literals", "§5.3, §6 (etapa F: CACHE-04)",
+       "No build nativo com `--cache`, uma função com literais de função volta do cache com eles e com o que "
+       "foi especializado para eles. O nome do literal é a função que o contém e a ordem dele nela. A função e "
+       "o que foi feito para os literais dela voltam juntos; se uma parte não vale mais (o número de uma "
+       "guarda mudou), o programa é compilado de novo com os corpos que têm literais lidos, e os outros "
+       "repostos. Uma função de uma linha com literal é sempre lida. O executável, o mapa de traps e os erros "
+       "são os de um build sem cache.")
+def _(c):
+    for f, text in LITERAL_FILES.items():
+        write("literals/" + f, text)
+    d = os.path.join(WORK, "literals")
+    shutil.rmtree(os.path.join(d, "cache"), ignore_errors=True)
+    def same(what):
+        plain, _n = cache_build(d, "out")
+        cached, counts = cache_build(d, "out", "--cache")
+        c.eq(what + ": executável, traps, status e erros iguais", True, plain == cached)
+        return plain[0], counts
+    st, cold = same("frio")
+    c.eq("frio: compila", 0, st)
+    _st, warm = same("sem edição")
+    c.eq("sem edição: só o main e a função de uma linha são checados (checados, repostos)", (2, cold[0] - 2), warm)
+    for least, what, f, old, text in LITERAL_EDITS:
+        assert LITERAL_FILES[f].count(old) == 1, what
+        write("literals/" + f, LITERAL_FILES[f].replace(old, text))
+        st, n = same(what)
+        c.eq(what + ": compila", 0, st)
+        c.at_least(what + ": corpos repostos", least, n[1])
+        write("literals/" + f, LITERAL_FILES[f])
+        same(what + ", desfeito")
+    write("literals/main.modal", LITERAL_FILES["main.modal"].replace("print(early(1)", "print(7, early(1)"))
+    _st, n = same("só o main editado")
+    c.eq("só o main editado: as funções com literais voltam (checados, repostos)", (2, cold[0] - 2), n)
+    write("literals/main.modal", LITERAL_FILES["main.modal"])
+    cached, _n = cache_build(d, "out", "--cache", MODAL_CACHE_VERIFY="1")
+    c.eq("MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo", 0, cached[0])
+
+
+@proof("cache-traps", "§5.3, §6 (etapa F: CACHE-04)",
+       "Uma função com mais de 64 guardas, reposta do cache, tem todas no mapa `.traps`.")
+def _(c):
+    body = "".join("    t = t + xs[k + %d] / (k + %d)\n" % (i % 4, i) for i in range(90))
+    write("traps/main.modal", 'print := import("std").io.print\nu64 many(xs: *[8]u64, u64 k) {\n    u64 t = 0\n' + body +
+          "    return t\n}\nmain(): u8 {\n    [8]u64 xs = {}\n    print(many(&xs, 1))\n    return 0\n}\n")
+    d = os.path.join(WORK, "traps")
+    plain, _n = cache_build(d, "out")
+    c.eq("o programa tem mais de 64 guardas", True, plain[2][1].count(b"\n") > 65)
+    for what in ("frio", "quente"):
+        cached, counts = cache_build(d, "out", "--cache")
+        c.eq(what + ": executável e traps iguais", True, plain == cached)
+    c.eq("quente: a função foi reposta", 1, counts[1])
 
 
 # --- the report ------------------------------------------------------------------------------

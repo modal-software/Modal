@@ -1776,6 +1776,7 @@ typedef struct
 {
     SymId fn;
     uint32_t unit; // the made unit
+    uint32_t home; // the file it is seen as part of
     uint32_t n;
     NameId names[8];
     TypeId types[8];
@@ -1818,13 +1819,14 @@ static SymId typefn_unit(const Unit *home, const char *name, int name_len, SymId
         typefn_made = (TypeFnMade *)realloc(typefn_made, typefn_cap * sizeof(TypeFnMade));
     }
     uint32_t at = typefn_nmade++;
-    typefn_made[at] = (TypeFnMade){.fn = fn, .unit = cx.nunits, .n = n};
+    typefn_made[at] = (TypeFnMade){.fn = fn, .unit = cx.nunits, .home = home->id, .n = n};
     memcpy(typefn_made[at].names, names, n * sizeof(NameId));
     memcpy(typefn_made[at].types, types, n * sizeof(TypeId));
     uint32_t domain = home->domain;
     uint8_t in_std = home->in_std;
     Unit *g = unit_from_source(path, canon, strlen(canon), src, len, 0, 0);
     cx.std_demand++; // brought in by a body, but no other file: what is cached of that body stays
+    cx.units[typefn_made[at].unit].made = at + 1;
     if (!g || g->broken)
     {
         return 0;
@@ -1968,6 +1970,22 @@ SymId module_type_fn_of(SymId s, const TypeId **types, uint32_t *n)
         }
     }
     return 0;
+}
+
+int module_made_from(const Unit *u, MadeFrom *out)
+{
+    if (!u->made)
+    {
+        return 0;
+    }
+    const TypeFnMade *row = &typefn_made[u->made - 1];
+    *out = (MadeFrom){row->fn, row->home, row->n, row->types, row->names};
+    return 1;
+}
+
+uint32_t module_files(void)
+{
+    return cx.nunits - typefn_nmade;
 }
 
 int module_each_type(const Unit *u, NodeId tn, NameId name, TypeId *out)
@@ -2338,6 +2356,10 @@ Unit *module_std_file(const char *name)
     Unit *u = unit_load(path);
     link_new_units();
     cx.std_demand += cx.nunits - before; // with the files it imports
+    if (u)
+    {
+        cache_note_std(u);
+    }
     return u;
 }
 
@@ -2445,10 +2467,12 @@ typedef struct
 } Limit;
 static Limit *limits;
 static uint32_t nlimits, limits_cap;
+static int build_limited; // build.modal may declare a limit
 
 static void build_load(void)
 {
     build_at = 0;
+    build_limited = 0;
     nlimits = 0;
     if (!cx.nunits)
     {
@@ -2476,15 +2500,16 @@ static void build_load(void)
     b->is_build = 1;
     b->bound = 1;
     build_at = b->id + 1;
-    // The limits need every card, and a file the cache skips is not checked: no cache until
-    // cards are kept in it (stage F). A build.modal with no limit keeps it: its text is in every
-    // key (its settings bound what comptime computes). A function of it might make a limit.
-    for (size_t k = 0; k < b->tokens.size && opt.cache; k++)
+    // A limit needs the card of every function its domain has: a file the cache skips puts its own
+    // back (CACHE-02). A function of build.modal might make a limit, so its body counts as one.
+    for (size_t k = 0; k < b->tokens.size; k++)
     {
         const Token *t = &b->tokens.data[k];
         if (t->kind == TOK_BODY || (t->kind == TOK_IDENTIFIER && t->len == 6 && memcmp(TSTART(t), "domain", 6) == 0))
         {
-            opt.cache = 0;
+            build_limited = 1;
+            cache_need_cards();
+            break;
         }
     }
 }
@@ -2785,6 +2810,19 @@ static void build_limits(void)
     }
 }
 
+// A skipped file's turn: what its bodies printed while compiling, and their cards when a limit will
+// ask. 0: the cards are not of this program, so the hit is undone and the file is checked.
+static int cached_turn(Unit *u)
+{
+    if (build_limited && !cache_cards_replay(u))
+    {
+        cache_unhit(u);
+        return 0;
+    }
+    cache_replay(u, CACHE_BODIES);
+    return 1;
+}
+
 static void link_modules(void)
 {
     sema_kinds_reset();
@@ -2878,15 +2916,15 @@ static void link_modules(void)
     for (uint32_t k = 0; k < norder; k++)
     {
         uint32_t i = order[k];
+        Unit *u = &cx.units[i];
         if (skip[i])
         {
-            if (cx.units[i].cached)
+            if (!u->cached || cached_turn(u))
             {
-                cache_replay(&cx.units[i], CACHE_BODIES);
+                continue;
             }
-            continue;
+            sema_check_decls(u);
         }
-        Unit *u = &cx.units[i];
         uint64_t t = clock_ns();
         uint64_t inside = cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT];
         uint32_t names = cx.names_resolved, calls = cx.calls_resolved;
@@ -2919,9 +2957,8 @@ static void link_modules(void)
         uint64_t t = clock_ns();
         module_check_paths(u, 1, (NodeId)u->nodes.size);
         t = phase_end(PHASE_LINK, t);
-        if (cache_lookup(u))
+        if (cache_lookup(u) && cached_turn(u))
         {
-            cache_replay(u, CACHE_BODIES);
             phase_end(PHASE_CHECK, t);
             continue;
         }
@@ -2939,6 +2976,18 @@ static void link_modules(void)
             clock_ns() - t - (cx.phase_ns[PHASE_PARSE] + cx.phase_ns[PHASE_EMIT] - inside);
     }
     cache_note_begin(NULL, CACHE_BODIES);
+    if (opt.cache)
+    {
+        sema_cards_keep(); // what each checked body does, for the runs that skip its file
+        for (uint32_t i = 0; !build_limited && sema_facts_asked() && i < cx.nunits; i++)
+        {
+            if (cx.units[i].cached)
+            {
+                cache_cards_replay(&cx.units[i]); // (none: its functions are checked quietly, as they are met)
+            }
+        }
+        sema_cards_settle();
+    }
     sema_errors_finish(); // the errors each function can give are known now
     sema_forks_finish();  // what each function writes through its parameters too
     sema_views_finish();  // and what each function's result views

@@ -66,6 +66,7 @@ static size_t fold_notes_cap;
 // For the cache's products (F1): per unit, its module level computed (comptime_unit_hash); the
 // functions lowered to run while a value's product records; its final output in the VM journal.
 static uint8_t *unit_done;
+static uint64_t *unit_hash; // comptime_unit_hash of each done file; 0: not asked yet
 static size_t unit_done_cap;
 static SymId *lowered;
 static uint32_t nlowered, lowered_cap;
@@ -1678,6 +1679,10 @@ uint64_t comptime_unit_hash(uint32_t unit)
     {
         return 0;
     }
+    if (unit_hash[unit])
+    {
+        return unit_hash[unit]; // (what a done file's values are does not change)
+    }
     Unit *u = &cx.units[unit];
     uint64_t h = 0x7A1u;
     for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
@@ -1695,7 +1700,7 @@ uint64_t comptime_unit_hash(uint32_t unit)
         uint64_t w[3] = {d, known[s], known[s] == 1 ? values[s] : sema_comptime_aggregate_hash(s)};
         h = hash_bytes(w, sizeof(w), h);
     }
-    return h ? h : 1;
+    return unit_hash[unit] = h ? h : 1;
 }
 
 void comptime_unit(Unit *u)
@@ -1709,10 +1714,13 @@ void comptime_unit(Unit *u)
         }
         unit_done = (uint8_t *)realloc(unit_done, cap);
         memset(unit_done + unit_done_cap, 0, cap - unit_done_cap);
+        unit_hash = (uint64_t *)realloc(unit_hash, cap * sizeof(uint64_t));
+        memset(unit_hash + unit_done_cap, 0, (cap - unit_done_cap) * sizeof(uint64_t));
         unit_done_cap = cap;
     }
     comptime_unit_values(u);
     unit_done[u->id] = 1;
+    unit_hash[u->id] = 0;
     units_done++;
 }
 

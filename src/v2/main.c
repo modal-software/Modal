@@ -7,6 +7,7 @@
 #endif
 #include "v2/compiler/backend/backend.h"
 #include "v2/compiler/cx.h"
+#include <fcntl.h>
 #include <limits.h>
 #include <signal.h>
 #include <spawn.h>
@@ -132,6 +133,41 @@ static int file_write(const char *path, const char *p, size_t len)
 // the source they were built from): an unchanged program is neither rebuilt nor a new file
 // the system has to validate again (docs/p.md §2.2). A hit is exact: the kept source must be
 // byte-identical to this one, so a hash collision only costs a rebuild.
+// The C toolchain as the system has it: the first word of the command, found as a shell would
+// (in $PATH when it has no '/'), by size, date and file. A cc updated in place under the same name
+// builds the program again; cc's own helpers (cc1, as, ld) are not looked at.
+static uint64_t toolchain_term(const char *toolchain, uint64_t h)
+{
+    char tool[PATH_MAX];
+    size_t n = strcspn(toolchain, " \t");
+    if (n == 0 || n >= sizeof(tool))
+    {
+        return h;
+    }
+    memcpy(tool, toolchain, n);
+    tool[n] = 0;
+    struct stat st;
+    int found = strchr(tool, '/') && stat(tool, &st) == 0;
+    const char *dirs = getenv("PATH");
+    while (!found && dirs && *dirs)
+    {
+        size_t len = strcspn(dirs, ":");
+        char path[2 * PATH_MAX + 2];
+        snprintf(path, sizeof(path), "%.*s/%s", (int)len, len ? dirs : ".", tool);
+        found = stat(path, &st) == 0 && S_ISREG(st.st_mode) && access(path, X_OK) == 0;
+        dirs += len + (dirs[len] == ':');
+    }
+    if (found)
+    {
+        uint64_t id[4] = {(uint64_t)st.st_size, (uint64_t)st.st_mtime, (uint64_t)st.st_ino, (uint64_t)st.st_dev};
+        for (size_t i = 0; i < sizeof(id); i++)
+        {
+            h = (h ^ ((const uint8_t *)id)[i]) * 0x100000001b3ull;
+        }
+    }
+    return h;
+}
+
 // Returns the exit status of the program, or 1 if it could not be built.
 // `--run` builds with -O1 unless $CC says how: at -O0 a loop ran 5 to 6 times slower (183 against
 // 32 ms in the study's loop) for 9 to 31 ms less of cc, which the run cache below pays only once
@@ -148,12 +184,12 @@ static int build_and_run(const Backend *backend, const char *source, const char 
         fprintf(stderr, "fatal: cannot read back '%s'\n", source);
         return 1;
     }
-    uint64_t h = 0xcbf29ce484222325ull; // FNV-1a over the toolchain and the source
+    uint64_t h = 0xcbf29ce484222325ull; // FNV-1a over the toolchain (its command and its file) and the source
     for (const char *p = toolchain; *p; p++)
     {
         h = (h ^ (uint8_t)*p) * 0x100000001b3ull;
     }
-    h = (h ^ 0) * 0x100000001b3ull;
+    h = toolchain_term(toolchain, (h ^ 0) * 0x100000001b3ull);
     for (size_t i = 0; i < len; i++)
     {
         h = (h ^ (uint8_t)text[i]) * 0x100000001b3ull;
@@ -189,6 +225,11 @@ static int build_and_run(const Backend *backend, const char *source, const char 
             fprintf(stderr, "fatal: cannot keep the built program in %s\n", dir);
             return 1;
         }
+        cache_trim(dir, exe + strlen(dir) + 1, 1); // only a build adds to the folder
+    }
+    else
+    {
+        utimensat(AT_FDCWD, exe, NULL, 0); // used now: the last to go (cache_trim)
     }
     free(text);
     remove(source);
@@ -552,6 +593,7 @@ static int compiler_main(int argc, char **argv)
         return usage(argv[0]);
     }
     find_std(argv[0]); // only a compilation needs it: not --help, --backends or a usage error
+    cache_compiler(argv[0]);
     // A target is built by the native backend for its CPU; a native backend without a target
     // builds for this system.
     if (opt.target_given)
@@ -702,6 +744,9 @@ static int compiler_main(int argc, char **argv)
     opt.cache = (uint8_t)(use_cache && !out_path && !run);
     opt.code_cache = (uint8_t)(use_cache && (out_path || run) && backend->fragment_take &&
                                !opt.show_mir && !opt.audit);
+    // (--warn, --sig and the listings show what checking every body finds; MODAL_CACHE_VERIFY makes it all)
+    opt.put_back = (uint8_t)(opt.code_cache && !opt.warn && !opt.kinds && !show_ast && !show_syms && !show_sig &&
+                             !product_verifying());
     cache_open(entry);
 
     hold_output();
@@ -717,12 +762,13 @@ static int compiler_main(int argc, char **argv)
         return 1;
     }
     modules_link();
-    if (layout_recompile() && !cx.errors)
+    while ((layout_recompile() && !cx.errors) || diag_redo)
     {
         // `==` read a field the structs were laid out without (nothing else reads it: layout.c).
         // What this compilation printed (held) and generated is dropped, and the program is
         // compiled again with the field kept from the start: what `==` reads is known only once
-        // the bodies are checked, and code is generated while they are.
+        // the bodies are checked, and code is generated while they are. Or an error came after a
+        // body was put back (diag_redo): it was not printed, and every body is checked this time.
         release_output(0);
         if (gen)
         {
@@ -738,6 +784,10 @@ static int compiler_main(int argc, char **argv)
         symbol_new(&cx.units[0], SYM_NONE, 0, 0, 0, 0);
         types_init();
         codegen_restart();
+        // (a second time, whatever it is for: every body)
+        opt.put_back &= (uint8_t)(!diag_redo || (diag_redo == DIAG_REDO_LITERALS && !opt.read_literals));
+        opt.read_literals |= (uint8_t)(diag_redo == DIAG_REDO_LITERALS);
+        diag_redo = 0;
         diag_quiet_warnings = 1; // the first compilation printed them
         if (unit_load(entry))
         {
@@ -745,6 +795,7 @@ static int compiler_main(int argc, char **argv)
         }
         diag_quiet_warnings = 0;
     }
+    opt.put_back = 0; // (an error from here on is printed: nothing is compiled again)
     int printed = held_len != 0; // (START-03: a build that printed leaves no manifest)
     release_output(1); // the last compilation: what it printed is written
 
@@ -827,6 +878,8 @@ static int compiler_main(int argc, char **argv)
             codegen_product_counts(&reused, &made, &refused);
             printf("code cache: %u functions reused, %u generated and kept, %u generated (not kept)\n",
                    reused, made, refused);
+            codegen_body_counts(&made, &reused);
+            printf("check: %u function bodies checked, %u put back without being read\n", made, reused);
             codegen_value_counts(&reused, &made, &refused);
             printf("value cache: %u module values reused, %u computed and kept, %u computed (not kept)\n",
                    reused, made, refused);
@@ -903,10 +956,21 @@ static int compiler_main(int argc, char **argv)
     }
     else if (!status)
     {
-        // Say what was verified: silence looks the same as not having run at all.
+        // Say what was verified: silence looks the same as not having run at all. What the text has,
+        // not what checking it made: a file the cache skipped makes no specialization, and no struct
+        // of a type function, and the line is the same.
+        uint32_t files = 0;
+        size_t declared = cx.syms.size - 1 - cx.syms_made;
+        for (uint32_t i = 0; i < cx.nunits; i++)
+        {
+            files += !cx.units[i].generated;
+        }
+        for (SymId s = 1; s < cx.syms.size && files < cx.nunits; s++)
+        {
+            declared -= cx.units[SYM(s)->unit].generated;
+        }
         printf("ok: %s: %u file%s, %zu declarations, %u invocations and %u names resolved\n", entry,
-               cx.nunits, cx.nunits == 1 ? "" : "s", cx.syms.size - 1, cx.calls_resolved,
-               cx.names_resolved);
+               files, files == 1 ? "" : "s", declared, cx.calls_resolved, cx.names_resolved);
     }
 
     if (show_time && repeat > 1)

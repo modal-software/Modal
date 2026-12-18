@@ -1278,13 +1278,40 @@ static void reframe_inst(MirInst *in, uint32_t from, uint32_t to)
     }
 }
 
-int mir_clause_merge(const MirFunc *g, MirFunc *out)
+// The held clause that waits for fn: its place, or nheld.
+static int clause_waiting(SymId fn)
 {
     int i = 0;
-    while (i < nheld && held[i].next != g->sym)
+    while (i < nheld && held[i].next != fn)
     {
         i++;
     }
+    return i;
+}
+
+SymId mir_clause_waiting(SymId fn)
+{
+    int i = clause_waiting(fn);
+    return i < nheld ? held[i].f.sym : 0;
+}
+
+void mir_clause_joined(SymId fn)
+{
+    int i = clause_waiting(fn);
+    if (i < nheld)
+    {
+        held[i] = held[--nheld]; // (as mir_clause_merge takes it out: the same order at the end)
+    }
+}
+
+int mir_clause_full(void)
+{
+    return nheld == MAX_HELD;
+}
+
+int mir_clause_merge(const MirFunc *g, MirFunc *out)
+{
+    int i = clause_waiting(g->sym);
     if (i == nheld || g->param_slots != held[i].f.param_slots || g->ret_slots != held[i].f.ret_slots)
     {
         return 0;
@@ -1381,22 +1408,21 @@ uint64_t mir_inline_hash(SymId fn)
     return fn < inlinable_cap && inlinable[fn] ? inlinable[fn]->hash : 0;
 }
 
-// A kept body as bytes, for the cache (F2): its counts, its instructions field by field, then each
-// string's length, panic and bytes.
-size_t mir_inline_export(SymId fn, uint8_t **out)
+// A body as bytes, for the cache (F2): its counts, its instructions field by field, then each
+// string's length, panic and bytes. ref: the index a called function is written as (NULL: as it is).
+static size_t body_write(const Inlinable *k, uint32_t (*ref)(SymId), uint8_t **out)
 {
-    const Inlinable *k = fn < inlinable_cap ? inlinable[fn] : NULL;
-    *out = NULL;
-    if (!k)
-    {
-        return 0;
-    }
     size_t len = 12 + (size_t)k->n * 24;
     for (uint32_t i = 0; i < k->nstrings; i++)
     {
         len += 16 + k->strings[i].len;
     }
     uint8_t *b = (uint8_t *)malloc(len);
+    if (!b)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
     uint32_t head[3] = {k->n, k->nstrings, k->nlabels};
     memcpy(b, head, 12);
     size_t at = 12;
@@ -1404,7 +1430,8 @@ size_t mir_inline_export(SymId fn, uint8_t **out)
     {
         const MirInst *in = &k->code[i];
         uint64_t w[3] = {in->op | (uint64_t)in->sub << 8 | (uint64_t)in->var << 16 | (uint64_t)in->d << 32,
-                         in->a | (uint64_t)in->b << 32, in->imm};
+                         in->a | (uint64_t)in->b << 32,
+                         ref && in->op == MIR_CALL ? ref((SymId)in->imm) : in->imm};
         memcpy(b + at, w, 24);
         at += 24;
     }
@@ -1419,7 +1446,9 @@ size_t mir_inline_export(SymId fn, uint8_t **out)
     return len;
 }
 
-int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
+// Such bytes as a body again, in the arena (sym: what body_write's ref gave an index for). 0: they
+// are not.
+static int body_read(const uint8_t *b, size_t len, SymId (*sym)(uint32_t), Inlinable *k)
 {
     uint32_t head[3];
     if (len < 12)
@@ -1431,23 +1460,8 @@ int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
     {
         return 0;
     }
-    if (inlinable_cap < cx.syms.size)
-    {
-        size_t cap = inlinable_cap;
-        Inlinable **grown = (Inlinable **)arena_alloc(cx.syms.cap * sizeof(Inlinable *));
-        memset(grown, 0, cx.syms.cap * sizeof(Inlinable *));
-        if (cap)
-        {
-            memcpy(grown, inlinable, cap * sizeof(Inlinable *));
-        }
-        inlinable = grown;
-        inlinable_cap = cx.syms.cap;
-    }
-    Inlinable *k = (Inlinable *)arena_alloc(sizeof(Inlinable) + head[0] * sizeof(MirInst));
-    k->n = head[0];
-    k->code = (MirInst *)(k + 1);
-    k->nstrings = head[1];
-    k->nlabels = head[2];
+    *k = (Inlinable){.n = head[0], .nstrings = head[1], .nlabels = head[2]};
+    k->code = (MirInst *)arena_alloc((k->n ? k->n : 1) * sizeof(MirInst));
     size_t at = 12;
     for (uint32_t i = 0; i < k->n; i++)
     {
@@ -1456,6 +1470,14 @@ int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
         at += 24;
         k->code[i] = (MirInst){(uint8_t)w[0], (uint8_t)(w[0] >> 8), (uint8_t)(w[0] >> 16), (MirSlot)(w[0] >> 32),
                                (MirSlot)w[1], (MirSlot)(w[1] >> 32), w[2]};
+        if (sym && k->code[i].op == MIR_CALL)
+        {
+            k->code[i].imm = sym((uint32_t)w[2]);
+        }
+    }
+    if ((len - at) / 16 < k->nstrings)
+    {
+        return 0;
     }
     k->strings = k->nstrings ? (MirString *)arena_alloc(k->nstrings * sizeof(MirString)) : NULL;
     for (uint32_t i = 0; i < k->nstrings; i++)
@@ -1475,9 +1497,133 @@ int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
         k->strings[i] = (MirString){bytes, (size_t)w[0], (uint8_t)w[1]};
         at += 16 + w[0];
     }
+    return 1;
+}
+
+size_t mir_inline_export(SymId fn, uint8_t **out)
+{
+    const Inlinable *k = fn < inlinable_cap ? inlinable[fn] : NULL;
+    *out = NULL;
+    return k ? body_write(k, NULL, out) : 0; // (it calls nothing: keep_if_small)
+}
+
+int mir_inline_import(SymId fn, const uint8_t *b, size_t len)
+{
+    if (inlinable_cap < cx.syms.size)
+    {
+        size_t cap = inlinable_cap;
+        Inlinable **grown = (Inlinable **)arena_alloc(cx.syms.cap * sizeof(Inlinable *));
+        memset(grown, 0, cx.syms.cap * sizeof(Inlinable *));
+        if (cap)
+        {
+            memcpy(grown, inlinable, cap * sizeof(Inlinable *));
+        }
+        inlinable = grown;
+        inlinable_cap = cx.syms.cap;
+    }
+    Inlinable *k = (Inlinable *)arena_alloc(sizeof(Inlinable));
+    if (!body_read(b, len, NULL, k))
+    {
+        return 0;
+    }
     k->hash = inline_hash_of(k);
     inlinable[fn] = k;
     return 1;
+}
+
+// ---- a held clause, for the cache: what the next one is joined with ------------------------------
+
+typedef struct
+{
+    uint32_t next, miss; // next: an index, as a called function's
+    uint32_t frame_size, param_slots, ret_slots, returns;
+} HeldHead; // then its body (body_write)
+
+size_t mir_clause_export(uint32_t (*ref)(SymId), uint8_t **out)
+{
+    const HeldClause *h = &held[nheld - 1];
+    const MirFunc *f = &h->f;
+    HeldHead head = {ref(h->next), (uint32_t)h->miss, f->frame_size, f->param_slots, f->ret_slots, f->returns};
+    Inlinable k = {.code = f->code, .n = (uint32_t)f->n, .strings = f->strings, .nstrings = (uint32_t)f->nstrings,
+                   .nlabels = f->nlabels};
+    uint8_t *body;
+    size_t n = body_write(&k, ref, &body);
+    *out = (uint8_t *)realloc(body, sizeof(head) + n);
+    if (!*out)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    memmove(*out + sizeof(head), *out, n);
+    memcpy(*out, &head, sizeof(head));
+    return sizeof(head) + n;
+}
+
+static int held_read(SymId fn, const uint8_t *b, size_t len, SymId (*sym)(uint32_t), HeldClause *h)
+{
+    HeldHead head;
+    Inlinable k;
+    if (len < sizeof(head))
+    {
+        return 0;
+    }
+    memcpy(&head, b, sizeof(head));
+    if (!body_read(b + sizeof(head), len - sizeof(head), sym, &k) || head.miss >= k.n || !sym(head.next))
+    {
+        return 0;
+    }
+    *h = (HeldClause){.next = sym(head.next), .miss = head.miss};
+    h->f = (MirFunc){.u = &cx.units[SYM(fn)->unit], .sym = fn, .code = k.code, .n = k.n, .cap = k.n,
+                     .strings = k.strings, .nstrings = k.nstrings, .strings_cap = k.nstrings, .nlabels = k.nlabels,
+                     .frame_size = head.frame_size, .returns = (uint8_t)head.returns, .ret_slots = head.ret_slots,
+                     .param_slots = head.param_slots};
+    return 1;
+}
+
+int mir_clause_import(SymId fn, const uint8_t *b, size_t len, SymId (*sym)(uint32_t))
+{
+    if (nheld == MAX_HELD || !held_read(fn, b, len, sym, &held[nheld]))
+    {
+        return 0;
+    }
+    nheld++;
+    return 1;
+}
+
+static SymId named_sym(uint32_t s)
+{
+    return s;
+}
+static SymId (*naming)(uint32_t);
+static uint32_t name_index(SymId s) // (an index read as a symbol: the symbol it stands for)
+{
+    return naming(s);
+}
+
+size_t mir_clause_named(const uint8_t *b, size_t len, SymId (*sym)(uint32_t), uint8_t **out)
+{
+    HeldHead head;
+    Inlinable k;
+    *out = NULL;
+    if (len < sizeof(head) || !body_read(b + sizeof(head), len - sizeof(head), named_sym, &k))
+    {
+        return 0;
+    }
+    memcpy(&head, b, sizeof(head));
+    head.next = sym(head.next);
+    naming = sym;
+    uint8_t *body;
+    size_t n = body_write(&k, name_index, &body);
+    *out = (uint8_t *)malloc(sizeof(head) + n);
+    if (!*out)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    memcpy(*out, &head, sizeof(head));
+    memcpy(*out + sizeof(head), body, n);
+    free(body);
+    return sizeof(head) + n;
 }
 
 static int body_has_labels(const Inlinable *k)

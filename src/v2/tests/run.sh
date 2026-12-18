@@ -971,6 +971,11 @@ expect_output "nor where what a parameter holds points" "view_keeps_deep.modal:2
 expect_output "nor in a writable view of structs" "view_keeps_deep.modal:31:19.*.keep_dyn. keeps its parameter .s. in" $VKD
 expect_output "nor a method keeping it where its field points" "view_keeps_deep.modal:37:12.*.set. keeps its parameter .s. in" $VKD
 expect_no_output "a holder of its own is legal" "view_keeps_deep.modal:\(4[0-9]\|5[0-9]\):" $VKD
+VW=$EX/errors/view_whole.modal
+expect_output "a whole array given to a mutable slice that is kept" "view_whole.modal:10:11.*'stash' keeps its parameter 's' in a module's variable" $VW
+expect_output "nor given back by the call" "view_whole.modal:15:12.*the result of 'same' views 'a'" $VW
+expect_output "nor kept in a parameter's reference" "view_whole.modal:19:12.*'put' keeps its parameter 's' in what its parameter 'b' refers to" $VW
+expect_no_output "read, kept for less, or copied, it is legal" "view_whole.modal:\(2[1-9]\|3[0-9]\):" $VW
 VKL=$EX/errors/view_keeps_lent.modal
 expect_output "a view kept in a buffer a struct borrows, through a call" "view_keeps_lent.modal:12:15.*'keep' keeps its parameter 's' in" $VKL
 expect_output "nor stored directly in it" "view_keeps_lent.modal:18:21.*views 'a', an array local" $VKL
@@ -1217,6 +1222,124 @@ if MODAL_CACHE=$MC $BIN --backend native --cache -o "$MC/a" $EX/calls.modal > /d
         echo "FAIL  --cache -o: a build like the last one writes nothing"
         fail=1
     fi
+fi
+rm -rf "$MC"
+# --cache under a limit: when the file called from the domain starts to write a module variable, the
+# domain's own file is skipped, and the limit still breaks, as without the cache (CACHE-02)
+MC=${TMPDIR:-/tmp}/modal-test-cache-$$
+mkdir -p "$MC"
+cp -r $EX/run/limits "$MC/app"
+APP=$MC/app
+printf 'calc := import("../calc")\nprint := import("std").io.print\n\nu64 send(u64 n) {\n    print("send", n)\n    return calc.next(n)\n}\n\nu64 half(u64 n): 100 / n\n' > "$APP/net/wire.modal"
+printf 'u64 last = 0\n\nu64 next(u64 n) {\n    return n + 1\n}\n' > "$APP/calc.modal"
+MODAL_CACHE=$MC/c $BIN --cache "$APP/main.modal" > /dev/null 2>&1
+first=$?
+printf 'u64 last = 0\n\nu64 next(u64 n) {\n    last = n\n    return n + 1\n}\n' > "$APP/calc.modal"
+plain=$($BIN "$APP/main.modal" 2>&1)
+warm=$(MODAL_CACHE=$MC/c $BIN --cache "$APP/main.modal" 2>&1)
+skipped=$(MODAL_CACHE=$MC/c $BIN --cache --stats "$APP/main.modal" 2>&1 | sed -n 's/^cache: \([0-9]*\) of .* files skipped.*/\1/p')
+if [ $first = 0 ] && [ "$plain" = "$warm" ] && [ "${skipped:-0}" -gt 0 ] && echo "$warm" | grep -q "error.*net"; then
+    echo "ok    --cache: a limit is held to the functions of skipped files"
+else
+    echo "FAIL  --cache: a limit is held to the functions of skipped files"
+    fail=1
+fi
+rm -rf "$MC"
+# --cache -o after an edit: the bodies that did not change are put back, not checked, and the
+# executable is the one a build without the cache makes (CACHE-03)
+mkdir -p "$MC"
+cp -r $EX/run/limits "$MC/app"
+if MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$APP/main.modal" > /dev/null 2>&1; then
+    sed 's/send(3)/send(5)/' $EX/run/limits/main.modal > "$APP/main.modal"
+    back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$APP/main.modal" 2>&1 |
+        sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+    $BIN --backend native -o "$MC/b" "$APP/main.modal" > /dev/null 2>&1
+    if [ "${back%% *}" = 1 ] && [ "${back##* }" -ge 2 ] && cmp -s "$MC/a" "$MC/b"; then
+        echo "ok    --cache -o: an edit checks the body edited and puts the others back"
+    else
+        echo "FAIL  --cache -o: an edit checks the body edited and puts the others back ($back)"
+        fail=1
+    fi
+fi
+rm -rf "$MC"
+# ... the bodies that use a struct a type function makes, and the clauses joined into one function, too
+# (CACHE-04)
+mkdir -p "$MC"
+printf 'print := import("std").io.print\npair(T: type): struct {\n    T a\n    T b\n}\nu64 both(u64 n) {\n    pair(u64) p = {}\n    p.b = n\n    return p.a + p.b\n}\nu64 sum(u64 0, u64 acc): acc\nu64 sum(u64 n, u64 acc): sum(n - 1, acc + n)\nmain(): u8 {\n    print(both(3), sum(9, 0))\n    return 0\n}\n' > "$MC/p.modal"
+MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$MC/p.modal" > /dev/null 2>&1
+sed 's/both(3)/both(4)/' "$MC/p.modal" > "$MC/q" && mv "$MC/q" "$MC/p.modal"
+back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$MC/p.modal" 2>&1 |
+    sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+$BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
+if [ "$back" = "1 3" ] && cmp -s "$MC/a" "$MC/b"; then
+    echo "ok    --cache -o: type functions' structs and joined clauses are put back"
+else
+    echo "FAIL  --cache -o: type functions' structs and joined clauses are put back ($back)"
+    fail=1
+fi
+rm -rf "$MC"
+# ... and a body that holds function literals, with what is made for them (CACHE-04)
+mkdir -p "$MC"
+printf 'print := import("std").io.print\nu64 over(u64 n, f: function(u64): u64) {\n    return 100 / n + f(n)\n}\nu64 both(u64 n) {\n    u64 k = n + 2\n    return over(n, x: x * k) + over(n, x: x + 1)\n}\nmain(): u8 {\n    print(both(3))\n    return 0\n}\n' > "$MC/p.modal"
+MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$MC/p.modal" > /dev/null 2>&1
+sed 's/both(3)/both(4)/' "$MC/p.modal" > "$MC/q" && mv "$MC/q" "$MC/p.modal"
+back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$MC/p.modal" 2>&1 |
+    sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+$BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
+if [ "$back" = "1 3" ] && cmp -s "$MC/a" "$MC/b"; then
+    echo "ok    --cache -o: function literals are put back with the function that holds them"
+else
+    echo "FAIL  --cache -o: function literals are put back with the function that holds them ($back)"
+    fail=1
+fi
+rm -rf "$MC"
+# --cache: what a file's checking found is kept for this build of the compiler only: another
+# executable (a copy of this one, here) checks it again (CACHE-05)
+mkdir -p "$MC"
+cp "$BIN" "$MC/other"
+MODAL_STD=$PWD/std MODAL_CACHE=$MC/c $BIN --cache $EX/calls.modal > /dev/null 2>&1
+same=$(MODAL_STD=$PWD/std MODAL_CACHE=$MC/c $BIN --cache --stats $EX/calls.modal 2>&1 | sed -n 's/^cache: \([0-9]*\) of.*/\1/p')
+other=$(MODAL_STD=$PWD/std MODAL_CACHE=$MC/c "$MC/other" --cache --stats $EX/calls.modal 2>&1 | sed -n 's/^cache: \([0-9]*\) of.*/\1/p')
+if [ "${same:-0}" -gt 0 ] && [ "$other" = "0" ]; then
+    echo "ok    --cache: another compiler executable checks again what this one checked"
+else
+    echo "FAIL  --cache: another compiler executable checks again what this one checked ($same $other)"
+    fail=1
+fi
+rm -rf "$MC"
+# --run: a C toolchain changed in place, under the same name, builds the program again; modal-run
+# stays under 50 MB, the entries used longest ago going first, and what a stopped build left goes
+# (CACHE-05)
+mkdir -p "$MC/t/modal-run" "$MC/bin"
+printf '#!/bin/sh\necho built >> "%s/log"\nexec cc "$@"\n' "$MC" > "$MC/bin/mycc"
+chmod +x "$MC/bin/mycc"
+R=$MC/t/modal-run
+i=10
+while [ $i -lt 22 ]; do
+    n=$(printf '%016x' $i)
+    head -c 5000000 /dev/zero > "$R/$n"
+    echo c > "$R/$n.c"
+    touch -d "@$((1700000000 + i * 100))" "$R/$n" "$R/$n.c"
+    i=$((i + 1))
+done
+echo > "$R/00000000000000aa.999999999"
+echo > "$R/00000000000000bb.$$"
+touch -d "@1700000000" "$R/00000000000000aa.999999999" "$R/00000000000000bb.$$"
+run() { PATH="$MC/bin:$PATH" TMPDIR=$MC/t CC="mycc -O1" $BIN --run $EX/run/hello.modal > /dev/null 2>&1; }
+run
+run
+sleep 1
+echo "# changed" >> "$MC/bin/mycc"
+run
+builds=$(wc -l < "$MC/log" | tr -d ' ')
+size=$(du -sk "$R" | cut -f1)
+if [ "$builds" = "2" ] && [ "$size" -le 51200 ] && [ ! -e "$R/000000000000000a" ] &&
+    [ ! -e "$R/000000000000000b.c" ] && [ -e "$R/0000000000000015" ] &&
+    [ ! -e "$R/00000000000000aa.999999999" ] && [ -e "$R/00000000000000bb.$$" ]; then
+    echo "ok    --run: a C toolchain changed in place builds again, and modal-run keeps under 50 MB"
+else
+    echo "FAIL  --run: a C toolchain changed in place builds again, and modal-run keeps under 50 MB ($builds builds, $size KB)"
+    fail=1
 fi
 rm -rf "$MC"
 expect_output "bodies are not kept in memory" "nodes kept [78][0-9] " $EX/run/counter.modal --stats

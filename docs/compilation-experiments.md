@@ -348,3 +348,203 @@ O que foi tentado e ficou de fora: `__builtin_stack_address()` no lugar do regis
 +77% no `gcc -O2`), o limite declarado `const` para o GCC juntar checagens (sem ganho), e a cópia com
 chamada de cauda para si mesma (Ackermann três vezes mais lenta no clang). Uma função marcada `pure`
 devolveria ao GCC a fusão de chamadas repetidas, mas ele poderia apagar uma chamada que falha.
+
+## Sondagens de §7 (17/12/2026)
+
+Medidas que apoiam o [§7 do estudo](study.md#7-desempenho-além-do--o3-emissão-link-mir-e-execução). A máquina é um AMD Ryzen 3 3200G com Linux x86-64, sobre a árvore local de `3f1cb4d` com R106 a R111 sem commit. Nada no compilador mudou: as sondas são cópias no scratchpad, e o ELF delas foi conferido igual byte a byte ao do compilador normal.
+
+### Custo de cada regra na emissão de `big`
+
+O programa tem 16.384 funções de 4 linhas, todas inline no `main`. Tempo por `__rdtsc()`, convertido pela frequência medida na mesma execução, que levou 206 ms no total:
+
+| Parte | Total (ms) | Chamadas | Maior chamada (ms) |
+|---|---:|---:|---:|
+| `frame_fields` | 0,97 | 16.387 | 0,32 |
+| `mark_addressed` | 2,93 | 49.161 | 0,47 |
+| `known_bounds` | 4,47 | 16.387 | 1,22 |
+| `fold` | 14,77 | 16.387 | 3,55 |
+| `compact` | 3,33 | 49.161 | 0,45 |
+| `expand_writes` | 1,12 | 16.387 | 0,33 |
+| `merge_output` | 5,68 | 16.387 | 1,86 |
+| `dead_stores` | 3,08 | 16.387 | 1,11 |
+| `dce_unread` | 3,73 | 16.387 | 0,93 |
+| `dce` | 3,79 | 16.387 | 1,06 |
+| `settle_copies` | 1,28 | 16.387 | 0,47 |
+| `regalloc` | 35,32 | 16.385 | 18,18 |
+| `emit_regs` | 18,39 | 16.385 | 7,56 |
+| `x_shorten` | 2,54 | 16.385 | 1,38 |
+| `shake` | 0,97 | 1 | |
+| `native_end` | 1,23 | 1 | |
+| escritor do ELF | 0,15 | 1 | |
+| `fold_identical` | 0,81 | 1 | |
+
+A maior chamada de cada linha é a do `main`. Código emitido antes do `shake`: 1.456.060 B; depois: 686.781 B. `put_bytes`: 1.196.066 chamadas com 1.636.561 B. O encurtamento de desvios tirou 180.220 B. Em `bigx`, a mesma sonda mostra 32.769 chamadas de `mir_lower` para 16.385 funções (cada função baixada para a VM e de novo para o código), 198 ms em `fold`, dos quais 185 ms numa chamada só, e 2.080.118 B emitidos para 50 B mantidos.
+
+### Execução: os programas e as variantes
+
+Tempo de CPU (usuário mais sistema dos filhos, por `getrusage`), melhor de 5, com a saída de cada variante conferida igual. As variantes em C partem do C que o Modal gera. Nas marcadas «`volatile`», a semente vem de `static volatile uint64_t`, para o GCC não calcular o programa em compilação.
+
+| Programa | Variante | ms |
+|---|---|---:|
+| `fib(35)` | nativo | 68,6 |
+| | C, `gcc -O3` / `-O2` | 14,7 a 17,9 / 13,8 |
+| | C, `gcc -O2 -fno-ipa-ra` | 13,7 |
+| | C, `gcc -O2 -fno-inline` (com ou sem `-fno-ipa-ra`) | 44,2 a 44,7 |
+| | C, `clang -O3` | 34,8 |
+| | C sem checar a pilha, `gcc -O3` / `-O2` | 0,6 a 0,8 / 0,7 |
+| | o mesmo, `-fno-ipa-pure-const` | 9,1 |
+| | o mesmo, `-fno-inline` | 34,2 |
+| | o mesmo, sem PRE, FRE e GCSE | 0,8 |
+| | C sem checar a pilha, `clang -O3` | 1,4 |
+| `pure` | nativo | 1.389 |
+| | C, `gcc -O3` / `clang -O3` | 326 / 502 |
+| | C sem checar a pilha | 78,2 / 0,6 |
+| | C com `__attribute__((const))` nas funções puras | 148,3 / 0,6 |
+| | C com `const` e sem checar a pilha | 15,6 / 0,6 |
+| `map` | nativo, laço inline no `main` / numa função sem chamadas | 4.134 / 547 |
+| | C, `gcc -O3` / `clang -O3` | 387 / 383 |
+| | C com `restrict`, sem checagem de índice, ou os dois | igual a 387 |
+| `soa` | nativo, inline no `main` / numa função sem chamadas | 806 / 90,7 |
+| | C, `gcc -O3` | 31,2 |
+| `aos` | nativo, inline no `main` / numa função sem chamadas | 816 / 197,8 |
+| | C, `gcc -O3` | 186,9 a 194 |
+| produto de matrizes 256 × 256 (`ijk`) | nativo / C, `gcc -O3` | 31,6 / 30,8 |
+
+**Produto de matrizes 512 × 512 e 500 × 500, em C escrito à mão.** Com n = 512 e `gcc -O3`, `ijk` leva 734 ms. Sem vetorizar, 733,6 ms; com `-O2`, 731,2; com `-floop-interchange`, 729,7; com Graphite, 730,5. Nada muda a ordem do ninho. `ikj` leva 44,0 ms, e 44,9 sem vetorizar. Com n = 500, `ijk` leva 80,5 ms e `ikj` 42,2 (42,2 também sem vetorizar). A tabela por backend está no [estudo, H1](study.md#77-controle-do-hardware-pelo-programador).
+
+**O laço inline sem registradores (X0).** A MIR do `main` de `soa` tem `frame 80`, e as variáveis do laço do `step` inline estão nos slots 84 a 96, na janela de chamada. O alocador recebeu 72 faixas, e nenhuma delas é desses slots. O laço de dentro tem 254 bytes. Por elemento, ele lê e grava o quadro cerca de 29 vezes e toca os arrays 3 vezes.
+
+**O laço de dentro de `ikj` no nativo (X7).** São 118 bytes e 29 instruções por elemento: 4 `imul` (3 de valores que não mudam no laço e 1 por 8), 3 pares `cmp`/`jae` de checagem de índice e 6 leituras do quadro. O alocador tem 10 registradores no x86-64 (6 preservados e 4 de rascunho).
+
+<details><summary>Fontes de <code>soa</code> e <code>pure</code></summary>
+
+```modal
+-- soa: cada campo num array próprio
+print := import("std").io.print
+u64 seed = 3
+
+nil step(xs: *[..]u64, vxs: [..]u64) {
+    for i, v: vxs {
+        xs[i] = xs[i] + v
+    }
+}
+
+main(): u8 {
+    u64 n = 65533 + seed
+    [n]u64 x
+    [n]u64 y
+    [n]u64 z
+    [n]u64 vx
+    [n]u64 vy
+    [n]u64 vz
+    [n]u64 mass
+    [n]u64 id
+    for i: 0..n - 1 {
+        vx[i] = (i - (i / 5) * 5) + 1
+        id[i] = i
+        y[i] = i + 1
+        z[i] = i + 2
+        vy[i] = i + 3
+        vz[i] = i + 4
+        mass[i] = i + 5
+    }
+    for r: 1..2000 {     -- a variante «numa função sem chamadas» põe este laço em
+        step(x, vx)      -- nil rounds(xs: *[..]u64, vxs: [..]u64, u64 m) e chama rounds(x, vx, 2000)
+    }
+    u64 t = 0
+    for i, v: x {
+        t = t + v + y[i] + z[i] + vx[i] + vy[i] + vz[i] + mass[i] + id[i]
+    }
+    print(t)
+    return 0
+}
+```
+
+```modal
+-- pure: uma função pura chamada num laço com um argumento que não muda
+print := import("std").io.print
+u64 seed = 3
+
+u64 weight(u64 k) {
+    if k < 2 {
+        return k + 1
+    }
+    return weight(k - 1) + weight(k - 2)
+}
+
+u64 total(xs: [..]u64, u64 k) {
+    u64 s = 0
+    for x: xs {
+        s = s + x * weight(k)
+    }
+    return s
+}
+
+main(): u8 {
+    u64 n = 1021 + seed
+    [n]u64 a
+    for i: 0..n - 1 {
+        a[i] = i
+    }
+    u64 t = 0
+    for r: 1..300 {
+        t = t + total(a, 12 + seed)
+    }
+    print(t)
+    return 0
+}
+```
+
+</details>
+
+## Sondagens de §7, segunda rodada (17/12/2026)
+
+Todas numa cópia de estudo do compilador, fora do repositório, com `gcc -O2 -flto` e as fontes do `makefile`. Nenhuma mudança entrou no código.
+
+**E9, protótipo.** Duas versões atrás de `MODAL_E9`:
+
+- **`=1`:** no começo de cada `fold`, apaga o que vem depois de um `jump`, `ret` ou `trap` até o próximo label.
+- **`=2`:** apaga no mesmo passe, com uma contagem de desvios vivos por label.
+
+Os 130 programas de `examples/run` foram compilados nos dois modos e cada executável rodou nos dois. Saída, erro e status ficaram iguais em todos. A primeira tentativa apagava também o `ret` final e fez `guards` (694 → 1.146 B) e `field_use` (1.798 → 2.258 B) crescerem, porque `assert` deixou de entrar inline. A segunda tentativa não zerava o registro de `comes` de um label sem desvios, e `big` parava a 880 chamadas do começo. Corrigidos os dois, `big` vira um `print` de constante (ELF de 250 B, mesma saída, `8461520326788907008`).
+
+**E2, sonda por forma de função.** O `rdtsc` foi posto em volta de `mir_lower` e de `emit_mir` em `registry.c`, e a forma foi classificada depois da otimização, fora do tempo medido. Os números absolutos por função vêm inflados pela sonda; as proporções são as do §7.4.
+
+**E3, microbenchmark.** O laço escreve 1.196.066 pedaços (três de 1 B e um de 1 ou 4 B por grupo), de três jeitos:
+
+| Escrita | ms |
+|---|---:|
+| `put_bytes` fora de linha | 2,85 |
+| `put_bytes` em linha | 0,77 |
+| Cursor | 0,57 |
+
+No build, `put_bytes` aparece como função à parte (`put_bytes.constprop.0`).
+
+**E10.** É o tempo da chamada mais externa de `const_value` em `lower.c`, sem as recursivas:
+
+| Programa | Chamadas | Constantes |
+|---|---:|---:|
+| `examples/run` | 21.315 | 3.508 |
+| `reached` | 654.485 | 108.002 |
+| `big` | 507.908 | 65.537 |
+| `bigx` | 2.555.908 | 278.529 |
+
+**Pilha por página de guarda.** O protótipo parte do C que o Modal gera para `fib` e troca `M_STACK` por nada. Um construtor instala um handler de `SIGSEGV` com `SA_ONSTACK`, que procede assim:
+
+1. confere se o endereço da falta está até 64 KB abaixo do limite da pilha (`RLIMIT_STACK` a partir do quadro do construtor);
+2. acha a função pela tabela de endereços dos sítios;
+3. escreve a mensagem e sai com status 1.
+
+A compilação usou `-fstack-clash-protection`. A recursão funda foi `h = f(n - 1); return (h ^ (h >> 3)) * 31 + n`, com `n` perto de 10⁸.
+
+**H1, varredura.** O C lê `n` da linha de comando. Para o nativo, cada `n` gerou um `.modal` com o valor no fonte. A versão com `n` constante no C usa `-DNFIX`. As saídas das sete variantes foram conferidas iguais em cada `n`.
+
+**Stencils contra registradores em `reached`.** Com `MODAL_REGS=0`:
+
+- `emit_stencils` leva 24,5 ms em 54.001 chamadas;
+- o ELF tem 5.434.314 B.
+
+Com `MODAL_REGS=2`:
+
+- `regalloc` leva 121 a 130 ms e `emit_regs` 32 a 37 ms, os dois inflados pela sonda;
+- o ELF tem 2.599.770 B.

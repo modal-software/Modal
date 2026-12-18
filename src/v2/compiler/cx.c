@@ -16,6 +16,7 @@
 context cx = {.ok = 1};
 Options opt;
 FILE *compile_out, *compile_err;
+int diag_redo;
 int diag_quiet_warnings; // the program is compiled again (main.c): its warnings were reported by the first
 
 // ---- regions ---------------------------------------------------------------------------------
@@ -634,6 +635,13 @@ void diag_tok(Unit *u, const Token *t, const char *level, const char *fmt, ...)
     va_end(ap);
 }
 
+void diag_again(void)
+{
+    diag_redo = DIAG_REDO_LITERALS;
+    cx.errors++;
+    cx.ok = 0;
+}
+
 void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_list ap)
 {
     if (cx.quiet)
@@ -644,6 +652,21 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     if (level[0] == 'w' && (!opt.warn || diag_quiet_warnings)) // kept for --warn (and, later, the build's setting)
     {
         cx.warnings++;
+        return;
+    }
+    if (level[0] == 'e' && !cx.errors && opt.put_back)
+    {
+        // With every body checked the reports may say more (where a call is), in their own order:
+        // the program is compiled again with none put back (main.c), and that one reports.
+        uint32_t checked, back;
+        codegen_body_counts(&checked, &back);
+        diag_redo = back != 0;
+    }
+    if (diag_redo)
+    {
+        u->errors += level[0] == 'e';
+        cx.errors += level[0] == 'e';
+        cx.ok = 0;
         return;
     }
 
