@@ -17,10 +17,9 @@ void mir_emit_c_prelude(FILE *out)
 #define MIR_EMIT_TYPE_CTL "int"
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
-    fprintf(out,                                                                                   \
-            "static inline " MIR_EMIT_TYPE_##kind " mir_op_" #name                                 \
-            "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; (void)K;\n    "           \
-            MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n");
+    fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                             \
+            " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "        \
+                             "(void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n");
 #include "v3/defs/mir.def"
 #undef MIR_INST
 }

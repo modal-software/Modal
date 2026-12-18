@@ -6,10 +6,10 @@
 
 #include <dlfcn.h>
 #include <stdio.h>
-#include <time.h>
-#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #define I(op, d, a, b, k) ((MirInst){MIR_##op, d, a, b, k})
 
@@ -67,18 +67,18 @@ static MirInst sub_code[] = {
 // store: write two words and read them back. Arguments: r1 = address of scratch, r2 = x.
 // r0 = x + (x + 7) = 2x + 7. The stores must survive the dead-code pass (nobody reads them).
 static MirInst store_code[] = {
-    I(store, 0, 1, 2, 0),  // [r1] = x
-    I(const, 3, 0, 0, 7),  // r3 = 7
-    I(add, 4, 2, 3, 0),    // r4 = x + 7
-    I(store, 0, 1, 4, 8),  // [r1 + 8] = r4
-    I(load, 5, 1, 0, 0),   // r5 = [r1]
-    I(load, 6, 1, 0, 8),   // r6 = [r1 + 8]
-    I(add, 0, 5, 6, 0),    // r0 = r5 + r6
+    I(store, 0, 1, 2, 0), // [r1] = x
+    I(const, 3, 0, 0, 7), // r3 = 7
+    I(add, 4, 2, 3, 0),   // r4 = x + 7
+    I(store, 0, 1, 4, 8), // [r1 + 8] = r4
+    I(load, 5, 1, 0, 0),  // r5 = [r1]
+    I(load, 6, 1, 0, 8),  // r6 = [r1 + 8]
+    I(add, 0, 5, 6, 0),   // r0 = r5 + r6
 };
 
 // neg: negative offsets. Arguments: r1 = address of scratch + 16, r2 = x. r0 = x + (-5) + x.
 static MirInst neg_code[] = {
-    I(const, 3, 0, 0, -5), // r3 = -5
+    I(const, 3, 0, 0, -5),  // r3 = -5
     I(store, 0, 1, 2, -16), // [r1 - 16] = x
     I(store, 0, 1, 3, -8),  // [r1 - 8] = -5
     I(load, 4, 1, 0, -16),  // r4 = x
@@ -90,11 +90,11 @@ static MirInst neg_code[] = {
 // constbr: a branch whose condition is the constant 1 is always taken: the fold makes it a jump
 // and deletes the two instructions it skips (E9); the dead-code pass then drops the const r1.
 static MirInst constbr_code[] = {
-    I(const, 1, 0, 0, 1),    // r1 = 1
-    I(br_if, 0, 1, 0, 4),    // if r1 goto 4 (always)
-    I(const, 0, 0, 0, 111),  // unreachable
-    I(add, 0, 0, 0, 0),      // unreachable
-    I(const, 0, 0, 0, 7),    // r0 = 7      <- the target
+    I(const, 1, 0, 0, 1),   // r1 = 1
+    I(br_if, 0, 1, 0, 4),   // if r1 goto 4 (always)
+    I(const, 0, 0, 0, 111), // unreachable
+    I(add, 0, 0, 0, 0),     // unreachable
+    I(const, 0, 0, 0, 7),   // r0 = 7      <- the target
 };
 
 typedef struct
@@ -104,18 +104,13 @@ typedef struct
     uint32_t opt_len; // the length the fold and dead-code passes must reach
 } Prog;
 
-#define PROG(n, code, regs, args, opt)                                                             \
-    {n, {code, sizeof(code) / sizeof(code[0]), regs, args}, opt}
+#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args}, opt}
 
 static Prog progs[] = {
-    PROG("sum", sum_code, 7, 2, 9),
-    PROG("fold", fold_code, 5, 0, 1),
-    PROG("branch", branch_code, 4, 2, 4),
-    PROG("deadbr", deadbr_code, 2, 0, 2),
-    PROG("sub", sub_code, 6, 2, 3),
-    PROG("store", store_code, 7, 2, 7),
-    PROG("neg", neg_code, 6, 2, 7),
-    PROG("constbr", constbr_code, 2, 0, 2),
+    PROG("sum", sum_code, 7, 2, 9),       PROG("fold", fold_code, 5, 0, 1),
+    PROG("branch", branch_code, 4, 2, 4), PROG("deadbr", deadbr_code, 2, 0, 2),
+    PROG("sub", sub_code, 6, 2, 3),       PROG("store", store_code, 7, 2, 7),
+    PROG("neg", neg_code, 6, 2, 7),       PROG("constbr", constbr_code, 2, 0, 2),
 };
 
 typedef struct
@@ -232,11 +227,12 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
            t_interp / insts, insts, t_interp / 1e6);
 
     MirCode *code = mir_stencil_compile(sum);
-    BEST_OF(t_sten, for (int r = 0; r < reps; r++) {
-        memset(regs, 0, 8 * 8);
-        memcpy(regs + 1, sum_args, 16);
-        sink = mir_stencil_run(code, regs);
-    });
+    BEST_OF(
+        t_sten, for (int r = 0; r < reps; r++) {
+            memset(regs, 0, 8 * 8);
+            memcpy(regs + 1, sum_args, 16);
+            sink = mir_stencil_run(code, regs);
+        });
     printf("stencil code     %8.2f ns/instruction   (%zu bytes for %u instructions)\n",
            t_sten / insts, mir_stencil_size(code), sum->len);
     if (dump)
@@ -266,7 +262,8 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
     // emission: copy-and-patch into a buffer, and the whole thing with mmap and mprotect
     uint8_t buf[4096];
     const int emits = 200000;
-    BEST_OF(t_emit, for (int r = 0; r < emits; r++) sink = (int64_t)mir_stencil_emit(sum, buf, sizeof(buf)));
+    BEST_OF(t_emit, for (int r = 0; r < emits; r++) sink =
+                        (int64_t)mir_stencil_emit(sum, buf, sizeof(buf)));
     printf("stencil emission %8.2f ns/instruction   (%.0f ns per function of %u instructions)\n",
            t_emit / ((double)emits * sum->len), t_emit / emits, sum->len);
     const int maps = 20000;
@@ -275,23 +272,23 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
 
     // fold + dce
     const int folds = 100000;
-    BEST_OF(t_fold, for (int r = 0; r < folds; r++) {
-        MirInst copy[16];
-        MirFunc g = *sum;
-        memcpy(copy, sum->code, sum->len * sizeof(MirInst));
-        g.code = copy;
-        mir_fold(&g);
-        mir_dce(&g);
-        sink = g.len;
-    });
+    BEST_OF(
+        t_fold, for (int r = 0; r < folds; r++) {
+            MirInst copy[16];
+            MirFunc g = *sum;
+            memcpy(copy, sum->code, sum->len * sizeof(MirInst));
+            g.code = copy;
+            mir_fold(&g);
+            mir_dce(&g);
+            sink = g.len;
+        });
     printf("fold + dce       %8.2f ns/instruction   (%.0f ns per function, with malloc)\n",
            t_fold / ((double)folds * sum->len), t_fold / folds);
 
     // the cost of the C path, for scale: emit text, then gcc
     double t0 = now();
     compile_c(sum, "bench_sum2");
-    printf("emit C + gcc -O2 %8.2f ms per function (process start included)\n",
-           (now() - t0) / 1e6);
+    printf("emit C + gcc -O2 %8.2f ms per function (process start included)\n", (now() - t0) / 1e6);
 }
 
 int main(int argc, char **argv)
@@ -306,11 +303,17 @@ int main(int argc, char **argv)
     int64_t base = (int64_t)(uintptr_t)(array + 1) - 8;
     int64_t scratch_addr = (int64_t)(uintptr_t)scratch;
     Case cases[] = {
-        {0, {base, N_SUM}, want_sum}, {1, {0, 0}, 24},  {2, {0, 5}, 105},
-        {2, {1, 5}, 5},               {3, {0, 0}, 2},
-        {4, {100, 58}, 49}, {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
-        {5, {scratch_addr, 10}, 27}, {5, {scratch_addr, -4}, -1},
-        {6, {scratch_addr + 16, 100}, 195}, {6, {scratch_addr + 16, -1}, -7},
+        {0, {base, N_SUM}, want_sum},
+        {1, {0, 0}, 24},
+        {2, {0, 5}, 105},
+        {2, {1, 5}, 5},
+        {3, {0, 0}, 2},
+        {4, {100, 58}, 49},
+        {4, {-5, 1ll << 62}, -5 - (1ll << 62) + 7},
+        {5, {scratch_addr, 10}, 27},
+        {5, {scratch_addr, -4}, -1},
+        {6, {scratch_addr + 16, 100}, 195},
+        {6, {scratch_addr + 16, -1}, -7},
         {7, {0, 0}, 7},
     };
     for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++)

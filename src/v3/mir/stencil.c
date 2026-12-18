@@ -2,8 +2,8 @@
 // (stencils_v3.h, generated); the backend copies the bytes of each instruction's stencil one
 // after the other and fills the holes: slot offsets, constants, branch targets. Nothing here
 // names an instruction. A function's frame is its registers as 8-byte slots; `f` is in rdi.
-#include "v3/mir/mir.h"
 #include "v3/mir/stencil.h"
+#include "v3/mir/mir.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +36,7 @@ static void put32(uint8_t *p, uint32_t v)
 
 typedef struct
 {
-    size_t at;       // the field
+    size_t at; // the field
     int addend;
     uint32_t target; // an instruction index
 } Jump;
@@ -81,8 +81,8 @@ size_t mir_stencil_emit(const MirFunc *f, uint8_t *out, size_t cap)
                 v = (uint64_t)i->k >> 32;
                 break;
             case MIR_RT_CONTINUE:
-                put32(out + n + rel->offset, (uint32_t)(int32_t)((int64_t)s->size + rel->addend -
-                                                                   (int64_t)rel->offset));
+                put32(out + n + rel->offset,
+                      (uint32_t)(int32_t)((int64_t)s->size + rel->addend - (int64_t)rel->offset));
                 continue;
             case MIR_RT_JUMP:
                 jumps[njumps++] = (Jump){n + rel->offset, rel->addend, (uint32_t)i->k};
@@ -110,7 +110,7 @@ size_t mir_stencil_emit(const MirFunc *f, uint8_t *out, size_t cap)
             break;
         }
         put32(out + jumps[j].at, (uint32_t)(int32_t)((int64_t)at[jumps[j].target] +
-                                                       jumps[j].addend - (int64_t)jumps[j].at));
+                                                     jumps[j].addend - (int64_t)jumps[j].at));
     }
     free(at);
     free(jumps);
