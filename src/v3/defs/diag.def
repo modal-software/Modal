@@ -6,7 +6,7 @@
 //
 // status: the process exit status when this is the first error (65 = data error, 66 = no input).
 DIAG(NO_INPUT, 66, "cannot read '{0}'")
-DIAG(USAGE, 64, "usage: modal3 [--tokens|--ast] <file.modal>")
+DIAG(USAGE, 64, "usage: modal3 [--tokens|--ast|--resolve] [--warn] <file.modal>")
 // status 1 (the process's, as v2's) is a mistake in the program's text.
 DIAG(UNTERMINATED_COMMENT, 1, "unterminated block comment (close it with `}-`)")
 DIAG(UNTERMINATED_STRING, 1, "unterminated string literal (close it with a `\"`)")
@@ -117,3 +117,17 @@ DIAG(FORK_READ_AS_BLOCK, 1, "a fork here would be read as a block: put it in par
 DIAG(STAR_ONLY_ON_IMPORT, 1, "`.*` and `.(...)` are only valid on an import")
 DIAG(EXPECTED_PAREN_IMPORT_LIST, 1, "expected ')' to close the import list")
 DIAG(EXPECTED_MEMBER_AFTER_DOT, 1, "expected a member name after '.'")
+
+// ---- resolve: the declarations of one file. Status 0 is a warning: printed with --warn, never a failure
+DIAG(REDECLARED, 1, "'{0}' is already declared at line {1}: give one of them another name")
+DIAG(REDECLARED_ONCE, 1, "'{0}' is already declared at line {1}: only the type-first form `T name(...)` can be overloaded; `name(...): T` and `name := (...)` are defined once")
+DIAG(REDECLARED_PATTERNS, 1, "'{0}' is already declared at line {1} with the same patterns: remove one, or change a pattern")
+DIAG(REDECLARED_TYPES, 1, "'{0}' is already declared at line {1} with the same parameter types: an overload takes other types")
+DIAG(CLAUSE_NEVER_RUNS, 1, "'{0}' is already declared at line {1}, and that definition takes every value, so this clause would never run: clauses are tried in order, put the ones with patterns first")
+DIAG(SELF_TYPE_FOREIGN, 1, "the type of `self` must be this module or a struct declared in this file: a method can only be attached to a type of its own domain")
+DIAG(SELF_TYPE_IN_STRUCT, 1, "inside '{0}', `self` can only be typed as '{0}': write `self` or `self: {0}`")
+DIAG(UNION_SIDE_TWICE, 1, "'{0}' has two sides of one type, {1}: a side is told by its type; give one of them a struct of its own")
+DIAG(FACE_LINE, 1, "a struct needs no face line: its members are public as soon as another domain uses them (std.md §10); remove this line")
+DIAG(CLAUSES_OVERLAP, 1, "this clause takes values the clause at line {0} takes too: clauses take disjoint values; narrow one of the patterns")
+DIAG(CLAUSES_NO_CATCHALL, 1, "'{0}' with {1} argument(s) has clauses with patterns but none after them that takes every value: add one last, e.g. `T {0}(T n): ...`")
+DIAG(CLAUSES_NO_CATCHALL_WARNING, 0, "'{0}' with {1} argument(s): no clause takes the other values, so a call with one does nothing (`nil {0}(T n) {}` last says so)")

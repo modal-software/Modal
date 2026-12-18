@@ -23,6 +23,7 @@ static struct
 } files[MAX_FILES];
 static uint32_t nfiles;
 
+int diag_warnings;
 static int first_status;
 static int reported;
 
@@ -86,20 +87,30 @@ static void print_context(const Span *at, uint32_t line, uint32_t col)
 
 void diag_report(const Diag *d)
 {
+    int warning = diag_table[d->code].status == 0;
+    if (warning && !diag_warnings)
+    {
+        return;
+    }
     if (d->at.end)
     {
         uint32_t line, col;
         diag_position(d->at.file, d->at.start, &line, &col);
-        fprintf(stderr, "\nerror [%s:%u:%u]: ", files[d->at.file].name, line, col);
+        fprintf(stderr, "\n%s [%s:%u:%u]: ", warning ? "warning" : "error", files[d->at.file].name,
+                line, col);
         print_text(d);
         fputc('\n', stderr);
         print_context(&d->at, line, col);
     }
     else
     {
-        fputs("error: ", stderr);
+        fputs(warning ? "warning: " : "error: ", stderr);
         print_text(d);
         fputc('\n', stderr);
+    }
+    if (warning)
+    {
+        return;
     }
     if (!reported++)
     {

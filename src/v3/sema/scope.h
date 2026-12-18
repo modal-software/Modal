@@ -1,0 +1,59 @@
+// scope.h (v3): symbols and the scopes that hold them. A scope is a hash table of chains, sized
+// once from the number of declarations it will hold and cut from the phase's region; a lookup
+// compares the name's text, so no name is interned. The newest symbol of a name is found first.
+#ifndef MODAL_V3_SCOPE_H
+#define MODAL_V3_SCOPE_H
+
+#include "v3/ast/ast.h"
+#include "v3/base/region.h"
+
+typedef enum
+{
+    SYM_NONE,
+    SYM_STRUCT,
+    SYM_FIELD,
+    SYM_METHOD, // a function: callable, the first of its overloads
+    SYM_CONST,  // a value, or a name for a type (`text: []u8`)
+    SYM_IMPORT,
+    SYM_TYPEFN, // `vec(T: type): struct { ... }`: a function that gives a type
+} SymKind;
+
+enum
+{
+    SYM_F_MUT = 1u << 0, // a mutable field or variable; for a method, type-first: overloadable
+    SYM_F_REGISTERS = 1u << 1, // a struct with a field placed at an offset (`u32 dr @ 0x00`)
+};
+
+typedef struct Scope Scope;
+typedef struct Sym Sym;
+
+struct Sym
+{
+    uint8_t kind; // SymKind
+    uint8_t flags;
+    uint32_t id;      // the order of declaration
+    uint32_t tok;     // the token that names it
+    uint32_t hash;    // of the name
+    const char *name; // in the source, not NUL-terminated
+    uint32_t len;
+    Sym *owner; // the struct it is a member of
+    Node *decl;
+    Scope *members;     // a struct's scope
+    Sym *next;          // in its bucket
+    Sym *next_overload; // the next definition of the same name (of one `T name(...)`)
+};
+
+struct Scope
+{
+    Sym *owner;
+    Sym **buckets;
+    uint32_t mask;
+};
+
+uint64_t sym_hash(const void *data, size_t len, uint64_t seed);
+
+Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets); // a power of two at least nbuckets
+Sym *scope_find(const Scope *s, const char *name, uint32_t len);
+void scope_insert(Scope *s, Sym *sym);
+
+#endif
