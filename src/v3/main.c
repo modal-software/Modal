@@ -1,6 +1,7 @@
-// main.c (v3): the driver. Stage 0: reads the file into the source region.
+// main.c (v3): the driver. Reads the file into the source region, then does what the flag says.
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
+#include "v3/syntax/token.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -29,20 +30,73 @@ static const char *read_file(const char *path, size_t *len)
     return buf;
 }
 
+// --tokens: one line per token, for checking the scanner.
+static void print_tokens(uint32_t file, const char *src, const TokenList *toks)
+{
+    for (uint32_t i = 0; i < toks->len; i++)
+    {
+        const Token *t = &toks->data[i];
+        uint32_t line, col;
+        diag_position(file, t->start, &line, &col);
+        printf("%u:%u %s%s", line, col, token_info[t->kind].name, t->nl ? " (nl)" : "");
+        if (t->kind != TOK_EOF)
+        {
+            printf(" \"%.*s\"", (int)t->len, tok_text(src, t));
+        }
+        putchar('\n');
+    }
+}
+
 int main(int argc, char **argv)
 {
-    if (argc != 2)
+    enum
+    {
+        CHECK,
+        TOKENS,
+        AST
+    } mode = CHECK;
+    const char *path = NULL;
+    for (int i = 1; i < argc; i++)
+    {
+        if (strcmp(argv[i], "--tokens") == 0)
+        {
+            mode = TOKENS;
+        }
+        else if (strcmp(argv[i], "--ast") == 0)
+        {
+            mode = AST;
+        }
+        else if (argv[i][0] == '-' || path)
+        {
+            diag_report(&(Diag){.code = DIAG_USAGE});
+            return diag_status();
+        }
+        else
+        {
+            path = argv[i];
+        }
+    }
+    if (!path)
     {
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
     size_t len = 0;
-    const char *src = read_file(argv[1], &len);
+    const char *src = read_file(path, &len);
     if (!src)
     {
-        diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {argv[1]}});
+        diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});
         return diag_status();
     }
-    (void)src;
-    return 0;
+    uint32_t file = diag_add_file(path, src, len);
+
+    TokenList toks;
+    scan(file, src, len, &toks);
+    if (mode == TOKENS)
+    {
+        print_tokens(file, src, &toks);
+        return diag_status();
+    }
+    (void)mode;
+    return diag_status();
 }

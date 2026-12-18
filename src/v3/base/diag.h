@@ -2,6 +2,7 @@
 #ifndef MODAL_V3_DIAG_H
 #define MODAL_V3_DIAG_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum
@@ -12,7 +13,8 @@ typedef enum
     DIAG__COUNT,
 } DiagCode;
 
-// Where: a file and a byte range in it (line and column are computed when printed).
+// Where: a file and a byte range in it (line and column are computed when printed). A Span with
+// end 0 is "nowhere in particular" (a usage error, an unreadable file).
 typedef struct
 {
     uint32_t file;
@@ -28,8 +30,17 @@ typedef struct
     const char *args[DIAG_MAX_ARGS];
 } Diag;
 
-// Print the diagnostic and remember its status for diag_status.
+// A file whose text diagnostics point into: the id goes in Span.file. The name and the text must
+// outlive the compilation (the text is in REGION_SOURCE).
+uint32_t diag_add_file(const char *name, const char *src, size_t len);
+
+// Print the diagnostic and remember its status for diag_status. With a span, the header is
+// `error [file:line:column]: text` followed by the source line and a caret under the start: the
+// line and column are computed here, from the span, and nowhere else.
 void diag_report(const Diag *d);
+
+// Line and column (1-based) of a byte offset in a registered file.
+void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col);
 int diag_status(void); // 0 when nothing was reported
 int diag_count(void);
 

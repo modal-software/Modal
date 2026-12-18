@@ -6,4 +6,11 @@
 //
 // status: the process exit status when this is the first error (65 = data error, 66 = no input).
 DIAG(NO_INPUT, 66, "cannot read '{0}'")
-DIAG(USAGE, 64, "usage: modal3 <file.modal>")
+DIAG(USAGE, 64, "usage: modal3 [--tokens|--ast] <file.modal>")
+// status 1 (the process's, as v2's) is a mistake in the program's text.
+DIAG(UNTERMINATED_COMMENT, 1, "unterminated block comment (close it with `}-`)")
+DIAG(UNTERMINATED_STRING, 1, "unterminated string literal (close it with a `\"`)")
+DIAG(UNEXPECTED_CHAR, 1, "unexpected character '{0}'")
+DIAG(NESTED_TOO_DEEP, 1, "brackets are nested too deeply (limit is {0} levels)")
+DIAG(UNBALANCED, 1, "unbalanced '{0}': there is no '{1}' to close")
+DIAG(NEVER_CLOSED, 1, "'{0}' is never closed: add a '{1}'")
