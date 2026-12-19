@@ -976,6 +976,14 @@ static Shape shape_of(Lw *w, Sym *fn)
     {
         sh.ret = T_VOID; // `nil f()`: nothing is given
     }
+    if (typed_is_union(w->t, sh.ret)) // nil is one of its sides
+    {
+        if (sh.fails)
+        {
+            unsupported(w, "a union that can also fail");
+        }
+        sh.nil = 0;
+    }
     sh.two = (sh.fails || sh.nil) && sh.ret != T_ERROR && sh.ret != T_NONE && sh.ret != T_EXTERN;
     if (sh.two)
     {
@@ -1170,8 +1178,7 @@ static int global_literal(Lw *w, Sym *s, Val *out)
 // Where side `side` of the union `st` lies in the struct at `base`; the word when side is -1.
 static Place union_place(Lw *w, uint32_t base, Sym *st, int side)
 {
-    Sym *f = typed_union_field(w->t, st, side);
-    int idx = f ? typed_field_index(w->t, st, f) : -1;
+    int idx = typed_union_index(w->t, st, side);
     if (idx < 0)
     {
         unsupported(w, "a union side with no field");
@@ -1191,7 +1198,7 @@ static Val union_make(Lw *w, TypeId ut, int side, Val v)
     Sym *st = typed_struct_of(w->t, ut);
     uint32_t slot = slot_addr(w, ut);
     emit(w, MIR_zero, 0, slot, 0, size_of(w, ut));
-    if (typed_union_field(w->t, st, side))
+    if (typed_union_index(w->t, st, side) >= 0)
     {
         place_store(w, union_place(w, slot, st, side), v);
     }
@@ -1541,9 +1548,8 @@ static Val zero_value(Lw *w, TypeId t)
     return (Val){t, slot, 1};
 }
 
-static Val lower_struct_lit(Lw *w, const Node *n)
+static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
 {
-    TypeId t = typed_type(w->t, n);
     Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
     if (!st || n->aux == 1 || n->aux == 2)
     {
@@ -2095,15 +2101,20 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
     TypeId nt = typed_type(w->t, n);
     int side = typed_side(w->t, n);
+    if (side && w->f.sided != n && want != T_NONE && !typed_is_union(w->t, nt) &&
+        typed_is_union(w->t, want))
+    {
+        nt = want; // the check types the value as the side; the union is where it goes
+    }
     if (side && w->f.sided != n && nt != T_NONE && typed_is_union(w->t, nt)) // a side of a union
     {
         Sym *st = typed_struct_of(w->t, nt);
-        Sym *f = typed_union_field(w->t, st, side - 1);
+        int fi = typed_union_index(w->t, st, side - 1);
         w->f.sided = n;
         Val v;
-        if (f)
+        if (fi >= 0)
         {
-            v = lower_expr(w, n, typed_field_type(w->t, st, (uint32_t)typed_field_index(w->t, st, f)));
+            v = lower_expr(w, n, typed_field_type(w->t, st, (uint32_t)fi));
         }
         else
         {
@@ -2111,6 +2122,14 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
         }
         w->f.sided = NULL;
         return union_make(w, nt, side - 1, v);
+    }
+    if (w->f.sided == n) // the value of the side itself
+    {
+        nt = want;
+        if (n->kind == AST_NumberLit && want != T_NONE)
+        {
+            return coerce_literal(w, n, want);
+        }
     }
     if (n->kind == AST_Match)
     {
@@ -2147,7 +2166,7 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
         {
             return zero_value(w, nt != T_NONE ? nt : want);
         }
-        return lower_struct_lit(w, n);
+        return lower_struct_lit(w, n, w->f.sided == n && want != T_NONE ? want : typed_type(w->t, n));
     case AST_NumberLit:
         unsupported(w, "a number that is not an integer");
     default:
@@ -2678,7 +2697,7 @@ static int arm_given(Lw *w, const Node *res, const Node *pat, const Subject *sub
         return 0;
     }
     Sym *st = typed_struct_of(w->t, subs[0].type);
-    if (!typed_union_field(w->t, st, side))
+    if (typed_union_index(w->t, st, side) < 0)
     {
         unsupported(w, "a function given nil");
     }
@@ -2863,7 +2882,12 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
         }
         place(w, &next);
     }
-    if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms) // what no arm takes passes on
+    if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms && ns == 1 &&
+        typed_is_union(w->t, subs[0].type) && subs[0].type != rt)
+    {
+        // the arms take every side, and the value is not a union: nothing passes on
+    }
+    else if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms) // what no arm takes passes on
     {
         if (ns != 1 || to_mem)
         {

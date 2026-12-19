@@ -319,7 +319,21 @@ int typed_is_union(const Typed *t, TypeId type)
     return union_type(t->c, type);
 }
 
-Sym *typed_union_field(const Typed *t, Sym *st, int side)
+// The index among st's fields of the one for `side` (-1: the word); -1 if it has none (nil).
+int typed_union_index(const Typed *t, Sym *st, int side)
 {
-    return union_field(t->c, st, side, NULL);
+    (void)t;
+    int nil = union_nil(st), k = 0, idx = 0;
+    for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
+    {
+        int word = m->FieldDecl.type->kind == AST_Side;
+        k += !word && k == nil;
+        if (word ? side == -1 : side == k)
+        {
+            return idx;
+        }
+        k += !word;
+        idx++;
+    }
+    return -1;
 }

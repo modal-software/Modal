@@ -54,7 +54,7 @@ int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *typ
 int typed_opened(const Typed *t, const Node *n);
 // A union is a struct with a field per side (nil has none) and, last, the side word.
 int typed_is_union(const Typed *t, TypeId type);
-Sym *typed_union_field(const Typed *t, Sym *st, int side); // side -1: the word; NULL: nil's
+int typed_union_index(const Typed *t, Sym *st, int side); // side -1: the word; -1: nil's (none)
 
 // ---- declarations
 const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
