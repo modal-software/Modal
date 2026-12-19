@@ -242,6 +242,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         {
             return prim;
         }
+        TypeId bound = bound_type(c, home, tok);
+        if (bound != T_NONE)
+        {
+            return bound; // `a: T` in a specialization: the type T was given
+        }
         if (is_self_tok(home, tok))
         {
             return owner ? type_make(ts, T_PTR, type_sym(ts, T_STRUCT, owner)) : T_MODULE;
@@ -362,9 +367,15 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
         // `(k: u64): k * limit`: the expression's type, once its body is checked
         return fn->vstate == 2 ? fn->vtype : T_NONE;
     }
+    const Spec *saved = c->binding;
+    if (!fn_is_literal(fn))
+    {
+        c->binding = spec_of(c, fn);
+    }
     c->resolving_signature++;
     TypeId t = resolve_type(c, home_of(c, fn), sig ? sig->Sig.ret : NULL, fn->owner, 0);
     c->resolving_signature--;
+    c->binding = saved;
     return t;
 }
 

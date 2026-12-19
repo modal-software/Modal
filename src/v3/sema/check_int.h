@@ -351,20 +351,18 @@ void fnlit_leave(Ck *c);                              // ... and ends
 int fn_is_literal(const Sym *fn);
 
 // ---- functions made once per type (generic.c)
-GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not generic (made once per type at its calls)
-const Spec *spec_of(const Sym *fn);      // the specialization a symbol is, or NULL
-Sym *specialize(Ck *c, Sym *fn, Node *args, uint32_t at); // the function for this call's types
+GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not (yet) one made once per type at its calls
+const Spec *spec_of(const Ck *c, const Sym *fn); // the specialization a symbol is, or NULL
+Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
+int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave
 void specs_drain(Ck *c); // check the specializations made, each once
 TypeId bound_type(Ck *c, const Mod *home, uint32_t tok); // T of the specialization being read
-int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // `xs.len`, a number given
+int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // a number a call gave
 TypeId sym_param_type(Ck *c, Sym *fn, const Node *param); // a parameter, under fn's bindings
-TypeId length_param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud);
-const Node *length_slice_node(const Mod *home, const Node *param);
 void begin_unit(Ck *c, Mod *m);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);
-TypeId check_type_arg(Ck *c, Node *n); // an argument taken as a type
 void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym);
 void ck_note_out(Ck *c, uint32_t category);
 

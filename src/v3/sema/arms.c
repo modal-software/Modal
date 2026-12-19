@@ -269,14 +269,13 @@ static int match_subjects(Ck *c, Node *m, TypeId *types, const Node **params, in
         return 0;
     }
     int k = 0;
-    Mod *home = mod_at(c->ms, c->fn->unit);
     for (const Node *p = fn_params(c, c->fn); p && k < cap; p = p->next)
     {
         if (is_param_skipped(c, p))
         {
             continue;
         }
-        types[k] = param_type(c, home, p, c->fn->owner, 0);
+        types[k] = sym_param_type(c, c->fn, p);
         params[k++] = p;
     }
     return k;
@@ -562,7 +561,7 @@ TypeId check_error_match(Ck *c, Node *m)
             Sym *f = type_symbol(&c->ts, t);
             const Node *p = f ? fn_params(c, f) : NULL;
             if (!p || p->next ||
-                !fits(c, vt, param_type(c, mod_at(c->ms, f->unit), p, f->owner, 0)))
+                !fits(c, vt, sym_param_type(c, f, p)))
             {
                 ck_error(c, DIAG_ERRARM_FN_PARAM, r->tok, ck_type(c, vt), NULL, NULL, NULL);
             }

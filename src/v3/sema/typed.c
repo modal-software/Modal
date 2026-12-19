@@ -67,7 +67,7 @@ Node *typed_fn_params(const Typed *t, const Sym *fn)
 
 int typed_fn_is_generic(const Typed *t, Sym *fn)
 {
-    return fn_is_generic(t->c, fn);
+    return spec_of(t->c, fn) || fn_is_generic(t->c, fn); // (a specialization: the lowering has none yet)
 }
 
 TypeId typed_ret_type(const Typed *t, Sym *fn)
@@ -102,7 +102,7 @@ int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *typ
 
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param)
 {
-    return param_type(t->c, mod_at(t->c->ms, fn->unit), param, fn->owner, 0);
+    return sym_param_type(t->c, fn, param);
 }
 
 TypeId typed_value_type(const Typed *t, Sym *s)
@@ -283,14 +283,12 @@ int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type,
 Sym *typed_next_clause(const Typed *t, Sym *fn)
 {
     Ck *c = t->c;
-    Mod *home = mod_at(c->ms, fn->unit);
     for (Sym *s = fn->next_overload; s; s = s->next_overload)
     {
         const Node *pa = fn_params(c, fn), *pb = fn_params(c, s);
-        Mod *hb = mod_at(c->ms, s->unit);
         for (; pa && pb; pa = pa->next, pb = pb->next)
         {
-            if (param_type(c, home, pa, fn->owner, 0) != param_type(c, hb, pb, s->owner, 0))
+            if (sym_param_type(c, fn, pa) != sym_param_type(c, s, pb))
             {
                 break;
             }

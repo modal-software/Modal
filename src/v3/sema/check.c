@@ -418,11 +418,10 @@ static int takes_count(Ck *c, Sym *fn, int argc)
 // Do two definitions of one name take the same parameter types (one group of clauses)?
 static int same_group(Ck *c, Sym *a, Sym *b)
 {
-    Mod *ha = mod_at(c->ms, a->unit), *hb = mod_at(c->ms, b->unit);
     const Node *pa = fn_params(c, a), *pb = fn_params(c, b);
     for (; pa && pb; pa = pa->next, pb = pb->next)
     {
-        if (param_type(c, ha, pa, a->owner, 0) != param_type(c, hb, pb, b->owner, 0))
+        if (sym_param_type(c, a, pa) != sym_param_type(c, b, pb))
         {
             return 0;
         }
@@ -471,12 +470,11 @@ static int typed_overloads(Ck *c, Sym *first, int argc)
 
 static void param_list_text(Ck *c, Sym *fn, char *buf, size_t cap)
 {
-    Mod *home = mod_at(c->ms, fn->unit);
     size_t n = (size_t)snprintf(buf, cap, "(");
     for (const Node *p = fn_params(c, fn); p && n < cap; p = p->next)
     {
         n += (size_t)snprintf(buf + n, cap - n, "%s%s", p == fn_params(c, fn) ? "" : ", ",
-                              ck_type(c, param_type(c, home, p, fn->owner, 0)));
+                              ck_type(c, sym_param_type(c, fn, p)));
     }
     if (n < cap)
     {
@@ -688,7 +686,14 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         {
             param = param->next; // the call leaves it out: it is the caller's own
         }
-        TypeId pt = param ? param_type(c, home, param, fn->owner, 0) : T_NONE;
+        const Spec *made = fn ? spec_of(c, fn) : NULL;
+        if (param && made && spec_type_param(made, param))
+        {
+            check_expr(c, a); // a type the call gave: the specialization is for it (generic.c)
+            param = param->next;
+            continue;
+        }
+        TypeId pt = param ? sym_param_type(c, fn, param) : T_NONE;
         if (param && a->kind == AST_StructLit &&
             a->aux == 3) // `sum({})`: the parameter's zero value
         {
@@ -841,12 +846,11 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
             {
                 continue;
             }
-            Mod *home = mod_at(c->ms, s->unit);
             const Node *p = fn_params(c, s);
             int i = 0;
             for (Node *a = args; a && p && ok; a = a->next, p = p->next, i++)
             {
-                TypeId pt = param_type(c, home, p, s->owner, 0);
+                TypeId pt = sym_param_type(c, s, p);
                 ok = fits(c, types[i], pt) && in_bounds(c, a, pt);
             }
             if (ok)
@@ -895,11 +899,21 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     {
         ck_error(c, DIAG_COMPILER_ONLY_FUNCTION, at, ck_text(c->m, at), NULL, NULL, NULL);
     }
-    if (fn && fn_is_generic(c, fn)) // made once per type at its calls (3d)
+    if (fn && !spec_of(c, fn) && fn_is_generic(c, fn)) // made once per type at its calls
     {
-        ck_note_out(c, OUT_TYPEFNS);
-        check_args(c, args, NULL, NULL, 0);
-        return T_EXTERN;
+        GenericInfo *g = generic_of(c, fn);
+        if (!g)
+        {
+            ck_note_out(c, OUT_TYPEFNS); // (a kind of generic not made yet: 3d)
+            check_args(c, args, NULL, NULL, 0);
+            return T_EXTERN;
+        }
+        fn = specialize(c, fn, g, args, at);
+        if (!fn)
+        {
+            check_args(c, args, NULL, NULL, 0);
+            return T_NONE;
+        }
     }
     int fills = fn && count_contexts(c, fn) && argc < arity_of(c, fn);
     if (fills && !fill_contexts(c, fn, at))
@@ -2405,10 +2419,9 @@ static int bindable_call(Ck *c, Node *call)
     {
         return 0; // `T.m()`: a fresh value per call, not one bound
     }
-    Mod *home = mod_at(c->ms, fn->unit);
     for (const Node *p = fn_params(c, fn); p; p = p->next)
     {
-        if (type_kind(&c->ts, param_type(c, home, p, fn->owner, 0)) == T_ARRAY)
+        if (type_kind(&c->ts, sym_param_type(c, fn, p)) == T_ARRAY)
         {
             ck_error(c, DIAG_CALL_BOUND_ARRAY, call->tok, NULL, NULL, NULL, NULL);
             return -1;
@@ -2735,9 +2748,12 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
 {
     Node *f = decl->kind == AST_Define ? decl->Define.value : decl;
     Node *sig = f->kid[1];
-    if (sym && sym->kind == SYM_METHOD && fn_is_generic(c, sym))
+    if (sym && sym->kind == SYM_METHOD && !spec_of(c, sym) && fn_is_generic(c, sym))
     {
-        ck_note_out(c, OUT_TYPEFNS); // made once per type at its calls (3d)
+        if (!generic_of(c, sym)) // (made once per type at its calls: only its specializations)
+        {
+            ck_note_out(c, OUT_TYPEFNS);
+        }
         return;
     }
     Sym *saved_owner = c->owner, *saved_fn = c->fn;
@@ -3413,6 +3429,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    specs_drain(c); // the functions made once per type, each once, where its generic is written
     // Here every body is checked and the facts a body decides on its own are settled (moves, memory
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
