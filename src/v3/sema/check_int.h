@@ -367,6 +367,8 @@ int fn_is_literal(const Sym *fn);
 // ---- functions made once per type (generic.c)
 GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not (yet) one made once per type at its calls
 const Spec *spec_of(const Ck *c, const Sym *fn); // the specialization a symbol is, or NULL
+int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out);
+uint32_t spec_clause(const Ck *c, uint32_t i);
 Sym *spec_sym(const Ck *c, uint32_t i); // the i-th specialization made, in the order they were
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
 int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave

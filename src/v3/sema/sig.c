@@ -368,17 +368,25 @@ void sig_print(Ck *c)
             }
             sig_line_of(c, u, "  ", s->decl, (Sym *)s, NULL);
         }
-        for (uint32_t k = 0; k < c->specs.len; k++) // the made ones, under their generics
+        // the made ones, under their generics: v2 makes a function's next clause when it checks the
+        // one before, so the first clauses come first, then the second ones
+        for (uint32_t rank = 0, more = 1; more; rank++)
         {
-            Sym *sp = spec_sym(c, k);
-            if (sp->unit != u->id)
+            more = 0;
+            for (uint32_t k = 0; k < c->specs.len; k++)
             {
-                continue;
+                Sym *sp = spec_sym(c, k);
+                uint32_t at = sp->unit == u->id ? spec_clause(c, k) : 0;
+                more |= sp->unit == u->id && at > rank;
+                if (sp->unit != u->id || at != rank)
+                {
+                    continue;
+                }
+                char text[300];
+                spec_text(c, sp, text, sizeof text);
+                sig_line("    ", text, fn_kind(c, sp));
+                sig_effects(c, sp, "        ");
             }
-            char text[300];
-            spec_text(c, sp, text, sizeof text);
-            sig_line("    ", text, fn_kind(c, sp));
-            sig_effects(c, sp, "        ");
         }
         if (header)
         {

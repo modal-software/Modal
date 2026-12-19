@@ -3416,6 +3416,43 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    if (sig) // --sig lists std's functions with what they do: its bodies, checked without a word
+    {
+        uint32_t out_was = c->out;
+        int errors_was = c->errors;
+        c->quiet++;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            Mod *m = mod_at(ms, i);
+            if (m->broken || !m->in_std || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+            {
+                check_decl_pass(c, d, NULL);
+            }
+        }
+        for (uint32_t k = 0; k < norder; k++)
+        {
+            Mod *m = mod_at(ms, order[k]);
+            if (m->broken || !m->in_std || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            Node **decls;
+            uint32_t nd = body_order(c, &decls);
+            for (uint32_t i = 0; i < nd; i++)
+            {
+                check_body_decl(c, decls[i], NULL);
+            }
+        }
+        c->quiet--;
+        c->out = out_was;
+        c->errors = errors_was;
+    }
     for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
     {
         done = c->specs.len + c->made.len;

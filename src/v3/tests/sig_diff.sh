@@ -23,12 +23,17 @@ fi
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 # (what the program prints while it is compiled comes before the first "== " line: not the contract)
 body() { sed -n -e '/^== /,$p' "$1" | grep -a -v '^ok: ' | sed -e "s|$PWD|PWD|g"; }
-covered=0 same=0 out=0 diffs=()
+# v2 prints the name of a function literal in a "through '...'" reason from a token that is gone with
+# the literal's body (check.c sema_effect_reason lacks the "a function literal" case pw_source has):
+# what it prints is not defined, so these files are counted apart, not compared.
+KNOWN_V2_BUG=" examples/run/closures.modal "
+covered=0 same=0 out=0 known=0 diffs=()
 for f in "${files[@]}"; do
     cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
     [ "$cat" != "-" ] && [ -n "$cat" ] && { out=$((out + 1)); continue; }
     MODAL_STD=$PWD/std timeout 30 "$ORACLE" $mode "$f" >"$tmp/o.out" 2>/dev/null; s2=$?
     [ $s2 -ne 0 ] && continue # a rejected program has no contract
+    case "$KNOWN_V2_BUG" in *" $f "*) known=$((known + 1)); continue;; esac
     covered=$((covered + 1))
     timeout 60 "$V3" $mode "$f" >"$tmp/v3.out" 2>/dev/null
     if [ "$(body "$tmp/o.out")" == "$(body "$tmp/v3.out")" ]; then
@@ -37,6 +42,6 @@ for f in "${files[@]}"; do
         diffs+=("$f: $(diff <(body "$tmp/o.out") <(body "$tmp/v3.out") | grep -a -m1 '^[<>]')")
     fi
 done
-echo "sig_diff $mode: ${#files[@]} files: $covered covered ($same same, ${#diffs[@]} different), $out out"
+echo "sig_diff $mode: ${#files[@]} files: $covered covered ($same same, ${#diffs[@]} different), $out out, $known known v2 bug"
 [ $verbose -eq 1 ] && for d in "${diffs[@]}"; do echo "  DIFF $d"; done
 [ ${#diffs[@]} -eq 0 ]
