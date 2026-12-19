@@ -231,6 +231,18 @@ static const char runtime_text[] =
     "    else m_write_uint((uint64_t)n);\n}\n"
     "static void m_write_bool(int b) { b ? m_write_str((const uint8_t *)\"true\", 4) : "
     "m_write_str((const uint8_t *)\"false\", 5); }\n"
+    "typedef void (*m_sink)(int64_t, uint8_t);\n"
+    "static void m_sink_str(int64_t o, m_sink p, const uint8_t *s, uint64_t n)\n{\n"
+    "    for (uint64_t i = 0; i < n; i++) p(o, s[i]);\n}\n"
+    "static void m_sink_uint(int64_t o, m_sink p, uint64_t n)\n{\n    uint8_t b[24];\n"
+    "    int i = 24;\n    do { b[--i] = (uint8_t)('0' + n % 10); n /= 10; } while (n);\n"
+    "    while (i < 24) p(o, b[i++]);\n}\n"
+    "static void m_sink_int(int64_t o, m_sink p, int64_t n)\n{\n"
+    "    if (n < 0) { p(o, '-'); m_sink_uint(o, p, 0 - (uint64_t)n); }\n"
+    "    else m_sink_uint(o, p, (uint64_t)n);\n}\n"
+    "static void m_sink_bool(int64_t o, m_sink p, int b)\n{\n"
+    "    if (b) m_sink_str(o, p, (const uint8_t *)\"true\", 4);\n"
+    "    else m_sink_str(o, p, (const uint8_t *)\"false\", 5);\n}\n"
     "static void m_trap(const char *m) __attribute__((noreturn));\n"
     "static void m_trap(const char *m)\n{\n    mrt_flush();\n"
     "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
@@ -280,6 +292,41 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         fputs(";\n", out);
     }
     fputc('\n', out);
+    // the put methods the program's `out` is written through (m_put[k] is function k)
+    {
+        uint8_t *sunk = calloc(p->nfuncs ? p->nfuncs : 1, 1);
+        int any = 0;
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
+            {
+                uint16_t op = p->funcs[i].code[pc].op;
+                if (op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int ||
+                    op == MIR_sk_bool || op == MIR_sk_str)
+                {
+                    sunk[p->funcs[i].code[pc].k] = 1;
+                    any = 1;
+                }
+            }
+        }
+        for (uint32_t i = 0; i < p->nfuncs; i++) // (an adapter: bytes, not words)
+        {
+            if (sunk[i])
+            {
+                fprintf(out, "static void m_put%u(int64_t o, uint8_t b) { f%u(o, b); }\n", i, i);
+            }
+        }
+        fputs("static const m_sink m_put[] = {", out);
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            if (sunk[i])
+            {
+                fprintf(out, "[%u] = m_put%u,", i, i);
+            }
+        }
+        fputs(any ? "};\n" : "0};\n", out);
+        free(sunk);
+    }
     emit_ops(out, 0);
     emit_ops(out, 1);
     for (uint32_t i = 0; i < p->nfuncs; i++)

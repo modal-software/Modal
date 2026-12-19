@@ -828,6 +828,7 @@ typedef enum
     CALL_PRINT,
     CALL_WRITE,
     CALL_CONVERT,
+    CALL_SYSPUT,
     CALL_OTHER
 } CallKind;
 
@@ -886,6 +887,11 @@ static Callee callee_of(Lw *w, const Node *call)
             r.kind = CALL_PRINT;
             return r;
         }
+        if (typed_is_std(w->t, s, "sys", "put"))
+        {
+            r.kind = CALL_SYSPUT;
+            return r;
+        }
         Sym *target = typed_target(w->t, s);
         if (target && target->kind == SYM_METHOD)
         {
@@ -914,24 +920,62 @@ static Callee callee_of(Lw *w, const Node *call)
     return r;
 }
 
+// The `put(self: out, b: u8)` of a struct `out` (or a pointer to one): where print's bytes go.
+static Sym *out_put_method(Lw *w, TypeId t)
+{
+    if (t == T_NONE || t == T_EXTERN)
+    {
+        return NULL;
+    }
+    Sym *st = typed_struct_of(w->t, t);
+    if (!st || st->len != 3 || memcmp(st->name, "out", 3))
+    {
+        return NULL;
+    }
+    for (Sym *m = scope_find(st->members, "put", 3); m;
+         m = m->kind == SYM_METHOD ? m->next_overload : NULL)
+    {
+        if (m->kind == SYM_METHOD && count_nodes(typed_fn_params(w->t, m)) == 1)
+        {
+            return m;
+        }
+    }
+    return NULL;
+}
+
 // ---- the reach pass -----------------------------------------------------------------------------
 
 typedef struct
 {
     Lw *w;
-    int bad;
+    Sym *put; // the put of the `out` the function holds (a local or a parameter), once seen
 } ReachCtx;
 
 static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
     ReachCtx *rc = ctx;
+    Lw *w = rc->w;
+    if (n->kind == AST_Define && is_word(w, n->tok, "out"))
+    {
+        Sym *put = out_put_method(w, typed_type(w->t, n));
+        rc->put = put ? put : rc->put;
+    }
+    else if (n->kind == AST_FieldDecl && is_word(w, n->tok, "out"))
+    {
+        Sym *put = out_put_method(w, typed_resolve(w->t, w->f.m, n->FieldDecl.type, NULL));
+        rc->put = put ? put : rc->put;
+    }
     if (n->kind == AST_Call)
     {
-        Callee c = callee_of(rc->w, n);
+        Callee c = callee_of(w, n);
         if (c.kind == CALL_FN)
         {
-            fn_add(rc->w, c.fn);
+            fn_add(w, c.fn);
+        }
+        else if ((c.kind == CALL_PRINT || c.kind == CALL_WRITE) && rc->put)
+        {
+            fn_add(w, rc->put);
         }
     }
     return 0;
@@ -954,7 +998,15 @@ static void reach(Lw *w, Sym *main_fn)
             fn_add(w, nx);
         }
         w->f.m = w->fns.data[i].m;
-        ReachCtx rc = {w, 0};
+        ReachCtx rc = {w, NULL};
+        for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
+        {
+            if (p->Param.type && is_word(w, p->tok, "out"))
+            {
+                Sym *put = out_put_method(w, typed_param_type(w->t, s, p));
+                rc.put = put ? put : rc.put;
+            }
+        }
         ast_walk(f->kid[1], reach_visit, &rc);
     }
 }
@@ -1029,16 +1081,23 @@ static int global_literal(Lw *w, Sym *s, Val *out)
     return 0;
 }
 
+// What a name holds: a number is its register, anything in memory its address (a number whose
+// address is taken lives in memory, and is read from there).
+static Val var_value(Lw *w, const Var *v)
+{
+    if (v->mem && !is_mem(w, v->type))
+    {
+        return place_load(w, place_mem(v->reg, 0, v->type));
+    }
+    return (Val){v->type, v->reg, 0};
+}
+
 static Val lower_ident(Lw *w, const Node *n, TypeId want)
 {
     Var *v = var_find(w, n->tok);
     if (v)
     {
-        if (v->mem && !is_mem(w, v->type)) // a number whose address is taken
-        {
-            return place_load(w, place_mem(v->reg, 0, v->type));
-        }
-        return (Val){v->type, v->reg, 0};
+        return var_value(w, v);
     }
     if (is_word(w, n->tok, "true") || is_word(w, n->tok, "false"))
     {
@@ -1578,6 +1637,7 @@ static Val lower_selector(Lw *w, const Node *n)
 }
 
 static void lower_print(Lw *w, const Node *call, int newline);
+static Val lower_sysput(Lw *w, const Node *call);
 
 // A value as the memory a callee may take and write: a copy, unless it is already one's own.
 static uint32_t owned_copy(Lw *w, Val v)
@@ -1593,9 +1653,9 @@ static uint32_t owned_copy(Lw *w, Val v)
 }
 
 // The register that carries `v` as the parameter of type `pt`.
-static uint32_t as_argument(Lw *w, Val v, TypeId pt)
+static uint32_t as_argument(Lw *w, Val v, TypeId pt, int context)
 {
-    if (!is_mem(w, pt))
+    if (!is_mem(w, pt) || context) // (a context is a reference: the callee's writes reach the caller's)
     {
         return v.reg;
     }
@@ -1645,11 +1705,17 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     }
     const Node *params = typed_fn_params(w->t, fn);
     const Node *a = call->Call.args;
+    int arity = count_nodes(params), contexts = 0;
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
+        contexts += (p->flags & AST_F_CONTEXT) != 0;
+    }
+    int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
+    for (const Node *p = params; p; p = p->next)
+    {
+        if (!p->Param.type)
         {
-            unsupported(w, "a parameter that is a context");
+            unsupported(w, "a parameter with no type");
         }
         TypeId pt = typed_param_type(w->t, fn, p);
         if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
@@ -1657,7 +1723,16 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
             unsupported(w, "a parameter type this stage does not cover");
         }
         Val v;
-        if (a)
+        if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
+        {
+            Var *held = var_find(w, p->tok);
+            if (!held)
+            {
+                unsupported(w, "a context the caller does not hold");
+            }
+            v = var_value(w, held);
+        }
+        else if (a)
         {
             v = lower_expr(w, a, pt);
             a = a->next;
@@ -1673,7 +1748,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         {
             unsupported(w, "a call with more than 60 values");
         }
-        args[n++] = as_argument(w, v, pt);
+        args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0);
     }
     for (uint32_t i = 0; i < n; i++)
     {
@@ -1720,6 +1795,8 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         return void_val();
     case CALL_CONVERT:
         return lower_convert(w, n, c);
+    case CALL_SYSPUT:
+        return lower_sysput(w, n);
     case CALL_FN:
         return lower_call_fn(w, n, c, want);
     default:
@@ -2058,23 +2135,44 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
 
 // ---- print --------------------------------------------------------------------------------------
 
-static void write_value(Lw *w, const Node *a)
+// Where print's bytes go: the system output, or the put method of the program's `out`.
+typedef struct
 {
-    TypeId t = typed_type(w->t, a);
+    uint32_t put; // the function that takes a byte (UINT32_MAX: the system output)
+    uint32_t out; // the register of the `out` it is called on
+} Sink;
+
+static void write_value(Lw *w, const Node *a, Sink sk)
+{
+    int sunk = sk.put != UINT32_MAX;
+    Val v;
     if (a->kind == AST_StringLit)
     {
         uint32_t len;
         uint8_t *bytes = string_bytes(w, a, &len);
-        if (len)
+        if (!len)
+        {
+            return;
+        }
+        if (!sunk)
         {
             emit(w, MIR_wr_str, 0, data_addr(w, data_intern(w, bytes, len)), konst(w, len), 0);
+            return;
         }
-        return;
+        v = string_val(w, a);
     }
-    Val v = lower_expr(w, a, T_NONE);
-    t = v.type;
+    else
+    {
+        v = lower_expr(w, a, T_NONE);
+    }
+    TypeId t = v.type;
     if (t == T_STR)
     {
+        if (sunk)
+        {
+            emit(w, MIR_sk_str, 0, sk.out, v.reg, sk.put);
+            return;
+        }
         uint32_t ptr = reg_new(w), len = reg_new(w);
         emit(w, MIR_load, ptr, v.reg, 0, 0);
         emit(w, MIR_load, len, v.reg, 0, 8);
@@ -2082,15 +2180,15 @@ static void write_value(Lw *w, const Node *a)
     }
     else if (t == T_BOOL)
     {
-        emit(w, MIR_wr_bool, 0, v.reg, 0, 0);
+        emit(w, sunk ? MIR_sk_bool : MIR_wr_bool, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
     }
     else if (t == T_U64)
     {
-        emit(w, MIR_wr_uint, 0, v.reg, 0, 0);
+        emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
     }
     else if (type_is_int(t))
     {
-        emit(w, MIR_wr_int, 0, v.reg, 0, 0);
+        emit(w, sunk ? MIR_sk_int : MIR_wr_int, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
     }
     else
     {
@@ -2098,17 +2196,44 @@ static void write_value(Lw *w, const Node *a)
     }
 }
 
+static void write_char(Lw *w, Sink sk, int c)
+{
+    if (sk.put == UINT32_MAX)
+    {
+        emit(w, MIR_wr_ch, 0, 0, 0, c);
+    }
+    else
+    {
+        emit(w, MIR_sk_ch, 0, sk.out, konst(w, c), sk.put);
+    }
+}
+
 static void lower_print(Lw *w, const Node *call, int newline)
 {
-    for (int i = (int)w->f.vars.len - 1; i >= 0; i--)
+    Sink sk = {UINT32_MAX, 0};
+    Var *ov = NULL;
+    for (int i = (int)w->f.vars.len - 1; i >= 0 && !ov; i--)
     {
         if (is_word(w, w->f.vars.data[i].tok, "out"))
         {
-            unsupported(w, "print to an `out` of the program");
+            ov = &w->f.vars.data[i];
         }
     }
     Sym *declared = scope_find(w->f.m->r.scope, "out", 3);
-    if (declared && declared->kind == SYM_STRUCT)
+    if (ov)
+    {
+        Sym *put = out_put_method(w, ov->type);
+        if (put) // a local, or the context parameter, that print's bytes go to
+        {
+            uint32_t k = fn_index(w, put);
+            if (k == UINT32_MAX)
+            {
+                unsupported(w, "an `out` the reach pass did not find");
+            }
+            sk = (Sink){k, var_value(w, ov).reg};
+        }
+    }
+    else if (declared && declared->kind == SYM_STRUCT)
     {
         unsupported(w, "print to an `out` of the program");
     }
@@ -2116,14 +2241,27 @@ static void lower_print(Lw *w, const Node *call, int newline)
     {
         if (newline && a != call->Call.args)
         {
-            emit(w, MIR_wr_ch, 0, 0, 0, ' ');
+            write_char(w, sk, ' ');
         }
-        write_value(w, a);
+        write_value(w, a, sk);
     }
     if (newline)
     {
-        emit(w, MIR_wr_ch, 0, 0, 0, '\n');
+        write_char(w, sk, '\n');
     }
+}
+
+// std.sys.put(b): one byte to the system output.
+static Val lower_sysput(Lw *w, const Node *call)
+{
+    const Node *a = call->Call.args;
+    if (!a || a->next)
+    {
+        unsupported(w, "std.sys.put with other than one byte");
+    }
+    Val v = lower_expr(w, a, T_U8);
+    emit(w, MIR_wr_byte, 0, v.reg, 0, 0);
+    return void_val();
 }
 
 // ---- statements ---------------------------------------------------------------------------------
@@ -2608,14 +2746,19 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
+        if (!p->Param.type)
         {
-            unsupported(w, "a parameter that is a context");
+            unsupported(w, "a parameter with no type");
         }
         TypeId pt = typed_param_type(w->t, sym, p);
-        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
+        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC ||
+            ((p->flags & AST_F_CONTEXT) && type_kind(w->ts, pt) != T_PTR && pt != T_STR))
         {
             unsupported(w, "a parameter type this stage does not cover");
+        }
+        if ((p->flags & AST_F_CONTEXT) && pt == T_STR)
+        {
+            unsupported(w, "the site context");
         }
         if (p->flags & AST_F_PATTERN) // a clause: the test comes after the parameters are known
         {

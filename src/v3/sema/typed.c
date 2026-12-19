@@ -182,6 +182,26 @@ int typed_field_index(const Typed *t, Sym *st, const Sym *field)
 
 uint32_t typed_field_offset(const Typed *t, Sym *st, uint32_t index)
 {
+    if (st->flags & SYM_F_REGISTERS) // a register block: each field says where it is (`u8 dr @ 0x18`)
+    {
+        uint32_t i = 0;
+        for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
+        {
+            if (m->kind == AST_FieldDecl && i++ == index)
+            {
+                int64_t at;
+                int above;
+                if ((m->flags & AST_F_PLACED) &&
+                    typed_exact(t, mod_at(t->c->ms, st->unit), m->FieldDecl.init, &at, &above) &&
+                    at >= 0 && at <= UINT32_MAX)
+                {
+                    return (uint32_t)at;
+                }
+                return UINT32_MAX;
+            }
+        }
+        return UINT32_MAX;
+    }
     return layout_offset(&t->c->lay, st, index);
 }
 

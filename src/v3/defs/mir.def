@@ -78,3 +78,12 @@ MIR_INST(wr_int, EFF, N, R, N, N, MEMW_RT, NO, m_write_int(A))
 MIR_INST(wr_bool, EFF, N, R, N, N, MEMW_RT, NO, m_write_bool(A != 0))
 MIR_INST(wr_str, EFF, N, R, R, N, MEMW_RT, NO, m_write_str((const uint8_t *)(uintptr_t)A, (uint64_t)B))
 MIR_INST(wr_ch, EFF, N, N, N, I, MEMW_RT, NO, m_write_ch((uint8_t)K))
+// ---- the program's own `out` (a struct with `put(self: out, b: u8)`): every byte goes to its put
+// method, function K of the program. A is the `out` (its address), B the value; sk_str's B is the
+// address of the two words of a slice. wr_byte is std.sys.put: one byte to the system output.
+MIR_INST(wr_byte, EFF, N, R, N, N, MEMW_RT, NO, m_write_ch((uint8_t)A))
+MIR_INST(sk_ch, EFF, N, R, R, I, MEMW_RT, NO, m_put[K](A, (uint8_t)B))
+MIR_INST(sk_uint, EFF, N, R, R, I, MEMW_RT, NO, m_sink_uint(A, m_put[K], (uint64_t)B))
+MIR_INST(sk_int, EFF, N, R, R, I, MEMW_RT, NO, m_sink_int(A, m_put[K], B))
+MIR_INST(sk_bool, EFF, N, R, R, I, MEMW_RT, NO, m_sink_bool(A, m_put[K], B != 0))
+MIR_INST(sk_str, EFF, N, R, R, I, MEMW_RT, NO, m_sink_str(A, m_put[K], *(const uint8_t *const *)(uintptr_t)B, *(const uint64_t *)(uintptr_t)((uint64_t)B + 8)))
