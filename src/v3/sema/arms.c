@@ -1190,8 +1190,9 @@ static Node *stage_method_made(Ck *c, Node *m)
     }
     Node *value = m->Match.subject; // (its type tells which file: array.modal's or bytes.modal's)
     TypeId vt = check_expr(c, value);
-    Sym *fn = array_like(c, vt) ? std_stage_function(c, vt, call->Call.callee->tok) : NULL;
-    if (!fn)
+    Sym *fn = array_like(c, vt) ? std_stage_function(c, vt, call->Call.callee->tok)
+                                : typefn_function(c, vt, call->Call.callee->tok);
+    if (!fn) // (a type a type function made: `xs.(pop)` is pop of the file that declares it)
     {
         return NULL;
     }

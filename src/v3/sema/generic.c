@@ -30,6 +30,7 @@ struct GenericInfo
     uint32_t nfn;                // the parameters `f: function(T): U`: a function the call gives
     const Node *fparam[GEN_PARAMS];
     uint32_t findex[GEN_PARAMS];
+    uint8_t applies; // a parameter's type is a type function's struct (`xs: *vec(T)`)
 };
 
 struct Spec
@@ -42,6 +43,9 @@ struct Spec
     Sym *fns[GEN_PARAMS];    // the function each `function(...)` parameter was given
     uint32_t depth;          // specializations made inside one another down to this one
     uint8_t queued;
+    uint8_t told;     // a false constant `assert` of its body was reported
+    Mod *call_mod;    // the call that made it: where that report is shown
+    uint32_t call_tok;
 };
 
 static Mod *home_of_fn(const Ck *c, const Sym *fn)
@@ -279,6 +283,7 @@ static int vars_in(Ck *c, const Mod *home, const Node *t, GenericInfo *g, int de
         }
         return vars_in(c, home, t->TypeFunc.result, g, depth + 1);
     case AST_TypeApply:
+        g->applies = 1;
         for (const Node *a = t->TypeApply.args; a; a = a->next)
         {
             if (!vars_in(c, home, a, g, depth + 1))
@@ -321,7 +326,7 @@ int type_has_variable(Ck *c, const Mod *home, const Node *t)
     return t && vars_in(c, home, t, &g, 0) && g.nvar > 0;
 }
 
-static int is_std_type(Ck *c, TypeId t)
+int is_std_type(Ck *c, TypeId t)
 {
     if (type_kind(&c->ts, t) != T_STRUCT)
     {
@@ -332,6 +337,20 @@ static int is_std_type(Ck *c, TypeId t)
 }
 
 static GenericInfo *generic_find(Ck *c, Sym *fn);
+
+// Does another parameter, or the result, take the name of the type parameter p as a type? A type
+// only the body uses is a value of std's `type`, the descriptor the call gives.
+int type_param_used(const Mod *home, Sym *fn, const Node *p, Ck *c)
+{
+    const Node *f = fn_node(fn);
+    const Node *sig = f->kid[1];
+    int used = type_names(home, sig ? sig->Sig.ret : NULL, p);
+    for (const Node *q = fn_params(c, fn); q && !used; q = q->next)
+    {
+        used = q != p && type_names(home, q->Param.type, p);
+    }
+    return used;
+}
 
 GenericInfo *generic_of(Ck *c, Sym *fn)
 {
@@ -362,8 +381,6 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         return NULL;
     }
     Mod *home = home_of_fn(c, fn);
-    const Node *f = fn_node(fn);
-    const Node *sig = f->kid[1];
     GenericInfo *g = REGION_ZNEW(CHECK, GenericInfo, 1);
     for (const Node *p = fn_params(c, fn); p; p = p->next)
     {
@@ -381,14 +398,10 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             is_std_type(c, resolve_type(c, home, t, fn->owner, 0)))
         {
             // used: another parameter or the result takes its name as a type
-            int used = type_names(home, sig ? sig->Sig.ret : NULL, p);
-            for (const Node *q = fn_params(c, fn); q && !used; q = q->next)
-            {
-                used = q != p && type_names(home, q->Param.type, p);
-            }
+            int used = type_param_used(home, fn, p, c);
             if (!used && !home->in_std)
             {
-                return NULL; // a type only the body uses (`size_of(T: type): T.size`): not made here yet
+                return NULL; // a type only the body uses (`size_of(T: type): T.size`): a value
             }
             if (used)
             {
@@ -415,7 +428,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         }
     }
     // (std's own type variables stay out, but for a function that takes a function: array.modal's)
-    for (const Node *p = fn_params(c, fn); p && (!home->in_std || g->nfn); p = p->next)
+    for (const Node *p = fn_params(c, fn); p; p = p->next)
     {
         if (!(p->flags & AST_F_PATTERN) && p->Param.type && !vars_in(c, home, p->Param.type, g, 0))
         {
@@ -661,6 +674,15 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
             return s->fn;
         }
     }
+    for (uint32_t i = 0; i < c->specs.len && g->applies; i++)
+    {
+        if (c->specs.data[i]->of == fn && home_of_fn(c, fn)->in_std)
+        {
+            // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
+            // types (std/vec.modal:41), which it accepts without --eager (docs/v3.md, 3n)
+            ck_note_out(c, OUT_TYPEFNS);
+        }
+    }
     const Spec *parent = c->binding;
     uint32_t depth = parent ? parent->depth + 1 : 0;
     if (depth >= SPEC_DEPTH_MAX)
@@ -676,6 +698,8 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->home = home_of_fn(c, fn);
     sp->g = g;
     sp->depth = depth;
+    sp->call_mod = c->m;
+    sp->call_tok = at;
     memcpy(sp->types, types, (g->n + g->nvar) * sizeof(TypeId));
     memcpy(sp->lens, lens, g->nlen * sizeof(uint32_t));
     memcpy(sp->fns, fns, g->nfn * sizeof(Sym *));
@@ -1008,4 +1032,88 @@ void specs_drain(Ck *c)
         c->binding = NULL;
         c->spec_id = 0;
     }
+}
+
+// ---- a constant assert of a specialization ----------------------------------------------------
+
+// A condition known while compiling: `true`, `false`, or a comparison of two exact values.
+static int constant_bool(Ck *c, const Node *n, int *out)
+{
+    if (n->kind == AST_ParenGroup)
+    {
+        return constant_bool(c, n->ParenGroup.expr, out);
+    }
+    if (n->kind == AST_Ident && (ck_tok_is(c->m, n->tok, "true") || ck_tok_is(c->m, n->tok, "false")) &&
+        !ck_info(c, n, 0)->ref)
+    {
+        *out = ck_tok_is(c->m, n->tok, "true");
+        return 1;
+    }
+    Exact a, b;
+    if (n->kind != AST_BinOp || !exact_value(c, c->m, n->BinOp.left, &a) ||
+        !exact_value(c, c->m, n->BinOp.right, &b))
+    {
+        return 0;
+    }
+    switch (ck_tok(c->m, n->tok)->kind)
+    {
+    case TOK_CMP:
+        *out = a == b;
+        return 1;
+    case TOK_NEQ:
+        *out = a != b;
+        return 1;
+    case TOK_LT:
+        *out = a < b;
+        return 1;
+    case TOK_GT:
+        *out = a > b;
+        return 1;
+    case TOK_LE:
+        *out = a <= b;
+        return 1;
+    case TOK_GE:
+        *out = a >= b;
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+// `assert(cond)` of std in the body of a function made once per type, cond known while compiling
+// and false for what this one was made for (`assert(sizeof(B) == 1)` with B a u32): an error at the
+// call that made it, where the wrong type came from (as v2, study R27). Once for each specialization.
+void spec_constant_assert(Ck *c, const Node *call, const Sym *fn)
+{
+    const Spec *sp = c->fn ? spec_of(c, c->fn) : NULL;
+    const Node *cond = call->Call.args;
+    int ok;
+    if (!sp || sp->told || !cond || fn->len != 6 || memcmp(fn->name, "assert", 6) != 0 ||
+        !mod_at(c->ms, fn->unit)->in_std || !constant_bool(c, cond, &ok) || ok)
+    {
+        return;
+    }
+    ((Spec *)sp)->told = 1;
+    const Token *open = ck_tok(c->m, call->Call.callee->tok + 1);
+    const Token *close = open->kind == TOK_LPAREN && open->match ? ck_tok(c->m, open->match) : NULL;
+    const char *from = c->m->unit.src + open->start + 1;
+    int text = close && c->m->unit.src + close->start > from ? (int)(c->m->unit.src + close->start - from) : 0;
+    char bound[160];
+    size_t at = 0;
+    bound[0] = 0;
+    for (uint32_t i = 0; i < sp->g->n + sp->g->nvar && at < sizeof(bound) - 40; i++)
+    {
+        const Node *name = i < sp->g->n ? sp->g->param[i] : sp->g->var[i - sp->g->n];
+        at += (size_t)snprintf(bound + at, sizeof(bound) - at, "%s%s is %s", at ? ", " : ": ",
+                               ck_text(sp->home, name->tok), ck_type(c, sp->types[i]));
+    }
+    uint32_t line, col;
+    diag_position(c->m->file, ck_tok(c->m, call->Call.callee->tok)->start, &line, &col);
+    char *place = REGION_NEW(CHECK, char, 600), *what = REGION_NEW(CHECK, char, 200);
+    snprintf(place, 600, "%s:%u", c->m->unit.path, line);
+    snprintf(what, 200, "%.*s", text, from);
+    Mod *saved = c->m;
+    c->m = sp->call_mod;
+    ck_error(c, DIAG_ASSERT_FALSE_CALL, sp->call_tok, fn_name(sp->of), what, bound, place);
+    c->m = saved;
 }

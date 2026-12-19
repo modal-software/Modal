@@ -30,7 +30,6 @@ int union_nil(const Sym *st) // nil's number, or -1
 // side word is asked for as number -1.
 Sym *union_field(Ck *c, Sym *st, int side, int *count)
 {
-    const Mod *home = mod_at(c->ms, st->unit);
     int nil = union_nil(st), k = 0;
     Sym *found = NULL;
     for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
@@ -39,8 +38,8 @@ Sym *union_field(Ck *c, Sym *st, int side, int *count)
         k += !word && k == nil;
         if (word ? side == -1 : side == k)
         {
-            const Token *t = ck_tok(home, m->tok);
-            found = scope_find(st->members, home->unit.src + t->start, t->len);
+            // (the side word may be named as the first side: the symbol made from this member)
+            found = field_of_decl(c, st, m);
         }
         k += !word;
     }
@@ -340,6 +339,7 @@ struct ResultUnion
     int n;
     TypeId types[MAX_RESULT_SIDES];
     Sym *made;
+    const Node *tn; // where it is written: a generic's is made once for each type
 };
 
 static Node *clone_type_name(const Node *t)
@@ -403,6 +403,15 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
             return type_sym(&c->ts, T_STRUCT, u->made);
         }
     }
+    for (uint32_t i = 0; i < c->anon_unions.len; i++)
+    {
+        if (c->anon_unions.data[i]->tn == tn)
+        {
+            // v2 (--eager, the oracle) rejects a program that makes this one for two types, which
+            // it accepts without --eager (docs/v3.md, 3n): not a program this stage compares
+            ck_note_out(c, OUT_TYPEFNS);
+        }
+    }
     // the declaration: a field per side (nil has none), then the side word
     Node *list = NULL, **tail = &list;
     int nil_at = -1, count = 0;
@@ -434,15 +443,26 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
     st->hash = (uint32_t)sym_hash(st->name, st->len, 0);
     st->flags = 0;
     st->members = scope_new(CHECK, st, 8);
+    uint32_t side = 0;
     for (Node *f = list; f; f = f->next)
     {
         Sym *m = new_member(c, st, home->id, f->tok, ck_tok(home, f->tok), SYM_FIELD, f, home->id);
+        if (f->FieldDecl.type->kind != AST_Side) // (the types as they were resolved here: `T` of a
+        {                                         // specialization is its own, not the name's)
+            while (sides[side] == T_NIL)
+            {
+                side++;
+            }
+            m->vtype = sides[side++];
+            m->vstate = 2;
+        }
         scope_insert(st->members, m);
     }
     ResultUnion *u = REGION_ZNEW(CHECK, ResultUnion, 1);
     u->n = (int)k;
     memcpy(u->types, sides, k * sizeof(TypeId));
     u->made = st;
+    u->tn = tn;
     VEC_PUSH(CHECK, &c->anon_unions, u);
     return type_sym(&c->ts, T_STRUCT, st);
 }

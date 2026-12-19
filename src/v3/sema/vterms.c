@@ -930,6 +930,17 @@ typedef struct
     uint32_t bits; // VW_D_BITS: the parameters of this function it refers to
 } VwDst;
 
+// A struct a type function of std made (`vec(u8)`): the buffer its `*[..]T` field holds is its own
+// (it asks the system for it), so a view kept in it ends with the vec. Any other struct borrows it.
+static int vw_std_owner(Ck *c, TypeId t)
+{
+    t = type_kind(&c->ts, t) == T_PTR ? type_ref(&c->ts, t) : t;
+    const TypeId *made;
+    uint32_t n;
+    Sym *fn = type_kind(&c->ts, t) == T_STRUCT ? typefn_of(c, t, &made, &n) : NULL;
+    return fn && mod_at(c->ms, fn->unit)->in_std;
+}
+
 // What a place (the target of an assignment, a reference given with an argument) refers to. deref:
 // target is a reference, and it is what that points to that is asked (`&w` is w's own memory;
 // `w.next` points to what a field of w holds).
@@ -957,6 +968,11 @@ static VwDst vw_dst(Ck *c, const Node *target, int deref)
                 : type_kind(ts, bt) == T_PTR && type_kind(ts, type_ref(ts, bt)) == T_STRUCT)
         {
             through++; // (a reference to a struct: what it points to)
+        }
+        if (root->kind == AST_Selector && type_kind(ts, type_at(c, root)) == T_DYN_MUT &&
+            !vw_std_owner(c, type_at(c, next)))
+        {
+            through++; // (R73: a `*[..]T` field a struct borrows: the memory is the lender's)
         }
         root = next;
     }
