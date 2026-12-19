@@ -2059,6 +2059,71 @@ static int arg_is_free(Lw *w, const Node *a, TypeId pt, int shared)
     return 1; // a number, a bool, an error: no address
 }
 
+// Does the body of `fn` write what its parameter `p` holds? A struct given by value is the function's
+// own, though its name is immutable (R82): `h.k = 1` writes the copy, and so does a method of it that
+// writes `self`. A parameter nobody writes may be passed as it is.
+typedef struct
+{
+    Lw *w;
+    const Mod *m;
+    uint32_t tok;
+    int found;
+} WriteScan;
+
+static const Node *root_of(const Node *n)
+{
+    while (n && (n->kind == AST_Selector || n->kind == AST_Index || n->kind == AST_ParenGroup))
+    {
+        n = n->kid[0];
+    }
+    return n;
+}
+
+static unsigned write_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    WriteScan *a = ctx;
+    const Node *root = NULL;
+    if (n->kind == AST_Assign)
+    {
+        root = root_of(n->Assign.target);
+    }
+    else if (n->kind == AST_Call && n->Call.callee->kind == AST_Selector) // `h.add(1)`
+    {
+        root = root_of(n->Call.callee->Selector.target);
+    }
+    else if (n->kind == AST_UnaryOp) // `&h`: a reference to it
+    {
+        root = root_of(n->UnaryOp.operand);
+    }
+    if (root && root->kind == AST_Ident && same_tok(a->w, a->m, root->tok, a->tok))
+    {
+        a->found = 1;
+    }
+    return 0;
+}
+
+static int param_written(Lw *w, Sym *fn, const Node *p)
+{
+    // a reference given beside it may reach the same struct (`both(a, &a)`): a copy is taken
+    for (const Node *q = typed_fn_params(w->t, fn); q; q = q->next)
+    {
+        if (q != p && !typed_param_is_type(w->t, fn, q) &&
+            type_kind(w->ts, typed_param_type(w->t, fn, q)) == T_PTR)
+        {
+            return 1;
+        }
+    }
+    const Node *f = typed_fn_node(fn);
+    if (!f->kid[1] || !f->kid[1]->Sig.body)
+    {
+        return 0;
+    }
+    WriteScan a = {w, typed_mod(w->t, fn->unit), p->tok, 0};
+    ast_walk(f->kid[1]->Sig.body, write_visit, &a);
+    return a.found;
+}
+
 static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
 {
     (void)want;
@@ -2165,7 +2230,8 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
                 x = x->ParenGroup.expr;
             }
             Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
-            shared = held && held->mem && !held->mut && held->type == pt;
+            shared = held && held->mem && !held->mut && held->type == pt &&
+                     !param_written(w, fn, p);
         }
         if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
         {
