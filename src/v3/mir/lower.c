@@ -48,6 +48,7 @@ typedef struct
     uint8_t mut;
     uint8_t own;   // its memory is in this function's frame
     uint8_t param; // a parameter (what it is or points to is the caller's)
+    Sym *fn;       // a name bound to a function literal (`add := (x: u8): x + 1`): the literal
 } Var;
 
 typedef struct
@@ -691,7 +692,7 @@ static int is_word(Lw *w, uint32_t tok, const char *word)
 static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
 {
     VEC_PUSH(LOWER, &w->f.vars,
-             ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0}));
+             ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0, NULL}));
     if (mut)
     {
         reg_mut(w, reg);
@@ -903,6 +904,20 @@ static Callee callee_of(Lw *w, const Node *call)
         Sym *s = typed_ref(w->t, c);
         if (!s)
         {
+            Var *held = var_find(w, c->tok);
+            if (held) // a local: a call to the literal it names, or nothing this stage covers
+            {
+                r.fn = held->fn;
+                r.kind = held->fn ? CALL_FN : CALL_OTHER;
+                return r;
+            }
+            Sym *lit = typed_ref(w->t, call); // (the reach pass holds no locals)
+            if (lit && (lit->flags & SYM_F_LITERAL))
+            {
+                r.fn = lit;
+                r.kind = CALL_FN;
+                return r;
+            }
             r.to = int_type_named(w, c->tok);
             if (r.to != T_NONE)
             {
@@ -2011,7 +2026,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
     for (const Node *p = params; p; p = p->next)
     {
-        if (!p->Param.type)
+        if (!p->Param.type && !(fn->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
         }
@@ -2062,6 +2077,19 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
             unsupported(w, "a call with more than 60 values");
         }
         args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0 || shared);
+    }
+    // a literal's captures: the locals it reads, with the values they have at this call
+    uint32_t ctok;
+    TypeId cty;
+    for (uint32_t k = 0; (fn->flags & SYM_F_LITERAL) && typed_capture(w->t, fn, k, &ctok, &cty); k++)
+    {
+        Var *held = var_find(w, ctok);
+        if (!held || n >= 60)
+        {
+            unsupported(w, "a capture this stage does not cover");
+        }
+        free_args &= !is_mem(w, cty) && (type_kind(w->ts, cty) != T_PTR || (held->param && !held->mut && !held->own));
+        args[n++] = as_argument(w, var_value(w, held), cty, 0);
     }
     for (uint32_t i = 0; i < n; i++)
     {
@@ -3192,6 +3220,17 @@ static void lower_define_two(Lw *w, const Node *n)
     uint32_t e;
     if (val->kind == AST_Call && callee_of(w, val).kind == CALL_FN)
     {
+        Callee bc = callee_of(w, val);
+        for (const Node *p = typed_fn_params(w->t, bc.fn); p; p = p->next)
+        {
+            // v2's check decides whether the arena the call takes is given back on an error
+            // (DEFINE_ROLLBACK); the v3 check does not, so this stage does not run the program
+            if ((p->flags & AST_F_CONTEXT) &&
+                typed_tok_is(w->t, typed_mod(w->t, bc.fn->unit), p->tok, "arena"))
+            {
+                unsupported(w, "an arena given back on an error");
+            }
+        }
         w->f.handled = val;
         w->f.guard = val;
         v = lower_expr(w, val, t);
@@ -3233,6 +3272,25 @@ static void lower_define(Lw *w, const Node *n)
         return;
     }
     TypeId t = typed_type(w->t, n);
+    const Node *lv = n->Define.value;
+    while (lv->kind == AST_ParenGroup)
+    {
+        lv = lv->ParenGroup.expr;
+    }
+    if (lv->kind == AST_FnLit) // `add := (x: u8): x + 1`: a name for a function, no value
+    {
+        Sym *lit = typed_ref(w->t, lv);
+        if (!lit || !(lit->flags & SYM_F_LITERAL))
+        {
+            unsupported(w, "a function literal the check did not record");
+        }
+        var_push(w, n->tok, t, 0, 0, 0)->fn = lit;
+        return;
+    }
+    if (type_kind(w->ts, t) == T_FUNC)
+    {
+        unsupported(w, "a call bound to a name");
+    }
     if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL)
     {
         unsupported(w, "a local of this type");
@@ -3632,7 +3690,16 @@ static void lower_function(Lw *w, uint32_t id)
     int has_recv = sym->owner != NULL && (f->flags & AST_F_SELF);
     int is_sret = is_mem(w, ret) || sh.two;
     const Node *params = typed_fn_params(w->t, sym);
-    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params));
+    uint32_t ncaps = 0;
+    {
+        uint32_t ctok;
+        TypeId cty;
+        while ((sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, ncaps, &ctok, &cty))
+        {
+            ncaps++;
+        }
+    }
+    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) + ncaps);
     if (nargs > 60)
     {
         unsupported(w, "a function with more than 60 parameters");
@@ -3664,7 +3731,7 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
-        if (!p->Param.type)
+        if (!p->Param.type && !(sym->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
         }
@@ -3685,6 +3752,14 @@ static void lower_function(Lw *w, uint32_t id)
         Var *pv = var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
         pv->own = 0;
         pv->param = 1;
+    }
+    uint32_t ctok;
+    TypeId cty;
+    for (uint32_t k = 0; (sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, k, &ctok, &cty); k++)
+    {
+        Var *cv = var_push(w, ctok, cty, next++, is_mem(w, cty), 0); // a parameter after the declared
+        cv->own = 0;
+        cv->param = 1;
     }
     Label miss;
     label_init(&miss);

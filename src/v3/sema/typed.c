@@ -65,6 +65,22 @@ Node *typed_fn_params(const Typed *t, const Sym *fn)
     return fn_params(t->c, fn);
 }
 
+int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type)
+{
+    uint32_t k = 0;
+    for (uint32_t i = 0; i < t->c->captures.len; i++)
+    {
+        const FnCapture *c = &t->c->captures.data[i];
+        if (c->lit == lit && k++ == index)
+        {
+            *tok = c->tok;
+            *type = c->type;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int typed_fn_is_generic(const Typed *t, Sym *fn)
 {
     return fn_is_generic(t->c, fn);
