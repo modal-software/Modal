@@ -867,6 +867,7 @@ typedef enum
     CALL_CONVERT,
     CALL_SYSPUT,
     CALL_ASSERT, // the compiler's own run: std's assert, as a stop
+    CALL_TRAP,   // `trap(...)` and `panic(...)`: strings to the error output, then a stop
     CALL_OTHER
 } CallKind;
 
@@ -940,6 +941,15 @@ static Callee callee_of(Lw *w, const Node *call)
             {
                 r.kind = CALL_CONVERT;
             }
+            else if (is_word(w, c->tok, "trap") || is_word(w, c->tok, "panic"))
+            {
+                r.kind = CALL_TRAP;
+            }
+            return r;
+        }
+        if (is_word(w, c->tok, "panic") && s->kind == SYM_IMPORT && !typed_target(w->t, s))
+        {
+            r.kind = CALL_TRAP; // `panic := import("std").panic`
             return r;
         }
         if (typed_is_std(w->t, s, "io", "print"))
@@ -2549,6 +2559,36 @@ static Val lower_assert(Lw *w, const Node *call)
     return void_val();
 }
 
+// `trap(a, b)`, `panic(a, b)`: the strings as they are, to the error output, then the stop (a
+// `panic` the caller can catch: panic.raised). Only the program's own text: a string it holds is
+// not known here.
+static Val lower_trap(Lw *w, const Node *call)
+{
+    size_t total = 0;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        if (a->kind != AST_StringLit)
+        {
+            unsupported(w, "trap or panic with a text that is not a literal");
+        }
+        uint32_t len;
+        string_bytes(w, a, &len);
+        total += len;
+    }
+    char *text = REGION_NEW(PROG, char, total + 1);
+    size_t at = 0;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        uint32_t len;
+        uint8_t *bytes = string_bytes(w, a, &len);
+        memcpy(text + at, bytes, len);
+        at += len;
+    }
+    text[at] = 0;
+    jump(w, trap_label(w, 6, text));
+    return void_val();
+}
+
 static Val lower_call(Lw *w, const Node *n, TypeId want)
 {
     Callee c = callee_of(w, n);
@@ -2566,6 +2606,8 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         return lower_sysput(w, n);
     case CALL_ASSERT:
         return lower_assert(w, n);
+    case CALL_TRAP:
+        return lower_trap(w, n);
     case CALL_FN:
         return lower_call_fn(w, n, c, want);
     default:
