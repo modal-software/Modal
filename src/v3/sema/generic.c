@@ -293,6 +293,10 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             {
                 used = q != p && type_names(home, q->Param.type, p);
             }
+            if (!used && !home->in_std)
+            {
+                return NULL; // a type only the body uses (`size_of(T: type): T.size`): not made here yet
+            }
             if (used)
             {
                 if (g->n == GEN_PARAMS)
@@ -447,6 +451,68 @@ TypeId argument_type(Ck *c, const Node *a)
 }
 
 static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
+                      uint32_t at);
+
+// A clause set made once per type: the clause a pattern that does not match goes on to is made
+// for the same types and lengths (each of its bindings is matched by its parameter's place, a type
+// variable by its name). A next clause that is not generic stays as it is.
+static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
+{
+    Sym *next = sp->of->next_overload;
+    if (!next || next->kind != SYM_METHOD)
+    {
+        return;
+    }
+    GenericInfo *ng = generic_of(c, next);
+    if (!ng)
+    {
+        return;
+    }
+    const GenericInfo *g = sp->g;
+    TypeId types[GEN_PARAMS];
+    uint32_t lens[GEN_PARAMS];
+    Mod *home = sp->home;
+    int found = 1;
+    for (uint32_t j = 0; j < ng->n && found; j++)
+    {
+        found = 0;
+        for (uint32_t i = 0; i < g->n && !found; i++)
+        {
+            if (g->index[i] == ng->index[j])
+            {
+                types[j] = sp->types[i];
+                found = 1;
+            }
+        }
+    }
+    for (uint32_t j = 0; j < ng->nvar && found; j++)
+    {
+        found = 0;
+        for (uint32_t i = 0; i < g->nvar && !found; i++)
+        {
+            if (same_text(home, g->var[i]->tok, ng->var[j]->tok))
+            {
+                types[ng->n + j] = sp->types[g->n + i];
+                found = 1;
+            }
+        }
+    }
+    for (uint32_t j = 0; j < ng->nlen && found; j++)
+    {
+        found = 0;
+        for (uint32_t i = 0; i < g->nlen && !found; i++)
+        {
+            if (g->lindex[i] == ng->lindex[j])
+            {
+                lens[j] = sp->lens[i];
+                found = 1;
+            }
+        }
+    }
+    sp->fn->next_overload = found ? spec_made(c, next, ng, types, lens, at) : NULL;
+}
+
+static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
                       uint32_t at)
 {
     for (uint32_t i = 0; i < c->specs.len; i++)
@@ -485,6 +551,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->fn = made;
     VEC_PUSH(CHECK, &c->specs, sp);
     sp->queued = 1;
+    spec_next_clause(c, sp, at);
     return made;
 }
 
