@@ -35,10 +35,49 @@ static int is_write(uint16_t op)
 // fixed text (a literal, the spaces between the values and the newline are written together).
 // Here a run is the fixed-text writes that follow one another, with nothing between them but
 // values, and that end at the newline print writes or at anything else that is not such a write.
-static int fixed_write(const MirFunc *f, uint32_t pc)
+// A register that one instruction writes, and that one is a constant or the address of data: what
+// the write puts out is known (v2 writes such a value with the text around it).
+typedef struct
+{
+    uint32_t *ndefs;
+    uint16_t *op;
+    int32_t *at; // the instruction that writes it (the last)
+    const MirFunc *f;
+} Defs;
+
+static int is_known(const Defs *d, int32_t reg, uint16_t op)
+{
+    return reg >= 0 && d->ndefs[reg] == 1 && d->op[reg] == op;
+}
+
+// The address of a module-level value the compiler computed is a `bss` address: the two words of a
+// string (a `load` of each) that stay as they are are text the program holds.
+static int is_module_string(const Defs *d, const MirInst *in)
+{
+    if (in->a < 0 || in->b < 0 || d->ndefs[in->a] != 1 || d->ndefs[in->b] != 1 || d->op[in->a] != MIR_load ||
+        d->op[in->b] != MIR_load)
+    {
+        return 0;
+    }
+    const MirInst *p = &d->f->code[d->at[in->a]], *q = &d->f->code[d->at[in->b]];
+    return p->a == q->a && is_known(d, p->a, MIR_bss);
+}
+
+static int fixed_write(const MirFunc *f, const Defs *d, uint32_t pc)
 {
     const MirInst *in = &f->code[pc];
-    return in->op == MIR_wr_ch || (in->op == MIR_wr_str && f->code[pc].a >= 0 && !(in->b < 0));
+    switch (in->op)
+    {
+    case MIR_wr_ch:
+        return 1;
+    case MIR_wr_str:
+        return (is_known(d, in->a, MIR_data) && is_known(d, in->b, MIR_const)) || is_module_string(d, in);
+    case MIR_wr_int:
+    case MIR_wr_uint:
+    case MIR_wr_bool:
+        return is_known(d, in->a, MIR_const);
+    }
+    return 0;
 }
 
 static uint32_t count_writes(const MirFunc *f)
@@ -49,6 +88,18 @@ static uint32_t count_writes(const MirFunc *f)
         if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T)
         {
             target[f->code[pc].k] = 1;
+        }
+    }
+    Defs d = {calloc(f->nregs + 1, sizeof(uint32_t)), calloc(f->nregs + 1, sizeof(uint16_t)),
+              calloc(f->nregs + 1, sizeof(int32_t)), f};
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *in = &f->code[pc];
+        if (mir_info[in->op].role[0] == MIR_ROLE_W && in->d >= 0 && (uint32_t)in->d <= f->nregs)
+        {
+            d.ndefs[in->d]++;
+            d.op[in->d] = in->op;
+            d.at[in->d] = (int32_t)pc;
         }
     }
     uint32_t writes = 0;
@@ -64,18 +115,21 @@ static uint32_t count_writes(const MirFunc *f)
         {
             continue;
         }
-        if (fixed_write(f, pc))
+        if (fixed_write(f, &d, pc))
         {
             writes += !open;
             open = !(in->op == MIR_wr_ch && in->k == '\n');
         }
         else
         {
-            writes++;
+            writes += in->op != MIR_wr_str; // (v2 hands a string it does not know to a routine: no MIR_WRITE)
             open = 0;
         }
     }
     free(target);
+    free(d.ndefs);
+    free(d.op);
+    free(d.at);
     return writes;
 }
 
