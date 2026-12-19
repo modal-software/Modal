@@ -1837,6 +1837,67 @@ static uint32_t compare_u64_signed(Lw *w, TokenKind op, Val l, Val r)
     return op_val(w, MIR_ne, op_val(w, MIR_add, neg, base, 0), konst(w, 0), 0);
 }
 
+// `==` of two structs of one type, field by field (docs: struct_equal.modal): numbers, bools,
+// structs in them and arrays of those, each compared where it lies; the first that differs jumps
+// to `differ`. Padding is never read.
+static void equal_fields(Lw *w, uint32_t la, uint32_t ra, uint32_t off, TypeId t, Label *differ)
+{
+    TypeKind k = type_kind(w->ts, t);
+    if (k == T_STRUCT)
+    {
+        Sym *st = type_symbol(w->ts, t);
+        if (typed_is_union(w->t, t))
+        {
+            unsupported(w, "== or != on two views or structs");
+        }
+        uint32_t n = typed_nfields(w->t, st);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            equal_fields(w, la, ra, off + typed_field_offset(w->t, st, i),
+                         typed_field_type(w->t, st, i), differ);
+        }
+        return;
+    }
+    if (k == T_ARRAY)
+    {
+        TypeId et = (TypeId)type_ref(w->ts, t);
+        uint32_t len = type_len(w->ts, t), size = size_of(w, et);
+        if (len > 64)
+        {
+            unsupported(w, "== or != on two views or structs");
+        }
+        for (uint32_t i = 0; i < len; i++)
+        {
+            equal_fields(w, la, ra, off + i * size, et, differ);
+        }
+        return;
+    }
+    if (!is_scalar(w, t) || k == T_PTR)
+    {
+        unsupported(w, "== or != on two views or structs");
+    }
+    Val a = place_load(w, place_mem(la, off, t)), b = place_load(w, place_mem(ra, off, t));
+    branch(w, MIR_br_if, op_val(w, MIR_ne, a.reg, b.reg, 0), 0, differ);
+}
+
+static Val lower_struct_equal(Lw *w, TokenKind op, const Node *ln, const Node *rn, TypeId t)
+{
+    Val l = lower_expr(w, ln, t), r = lower_expr(w, rn, t);
+    uint32_t res = reg_new(w);
+    reg_mut(w, res);
+    Label differ, end;
+    label_init(&differ);
+    label_init(&end);
+    equal_fields(w, l.reg, r.reg, 0, t, &differ);
+    emit(w, MIR_const, res, 0, 0, op == TOK_CMP);
+    fact(w, res, 0, 0);
+    jump(w, &end);
+    place(w, &differ);
+    emit(w, MIR_const, res, 0, 0, op != TOK_CMP);
+    place(w, &end);
+    return (Val){T_BOOL, res, 0};
+}
+
 static Val lower_binary(Lw *w, const Node *n, TypeId want)
 {
     TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
@@ -1873,6 +1934,10 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
                 : op == TOK_LE  ? x <= y
                                 : x >= y;
         return konst_val(w, r, T_BOOL);
+    }
+    if ((op == TOK_CMP || op == TOK_NEQ) && lw == rw && type_kind(w->ts, lw) == T_STRUCT)
+    {
+        return lower_struct_equal(w, op, ln, rn, lw);
     }
     if ((compare && (is_mem(w, lw) || is_mem(w, rw))) || lw == T_STR)
     {
