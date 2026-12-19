@@ -1,0 +1,943 @@
+// vterms.c (v3): what a view a call gives back may be (R69), noted while the bodies are checked.
+//
+// `return first(a)`, with `[]u8 first(xs: [3]u8): xs[1..]` and `a` an array local: the result views
+// a. A function's result may view what some of its parameters are given (its mask, in pw_bit's
+// places, `self` as PW_SELF); a call's result views what the arguments in those places view, and
+// is held to Local.dies's rules (the result, a field through a reference, a module's variable, a
+// local declared before the array's block). A body's order is not its callees' (a recursion, a
+// method), so what an expression may view through calls is a list of terms: a source and the
+// calls it goes through, the innermost first. views_finish.c closes the masks (a fixed point: a
+// recursion's result may view what it gives itself) and says an error for a term whose calls all
+// view what they are given, in a place that outlives it.
+//
+// Nothing is dropped: past VW_MAXC calls in a chain one of them is taken as viewing what it is
+// given (its condition left out); past VW_MAXT terms in a list two of a kind are merged into one
+// that holds when either would (vw_merge). Either way a program is refused, never let through.
+//
+// A reference to a local (`&h`, or `h.me()`, which takes one) is followed the same way, but a call
+// given one may give back the address itself (`pick(h: *T): *T { return h }`) or what it reads
+// there (`next(n: *T): *T { return n.next }`), and only the first ends with the local. So a term
+// says which it is: `own`, the address itself; not own, the address or anything read through it.
+// A parameter that is a reference starts with one of each, reading through a reference drops the
+// own ones, and a function has a mask for each (Vw.mask, Vw.own).
+#include "v3/sema/flow.h"
+
+#include <stdio.h>
+#include <string.h>
+
+// The type a node was checked as (`self` the receiver of a call is not: it is its struct).
+static TypeId type_at(Ck *c, const Node *n)
+{
+    const NodeInfo *i = ck_info(c, n, 0);
+    if (i && i->type != T_NONE)
+    {
+        return i->type;
+    }
+    return n->kind == AST_Ident && c->has_self && ck_tok_is(c->m, n->tok, "self") ? self_type(c)
+                                                                                : T_NONE;
+}
+
+static Sym *ref_at(Ck *c, const Node *n)
+{
+    const NodeInfo *i = ck_info(c, n, 0);
+    return i ? i->ref : NULL;
+}
+
+Vw *vw_of(Ck *c)
+{
+    if (!c->vw)
+    {
+        c->vw = REGION_ZNEW(CHECK, Vw, 1);
+    }
+    return c->vw;
+}
+
+// ---- the chains of calls, each there once ------------------------------------------------------
+
+static size_t link_slot(Vw *w, const VwLink *l)
+{
+    uint64_t key = ((uint64_t)l->k.fn << 32 | l->before) ^
+                   (uint64_t)(l->k.param ^ l->k.to * 31u ^ l->k.own << 31) << 17;
+    key *= 0x9e3779b97f4a7c15ull;
+    size_t h = (size_t)(key ^ key >> 32) & (w->link_cap - 1);
+    while (w->link_index[h])
+    {
+        const VwLink *o = &w->links.data[w->link_index[h] - 1];
+        if (o->k.fn == l->k.fn && o->k.param == l->k.param && o->k.to == l->k.to &&
+            o->k.own == l->k.own && o->before == l->before)
+        {
+            break;
+        }
+        h = (h + 1) & (w->link_cap - 1);
+    }
+    return h;
+}
+
+// The chain `before` with the call k after it.
+static uint32_t vw_chain(Vw *w, uint32_t before, VwCond k)
+{
+    if (2 * (w->links.len + 1) > w->link_cap)
+    {
+        w->link_cap = w->link_cap ? w->link_cap * 4 : 1024;
+        w->link_index = REGION_ZNEW(CHECK, uint32_t, w->link_cap);
+        for (uint32_t i = 0; i < w->links.len; i++)
+        {
+            w->link_index[link_slot(w, &w->links.data[i])] = i + 1;
+        }
+    }
+    VwLink l = {k, before, before ? w->links.data[before - 1].n + 1 : 1};
+    size_t h = link_slot(w, &l);
+    if (!w->link_index[h])
+    {
+        VEC_PUSH(CHECK, &w->links, l);
+        w->link_index[h] = w->links.len;
+    }
+    return w->link_index[h];
+}
+
+// The calls of a chain, the innermost first (out: VW_MAXC of them). Returns how many.
+int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out)
+{
+    int n = chain ? (int)w->links.data[chain - 1].n : 0;
+    for (int i = n; chain; chain = w->links.data[chain - 1].before)
+    {
+        out[--i] = w->links.data[chain - 1].k;
+    }
+    return n;
+}
+
+// Does the chain hold the condition already (an AND of mask bits: once is enough)?
+static int vw_has_cond(const Vw *w, uint32_t chain, VwCond k)
+{
+    for (; chain; chain = w->links.data[chain - 1].before)
+    {
+        const VwCond *o = &w->links.data[chain - 1].k;
+        if (o->fn == k.fn && o->param == k.param && o->to == k.to && o->own == k.own)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// The chain of t goes through one call more (the innermost first): once each. Past VW_MAXC it takes
+// the place of the one before it, which is taken as holding: the term holds in more programs, never
+// in fewer, and the last call, the one that may let go of the view, is always asked.
+static void vw_add_cond(Vw *w, VwTerm *t, VwCond k)
+{
+    if (!vw_has_cond(w, t->calls, k))
+    {
+        int full = t->calls && w->links.data[t->calls - 1].n == VW_MAXC;
+        t->calls = vw_chain(w, full ? w->links.data[t->calls - 1].before : t->calls, k);
+    }
+}
+
+// ---- lists of terms ----------------------------------------------------------------------------
+
+static int vw_same(const VwTerm *a, const VwTerm *b)
+{
+    return a->kind == b->kind && a->bit == b->bit && a->calls == b->calls && a->own == b->own &&
+           (!a->kind || a->arr == b->arr);
+}
+
+// a becomes a term that holds whenever a or b would: the conditions both have, both sources (the
+// parameters' bits joined; of two arrays, a's named, and the block that ends first).
+static void vw_merge(Vw *w, VwTerm *a, const VwTerm *b)
+{
+    VwCond calls[VW_MAXC];
+    int n = vw_chain_calls(w, a->calls, calls);
+    a->calls = 0;
+    for (int i = 0; i < n; i++)
+    {
+        if (vw_has_cond(w, b->calls, calls[i]))
+        {
+            a->calls = vw_chain(w, a->calls, calls[i]);
+        }
+    }
+    a->bit |= b->bit;
+    a->base = a->base > b->base ? a->base : b->base;
+}
+
+// t joins the list that starts at from (the top of the stack): once. A full list makes room by
+// merging two terms of a kind (both parameters' or both arrays', both own or not): nothing is let
+// go.
+static void vw_add(Ck *c, const VwTerm *t, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    VwTerm copy = *t; // (t may be in w->t, which grows)
+    for (uint32_t i = from; i < w->t.len; i++)
+    {
+        if (vw_same(&w->t.data[i], &copy))
+        {
+            return;
+        }
+    }
+    for (uint32_t i = from; w->t.len - from >= VW_MAXT && i < w->t.len; i++)
+    {
+        for (uint32_t j = i + 1; j < w->t.len; j++)
+        {
+            if ((w->t.data[i].kind != 0) == (w->t.data[j].kind != 0) &&
+                w->t.data[i].own == w->t.data[j].own)
+            {
+                vw_merge(w, &w->t.data[i], &w->t.data[j]);
+                w->t.data[j] = w->t.data[--w->t.len];
+                break;
+            }
+        }
+    }
+    VEC_PUSH(CHECK, &w->t, copy);
+}
+
+// ---- reading an expression -----------------------------------------------------------------------
+
+static void vw_expr(Ck *c, const Node *e, int force, uint32_t from);
+static void vw_path(Ck *c, const Node *e, int addr, uint32_t from);
+
+static int is_amp(Ck *c, const Node *n)
+{
+    return n->kind == AST_UnaryOp && ck_tok(c->m, n->tok)->kind == TOK_AMP;
+}
+
+static int is_star(Ck *c, const Node *n)
+{
+    return n->kind == AST_UnaryOp && ck_tok(c->m, n->tok)->kind == TOK_STAR;
+}
+
+// What a path's node reads: `&x`, `*x`, `x.f`, `x[i]`, `(x)`.
+static const Node *under(const Node *n)
+{
+    switch (n->kind)
+    {
+    case AST_UnaryOp:
+        return n->UnaryOp.operand;
+    case AST_Selector:
+        return n->Selector.target;
+    case AST_Index:
+        return n->Index.target;
+    case AST_ParenGroup:
+        return n->ParenGroup.expr;
+    default:
+        return NULL;
+    }
+}
+
+int is_self_node(Ck *c, const Node *n)
+{
+    return n->kind == AST_Ident && ck_tok_is(c->m, n->tok, "self");
+}
+
+// The local of this function's memory that a parameter given arg sees (Local.dies): an array given
+// in place or by reference, a struct by reference (`self`, `&s`), a view of either; a struct given
+// by value only carries the views it holds.
+static Local *vw_local(Ck *c, const Node *arg, TypeId pt, int by_ref)
+{
+    if (!c->heap_on)
+    {
+        return NULL;
+    }
+    const Types *ts = &c->ts;
+    const Node *root = arg;
+    while (root->kind == AST_ParenGroup || is_amp(c, root) ||
+           (root->kind == AST_Index && (root->aux & (INDEX_FROM | INDEX_TO))) ||
+           (root->kind == AST_Selector &&
+            type_kind(ts, type_at(c, root->Selector.target)) == T_STRUCT))
+    {
+        root = under(root);
+    }
+    Local *l = local_named(c, root);
+    if (!l || !l->dies)
+    {
+        return NULL;
+    }
+    int holder = l->dies_tok != l->tok; // it views that memory (a view, or a struct holding one)
+    if (by_ref || type_kind(ts, pt) == T_PTR || type_kind(ts, pt) == T_ARRAY || view_type(c, pt) ||
+        view_type(c, type_at(c, arg)) || (holder && vw_carries_type(c, pt)))
+    {
+        return l;
+    }
+    return NULL;
+}
+
+// The terms of what fn's parameter bit (the node p; NULL: self) sees when given arg: the condition
+// (fn, bit) is added to each (conds: else the terms are what arg views).
+static void vw_arg(Ck *c, const Node *arg, Sym *fn, const Node *p, uint32_t bit, int conds)
+{
+    Vw *w = vw_of(c);
+    const Types *ts = &c->ts;
+    Mod *home = mod_at(c->ms, fn->unit);
+    TypeId pt = type_at(c, arg); // (it fits the parameter's: a kind of its own is what is read)
+    int by_ref = !p;
+    if (p && type_kind(ts, pt) == T_ARRAY && (p->flags & AST_F_MUT))
+    {
+        TypeId taken = param_type(c, home, p, fn->owner, 0); // (`[]u8 s`: a view, as any slice)
+        if (taken == T_NONE || type_kind(ts, taken) == T_ARRAY)
+        {
+            return; // `[3]u8 a`: its own copy, nothing of the caller's
+        }
+    }
+    if (!by_ref && !vw_carries_type(c, pt) && type_kind(ts, pt) != T_ARRAY)
+    {
+        return; // a number given views nothing
+    }
+    uint32_t start = w->t.len;
+    if (by_ref && type_kind(ts, pt) == T_STRUCT)
+    {
+        vw_path(c, arg, 1, start); // `h.me()`: the call takes h's address
+    }
+    else
+    {
+        vw_expr(c, arg, 1, start);
+    }
+    for (uint32_t i = start; !by_ref && type_kind(ts, pt) != T_PTR && i < w->t.len; i++)
+    {
+        w->t.data[i].own = 0; // (a struct that holds the address: the function reads it there)
+    }
+    Local *l = vw_local(c, arg, pt, by_ref);
+    if (l)
+    {
+        VwTerm t = {0};
+        t.kind = l->dies;
+        t.arr = l->dies_tok;
+        t.base = l->dies_base;
+        vw_add(c, &t, start);
+    }
+    uint32_t num = fx_num(c, fn);
+    for (uint32_t i = start; conds && i < w->t.len; i++)
+    {
+        vw_add_cond(w, &w->t.data[i], (VwCond){num, bit, 0, w->t.data[i].own});
+    }
+}
+
+// Each argument of the call, with the parameter of fn it fills (a call may leave every context
+// out: the others, in order). The receiver first: arg NULL for a bare member name (self's), param
+// NULL for `self`.
+typedef struct
+{
+    const Node *arg, *param;
+    uint32_t bit;
+    int is_self;
+} VwPair;
+
+static int vw_pairs(Ck *c, const Node *call, Sym *fn, VwPair **outp)
+{
+    int n = 0, cap = 1;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        cap++; // (the receiver, and each argument: none is left out)
+    }
+    VwPair *out = *outp = REGION_NEW(CHECK, VwPair, cap);
+    const Node *cn = call->Call.callee;
+    if ((cn->kind == AST_Selector || c->has_self) && fn_has_self(c, fn))
+    {
+        if (cn->kind == AST_Selector && struct_of(c, type_at(c, cn->Selector.target)))
+        {
+            out[n++] = (VwPair){cn->Selector.target, NULL, PW_SELF, 1};
+        }
+        else if (cn->kind != AST_Selector && c->has_self)
+        {
+            out[n++] = (VwPair){NULL, NULL, PW_SELF, 1};
+        }
+    }
+    const Node *p = fn_params(c, fn);
+    int nargs = 0, nparams = 0, contexts = 0;
+    for (const Node *q = p; q; q = q->next)
+    {
+        nparams++;
+        contexts += (q->flags & AST_F_CONTEXT) != 0;
+    }
+    for (const Node *a = call->Call.args; contexts && a; a = a->next)
+    {
+        nargs++;
+    }
+    int skip = contexts && nargs == nparams - contexts;
+    int i = 0;
+    for (const Node *a = call->Call.args; a && p; a = a->next, p = p->next, i++)
+    {
+        while (skip && p && (p->flags & AST_F_CONTEXT))
+        {
+            p = p->next;
+            i++;
+        }
+        if (!p)
+        {
+            break;
+        }
+        if (!(p->flags & AST_F_PATTERN))
+        {
+            out[n++] = (VwPair){a, p, pw_bit(i), 0};
+        }
+    }
+    return n;
+}
+
+// The terms of a call's result: what the arguments in the places of fn's mask view. Of a call that
+// is no function's of the program (`holder(a)` of an *any, `load(T, p, 0)`): what any argument
+// does.
+static void vw_call(Ck *c, const Node *call, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    Sym *fn = ref_at(c, call);
+    if (!vw_carries_type(c, type_at(c, call)))
+    {
+        return;
+    }
+    if (!fn || fn->kind != SYM_METHOD || !fn->decl)
+    {
+        uint32_t given = w->t.len;
+        int reads = !fn && ck_tok_is(c->m, pw_call_tok(call), "load"); // (a value in memory)
+        for (const Node *a = call->Call.args; a; a = a->next)
+        {
+            vw_expr(c, a, 0, given);
+        }
+        uint32_t last = w->t.len;
+        w->t.len = given;
+        for (uint32_t k = given; k < last; k++)
+        {
+            VwTerm t = w->t.data[k];
+            if (!reads || !t.own)
+            {
+                vw_add(c, &t, from);
+            }
+        }
+        return;
+    }
+    uint32_t start = w->t.len;
+    VwPair *pr;
+    int np = vw_pairs(c, call, fn, &pr);
+    for (int i = 0; i < np; i++)
+    {
+        if (pr[i].is_self && !pr[i].arg) // a bare member name: self's
+        {
+            VwTerm t = {0};
+            uint32_t at = w->t.len;
+            t.bit = PW_SELF;
+            t.calls = vw_chain(w, 0, (VwCond){fx_num(c, fn), PW_SELF, 0, 0});
+            vw_add(c, &t, at);
+            t.own = 1;
+            t.calls = vw_chain(w, 0, (VwCond){fx_num(c, fn), PW_SELF, 0, 1});
+            vw_add(c, &t, at);
+        }
+        else
+        {
+            vw_arg(c, pr[i].arg, fn, pr[i].param, pr[i].bit, 1);
+        }
+    }
+    uint32_t at = pw_call_tok(call);
+    for (uint32_t k = start; k < w->t.len; k++)
+    {
+        w->t.data[k].call = at; // (the outermost call it goes through, so far)
+    }
+    // into the list that starts at from, once each (what is added lands below what is read)
+    uint32_t end = w->t.len;
+    w->t.len = start;
+    for (uint32_t k = start; k < end; k++)
+    {
+        VwTerm t = w->t.data[k];
+        vw_add(c, &t, from);
+    }
+}
+
+// `f(x).(text: g)`, `v.(first)`: a stage whose arm names a function is a call of it.
+static int error_stage(const Node *m)
+{
+    return (m->aux & MATCH_STAGE) != 0;
+}
+
+// The terms of a match's value: those of any arm's. A function an arm names (`f(x).(text: g)`) is
+// a call of it: of what is matched, only what g gives back of its parameter is in the value.
+static void vw_match(Ck *c, const Node *m, int force, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    const Node *subject = m->Match.subject;
+    uint32_t given = w->t.len;
+    uint32_t start = w->t.len;
+    int errors = error_stage(m);
+    for (const Node *arm = m->Match.arms; arm; arm = arm->next)
+    {
+        const Node *v = arm->Arm.result;
+        if (!v || is_statement(v))
+        {
+            continue;
+        }
+        Sym *fn = v->kind == AST_Ident ? ref_at(c, v) : NULL; // (a function's name: its value)
+        if (errors && fn && fn->kind == SYM_METHOD)
+        {
+            const Node *p = fn->decl ? fn_params(c, fn) : NULL;
+            uint32_t at = w->t.len;
+            if (!p)
+            {
+                vw_expr(c, subject, 1, at); // (no body to ask: what it is given)
+            }
+            else if (!(p->flags & AST_F_PATTERN))
+            {
+                vw_arg(c, subject, fn, p, pw_bit(0), 1);
+            }
+            for (uint32_t k = at; k < w->t.len; k++)
+            {
+                w->t.data[k].call = v->tok;
+            }
+        }
+        else
+        {
+            vw_expr(c, v, force, start);
+        }
+    }
+    int takes_all = 0;
+    for (const Node *arm = m->Match.arms; arm; arm = arm->next)
+    {
+        const Node *r = arm->Arm.result;
+        Sym *named = r && r->kind == AST_Ident ? ref_at(c, r) : NULL;
+        takes_all |= (arm->Arm.patterns && (arm->Arm.patterns->aux & PAT_ANY) != 0) ||
+                     (errors && named && named->kind == SYM_METHOD); // (a function takes the value)
+    }
+    if ((m->aux & MATCH_PARTIAL) && !takes_all) // `f(x).(nil: "")`, `s.("": "-")`: the value itself, where no arm takes it
+    {
+        Local *l = vw_local(c, subject, type_at(c, subject), 0);
+        if (l)
+        {
+            VwTerm t = {0};
+            t.kind = l->dies;
+            t.arr = l->dies_tok;
+            t.base = l->dies_base;
+            vw_add(c, &t, start);
+        }
+        vw_expr(c, subject, 1, start);
+    }
+    uint32_t end = w->t.len; // into the list that starts at from, as vw_call does
+    w->t.len = given;
+    for (uint32_t k = start; k < end; k++)
+    {
+        VwTerm t = w->t.data[k];
+        vw_add(c, &t, from);
+    }
+}
+
+// Appends to the list that starts at from what e may view through calls, or of the parameters of
+// the function being checked. force: the place e goes can view (else e's type says).
+static void vw_expr(Ck *c, const Node *e, int force, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    (void)w;
+    while (e->kind == AST_ParenGroup)
+    {
+        e = e->ParenGroup.expr;
+    }
+    if (!force && !vw_carries_type(c, type_at(c, e))) // (as deep as check_expr went on the same nodes)
+    {
+        return;
+    }
+    if (e->kind == AST_StructLit && e->aux == 0)
+    {
+        for (const Node *f = e->StructLit.inits; f; f = f->next)
+        {
+            Sym *field = ref_at(c, f);
+            TypeId ft = field && field->kind == SYM_FIELD ? symbol_type(c, field) : T_NONE;
+            if (f->FieldInit.value)
+            {
+                vw_expr(c, f->FieldInit.value, vw_carries_type(c, ft), from);
+            }
+        }
+        return;
+    }
+    if (e->kind == AST_Match)
+    {
+        vw_match(c, e, force, from);
+        return;
+    }
+    vw_path(c, e, 0, from);
+}
+
+// Does the local's own memory hold the value (not the caller's: an array taken in place, `xs: [3]T`)?
+static int vw_owns(Ck *c, const Local *l)
+{
+    return !(l->param && type_kind(&c->ts, l->type) == T_ARRAY && l->dies != DIES_COPY);
+}
+
+// The local in scope that a term's memory is (a DIES_PLACE's), or NULL: its block has ended.
+static Local *vw_place(Ck *c, const VwTerm *t)
+{
+    for (int i = t->kind == DIES_PLACE ? (int)c->locals.len - 1 : -1; i >= 0; i--)
+    {
+        if (c->locals.data[i].tok == t->arr)
+        {
+            return &c->locals.data[i];
+        }
+    }
+    return NULL;
+}
+
+// The list from start holds references to locals: what those hold now may be read through them
+// (`p := &b`, then `b.r = &h`: p.r is &h), and what that refers to, in turn.
+static void vw_held(Ck *c, uint32_t start)
+{
+    Vw *w = vw_of(c);
+    for (uint32_t k = start; k < w->t.len; k++)
+    {
+        const Local *l = vw_place(c, &w->t.data[k]);
+        for (uint32_t i = 0; l && i < l->nvt; i++)
+        {
+            VwTerm t = w->t.data[l->vt + i];
+            t.own = 0;
+            vw_add(c, &t, start);
+        }
+        if (l && l->dies && l->dies_tok != l->tok) // a view of an array (`b.s = a[..]`)
+        {
+            VwTerm t = {0};
+            t.kind = l->dies;
+            t.arr = l->dies_tok;
+            t.base = l->dies_base;
+            vw_add(c, &t, start);
+        }
+    }
+}
+
+// The terms of e, an expression followed through `&` and `*`, a slice or an element, a field, to
+// what is named or called. addr: it is e's address that is asked (`h.me()` takes h's).
+static void vw_path(Ck *c, const Node *e, int addr, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    const Types *ts = &c->ts;
+    const Node *root = e;
+    int loaded = 0; // the value is read through a reference (`p.next`): not the address p holds
+    for (;;)
+    {
+        if (is_amp(c, root))
+        {
+            TypeId t = type_at(c, root);
+            addr = type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) != T_ARRAY;
+        }
+        else if (root->kind == AST_Selector || is_star(c, root) || root->kind == AST_Index)
+        {
+            TypeId bt = type_at(c, under(root));
+            if (root->kind == AST_Index && (root->aux & (INDEX_FROM | INDEX_TO)))
+            {
+                addr = type_kind(ts, bt) == T_ARRAY; // (a view of the array, where it is)
+                if (type_kind(ts, bt) == T_PTR && type_kind(ts, type_ref(ts, bt)) != T_ARRAY)
+                {
+                    loaded = 1;
+                }
+            }
+            else if (type_kind(ts, bt) == T_PTR || view_type(c, bt))
+            {
+                loaded |= !addr;
+                addr = 0; // (`&p.f`: an address in what p refers to, p's own)
+            }
+        }
+        else if (root->kind != AST_ParenGroup)
+        {
+            break;
+        }
+        root = under(root);
+    }
+    uint32_t start = w->t.len;
+    if (root->kind == AST_Call)
+    {
+        vw_call(c, root, start);
+    }
+    else if ((root->kind == AST_StructLit && root->aux == 0) || root->kind == AST_Match)
+    {
+        if (root != e)
+        {
+            vw_expr(c, root, 1, start); // `&T{ r: p }`, `(if k { ... }).r`
+        }
+    }
+    else if (is_self_node(c, root) && c->has_self)
+    {
+        VwTerm t = {0};
+        t.bit = PW_SELF;
+        vw_add(c, &t, start);
+        t.own = 1;
+        vw_add(c, &t, start);
+        loaded |= !addr && e->kind == AST_Selector; // `self.next` (a reference, as it is written)
+        addr = 0;
+    }
+    else
+    {
+        Local *l = local_named(c, root);
+        if (!l)
+        {
+            return;
+        }
+        for (uint32_t k = 0; k < l->nvt; k++)
+        {
+            VwTerm t = w->t.data[l->vt + k];
+            vw_add(c, &t, start);
+        }
+        if (addr && vw_owns(c, l))
+        {
+            w->t.len = start; // (what l holds is read through its address: vw_held)
+            VwTerm t = {0};
+            t.kind = DIES_PLACE;
+            t.own = 1;
+            t.arr = l->tok;
+            t.base = l->block;
+            vw_add(c, &t, start);
+            c->heap_on = 1;
+        }
+    }
+    vw_held(c, start);
+    uint32_t end = w->t.len;
+    w->t.len = start;
+    for (uint32_t k = start; k < end; k++)
+    {
+        VwTerm t = w->t.data[k];
+        if (!loaded || !t.own)
+        {
+            vw_add(c, &t, from);
+        }
+    }
+}
+
+// The local that p, bound once (`p := &b`), refers to: NULL when it may be another's memory.
+Local *vw_referred(Ck *c, const Local *p)
+{
+    Vw *w = vw_of(c);
+    const VwTerm *only = NULL;
+    for (uint32_t k = 0; k < p->nvt; k++)
+    {
+        const VwTerm *t = &w->t.data[p->vt + k];
+        if (t->own && (only || t->calls))
+        {
+            return NULL;
+        }
+        only = t->own ? t : only;
+    }
+    return only ? vw_place(c, only) : NULL;
+}
+
+// ---- where a term goes ---------------------------------------------------------------------------
+
+// A term kept where it outlives the memory it views (where, or the local place): noted for the end.
+static void vw_note(Ck *c, const Node *e, const VwTerm *t, const char *where, const Local *place)
+{
+    Local *made = local_named(c, e);
+    if (made && made->frame && t->kind == DIES_PLACE && !place)
+    {
+        return; // (a literal's reference: check_return says so)
+    }
+    while (e->kind == AST_ParenGroup)
+    {
+        e = e->ParenGroup.expr;
+    }
+    VwEsc x = {0};
+    x.m = c->m;
+    x.named = e->kind == AST_Ident && local_named(c, e) != NULL;
+    x.at = x.named || !t->call ? e->tok : t->call;
+    x.name = e->tok;
+    x.arr = t->arr;
+    x.kind = t->kind;
+    x.calls = t->calls;
+    x.own = t->own;
+    x.called = t->call != 0;
+    x.where = where;
+    if (place)
+    {
+        x.has_place = 1;
+        x.place = place->tok;
+    }
+    VEC_PUSH(CHECK, &vw_of(c)->esc, x);
+}
+
+// e goes to a place that outlives the function (where): what it views through calls is noted.
+void vw_kept(Ck *c, const Node *e, TypeId want, const char *where)
+{
+    Vw *w = vw_of(c);
+    uint32_t start = w->t.len;
+    vw_expr(c, e, vw_carries_type(c, want), start);
+    for (uint32_t k = start; k < w->t.len; k++)
+    {
+        if (w->t.data[k].kind)
+        {
+            VwTerm t = w->t.data[k];
+            vw_note(c, e, &t, where, NULL);
+        }
+    }
+    w->t.len = start;
+}
+
+// l is bound or assigned e: it may view what e views through calls (assigned: that too, and l must
+// not outlive the memory's block).
+void vw_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned)
+{
+    Vw *w = vw_of(c);
+    uint32_t start = w->t.len;
+    vw_expr(c, e, vw_carries_type(c, want), start);
+    if (frame_reference(c, e) == 1) // `a: *T = &T{ ... }`: the literal ends with a's block
+    {
+        VwTerm t = {0};
+        t.kind = DIES_PLACE;
+        t.own = 1;
+        t.arr = l->tok;
+        t.base = l->block;
+        vw_add(c, &t, start);
+    }
+    if (w->t.len == start)
+    {
+        return;
+    }
+    uint32_t at = (uint32_t)(l - c->locals.data);
+    if (assigned)
+    {
+        for (uint32_t k = start; k < w->t.len; k++)
+        {
+            if (w->t.data[k].kind && at < w->t.data[k].base)
+            {
+                VwTerm t = w->t.data[k];
+                vw_note(c, e, &t, NULL, l);
+            }
+        }
+        for (uint32_t k = 0; k < l->nvt; k++) // (and what it viewed: one of the two)
+        {
+            VwTerm t = w->t.data[l->vt + k];
+            vw_add(c, &t, start);
+        }
+    }
+    l->vt = start;
+    l->nvt = w->t.len - start;
+}
+
+// The function being checked returns value: what it views of the parameters is the function's.
+void vw_result(Ck *c, const Node *value)
+{
+    Vw *w = vw_of(c);
+    if (!c->fn || !c->vw_on || !vw_carries_type(c, c->ret))
+    {
+        return;
+    }
+    uint32_t start = w->t.len;
+    vw_expr(c, value, 1, start);
+    for (uint32_t k = start; k < w->t.len; k++)
+    {
+        const VwTerm *t = &w->t.data[k];
+        if (!t->kind)
+        {
+            VEC_PUSH(CHECK, &w->facts, ((VwFact){fx_num(c, c->fn), t->bit, t->calls, 0, t->own}));
+        }
+    }
+    w->t.len = start;
+}
+
+// fn's next clause runs when its patterns do not match: fn's result views what that one's does.
+void vw_next_clause(Ck *c, Sym *fn, Sym *next)
+{
+    if (!next)
+    {
+        return;
+    }
+    Vw *w = vw_of(c);
+    uint32_t me = fx_num(c, fn), to = fx_num(c, next);
+    // each parameter's bit (the 30th and those after share pw_bit(29): one fact for them all), and self
+    int i = 0;
+    for (const Node *p = fn_params(c, fn); p && i < 30; p = p->next, i++)
+    {
+        for (uint32_t own = 0; own < 2; own++)
+        {
+            VEC_PUSH(CHECK, &w->facts,
+                     ((VwFact){me, pw_bit(i), vw_chain(w, 0, (VwCond){to, pw_bit(i), 0, own}), 0, own}));
+        }
+    }
+    for (uint32_t own = 0; own < 2; own++)
+    {
+        VEC_PUSH(CHECK, &w->facts,
+                 ((VwFact){me, PW_SELF, vw_chain(w, 0, (VwCond){to, PW_SELF, 0, own}), 0, own}));
+    }
+}
+
+// ---- the body's edges ----------------------------------------------------------------------------
+
+// A parameter (the one at param_at, `self` apart) starts with what it views: the caller's memory,
+// so a result that views it is the function's mask.
+void vw_param(Ck *c, Local *l, TypeId pt, int param_at)
+{
+    Vw *w = vw_of(c);
+    if (l->dies == DIES_COPY || !(vw_carries_type(c, pt) || type_kind(&c->ts, pt) == T_ARRAY))
+    {
+        return;
+    }
+    VwTerm t = {0};
+    t.bit = pw_bit(param_at);
+    l->vt = w->t.len;
+    vw_add(c, &t, l->vt);
+    if (type_kind(&c->ts, pt) == T_PTR)
+    {
+        t.own = 1; // (the address it is given)
+        vw_add(c, &t, l->vt);
+    }
+    l->nvt = w->t.len - l->vt;
+    c->vw_on = 1;
+}
+
+// A body starts: its locals' terms end with it (*mark).
+void vw_body_begin(Ck *c, uint32_t *mark)
+{
+    *mark = vw_of(c)->t.len;
+    c->vw_on = c->has_self;
+}
+
+void vw_body_end(Ck *c, uint32_t mark)
+{
+    vw_of(c)->t.len = mark;
+}
+
+// ---- what a call reads of its callee ---------------------------------------------------------------
+
+int view_type(Ck *c, TypeId t)
+{
+    const Types *ts = &c->ts;
+    return type_is_slice(ts, t) ||
+           (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
+}
+
+int fn_has_self(Ck *c, Sym *fn)
+{
+    const Node *f = fn->decl ? fn_node(fn) : NULL;
+    return f && f->kid[0] && ck_tok_is(mod_at(c->ms, fn->unit), f->kid[0]->tok, "self");
+}
+
+// The token a call is shown at: its function's name (`escreve` in `u.escreve(q)`), not its '('.
+uint32_t pw_call_tok(const Node *call)
+{
+    const Node *cn = call->Call.callee;
+    return cn->kind == AST_Ident || cn->kind == AST_Selector ? cn->tok : call->tok;
+}
+
+// fn's parameter `bit` as written: NULL for a bare `self`, or past the 29th (they share a bit).
+const Node *pw_param_node(Ck *c, Sym *fn, uint32_t bit)
+{
+    if (!fn->decl || bit == PW_GLOBAL || bit == pw_bit(29))
+    {
+        return NULL;
+    }
+    if (bit == PW_SELF)
+    {
+        const Node *first = fn_node(fn)->kid[0];
+        return first && first->Param.type ? first : NULL;
+    }
+    int i = 0;
+    for (const Node *p = fn_params(c, fn); p; p = p->next, i++)
+    {
+        if (pw_bit(i) == bit)
+        {
+            return p;
+        }
+    }
+    return NULL;
+}
+
+const char *pw_param_name(Ck *c, Sym *fn, uint32_t bit)
+{
+    if (bit == PW_SELF)
+    {
+        return "self";
+    }
+    Mod *home = mod_at(c->ms, fn->unit);
+    int i = 0;
+    for (const Node *p = fn_params(c, fn); p; p = p->next, i++)
+    {
+        if (pw_bit(i) == bit)
+        {
+            return ck_text(home, p->tok);
+        }
+    }
+    return "?";
+}

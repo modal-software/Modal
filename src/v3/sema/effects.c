@@ -8,7 +8,7 @@
 // A function is a number (Sym.fx - 1), made when it is first named. Edges and returned errors are
 // kept in the order they were noted, and read as lists by function (a counting sort), so the walk
 // of a function's errors finds them in the order of the text, as the messages show them.
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -99,6 +99,26 @@ static uint32_t fn_number(Ck *c, Sym *fn)
         fn->fx = x->fns.len;
     }
     return fn->fx - 1;
+}
+
+uint32_t fx_num(Ck *c, Sym *fn)
+{
+    return fn_number(c, fn);
+}
+
+Sym *fx_sym(Ck *c, uint32_t n)
+{
+    return fx_of(c)->fns.data[n].sym;
+}
+
+uint32_t fx_count(Ck *c)
+{
+    return fx_of(c)->fns.len;
+}
+
+int fx_checked(Ck *c, uint32_t n)
+{
+    return (fx_of(c)->fns.data[n].flags & EF_SEEN) != 0;
 }
 
 // ---- noting facts, as the bodies are checked ---------------------------------------------------
@@ -644,5 +664,7 @@ static void late_finish(Ck *c)
 void fx_finish(Ck *c)
 {
     errors_finish(c);
+    forks_finish(c);
+    views_finish(c);
     late_finish(c);
 }

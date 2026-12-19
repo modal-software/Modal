@@ -11,7 +11,7 @@
 //   - a local takes the type of its initializer; a return must fit the declared type
 // What this stage does not cover (arms, unions, views, literals of functions...) is not an error:
 // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,14 +19,23 @@
 
 // ---- diagnostics ----------------------------------------------------------------------------
 
+#define CK_MAX_REPORTED 20
+
 void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1, const char *a2,
               const char *a3)
 {
     const Token *t = ck_tok(c->m, tok);
     if (!diag_is_warning(code))
     {
+        // after 20 the rest are counted but not printed (v2's MAX_REPORTED): a mistake repeated
+        // across a large file should not bury the first reports
+        int enough = c->errors >= CK_MAX_REPORTED;
         c->errors++;
         c->m->errors++;
+        if (enough)
+        {
+            return;
+        }
     }
     diag_report(&(Diag){.code = code,
                         .at = {c->m->file, t->start, t->start + (t->len ? t->len : 1)},
@@ -648,10 +657,6 @@ int view_flows(Ck *c, Sym *fn)
     {
         return 1;
     }
-    if (vw_carries_type(c, fn_ret_type(c, fn)))
-    {
-        return 1;
-    }
     const Node *sig = f->kid[1];
     Flows fl = {.home = mod_at(c->ms, fn->unit), .fn = fn};
     for (const Node *p = f->kid[0]; p && fl.nnames < 96; p = p->next)
@@ -709,11 +714,11 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
             continue;
         }
         const Node *viewed_at, *ident;
+        int ref_of_imm = a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
+                         immutable_root(c, a->UnaryOp.operand, &ident);
         if (fn &&
-            (kept_view_of(c, a, pt, &viewed_at) ||
-             (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
-              immutable_root(c, a->UnaryOp.operand, &ident))) &&
-            view_flows(c, fn))
+            ((kept_view_of(c, a, pt, &viewed_at) && view_flows(c, fn)) ||
+             (ref_of_imm && (view_flows(c, fn) || vw_carries_type(c, fn_ret_type(c, fn))))))
         {
             // A view of memory that ends with this function, or a reference to an immutable
             // variable, given to a call that may give it back or keep it: that is a fact of the
@@ -1966,6 +1971,7 @@ void check_return(Ck *c, const Node *at, Node *value)
         no_kept_write_ref(c, value);           // `return &w`
         mv_take(c, value, 0, MV_RETURN, NULL); // (out of a place: an error)
         heap_kept(c, value, c->ret, the_result);
+        vw_result(c, value);
     }
     if (c->gives_nil && got == T_NIL)
     {
@@ -2672,7 +2678,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     uint32_t saved_locals = c->locals.len, saved_base = c->block_base;
     int saved_mv_on = c->mv_on, saved_heap_on = c->heap_on;
     uint32_t saved_loop = c->loop_base, saved_body = c->body_base, saved_fn_base = c->fn_base;
-    int saved_fork = c->pw_fork;
+    int saved_fork = c->pw_fork, saved_vw_on = c->vw_on;
+    uint32_t vw_mark;
     c->pw_fork = 0;
     c->mv_on = c->heap_on = 0;
     c->loop_base = 0;
@@ -2690,9 +2697,11 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             // a pattern that does not match goes on to the next clause: what it does, raises and
             // lets fail, the call does
             fx_edge(c, next_clause(c, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
+            vw_next_clause(c, sym, next_clause(c, sym)); // and what its result views
         }
     }
     c->has_self = (f->flags & AST_F_SELF) != 0;
+    vw_body_begin(c, &vw_mark);
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
@@ -2707,6 +2716,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->fails = sig && (sig->aux & SIG_FAILS);
     c->gives_nil = sig && (sig->aux & SIG_NIL);
     c->block_base = c->locals.len;
+    int param_at = 0; // its place among the parameters, `self` apart
     for (Node *p = f->kid[0]; p; p = p->next)
     {
         if (p->flags & AST_F_PATTERN)
@@ -2714,6 +2724,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             // a pattern binds no name: only its fit is checked
             pattern_check_param(
                 c, p, p->Param.type ? resolve_type(c, c->m, p->Param.type, owner, 0) : T_NONE);
+            param_at++;
             continue;
         }
         if (ck_tok_is(c->m, p->tok, "self"))
@@ -2742,6 +2753,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         {
             dies_mark(c, l, DIES_STRUCT);
         }
+        vw_param(c, l, pt, param_at++);
     }
     c->body_base = c->locals.len;
     Node *body = sig ? sig->Sig.body : NULL;
@@ -2766,6 +2778,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->tail_base = saved_tail_base;
     c->locals.len = saved_locals;
     c->block_base = saved_base;
+    vw_body_end(c, vw_mark);
+    c->vw_on = saved_vw_on;
     c->pw_fork = saved_fork;
     c->mv_on = saved_mv_on;
     c->heap_on = saved_heap_on;

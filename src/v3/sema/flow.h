@@ -1,0 +1,122 @@
+// flow.h (v3): what the passes over the call graph share with the bodies that feed them: which
+// parameters a function writes through (forks.c, study G1) and which a result views or a call keeps
+// (vterms.c while the bodies are checked, views_finish.c once they are). Both read the one graph of
+// calls, effects.c's: a function is a number there, and the facts here are kept by that number.
+#ifndef MODAL_V3_FLOW_H
+#define MODAL_V3_FLOW_H
+
+#include "v3/sema/check_int.h"
+
+// A parameter is a bit (`self` and the module's variables apart); the 30th and those after share one.
+#define PW_GLOBAL (1u << 30) // the module's variables
+#define PW_SELF (1u << 31)
+static inline uint32_t pw_bit(int i)
+{
+    return 1u << (i < 29 ? i : 29);
+}
+
+// ---- the graph's functions (effects.c)
+uint32_t fx_num(Ck *c, Sym *fn);   // its number, made when first asked
+Sym *fx_sym(Ck *c, uint32_t n);    // the function a number stands for
+uint32_t fx_count(Ck *c);          // how many functions the graph knows
+int fx_checked(Ck *c, uint32_t n); // its body was checked here
+
+// ---- the parameters of a callee, as a call reads them
+int fn_has_self(Ck *c, Sym *fn); // the first parameter is `self`
+const char *pw_param_name(Ck *c, Sym *fn, uint32_t bit); // `xs`, `self`, `?`
+uint32_t pw_call_tok(const Node *call);                  // where a call is shown: its function's name
+const Node *pw_param_node(Ck *c, Sym *fn, uint32_t bit); // the parameter as written, NULL for self
+int is_self_node(Ck *c, const Node *n);                  // the name `self`
+int view_type(Ck *c, TypeId t);                          // a view, or a reference to an array
+
+// ---- what a result views, what a call keeps (R69, R71): the terms of the bodies
+#define VW_MAXC 255 // calls in a chain; past it the call takes the place of the one before
+#define VW_MAXT 256 // terms in a list; past it two of a kind are merged
+enum
+{
+    DIES_PLACE = 5, // a local of this function: a reference to it ends with its block
+};
+
+// fn's result views what its parameter `param` is given (or, with `to`, fn keeps what `param` is
+// given in what its parameter `to` refers to); `own`: the address itself, not what is read there.
+typedef struct
+{
+    uint32_t fn, param, to, own;
+} VwCond;
+// A chain of calls: its last one, and the chain before it (0: none; else an index plus one). Each
+// chain is there once, so two chains are the same when their numbers are.
+typedef struct
+{
+    VwCond k;
+    uint32_t before, n; // (n: how many, with this one)
+} VwLink;
+typedef struct
+{
+    uint8_t kind; // 0: a parameter of the function being checked (bit); DIES_*: memory of its own
+    uint8_t own;  // the address itself; 0: it, or what is read through it
+    uint32_t bit; // kind 0: the parameters' pw_bits (one, unless merged)
+    uint32_t arr; // kind != 0: the token of the array it views (merged: the first one's)
+    uint32_t base; // kind != 0: where the locals of that array's block start
+    uint32_t call; // the token of the outermost call it goes through
+    uint32_t calls; // the chain of calls
+} VwTerm;
+// fn's result views what its parameter bit is given when every call of the chain does
+typedef struct
+{
+    uint32_t fn, bit, calls;
+    uint32_t to;  // not 0: a store: fn keeps what `bit` is given in what `to` refers to
+    uint32_t own; // of the address itself
+} VwFact;
+// A term kept where it outlives its memory: an error when its calls all view what they are given.
+typedef struct
+{
+    Mod *m;
+    uint32_t at, arr, name, place; // tokens
+    uint8_t kind, named, has_place, own, called, store;
+    uint32_t sfn, sparam, sto; // (store) sfn keeps its parameter sparam in what sto refers to
+    char text[48];             // (store) the argument, as written
+    const char *where;
+    uint32_t calls;
+} VwEsc;
+// The stores of a function, closed with the masks: its parameters kept in what others refer to.
+typedef struct
+{
+    uint32_t from, to, own, next; // (next: the function's next store, plus one)
+} VwStore;
+
+typedef struct Vw
+{
+    VEC(VwTerm) t; // the terms of the bodies being checked: Local.vt, and an expression's on top
+    VEC(VwLink) links;
+    uint32_t *link_index; // by the link's hash: its number, or 0
+    uint32_t link_cap;
+    VEC(VwFact) facts;
+    VEC(VwEsc) esc;
+    // closed: per function, the parameters its result may view (and those whose address itself)
+    uint32_t *mask, *own, *st_head;
+    uint8_t *unknown; // not checked here: it may do anything with what it is given
+    VEC(VwStore) st;
+    uint32_t nfn;
+} Vw;
+Vw *vw_of(Ck *c);
+
+// the body being checked (vterms.c)
+void vw_body_begin(Ck *c, uint32_t *mark);
+void vw_param(Ck *c, Local *l, TypeId pt, int param_at);
+void vw_body_end(Ck *c, uint32_t mark);
+void vw_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
+void vw_kept(Ck *c, const Node *e, TypeId want, const char *where);
+void vw_result(Ck *c, const Node *value);
+void vw_stores(Ck *c, const Node *call, Sym *fn);
+void vw_store(Ck *c, const Node *target, const Node *value, TypeId want);
+void vw_next_clause(Ck *c, Sym *fn, Sym *next);
+Local *vw_referred(Ck *c, const Local *p);
+
+int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out); // the calls of a chain, innermost first
+
+// the end (views_finish.c, forks.c)
+void views_finish(Ck *c);
+void forks_finish(Ck *c);
+void relays_finish(Ck *c); // the references to immutables a result may be
+
+#endif
