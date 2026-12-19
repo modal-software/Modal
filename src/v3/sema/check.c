@@ -11,6 +11,7 @@
 //   - a local takes the type of its initializer; a return must fit the declared type
 // What this stage does not cover (arms, unions, views, literals of functions...) is not an error:
 // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
+#include "v3/base/ptime.h"
 #include "v3/sema/flow.h"
 
 #include <stdio.h>
@@ -3802,12 +3803,14 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         }
         clean[i] = c->errors == before && !m->errors;
     }
+    ptime_mark("decls");
     uint8_t *state = REGION_ZNEW(CHECK, uint8_t, n + 1);
     uint32_t *order = REGION_NEW(CHECK, uint32_t, n + 1), norder = 0;
     for (uint32_t i = 0; i < n; i++)
     {
         unit_order(ms, i, state, order, &norder);
     }
+    ptime_mark("order");
     // std's bodies, checked without a word, before the program's: a call of one has its facts.
     // --sig lists them all; otherwise only the ones reached are checked (std_reach).
     {
@@ -3815,6 +3818,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         int errors_was = c->errors;
         c->quiet++;
         StdReach *reach = sig ? NULL : std_reach(c, n); // (--sig lists every body of std)
+        ptime_mark("std_reach");
         for (uint32_t i = 0; i < n; i++)
         {
             Mod *m = mod_at(ms, i);
@@ -3850,6 +3854,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         c->out = out_was;
         c->errors = errors_was;
     }
+    ptime_mark("std_bodies");
     for (uint32_t k = 0; k < norder; k++)
     {
         Mod *m = mod_at(ms, order[k]);
@@ -3865,13 +3870,16 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    ptime_mark("bodies");
     late_units(c);
+    ptime_mark("late_units");
     for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
     {
         done = c->specs.len + c->made.len;
         specs_drain(c); // the functions made once per type, each once, where its generic is written
         typefn_drain(c); // the structs type functions made: their fields, once
     }
+    ptime_mark("drain");
     // Here every body is checked and the facts a body decides on its own are settled (moves, memory
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
@@ -3886,16 +3894,19 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             ct_unit(c, m);
         }
     }
+    ptime_mark("ct_unit");
     if (!getenv(
             "MODAL3_STOP_BEFORE_SETTLE")) // (check_diff.sh: the oracle without --settle stops here)
     {
         fx_finish(c);
     }
+    ptime_mark("fx_finish");
     if (out)
     {
         *out = c->out;
     }
-    ct_release(c); // (v2 prints what the compile ran before the contract)
+    ct_release(c);
+    ptime_mark("ct_release"); // (v2 prints what the compile ran before the contract)
     if (sig == 1)
     {
         sig_print(c);
