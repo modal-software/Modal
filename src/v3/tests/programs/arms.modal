@@ -1,0 +1,40 @@
+-- arms: a value match, a statement, ranges, names, conditions, several values, a body of arms,
+-- a stage that passes the value on, strings as results
+print := import("std").io.print
+u8 digit(u8 c) {
+    return if c { 0..9: 1, 10..99: 2, _: 3 }
+}
+[]u8 size(u64 n) {
+    return if n {
+        0: "none",
+        n < 10: "few",
+        (n >= 10 and n < 100): "some",
+        _: "many"
+    }
+}
+u64 pick(u64 a, u64 b) {
+    (a > b, _): a
+    _: b
+}
+u8 limit = 50
+i8 sgn(i8 v) {
+    return if v { -128..-1: -1, 0: 0, _: 1 }
+}
+u64 clamp(u64 x, u64 hi) {
+    return x.(x > hi: hi)
+}
+main(): u8 {
+    print(digit(5), digit(50), digit(200))
+    print(size(0), size(7), size(50), size(500))
+    print(pick(9, 4), pick(1, 4))
+    print(sgn(-5), sgn(0), sgn(7))
+    print(clamp(5, 3), clamp(2, 3))
+    u8 v = 50
+    if v { limit: print("limit"), _: print("other") }
+    u8 w = if v { 49: 1, 50: 2, _: 3 }
+    print(w)
+    bool b = true
+    if b { true: print("yes"), false: print("no") }
+    if v, b { (50, true): print("both"), _: print("not both") }
+    return 0
+}

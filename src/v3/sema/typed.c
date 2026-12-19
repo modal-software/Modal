@@ -225,7 +225,9 @@ int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type,
     c->m = saved;
     if (ok)
     {
-        out->kind = p.kind == PATTERN_VALUE ? TP_VALUE : p.kind == PATTERN_RANGE ? TP_RANGE : TP_TEXT;
+        out->kind = p.kind == PATTERN_VALUE   ? TP_VALUE
+                    : p.kind == PATTERN_RANGE ? TP_RANGE
+                                              : TP_TEXT;
         out->lo = p.lo;
         out->hi = p.hi;
     }
@@ -253,4 +255,10 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
         }
     }
     return NULL;
+}
+
+int typed_side(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i ? i->side : 0;
 }
