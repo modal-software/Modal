@@ -170,6 +170,20 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    de velocidade a medir (`bench.sh`). Dono: embedded-optimizer (modo de tamanho) ou o driver.
    Arquivo: `src/v2/main.c:172-178`. Prova: `make test` com `CC='cc -Os'`; tempos de
    execução melhor-de-N dos exemplos para dizer quanto custa.
+   **Medido** (19/12, gcc, 4 núcleos, `bestof.c`, melhor-de-N intercalado, `-O1`/`-O2`/`-Os`
+   sobre o C que `-b c` emite): três núcleos de cálculo, `loop` (200 M iterações com `/`), `fib(38)`
+   e `arr` (4096 u32 reescritos e somados, 40 000 vezes). Execução em ms (melhor de 15): loop
+   202 / 207 / **1407**, fib 162 / 59 / 167, arr 124 / 106 / 154. Compilação do cc em ms
+   (melhor de 5): loop 38 / 48 / 45, fib 47 / 63 / 59, arr 46 / 54 / 50. `size` (text do
+   executável): loop 2092 / 2118 / 1971, fib 3071 / 3163 / 2783, arr 2648 / 2270 / 2081. Nos
+   131 programas de `examples/run` (melhor de 3 para compilar, de 5 para rodar; a máquina
+   estava ocupada por outro trabalho, então são ordem de grandeza): text somado 548.894 /
+   523.571 / 395.393 B (`-Os` 28 % menos, não 48 %: o `size` do executável inclui o que o libc
+   põe), cc somado 12,7 / 16,6 / 12,5 s. **Decisão:** `-Os` roda até 7 vezes mais devagar no
+   laço (o gcc não vetoriza nem desenrola em `-Os`) e compila mais devagar que `-O1` nos
+   núcleos; pela ordem (velocidade do gerado > velocidade do compilador > tamanho) o padrão
+   fica `-O1`. Acrescentado o `--size` (só com `--run`): constrói com `-Os`; `$CC` continua
+   mandando. Nome da bandeira: decidido por Claude, à espera do dono.
 5. **Nativo: convenção de quadro/ctx.** Cerca de 55 KB (10,6 %) são `mov` entre `rdi`, `rsi`,
    `rbx`, `r14`: `mov rbx,rdi; mov r14,rsi` em cada função (6 B), `mov rdi,r14` antes e `mov
    rdi,rbx; mov rsi,r14` depois de cada chamada de runtime (os helpers recebem ctx em `rdi`, as
