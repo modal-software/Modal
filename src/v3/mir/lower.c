@@ -4619,16 +4619,18 @@ int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, 
     }
     uint32_t init = lower_init(&w, entry);
     MirFunc *funcs = REGION_NEW(PROG, MirFunc, w.fns.len);
+    Sym **syms = REGION_NEW(PROG, Sym *, w.fns.len);
     for (uint32_t i = 0; i < w.fns.len; i++)
     {
         funcs[i] = w.fns.data[i].mf;
+        syms[i] = w.fns.data[i].sym;
     }
     *out = (MirProgram){funcs,       w.fns.len,    init,       0,
                         w.data.data, w.data.len,   w.data.len, w.bss_len,
                         w.msgs.data, w.kinds.data, w.msgs.len};
     if (stats)
     {
-        *stats = (LowerStats){w.fns.len, w.insts, reached};
+        *stats = (LowerStats){w.fns.len, w.insts, reached, syms};
     }
     return 0;
 }

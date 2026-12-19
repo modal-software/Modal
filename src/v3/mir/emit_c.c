@@ -89,6 +89,23 @@ static int call_is_tail(const MirFunc *f, const uint8_t *is_target, uint32_t pc,
            (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len && !is_target[j]);
 }
 
+// The same rule from outside (--audit): the call at `pc` is a tail call that does not grow the stack.
+int mir_call_is_tail(const MirFunc *f, uint32_t pc)
+{
+    uint8_t *is_target = calloc((size_t)f->len + 1, 1);
+    for (uint32_t i = 0; i < f->len; i++)
+    {
+        if (mir_info[f->code[i].op].role[3] == MIR_ROLE_T)
+        {
+            is_target[f->code[i].k] = 1;
+        }
+    }
+    uint32_t end;
+    int tail = call_is_tail(f, is_target, pc, 0, &end);
+    free(is_target);
+    return tail;
+}
+
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer)
 {

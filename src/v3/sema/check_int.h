@@ -173,6 +173,7 @@ struct Ck
     // functions made once per type: what is known of each generic, each specialization made, the
     // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
     VEC(GenericInfo *) generics;
+    VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
     VEC(Spec *) specs;
     const Spec *binding;
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
@@ -401,6 +402,7 @@ void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
 int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it
+int ct_ran_same(const Ck *c, const Sym *fn); // ... it, or another clause of the same function
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)

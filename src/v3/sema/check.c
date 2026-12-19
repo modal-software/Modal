@@ -2940,6 +2940,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->ret = saved_ret;
     c->fails = saved_fails;
     c->gives_nil = saved_nil;
+    if (sym && !c->m->is_manifest)
+    {
+        VEC_PUSH(CHECK, &c->done, sym);
+    }
 }
 
 // A field or a module-level variable: its type is resolved loudly, its initializer must fit it.

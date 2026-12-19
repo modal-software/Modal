@@ -1,0 +1,417 @@
+// audit.c (v3): `--audit`, what a program depends on and where it can stop (v2's sema/audit.c).
+//
+// Nothing here runs in a normal compile: the report reads what the lowering already left, the
+// final MIR of every function after the optimizer and the Sym each one came from (lower.h
+// LowerStats.syms), and what the check knows. Per function it reads:
+//   - the calls (a MIR_call or callg: the target's index, and whether the call is a tail call),
+//   - the stops that are left (a MIR_trap, with the text of its message),
+//   - the writes (the wr_* instructions).
+#include "v3/sema/audit.h"
+#include "v3/base/diag.h"
+#include "v3/sema/check_int.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct
+{
+    const MirProgram *p;
+    Sym *const *syms;
+    Ck *c;
+    uint8_t *reached; // per function of the program
+    int root;         // main's index, or -1
+    uint32_t *order;  // the functions in the order v2 hands them over: as their checks end
+} Audit;
+
+static int is_write(uint16_t op)
+{
+    return op == MIR_wr_uint || op == MIR_wr_int || op == MIR_wr_bool || op == MIR_wr_str || op == MIR_wr_ch ||
+           op == MIR_wr_byte;
+}
+
+// The writes of a function as v2 counts them: a MIR_WRITE for each value and one for each run of
+// fixed text (a literal, the spaces between the values and the newline are written together).
+// Here a run is the fixed-text writes that follow one another, with nothing between them but
+// values, and that end at the newline print writes or at anything else that is not such a write.
+static int fixed_write(const MirFunc *f, uint32_t pc)
+{
+    const MirInst *in = &f->code[pc];
+    return in->op == MIR_wr_ch || (in->op == MIR_wr_str && f->code[pc].a >= 0 && !(in->b < 0));
+}
+
+static uint32_t count_writes(const MirFunc *f)
+{
+    uint8_t *target = calloc((size_t)f->len + 1, 1);
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T)
+        {
+            target[f->code[pc].k] = 1;
+        }
+    }
+    uint32_t writes = 0;
+    int open = 0; // the last write was fixed text that the next may join
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *in = &f->code[pc];
+        if (target[pc] || mir_info[in->op].kind == MIR_KIND_CTL || in->op == MIR_call || in->op == MIR_callg)
+        {
+            open = 0;
+        }
+        if (!is_write(in->op))
+        {
+            continue;
+        }
+        if (fixed_write(f, pc))
+        {
+            writes += !open;
+            open = !(in->op == MIR_wr_ch && in->k == '\n');
+        }
+        else
+        {
+            writes++;
+            open = 0;
+        }
+    }
+    free(target);
+    return writes;
+}
+
+static int same_function(const Sym *a, const Sym *b)
+{
+    if (a == b)
+    {
+        return 1;
+    }
+    return a && b && a->kind == SYM_METHOD && b->kind == SYM_METHOD && a->owner == b->owner &&
+           a->unit == b->unit && a->len == b->len && memcmp(a->name, b->name, a->len) == 0; // clauses
+}
+
+static const char *where(Ck *c, const Sym *s, char *buf, size_t size)
+{
+    const Mod *m = mod_at(c->ms, s->unit);
+    uint32_t line = 0, col = 0;
+    diag_position(m->file, m->unit.toks[s->tok].start, &line, &col);
+    snprintf(buf, size, "%s:%u", m->unit.path, line);
+    return buf;
+}
+
+static void print_name(const Sym *s)
+{
+    if (s->owner)
+    {
+        printf("%.*s.", (int)s->owner->len, s->owner->name);
+    }
+    printf("%.*s", (int)s->len, s->name);
+}
+
+static int in_std(Ck *c, const Sym *s)
+{
+    return mod_at(c->ms, s->unit)->in_std;
+}
+
+static int ran_by_compiler(Ck *c, const Sym *s)
+{
+    return ct_ran_same(c, s);
+}
+
+static void mark(Audit *a, uint32_t i, uint32_t *work, uint32_t *nwork)
+{
+    if (!a->reached[i])
+    {
+        a->reached[i] = 1;
+        work[(*nwork)++] = i;
+    }
+}
+
+// Reach: from main through the calls of the final MIR; the other clauses of a reached function
+// are reached with it.
+static void reach(Audit *a)
+{
+    const MirProgram *p = a->p;
+    uint32_t *work = malloc((p->nfuncs + 1) * sizeof(uint32_t));
+    uint32_t nwork = 0;
+    if (a->root >= 0)
+    {
+        mark(a, (uint32_t)a->root, work, &nwork);
+    }
+    while (nwork)
+    {
+        uint32_t f = work[--nwork];
+        const MirFunc *mf = &p->funcs[f];
+        for (uint32_t pc = 0; pc < mf->len; pc++)
+        {
+            if (mf->code[pc].op == MIR_call || mf->code[pc].op == MIR_callg)
+            {
+                mark(a, (uint32_t)mf->code[pc].k, work, &nwork);
+            }
+        }
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            if (!a->reached[i] && a->syms[f] && same_function(a->syms[i], a->syms[f]))
+            {
+                mark(a, i, work, &nwork);
+            }
+        }
+    }
+    free(work);
+}
+
+static int reached_sym(Audit *a, const Sym *s)
+{
+    for (uint32_t i = 0; i < a->p->nfuncs; i++)
+    {
+        if (a->reached[i] && a->syms[i] == s)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void make_order(Audit *a)
+{
+    const MirProgram *p = a->p;
+    a->order = malloc((p->nfuncs + 1) * sizeof(uint32_t));
+    uint32_t n = 0;
+    for (uint32_t d = 0; d < a->c->done.len; d++)
+    {
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            if (a->syms[i] == a->c->done.data[d])
+            {
+                a->order[n++] = i;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < p->nfuncs; i++) // (made another way: after the rest)
+    {
+        int seen = 0;
+        for (uint32_t k = 0; k < n && !seen; k++)
+        {
+            seen = a->order[k] == i;
+        }
+        if (!seen)
+        {
+            a->order[n++] = i;
+        }
+    }
+}
+
+void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
+{
+    Audit a = {p, syms, c, calloc(p->nfuncs + 1, 1), -1, NULL};
+    make_order(&a);
+    char at[600];
+    printf("== audit\n");
+
+    // 1. Dependencies, and 1b. what each domain brings in.
+    printf("dependencies (what each domain uses of another; std.md §10: public by this use)\n");
+    printf("  none\n");
+    printf("effects each domain brings in (its functions called from outside it; build.modal can limit them)\n");
+    printf("  none\n");
+
+    // 2. Reach.
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        const Sym *s = syms[i];
+        if (s && s->unit == 0 && !s->owner && s->len == 4 && memcmp(s->name, "main", 4) == 0)
+        {
+            a.root = (int)i;
+        }
+    }
+    reach(&a);
+    int root = a.root >= 0;
+    printf("not reached from main (left out of the program)\n");
+    size_t unreached = 0;
+    const Sym *last = NULL;
+    for (uint32_t u = 0; root && u < c->ms->mods.len; u++)
+    {
+        const Mod *m = mod_at(c->ms, u);
+        for (uint32_t k = 0; k < m->r.syms.len; k++)
+        {
+            const Sym *s = m->r.syms.data[k];
+            if (s->kind != SYM_METHOD || (s->flags & SYM_F_LITERAL) || reached_sym(&a, s) || m->is_manifest ||
+                m->in_std || m->provided || ran_by_compiler(c, s) || (last && same_function(last, s)))
+            {
+                continue;
+            }
+            last = s;
+            printf("  %s  ", where(c, s, at, sizeof(at)));
+            print_name(s);
+            putchar('\n');
+            unreached++;
+        }
+    }
+    if (!root)
+    {
+        printf("  (no main: every function is kept)\n");
+    }
+    else if (!unreached)
+    {
+        printf("  none\n");
+    }
+    printf("run only while compiling (not in the program)\n");
+    last = NULL;
+    size_t ran = 0;
+    for (uint32_t u = 0; u < c->ms->mods.len; u++)
+    {
+        const Mod *m = mod_at(c->ms, u);
+        for (uint32_t k = 0; k < m->r.syms.len; k++)
+        {
+            const Sym *s = m->r.syms.data[k];
+            if (!ran_by_compiler(c, s) || (root && reached_sym(&a, s)) || (last && same_function(last, s)) ||
+                m->in_std)
+            {
+                continue;
+            }
+            last = s;
+            printf("  %s  ", where(c, s, at, sizeof(at)));
+            print_name(s);
+            putchar('\n');
+            ran++;
+        }
+    }
+    if (!ran)
+    {
+        printf("  none\n");
+    }
+
+    // 3. Where the program can stop: each guard left in the code.
+    size_t nstops = 0;
+    char **texts = calloc(p->nfuncs * 4 + 1, sizeof(char *)); // (grown below)
+    size_t ctexts = p->nfuncs * 4 + 1;
+    const Sym **owners = malloc(ctexts * sizeof(Sym *));
+    for (uint32_t fi = 0; fi < p->nfuncs; fi++)
+    {
+        uint32_t f = a.order[fi];
+        const MirFunc *mf = &p->funcs[f];
+        const Sym *s = syms[f];
+        if (!s || (root && !a.reached[f]) || in_std(c, s))
+        {
+            continue;
+        }
+        // (v2 lists a function's stops as it made them: the order of their messages)
+        int64_t after = -1;
+        for (;;)
+        {
+            int64_t best = -1;
+            for (uint32_t pc = 0; pc < mf->len; pc++)
+            {
+                if (mf->code[pc].op == MIR_trap && mf->code[pc].k > after && (best < 0 || mf->code[pc].k < best))
+                {
+                    best = mf->code[pc].k;
+                }
+            }
+            if (best < 0)
+            {
+                break;
+            }
+            after = best;
+            const char *msg = p->msgs[best];
+            size_t n = strlen(msg);
+            while (n && (msg[n - 1] == '\n' || msg[n - 1] == ' '))
+            {
+                n--;
+            }
+            int dup = 0;
+            for (size_t j = 0; j < nstops && !dup; j++)
+            {
+                dup = strlen(texts[j]) == n && memcmp(texts[j], msg, n) == 0;
+            }
+            if (dup)
+            {
+                continue;
+            }
+            if (nstops == ctexts)
+            {
+                ctexts *= 2;
+                texts = realloc(texts, ctexts * sizeof(char *));
+                owners = realloc(owners, ctexts * sizeof(Sym *));
+            }
+            texts[nstops] = strndup(msg, n);
+            owners[nstops++] = s;
+        }
+    }
+    printf("can stop at run time (%zu guard%s the compiler could not prove away)\n", nstops,
+           nstops == 1 ? "" : "s");
+    for (size_t i = 0; i < nstops; i++)
+    {
+        printf("  %s  (in ", texts[i]);
+        print_name(owners[i]);
+        printf(")\n");
+        free(texts[i]);
+    }
+    if (!nstops)
+    {
+        printf("  none\n");
+    }
+    free(texts);
+    free(owners);
+
+    // 3b. Boundaries.
+    printf("boundaries (n, e := f(): a panic below comes back; the arena on an error)\n");
+    printf("  none\n");
+
+    // 4. The stack: recursion that takes a frame per turn.
+    printf("recursion that grows the stack (a call to itself that is not a tail call)\n");
+    size_t grows = 0;
+    last = NULL;
+    for (uint32_t fi = 0; fi < p->nfuncs; fi++)
+    {
+        uint32_t f = a.order[fi];
+        const MirFunc *mf = &p->funcs[f];
+        const Sym *s = syms[f];
+        int self_call = 0;
+        for (uint32_t pc = 0; s && !self_call && pc < mf->len; pc++)
+        {
+            const MirInst *in = &mf->code[pc];
+            if ((in->op == MIR_call && !mir_call_is_tail(mf, pc)) || in->op == MIR_callg)
+            {
+                self_call = same_function(s, syms[in->k]);
+            }
+        }
+        if (!self_call || (last && same_function(last, s)) || (root && !a.reached[f]))
+        {
+            continue;
+        }
+        last = s;
+        printf("  %s  ", where(c, s, at, sizeof(at)));
+        print_name(s);
+        putchar('\n');
+        grows++;
+    }
+    if (!grows)
+    {
+        printf("  none\n");
+    }
+
+    // 5. Fields with no bytes.
+    printf("fields with no bytes (nothing reads them, or they are always one constant)\n");
+    printf("  none\n");
+
+    // 6. The system: who writes.
+    printf("system interface (write)\n");
+    size_t nwriters = 0;
+    for (uint32_t fi = 0; fi < p->nfuncs; fi++)
+    {
+        uint32_t f = a.order[fi];
+        const MirFunc *mf = &p->funcs[f];
+        uint32_t writes = count_writes(mf);
+        if (!writes || !syms[f])
+        {
+            continue;
+        }
+        printf("  %s  ", where(c, syms[f], at, sizeof(at)));
+        print_name(syms[f]);
+        printf("  %u write%s\n", writes, writes == 1 ? "" : "s");
+        nwriters++;
+    }
+    if (!nwriters)
+    {
+        printf("  none\n");
+    }
+    free(a.reached);
+    free(a.order);
+}

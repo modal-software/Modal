@@ -17,6 +17,7 @@ typedef struct
     uint32_t funcs;   // functions lowered (those main reaches)
     uint32_t insts;   // MIR instructions of the whole program, at the end
     uint32_t reached; // functions the reach pass found before lowering
+    Sym *const *syms; // the function of each index of the program (NULL: the init function); --audit reads it
 } LowerStats;
 
 // Lowers the program a check_set checked (typed_open of its checker). Returns 0 and fills *out; or 1 when the program

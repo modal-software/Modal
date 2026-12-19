@@ -3,6 +3,7 @@
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
 #include "v3/mir/lower.h"
+#include "v3/sema/audit.h"
 #include "v3/sema/check.h"
 #include "v3/sema/module.h"
 #include "v3/sema/typed.h"
@@ -95,6 +96,22 @@ static int run_in_vm(const MirProgram *prog)
         return 1;
     }
     return (int)(r & 255);
+}
+
+// --audit: the program lowered (and optimized), then what it depends on and where it can stop.
+static int audit_run(Ck *checked, int fold)
+{
+    MirProgram prog;
+    LowerStats ls = {0};
+    const char *why = NULL;
+    Typed *typed = typed_open(checked);
+    if (!typed || lower_program(typed, fold, &prog, &ls, &why))
+    {
+        fprintf(stderr, "modal3: unsupported: %s\n", why ? why : "a program the check did not keep");
+        return 78;
+    }
+    audit_print(checked, &prog, ls.syms);
+    return 0;
 }
 
 static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int stats)
@@ -195,6 +212,7 @@ int main(int argc, char **argv)
         RESOLVE,
         CHECKBODIES,
         SIG,
+        AUDIT,
         EMITC,
         RUN,
         VMRUN
@@ -222,6 +240,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--sig") == 0)
         {
             mode = SIG;
+        }
+        else if (strcmp(argv[i], "--audit") == 0)
+        {
+            mode = AUDIT;
         }
         else if (strcmp(argv[i], "--emit-c") == 0)
         {
@@ -274,7 +296,7 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == EMITC || mode == RUN || mode == VMRUN)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         modules_init(&ms, std_folder(argv[0]));
@@ -293,6 +315,10 @@ int main(int argc, char **argv)
         if (classify)
         {
             classify_print(classify_set(&ms) | out);
+        }
+        if (mode == AUDIT && !diag_status())
+        {
+            return audit_run(checked, fold);
         }
         if ((mode == EMITC || mode == RUN || mode == VMRUN) && !diag_status())
         {
