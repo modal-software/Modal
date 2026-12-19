@@ -3341,14 +3341,45 @@ static void lower_define_two(Lw *w, const Node *n)
     if (val->kind == AST_Call && callee_of(w, val).kind == CALL_FN)
     {
         Callee bc = callee_of(w, val);
-        for (const Node *p = typed_fn_params(w->t, bc.fn); p; p = p->next)
+        uint32_t arena = 0, snap = 0, asize = 0;
+        if (typed_rollback(w->t, n)) // the arena goes back to where it was at the call, on an error
         {
-            // v2's check decides whether the arena the call takes is given back on an error
-            // (DEFINE_ROLLBACK); the v3 check does not, so this stage does not run the program
-            if ((p->flags & AST_F_CONTEXT) &&
-                typed_tok_is(w->t, typed_mod(w->t, bc.fn->unit), p->tok, "arena"))
+            const Node *params = typed_fn_params(w->t, bc.fn), *a = val->Call.args;
+            int arity = count_nodes(params), contexts = 0;
+            for (const Node *p = params; p; p = p->next)
             {
-                unsupported(w, "an arena given back on an error");
+                contexts += (p->flags & AST_F_CONTEXT) != 0;
+            }
+            int fills = contexts && count_nodes(a) < arity;
+            for (const Node *p = params; p && !arena; p = p->next)
+            {
+                if (p->flags & AST_F_CONTEXT)
+                {
+                    if (typed_tok_is(w->t, typed_mod(w->t, bc.fn->unit), p->tok, "arena"))
+                    {
+                        const Node *x = fills ? NULL : a;
+                        while (x && x->kind == AST_ParenGroup)
+                        {
+                            x = x->ParenGroup.expr;
+                        }
+                        const Var *held = var_find(w, fills ? p->tok : x ? x->tok : 0);
+                        TypeId pt = typed_param_type(w->t, bc.fn, p);
+                        if (!held || type_kind(w->ts, pt) != T_PTR)
+                        {
+                            unsupported(w, "an arena given back that the caller does not hold");
+                        }
+                        arena = var_value(w, held).reg;
+                        TypeId st = (TypeId)type_ref(w->ts, pt);
+                        asize = size_of(w, st);
+                        snap = slot_addr(w, st);
+                        copy_mem(w, snap, arena, asize);
+                    }
+                    a = fills ? a : (a ? a->next : a);
+                }
+                else
+                {
+                    a = a ? a->next : a;
+                }
             }
         }
         w->f.handled = val;
@@ -3356,6 +3387,14 @@ static void lower_define_two(Lw *w, const Node *n)
         v = lower_expr(w, val, t);
         w->f.handled = w->f.guard = NULL;
         e = w->f.last_e;
+        if (arena)
+        {
+            Label kept;
+            label_init(&kept);
+            branch(w, MIR_br_ifz, e, 0, &kept);
+            copy_mem(w, arena, snap, asize); // an error: the arena as it was
+            place(w, &kept);
+        }
     }
     else if (val->kind == AST_Match && is_error_stage(w, val))
     {

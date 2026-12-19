@@ -1351,6 +1351,10 @@ static void check_string(Ck *c, const Node *n)
 // module-level position reads them; a body cannot.
 static void compile_time_value(Ck *c, Sym *s, uint32_t tok)
 {
+    if ((s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner && (s->flags & SYM_F_MUT))
+    {
+        fx_global(c); // a mutable module variable: what the function allocates could stay there
+    }
     const Mod *home = mod_at(c->ms, s->unit);
     if (!c->fn || s->kind != SYM_CONST || (!home->provided && !home->is_manifest) ||
         mod_at(c->ms, c->fn->unit)->is_manifest)

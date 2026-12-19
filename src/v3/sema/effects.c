@@ -17,13 +17,15 @@ enum
 {
     EF_SEEN = 1,  // its body was checked
     EF_ANY = 2,   // it returns an error it holds: which one is not known
-    EF_FRAME = 16 // it holds a struct or an array of its own: a call that ends it grows the stack
+    EF_FRAME = 16, // it holds a struct or an array of its own: a call that ends it grows the stack
+    EF_GLOBALS = 32 // it uses a mutable module variable
 };
 enum
 {
     FXC_NOTWHOLE = 1, // it, or a function it reaches, has no body checked
     FXC_STD = 2,      // ... and one of those is std's
     FXC_ANY = 4,
+    FXC_GLOBALS = 8, // it, or a function it reaches, uses a mutable module variable
 };
 
 typedef struct
@@ -49,6 +51,13 @@ typedef struct
 
 typedef struct
 {
+    const Node *define;
+    Sym *callee;
+    uint8_t blocked; // something already says the arena stays as the call leaves it
+} FxArena;
+
+typedef struct
+{
     Mod *m;
     DiagCode code;
     uint32_t tok;
@@ -63,6 +72,7 @@ struct Fx
     VEC(FxId) ids;
     VEC(FxMatch) matches;
     VEC(FxLate) late;
+    VEC(FxArena) arenas;
     uint32_t facts;  // noted so far
     uint32_t closed; // the facts the closure was made from
     // the closure
@@ -161,6 +171,25 @@ void fx_any(Ck *c)
         x->fns.data[at].flags |= EF_ANY;
         x->facts++;
     }
+}
+
+void fx_global(Ck *c)
+{
+    if (c->fn)
+    {
+        Fx *x = fx_of(c);
+        FxFn *f = &x->fns.data[fn_number(c, c->fn)];
+        if (!(f->flags & EF_GLOBALS))
+        {
+            f->flags |= EF_GLOBALS;
+            x->facts++;
+        }
+    }
+}
+
+void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked)
+{
+    VEC_PUSH(CHECK, &fx_of(c)->arenas, ((FxArena){define, callee, (uint8_t)blocked}));
 }
 
 void fx_error(Ck *c, uint64_t id, const Sym *name)
@@ -446,6 +475,7 @@ static void fx_close(Ck *c)
     {
         const FxFn *fn = &x->fns.data[f];
         x->panics[f] = fn->panics;
+        x->val[f] |= (fn->flags & EF_GLOBALS) ? FXC_GLOBALS : 0;
         if (!(fn->flags & EF_SEEN))
         {
             x->val[f] |= FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0);
@@ -665,9 +695,32 @@ static void late_finish(Ck *c)
     x->late.len = 0;
 }
 
+// Each `n, e := f()` that takes the arena: given back on an error when nothing the call allocates
+// can stay reachable, which is also that neither f nor what it calls uses a mutable module variable
+// (one that is not known counts as one). A node reached by several bodies (a specialization) is
+// given back only when every one agrees.
+static void arenas_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    if (!x->arenas.len)
+    {
+        return;
+    }
+    fx_close(c);
+    for (uint32_t k = 0; k < x->arenas.len; k++)
+    {
+        const FxArena *a = &x->arenas.data[k];
+        uint32_t f = a->callee->fx ? a->callee->fx - 1 : x->n;
+        int ok = !a->blocked && f < x->n && !(x->val[f] & (FXC_NOTWHOLE | FXC_GLOBALS));
+        NodeInfo *i = ck_info(c, a->define, 1);
+        i->rollback = ok && i->rollback != 2 ? 1 : 2;
+    }
+}
+
 // The call graph is settled: every body is checked.
 void fx_finish(Ck *c)
 {
+    arenas_finish(c);
     errors_finish(c);
     forks_finish(c);
     views_finish(c);

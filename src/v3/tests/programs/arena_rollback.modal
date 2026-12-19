@@ -1,0 +1,72 @@
+-- An arena given back on an error (v3-3g): the call's value holds no reference and nothing it calls
+-- uses a mutable module variable: given back. A reference in, a reference out, a module variable
+-- or a call that never fails: kept (or nothing to give back).
+print := import("std").io.print
+bad: error
+u64 seen = 0
+
+arena: struct {
+    u64 used,
+}
+start(self: arena): self {
+    self.used = 0
+    return &self
+}
+grab(self: arena, n: u64): u64 {
+    at := self.used
+    self.used = self.used + n
+    return at
+}
+
+plain(arena: arena, n: u64): u64, error {
+    x := arena.grab(10)
+    if n {
+        0: return bad
+        _: return x + n
+    }
+}
+viaglobal(arena: arena, n: u64): u64, error {
+    x := arena.grab(7)
+    seen = seen + x
+    if n {
+        0: return bad
+        _: return x
+    }
+}
+withref(arena: arena, r: *u64): u64, error {
+    x := arena.grab(5)
+    if *r {
+        0: return bad
+        _: return x
+    }
+}
+nested(arena: arena, n: u64): u64, error {
+    x := arena.grab(3)
+    y, e := plain(n)
+    if e {
+        nil: return x + y
+        _: return bad
+    }
+}
+withdiv(arena: arena, n: u64): u64 {
+    x := arena.grab(2)
+    return 50 / n + x
+}
+
+main(): u8 {
+    arena := arena.start()
+    a, e := plain(1)
+    print("plain ok", a, arena.used, e.(nil: 0, _: 1))
+    b, f := plain(0)
+    print("plain err", f.(nil: 0, _: 1), arena.used)
+    c, g := viaglobal(0)
+    print("global err", g.(nil: 0, _: 1), arena.used)
+    u64 z = 0
+    d, h := withref(&z)
+    print("ref err", h.(nil: 0, _: 1), arena.used)
+    i, j := nested(0)
+    print("nested err", j.(nil: 0, _: 1), arena.used)
+    k, l := withdiv(0)
+    print("panic", l.(nil: 0, _: 1), arena.used)
+    return 0
+}

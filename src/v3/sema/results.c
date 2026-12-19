@@ -88,6 +88,63 @@ static int error_mentioned_later(Ck *c, uint32_t name_tok)
     return 0;
 }
 
+// `n, e := f(...)` where f takes the `arena` context: does an error give the arena back? Only when
+// nothing the call allocates can stay reachable after it: its value holds no reference, no other
+// argument is one, and neither f nor a function it calls uses a mutable module variable (the last
+// is decided once the call graph is closed, effects.c).
+static void arena_note(Ck *c, const Node *define, const Node *call, Sym *callee, TypeId vt)
+{
+    const Mod *home = mod_at(c->ms, callee->unit);
+    const Node *params = fn_params(c, callee), *a = call->Call.args;
+    int arity = 0, contexts = 0, arena = 0, blocked = 0;
+    for (const Node *p = params; p; p = p->next)
+    {
+        arity++;
+        contexts += (p->flags & AST_F_CONTEXT) != 0;
+    }
+    int given = 0;
+    for (const Node *x = a; x; x = x->next)
+    {
+        given++;
+    }
+    int fills = contexts && given < arity;
+    for (const Node *p = params; p; p = p->next)
+    {
+        if (p->flags & AST_F_CONTEXT)
+        {
+            if (ck_tok_is(home, p->tok, "arena"))
+            {
+                const Node *x = fills ? NULL : a;
+                while (x && x->kind == AST_ParenGroup)
+                {
+                    x = x->ParenGroup.expr;
+                }
+                if (!fills && !(x && x->kind == AST_Ident && ck_tok_is(c->m, x->tok, "arena")))
+                {
+                    return; // an arena that is not the caller's `arena`: nothing is given back
+                }
+                arena = 1;
+            }
+            a = fills ? a : (a ? a->next : a);
+            continue;
+        }
+        if (spec_of(c, callee) && spec_type_param(spec_of(c, callee), p))
+        {
+            a = a ? a->next : a;
+            continue;
+        }
+        TypeId pt = sym_param_type(c, callee, p);
+        blocked |= type_kind(&c->ts, pt) == T_PTR || pt == T_STR;
+        a = a ? a->next : a;
+    }
+    if (!arena)
+    {
+        return;
+    }
+    blocked |= !(type_is_int(vt) || vt == T_BOOL || vt == T_ERROR || vt == T_VOID || vt == T_NONE);
+    fx_arena_note(c, define, callee, blocked);
+}
+
 // `n, e := f()`: the value is bound, then the error; `type` is the type of the call.
 TypeId define_with_error(Ck *c, Node *n, TypeId type)
 {
@@ -122,6 +179,10 @@ TypeId define_with_error(Ck *c, Node *n, TypeId type)
     Local *e = &c->locals.data[c->locals.len - 1];
     e->bound = 1;
     e->err_of = callee && value->kind == AST_Call ? callee : NULL;
+    if (callee && value->kind == AST_Call)
+    {
+        arena_note(c, n, value, callee, type);
+    }
     int nothing = 0; // what the call can raise, when it is known already
     if (callee && value->kind == AST_Call && !fn_fails(callee))
     {

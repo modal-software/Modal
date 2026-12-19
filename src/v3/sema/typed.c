@@ -39,6 +39,12 @@ TypeId typed_type(const Typed *t, const Node *n)
     return i ? i->type : T_NONE;
 }
 
+int typed_rollback(const Typed *t, const Node *define)
+{
+    const NodeInfo *i = ck_info(t->c, define, 0);
+    return i && i->rollback == 1;
+}
+
 Sym *typed_ref(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
