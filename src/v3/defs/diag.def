@@ -355,3 +355,11 @@ DIAG(ASSIGN_HEAP, 1, "'{0}' is an array whose length is known when it runs: its 
 // ---- G1: the branches of a fork
 DIAG(FORK_WRITES, 1, "a branch of a fork writes here, to memory it may share with the other branches: the branches only read what they share; write after the fork")
 DIAG(FORK_SYS_CALL, 1, "a system call is made in an order, and this one is in a branch of a fork: make it before or after the fork")
+
+// ---- function literals and captures (3d)
+DIAG(LITERAL_NEEDS_TYPE, 1, "'{0}' needs a type: `({0}: u64): ...`, or give the literal to a parameter whose `function(...)` types it")
+DIAG(LITERAL_CAPTURE_KIND, 1, "a literal reads '{0}' of the function around it, a {1}: a number, a bool, a []u8, an error, a reference or a struct can be read so, an array not yet (pass it as a parameter)")
+DIAG(LITERAL_ASSIGN, 1, "'{0}' is a local of the function around this literal: the literal reads it, and cannot assign to it (give it as a parameter, or return the new value)")
+DIAG(LITERAL_MOVE, 1, "'{0}' is a local of the function around this literal: the literal reads it, and cannot move it (pass it as a parameter, or a reference, &{0})")
+DIAG(CALL_BOUND_ARRAY, 1, "this call is bound to a name and called later, but an array is passed by its address, not by its value at the binding: call it where it is used")
+DIAG(BOUND_CALL_ARGS, 1, "'{0}' holds a call with its arguments already given: call it with none, `{0}()`")

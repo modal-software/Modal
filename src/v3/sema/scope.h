@@ -23,6 +23,9 @@ enum
     SYM_F_MUT = 1u << 0, // a mutable field or variable; for a method, type-first: overloadable
     SYM_F_REGISTERS = 1u << 1, // a struct with a field placed at an offset (`u32 dr @ 0x00`)
     SYM_F_PUBLIC = 1u << 2,    // another domain uses it: it is part of its domain's face
+    SYM_F_LITERAL = 1u << 3,   // a function literal, written in a body (fnlit.c)
+    SYM_F_CAPTURES = 1u << 4,  // a literal that reads locals of the function around it
+    SYM_F_SPEC = 1u << 5,      // a function made once per type: its bindings are in Ck.specs
 };
 
 typedef struct Scope Scope;

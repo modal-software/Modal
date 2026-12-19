@@ -293,9 +293,10 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
 TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
 {
     const Node *type = param->Param.type;
-    if (!type)
+    if (!type) // a pattern, or a literal's parameter typed by its call
     {
-        return T_NONE; // a pattern, or a literal's parameter typed by its call
+        const NodeInfo *given = ck_info(c, param, 0);
+        return given ? given->type : T_NONE;
     }
     TypeId t;
     if (type->kind == AST_TypeArray || type->kind == AST_TypePtr)
@@ -358,7 +359,8 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     const Node *sig = f->kid[1];
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
     {
-        return T_NONE; // `(k: u64): k * limit`: typed by its body (3d)
+        // `(k: u64): k * limit`: the expression's type, once its body is checked
+        return fn->vstate == 2 ? fn->vtype : T_NONE;
     }
     c->resolving_signature++;
     TypeId t = resolve_type(c, home_of(c, fn), sig ? sig->Sig.ret : NULL, fn->owner, 0);

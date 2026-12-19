@@ -119,6 +119,11 @@ void mv_take(Ck *c, const Node *e, uint32_t to, int how, Sym *fn)
     {
         return;
     }
+    if (c->literal && (uint32_t)at < c->fn_base)
+    {
+        ck_error(c, DIAG_LITERAL_MOVE, e->tok, text, NULL, NULL, NULL);
+        return;
+    }
     if ((uint32_t)at < c->loop_base)
     {
         ck_error(c, DIAG_MOVE_IN_LOOP, e->tok, text, NULL, NULL, NULL);
