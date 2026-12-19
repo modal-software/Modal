@@ -131,6 +131,7 @@ struct Ck
     uint32_t out;        // OUT_*: what was met that this stage does not cover
     int errors;
     uint32_t units_done; // the units of ms below this have been checked: later ones came on demand
+    int type_arg; // the identifier checked is a type a call gives (`same(id, 5)`: a name of a type is fine)
     int quiet; // an expression checked only for its type: what it reports is reported again later
     int resolving_signature;
     // the node table
@@ -413,6 +414,7 @@ TypeId typefn_call(Ck *c, Sym *fn, const Node *call); // `pair(u8)` as a value: 
 TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argument names
 Sym *typefn_function(Ck *c, TypeId t, uint32_t name); // its file's function `name`, or NULL
 TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base); // `xs.push(v)`: push(&xs, v)
+int typefn_stage_call(Ck *c, Node *call, TypeId *type); // `xs.(pop)`: pop of the type function's file
 void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known); // `&xs` for a `*T` first parameter
 TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first);
 Node *copy_node(const Node *n); // arms.c: a node with the same children, in no list
@@ -435,7 +437,11 @@ int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed);
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);
 void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym);
-void ck_note_out(Ck *c, uint32_t category);
+int is_std_type(Ck *c, TypeId t); // std's `type`: a type as a value (generic.c)
+int type_param_used(const Mod *home, Sym *fn, const Node *p, Ck *c); // generic.c
+void spec_constant_assert(Ck *c, const Node *call, const Sym *fn); // generic.c
+void ck_note_out_at(Ck *c, uint32_t category, const char *f, int l);
+#define ck_note_out(c, k) ck_note_out_at(c, k, __FILE__, __LINE__)
 
 // ---- facts over the call graph, settled after the last body (effects.c, docs/v3.md 3f)
 // What a body does that its callers inherit: a call (and whether the callee's errors and panics go

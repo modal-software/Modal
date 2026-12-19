@@ -85,6 +85,11 @@ void mv_take(Ck *c, const Node *e, uint32_t to, int how, Sym *fn)
         return;
     }
     TypeId t = type_at(c, e);
+    const NodeInfo *si = ck_info(c, e, 0);
+    if (si && si->side && union_type(c, t)) // a value given to a union is the side it was made
+    {
+        t = side_type(c, type_symbol(ts, t), si->side - 1); // (`weigh(p)`: a point, not the union)
+    }
     if ((type_kind(ts, t) != T_STRUCT && type_kind(ts, t) != T_ARRAY) || !type_owns(c, t))
     {
         return;

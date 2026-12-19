@@ -297,6 +297,7 @@ DIAG(ERRARM_NIL_UNTAKEN, 1, "'{0}' can give nil, and no arm takes it: add `nil: 
 DIAG(ERRARM_PASS, 1, "a value no arm takes goes on, but it is {0} and the arms give {1}: add `{0}: ...` or `_: ...`")
 DIAG(ERROR_GOES_UP, 1, "'{0}' can fail, and its error is not handled here: bind it, `n, e := {0}(...)`, or say that '{1}' can fail too (`, error` in its result)")
 DIAG(NIL_NOT_TAKEN, 1, "'{0}' gives a value or nil, and nothing here takes its nil: take it where it is called, `{0}(...).(nil: ...)`, or return it from a function that says `, nil` too")
+DIAG(ASSERT_FALSE_CALL, 1, "'{0}' asserts `{1}`, which is false for this call{2} ({3})")
 DIAG(DEFINE_ERROR_NOT_CALL, 1, "'{0}' would be the error of a call: `n, e := f(...)`")
 DIAG(DEFINE_ERROR_NIL, 1, "'{0}' gives a value or nil, not an error: `, {1}` would be nothing to take. Take its nil where it is called, `{0}(...).(nil: ...)`")
 DIAG(DEFINE_ALWAYS_NIL, 0, "'{0}' is always nil: '{1}' can neither fail nor panic")

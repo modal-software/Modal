@@ -398,7 +398,8 @@ int fn_is_generic(Ck *c, Sym *fn)
              (type_has_variable(c, home, t) ||
               (type_kind(&c->ts, pt) == T_STRUCT && type_symbol(&c->ts, pt)->len == 4 &&
                !memcmp(type_symbol(&c->ts, pt)->name, "type", 4) &&
-               home_of(c, type_symbol(&c->ts, pt))->in_std)))) // a `T: type` parameter
+               home_of(c, type_symbol(&c->ts, pt))->in_std &&
+               type_param_used(home, fn, p, c))))) // a `T: type` parameter another takes
         {
             generic = 1; // `xs: []T` is an array of the length each call has
             break;
@@ -443,6 +444,10 @@ TypeId value_type(Ck *c, Sym *s)
     Mod *home = home_of(c, s);
     if (decl->kind == AST_FieldDecl)
     {
+        if (s->vstate == 2 && s->id >= 0x800000u) // a side of a result's union: made with its type
+        {
+            return s->vtype;
+        }
         TypeId t = resolve_type(c, home, decl->FieldDecl.type, s->owner, 0);
         return (decl->flags & AST_F_PLACED) && !s->owner ? type_make(&c->ts, T_PTR, t) : t;
     }

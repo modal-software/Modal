@@ -70,8 +70,12 @@ const char *ck_text_n(const char *s, uint32_t len)
     return r;
 }
 
-void ck_note_out(Ck *c, uint32_t category)
+void ck_note_out_at(Ck *c, uint32_t category, const char *f, int l)
 {
+    if (getenv("MODAL3_OUT_WHY")) // which line of the checker left a program out (a debugging aid)
+    {
+        fprintf(stderr, "out %x at %s:%d\n", category, f, l);
+    }
     c->out |= category;
 }
 
@@ -583,6 +587,11 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
         snprintf(b, 200, ": it is a reference, and `*%s` is the value it points to",
                  text ? text : "x");
     }
+    else if (is_std_type(c, to) && from != to)
+    {
+        snprintf(b, 200, ": a value where a type is taken; its type is `typeof(%s)`",
+                 text ? text : "x");
+    }
     return b;
 }
 
@@ -600,11 +609,28 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         const Spec *made = fn ? spec_of(c, fn) : NULL;
         if (param && made && spec_type_param(made, param))
         {
-            check_expr(c, a); // a type the call gave: the specialization is for it (generic.c)
+            c->type_arg = a->kind == AST_Ident; // a type the call gave: the specialization is for it
+            check_expr(c, a);
+            c->type_arg = 0;
             param = param->next;
             continue;
         }
         TypeId pt = param ? sym_param_type(c, fn, param) : T_NONE;
+        TypeId named;
+        if (param && a->kind == AST_Ident && is_std_type(c, pt) && is_named_type(c, a, &named))
+        {
+            // `describe(point)`, `describe(u32)`: a type where std's type is taken is its
+            // descriptor, a value the compiler makes (as typeof(point) is)
+            if (prim_type(c->m, a->tok) == T_NONE)
+            {
+                c->type_arg = 1;
+                check_expr(c, a);
+                c->type_arg = 0;
+            }
+            set_type(c, a, pt);
+            param = param->next;
+            continue;
+        }
         if (param && a->kind == AST_StructLit &&
             a->aux == 3) // `sum({})`: the parameter's zero value
         {
@@ -881,6 +907,7 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
         check_args(c, args, fn, NULL, fills);
     }
     ck_info(c, call, 1)->ref = fn; // the function the call calls
+    spec_constant_assert(c, call, fn);
     pw_call(c, call, fn);          // what it is given, as its parameters (G1)
     vw_stores(c, call, fn);        // a view given to a call that keeps it (R71)
     if (fn_fails(fn) && c->handled != call)
@@ -1261,6 +1288,11 @@ static TypeId check_call(Ck *c, Node *n)
             if (made && made->ref && made->ref->kind == SYM_METHOD)
             {
                 return call_function(c, n, tok, made->ref); // a stage made into a call
+            }
+            TypeId staged;
+            if (typefn_stage_call(c, n, &staged))
+            {
+                return staged; // `xs.(pop)` of a vec: pop of the file that declares it
             }
             report_missing(c, tok, 1);
             check_args(c, args, NULL, NULL, 0);
@@ -2822,7 +2854,7 @@ TypeId check_expr(Ck *c, Node *n)
         type = T_STR;
         break;
     case AST_Ident:
-        type = check_ident(c, n, 0);
+        type = check_ident(c, n, c->type_arg);
         break;
     case AST_Call:
         type = check_call(c, n);

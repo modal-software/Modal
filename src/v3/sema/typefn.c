@@ -93,10 +93,6 @@ static Sym *make(Ck *c, Mod *at, uint32_t tok, Sym *fn, const TypeId *types, uin
         }
         return NULL;
     }
-    if (home->in_std)
-    {
-        ck_note_out(c, OUT_TYPEFNS); // (std's own, `vec(u8)`: its functions use type variables, next)
-    }
     Node *body = decl->TypefnDecl.body;
     Node *sd = new_StructDecl(fn->tok, body->TypeStruct.members);
     sd->aux = body->aux;
@@ -246,10 +242,6 @@ Sym *typefn_function(Ck *c, TypeId t, uint32_t name)
         return NULL;
     }
     Mod *home = home_of(c, fn);
-    if (home->in_std)
-    {
-        return NULL;
-    }
     const Token *tk = ck_tok(c->m, name);
     Sym *s = scope_find(home->r.scope, c->m->unit.src + tk->start, tk->len);
     return s && s->kind == SYM_METHOD ? s : NULL;
@@ -289,20 +281,52 @@ void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known)
 // `xs.push(v)` of a struct a type function made: the call is `push(&xs, v)` of the function of the
 // file that declares it, with the receiver first. It is made beside the tree and held in the
 // call's NodeInfo (`made`); the callee is a name of that call alone, with the function as its ref.
-TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base)
+static TypeId made_method_call(Ck *c, Node *call, Node *receiver, uint32_t name, Sym *fn,
+                               TypeId base)
 {
-    Node *sel = call->Call.callee;
-    Node *first = copy_node(sel->Selector.target);
+    Node *first = copy_node(receiver);
     first->next = call->Call.args; // (the arguments written are shared, not changed)
-    Node *callee = node_make(AST_Ident, sel->tok, NULL, NULL);
-    Node *made = new_Call(sel->tok, callee, first);
+    if (receiver == call->Call.args) // `xs.(pop)`: the receiver is the first argument written
+    {
+        first->next = receiver->next;
+    }
+    Node *callee = node_make(AST_Ident, name, NULL, NULL);
+    Node *made = new_Call(name, callee, first);
     made->flags |= AST_F_STAGED;
     ck_info(c, callee, 1)->ref = fn;
     ck_info(c, call, 1)->made = made;
     c->handled = c->handled == call ? made : c->handled; // what the call is asked is asked of it
     c->guard = c->guard == call ? made : c->guard;
     stage_by_address(c, made, fn, base);
-    return call_function(c, made, sel->tok, fn);
+    return call_function(c, made, name, fn);
+}
+
+TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base)
+{
+    Node *sel = call->Call.callee;
+    return made_method_call(c, call, sel->Selector.target, sel->tok, fn, base);
+}
+
+// `xs.(pop)`: the stage that is a name alone is `pop(xs)`, written as a call of the value (flagged
+// staged) to a name this file lacks; when xs is a struct a type function made, the name is a
+// function of the file that declares it.
+int typefn_stage_call(Ck *c, Node *call, TypeId *type)
+{
+    Node *value = call->Call.args;
+    if (!(call->flags & AST_F_STAGED) || !value)
+    {
+        return 0;
+    }
+    c->quiet++;
+    TypeId vt = check_expr(c, value);
+    c->quiet--;
+    Sym *fn = typefn_function(c, vt, call->Call.callee->tok);
+    if (!fn)
+    {
+        return 0;
+    }
+    *type = made_method_call(c, call, value, call->Call.callee->tok, fn, vt);
+    return 1;
 }
 
 // ---- type.each (module.c makes the structs; here their fields are typed) ----------------------
