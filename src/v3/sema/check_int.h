@@ -391,6 +391,7 @@ TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argu
 void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
+void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)
 

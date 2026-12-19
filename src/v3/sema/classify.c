@@ -34,38 +34,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         {
             c->skip = value;
         }
-        else if (depth == 1 && value && !ast_import_root(value))
-        {
-            // a module value computed by a call: the compiler runs the call (comptime)
-            struct
-            {
-                int call;
-            } has = {0};
-            const Node *stack[64];
-            int sp = 0;
-            stack[sp++] = value;
-            while (sp)
-            {
-                const Node *x = stack[--sp];
-                if (x->kind == AST_Call)
-                {
-                    has.call = 1;
-                }
-                const AstKindInfo *k = &ast_kinds[x->kind];
-                for (unsigned s = 0; s < k->nkids; s++)
-                {
-                    int list = (k->is_list >> s) & 1;
-                    for (const Node *ch = x->kid[s]; ch && sp < 64; ch = list ? ch->next : NULL)
-                    {
-                        stack[sp++] = ch;
-                    }
-                }
-            }
-            if (has.call)
-            {
-                c->mask |= OUT_COMPTIME_CALL;
-            }
-        }
         break;
     }
     case AST_TypeFunc:

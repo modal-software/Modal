@@ -31,6 +31,7 @@ struct CtStore
 {
     CtEntry *tab; // open addressing by the symbol's address; a power of two
     uint32_t cap, used;
+    VEC(uint8_t) held; // what the programs wrote while the compiler ran them: the build's output
 };
 
 static uint32_t slot_of(const Sym *s, uint32_t cap)
@@ -38,13 +39,31 @@ static uint32_t slot_of(const Sym *s, uint32_t cap)
     return (uint32_t)(((uintptr_t)s >> 4) * 0x9E3779B1u) & (cap - 1);
 }
 
-static void ct_put(Ck *c, const Sym *s, const TypedConst *k)
+static struct CtStore *store(Ck *c)
+{
+    if (!c->ct)
+    {
+        c->ct = REGION_ZNEW(CHECK, struct CtStore, 1);
+    }
+    return c->ct;
+}
+
+// The build's output is held until the compilation ends (v2 holds it too): the errors reach the
+// error output as they are found, this reaches the output after them.
+void ct_release(Ck *c)
 {
     struct CtStore *st = c->ct;
-    if (!st)
+    if (st && st->held.len)
     {
-        st = c->ct = REGION_ZNEW(CHECK, struct CtStore, 1);
+        fwrite(st->held.data, 1, st->held.len, stdout);
+        fflush(stdout);
+        st->held.len = 0;
     }
+}
+
+static void ct_put(Ck *c, const Sym *s, const TypedConst *k)
+{
+    struct CtStore *st = store(c);
     if ((st->used + 1) * 2 > st->cap)
     {
         CtEntry *old = st->tab;
@@ -327,10 +346,10 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
     {
         stopped = mir_vm_run(&vm, 0, NULL, 0, &result);
     }
-    if (j.bytes.len)
+    struct CtStore *st = store(c);
+    for (uint32_t i = 0; i < j.bytes.len; i++)
     {
-        fwrite(j.bytes.data, 1, j.bytes.len, stdout);
-        fflush(stdout);
+        VEC_PUSH(CHECK, &st->held, j.bytes.data[i]);
     }
     if (stopped)
     {
