@@ -1,6 +1,7 @@
 // main.c (v3): the driver. Reads the file into the source region, then does what the flag says.
 #include "v3/ast/ast.h"
 #include "v3/base/diag.h"
+#include "v3/base/ptime.h"
 #include "v3/base/region.h"
 #include "v3/mir/lower.h"
 #include "v3/sema/audit.h"
@@ -204,6 +205,7 @@ static void print_tokens(const char *src, const TokenList *toks)
 
 int main(int argc, char **argv)
 {
+    ptime_init();
     enum
     {
         CHECK,
@@ -299,20 +301,27 @@ int main(int argc, char **argv)
     if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
-        modules_init(&ms, std_folder(argv[0]));
+        ptime_mark("start");
+        const char *sf = std_folder(argv[0]);
+        ptime_mark("std_folder");
+        modules_init(&ms, sf);
+        ptime_mark("init");
         ms.audit = mode == AUDIT;
         if (!module_load(&ms, path))
         {
             diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});
             return diag_status();
         }
+        ptime_mark("load");
         modules_link(&ms);
+        ptime_mark("link");
         uint32_t out = 0;
         Ck *checked = NULL;
         if (mode != RESOLVE && !ms.errors)
         {
             check_set(&ms, &out, mode == SIG && !diag_count() ? 1 : mode == AUDIT ? 2 : 0, &checked);
         }
+        ptime_mark("check_set");
         if (classify)
         {
             classify_print(classify_set(&ms) | out);
