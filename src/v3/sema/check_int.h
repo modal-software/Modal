@@ -406,6 +406,8 @@ int ct_ran_same(const Ck *c, const Sym *fn); // ... it, or another clause of the
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)
+// a limit of build.modal (std's `build.limit`) computed: its domain's name and what it allows (FX_ bits)
+int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);
@@ -485,6 +487,7 @@ const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
 // `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
 void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
 void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);
+int fx_domain_limit(Ck *c, uint32_t domain); // what its limit in build.modal allows (FX_ bits), -1: none
 void fx_finish(Ck *c); // the call graph is settled: the passes over it (errors, writes, views)
 
 // ---- --sig

@@ -198,11 +198,16 @@ static const char *fn_kind(Ck *c, Sym *fn)
 static void sig_effects_card(Ck *c, Sym *fn, const char *indent, int fx);
 
 // The effect card and the errors under a function's line.
-static void sig_effects(Ck *c, Sym *fn, const char *indent)
+static void sig_effects(Ck *c, Sym *fn, const char *indent, int contract)
 {
     int fx = fx_effects(c, fn);
     if (fx < 0)
     {
+        return;
+    }
+    if (contract) // a domain's contract says the card only (v2: effects_line); the rest is for `functions:`
+    {
+        printf("%seffects: %s\n", indent, fx_names_of(fx));
         return;
     }
     sig_effects_card(c, fn, indent, fx);
@@ -267,7 +272,8 @@ static void spec_text(Ck *c, Sym *fn, char *buf, size_t cap)
     snprintf(buf + n, cap - n, ")%s%s", ret != T_VOID ? ": " : "", ret != T_VOID ? ck_type(c, ret) : "");
 }
 
-static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl, Sym *fn, const char *kind)
+static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl, Sym *fn, const char *kind,
+                        int contract)
 {
     char sig[256];
     Mod *saved = c->m;
@@ -282,7 +288,7 @@ static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl, Sym
     sig_line(indent, sig, kind ? kind : fn && fn->kind == SYM_METHOD ? fn_kind(c, fn) : "");
     if (fn && fn->kind == SYM_METHOD)
     {
-        sig_effects(c, fn, *indent && indent[1] && indent[2] && indent[3] ? "        " : "      ");
+        sig_effects(c, fn, *indent && indent[1] && indent[2] && indent[3] ? "        " : "      ", contract);
     }
     c->m = saved;
 }
@@ -311,7 +317,7 @@ void sig_print(Ck *c)
                      (d->kind == AST_Define && !ast_import_root(d->Define.value)))
             {
                 sig_line_of(c, m, "", d, NULL,
-                            d->kind == AST_MethodDecl ? "compile time  (declared in mod.modal)" : "");
+                            d->kind == AST_MethodDecl ? "compile time  (declared in mod.modal)" : "", 1);
             }
         }
         for (uint32_t j = 0; j < ms->mods.len; j++)
@@ -350,7 +356,7 @@ void sig_print(Ck *c)
                 }
                 else if (s->kind == SYM_METHOD || s->decl->kind == AST_FieldDecl)
                 { // a function, or an error a module names (`division: error`)
-                    sig_line_of(c, u, s->owner ? "    " : "  ", s->decl, (Sym *)s, NULL);
+                    sig_line_of(c, u, s->owner ? "    " : "  ", s->decl, (Sym *)s, NULL, 1);
                 }
             }
         }
@@ -377,7 +383,7 @@ void sig_print(Ck *c)
                 printf("== functions: %s\n", u->unit.path);
                 header = 1;
             }
-            sig_line_of(c, u, "  ", s->decl, (Sym *)s, NULL);
+            sig_line_of(c, u, "  ", s->decl, (Sym *)s, NULL, 0);
         }
         // the made ones, under their generics: v2 makes a function's next clause when it checks the
         // one before, so the first clauses come first, then the second ones
@@ -396,7 +402,7 @@ void sig_print(Ck *c)
                 char text[300];
                 spec_text(c, sp, text, sizeof text);
                 sig_line("    ", text, fn_kind(c, sp));
-                sig_effects(c, sp, "        ");
+                sig_effects(c, sp, "        ", 0);
             }
         }
         if (header)

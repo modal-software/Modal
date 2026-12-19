@@ -298,7 +298,7 @@ static void domain_uses(Audit *a)
 }
 
 // What the functions a domain is called through do: the union of their effects. (A limit in
-// build.modal is not read yet: every program this reaches has none.)
+// build.modal is read: it follows in parentheses.)
 static void domain_effects(Audit *a)
 {
     Ck *c = a->c;
@@ -329,7 +329,15 @@ static void domain_effects(Audit *a)
         }
         int l;
         const char *name = domain_text(c, d, &l);
-        printf("  %.*s: %s  (no limit)\n", l, name, fx_names_of(fx));
+        int limit = fx_domain_limit(c, d);
+        if (limit < 0)
+        {
+            printf("  %.*s: %s  (no limit)\n", l, name, fx_names_of(fx));
+        }
+        else
+        {
+            printf("  %.*s: %s  (limit: %s)\n", l, name, fx_names_of(fx), fx_names_of(limit));
+        }
         listed++;
     }
     if (!listed)

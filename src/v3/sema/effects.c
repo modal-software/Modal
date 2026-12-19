@@ -75,6 +75,12 @@ typedef struct
     const char *arg[4];
 } FxLate;
 
+typedef struct
+{
+    uint32_t domain;
+    int allowed; // FX_ bits
+} FxLimit;
+
 typedef struct Fx Fx;
 struct Fx
 {
@@ -85,6 +91,7 @@ struct Fx
     VEC(FxLate) late;
     VEC(FxArena) arenas;
     VEC(FxWhere) where;
+    VEC(FxLimit) limits;
     uint32_t facts;  // noted so far
     uint32_t closed; // the facts the closure was made from
     // the closure
@@ -790,6 +797,126 @@ static void arenas_finish(Ck *c)
     }
 }
 
+// ---- the limits of build.modal (study C2, C3) ---------------------------------------------------
+//
+// Each value of std's `build.limit` that build.modal computed is the limit of a domain. A call from
+// outside the domain into one of its functions whose effect card has an effect the limit does not
+// allow is an error, at the limit: the build that declared it is the one it breaks. (v2: build_limits.)
+
+static const char *base_name(const char *path);
+static const char *const card_names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
+static const int card_bits[] = {FX_PRINTS, FX_DEVICE, FX_GLOBAL, FX_ERROR, FX_STOPS, FX_ALLOCATES, FX_SYSTEM};
+
+// What the limit of domain d allows (FX_ bits), -1: no limit.
+int fx_domain_limit(Ck *c, uint32_t d)
+{
+    const Fx *x = fx_of(c);
+    for (uint32_t i = 0; i < x->limits.len; i++)
+    {
+        if (x->limits.data[i].domain == d)
+        {
+            return x->limits.data[i].allowed;
+        }
+    }
+    return -1;
+}
+
+static void limit_check(Ck *c, const Sym *at, uint32_t domain, int allowed)
+{
+    Fx *x = fx_of(c);
+    const char *dname = ck_text_n(c->ms->domains.data[domain].name, c->ms->domains.data[domain].name_len);
+    Sym *seen[64];
+    uint32_t nseen = 0, reported = 0;
+    for (uint32_t e = 0; e < x->edges.len; e++)
+    {
+        Sym *caller = x->fns.data[x->edges.data[e].from].sym, *callee = x->fns.data[x->edges.data[e].to].sym;
+        if (mod_at(c->ms, callee->unit)->domain != domain || mod_at(c->ms, caller->unit)->domain == domain ||
+            callee->kind != SYM_METHOD || mod_at(c->ms, caller->unit)->is_build)
+        {
+            continue;
+        }
+        int fx = fx_effects(c, callee);
+        int beyond = fx < 0 ? 0 : fx & ~allowed;
+        int known = 0;
+        for (uint32_t k = 0; k < nseen && !known; k++)
+        {
+            known = seen[k] == callee;
+        }
+        if (!beyond || known)
+        {
+            continue;
+        }
+        if (nseen < 64)
+        {
+            seen[nseen++] = callee;
+        }
+        if (++reported > 8)
+        {
+            continue; // (the first few say enough)
+        }
+        for (int k = 0; k < 7; k++)
+        {
+            if (!(beyond & card_bits[k]))
+            {
+                continue;
+            }
+            char *by = REGION_NEW(CHECK, char, 600);
+            snprintf(by, 600, "'%.*s' (%s), has it (%s)", (int)caller->len, caller->name,
+                     base_name(mod_at(c->ms, caller->unit)->unit.path), fx_reason(c, callee, card_bits[k]));
+            ck_error(c, DIAG_LIMIT_REFUSES, at->decl->tok, dname, card_names[k], ck_text_n(callee->name, callee->len),
+                     by);
+            break; // one effect a function: the first the limit refuses
+        }
+    }
+    if (reported > 8)
+    {
+        char *more = REGION_NEW(CHECK, char, 16);
+        snprintf(more, 16, "%u", reported - 8);
+        ck_error(c, DIAG_LIMIT_MORE, at->decl->tok, more, dname, NULL, NULL);
+    }
+}
+
+static void limits_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    Mod *saved = c->m;
+    for (uint32_t i = 0; i < c->ms->mods.len; i++)
+    {
+        Mod *b = mod_at(c->ms, i);
+        if (!b->is_build || b->broken || b->errors || !b->unit.root)
+        {
+            continue;
+        }
+        c->m = b;
+        for (uint32_t k = 0; k < b->r.syms.len; k++)
+        {
+            Sym *s = b->r.syms.data[k];
+            const char *name;
+            uint32_t len;
+            int allowed;
+            if (s->owner || (s->kind != SYM_CONST && s->kind != SYM_FIELD) ||
+                !ct_limit(c, s, &name, &len, &allowed))
+            {
+                continue;
+            }
+            uint32_t domain = UINT32_MAX;
+            for (uint32_t d = 0; d < c->ms->domains.len && domain == UINT32_MAX; d++)
+            {
+                const Domain *dom = &c->ms->domains.data[d];
+                domain = dom->name_len == len && !memcmp(dom->name, name, len) ? d : domain;
+            }
+            if (domain == UINT32_MAX)
+            {
+                ck_error(c, DIAG_LIMIT_NO_DOMAIN, s->decl->tok, ck_text_n(name, len), NULL, NULL, NULL);
+                continue;
+            }
+            VEC_PUSH(CHECK, &x->limits, ((FxLimit){domain, allowed}));
+            limit_check(c, s, domain, allowed);
+        }
+    }
+    c->m = saved;
+}
+
 // The call graph is settled: every body is checked.
 void fx_finish(Ck *c)
 {
@@ -798,6 +925,7 @@ void fx_finish(Ck *c)
     forks_finish(c);
     views_finish(c);
     late_finish(c);
+    limits_finish(c); // and every function's card: the build's limits are held to them
 }
 
 // ---- the effect card: what --sig says of a function ---------------------------------------------
@@ -853,8 +981,15 @@ const char *fx_names_of(int fx)
 // fn the chain goes through (-1: fn has it itself).
 static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through)
 {
+    // a panic follows the calls whose panics come up, an error those whose errors do; the other
+    // effects every call
+    unsigned mask = fx == FX_STOPS ? EE_PANICS : fx == FX_ERROR ? EE_ERRORS : EE_CALLS | EE_ERRORS | EE_PANICS;
+#define OWN(h)                                                                                     \
+    (fx == FX_STOPS   ? x->fns.data[h].panics != 0                                                \
+     : fx == FX_ERROR ? (x->idx[(h) + 1] > x->idx[h] || (x->fns.data[h].flags & EF_ANY))            \
+                      : (x->fns.data[h].own & fx) != 0)
     *through = -1;
-    if (x->fns.data[fn].own & fx)
+    if (OWN(fn))
     {
         return fn;
     }
@@ -869,13 +1004,13 @@ static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through
         for (uint32_t e = x->adj[g]; e < x->adj[g + 1]; e++)
         {
             uint32_t h = x->to[e];
-            if (seen[h] || !(x->fl[e] & (EE_CALLS | EE_ERRORS | EE_PANICS)))
+            if (seen[h] || !(x->fl[e] & mask))
             {
                 continue;
             }
             seen[h] = 1;
             first[h] = g == fn ? h : first[g];
-            if (x->fns.data[h].own & fx)
+            if (OWN(h))
             {
                 *through = first[h];
                 return h;
@@ -883,6 +1018,7 @@ static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through
             queue[tail++] = h;
         }
     }
+#undef OWN
     return fn;
 }
 
@@ -909,6 +1045,8 @@ const char *fx_reason(Ck *c, Sym *fn, int fx)
                        : fx == FX_DEVICE  ? "a device register"
                        : fx == FX_GLOBAL  ? "a mutable module variable"
                        : fx == FX_SYSTEM  ? "a system call"
+                       : fx == FX_ERROR   ? "an error can come back"
+                       : fx == FX_STOPS   ? "a panic can stop the program"
                                           : "takes the arena";
     const Sym *src = x->fns.data[at].sym;
     const Mod *m = w ? w->m : mod_at(c->ms, src->unit);

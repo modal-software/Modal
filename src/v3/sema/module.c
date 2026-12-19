@@ -932,7 +932,19 @@ Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
     {
         return NULL;
     }
-    return scope_find(t.scope, tok_chars(m, name_tok), tok_len(m, name_tok));
+    Sym *s = scope_find(t.scope, tok_chars(m, name_tok), tok_len(m, name_tok));
+    // `wire.send(3)` in a body is a path as much as one at the top level (v2 checks both alike): a
+    // name of another domain, used, is public (std.md §10) and a dependency
+    Mod *owner = s ? mod_at(ms, s->unit) : NULL;
+    if (owner && owner->domain != m->domain && !owner->provided && !owner->is_manifest)
+    {
+        s->flags |= SYM_F_PUBLIC;
+        if (ms->audit)
+        {
+            VEC_PUSH(CHECK, &ms->uses, ((DomainUse){s, m->domain}));
+        }
+    }
+    return s;
 }
 
 // Does the chain name a module whose members are known? (An external one cannot be listed: it may
