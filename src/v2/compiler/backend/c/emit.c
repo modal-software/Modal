@@ -1224,7 +1224,7 @@ static const char *const stack_handler_tail =
     "}\n"
     "#ifdef __GNUC__\n"
     "__attribute__((constructor)) static void m_stack_guard(void) {\n"
-    "    static char alt[65536];\n" // (a signal for the end of a stack runs on its own)
+    "    static char alt[16384];\n" // (a signal for the end of a stack runs on its own)
     "    char here; stack_t ss = {.ss_sp = alt, .ss_size = sizeof(alt)};\n"
     "    m_stack_full((uintptr_t)&here); /* the stack's end, found while it is near its top */\n"
     "    if (sigaltstack(&ss, NULL) != 0) return;\n"
