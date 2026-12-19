@@ -401,3 +401,8 @@ DIAG(GENERIC_VARIABLE_UNGIVEN, 1, "'{0}': no argument gives {1} (an untyped numb
 // ---- comptime (3h): the compiler runs the module level (docs/comptime.md §1)
 DIAG(CT_VALUE, 1, "'{0}' cannot be computed by the compiler: {1}")
 DIAG(CT_STATEMENT, 1, "the compiler cannot run this statement: {0}")
+
+// ---- the limits of build.modal (study C2): a domain's functions against what its limit allows
+DIAG(LIMIT_NO_DOMAIN, 1, "no domain named '{0}' is part of this build: the limit would hold nothing")
+DIAG(LIMIT_REFUSES, 1, "the limit of '{0}' does not allow {1}: '{2}', called by {3}")
+DIAG(LIMIT_MORE, 1, "... and {0} more functions of '{1}' the limit refuses")

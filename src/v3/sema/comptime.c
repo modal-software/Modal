@@ -360,18 +360,6 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
     RegionMark me = region_mark(&regions[REGION_EMIT]), ml = region_mark(&regions[REGION_LOWER]);
     LowerCt lc;
     const char *why = NULL;
-    // a limit of build.modal (`net := build.domain("net").allow("prints")`) is held by the domain it
-    // names: that is not ported yet, and a program with one is left out as one the evaluation could not
-    // run (the lowering runs it: std's bodies are lowered in this mode)
-    Sym *lst = typed_struct_of(r->t, type);
-    if (lst && lst->name && lst->len == 5 && !memcmp(lst->name, "limit", 5) &&
-        typed_mod(r->t, lst->unit)->in_std)
-    {
-        ck_note_out(c, OUT_COMPTIME_CALL);
-        region_release(&regions[REGION_LOWER], ml);
-        region_release(&regions[REGION_EMIT], me);
-        return;
-    }
     if (lower_comptime(r->t, r->m, expr, type, &lc, &why))
     {
         // a construct the lowering does not cover yet (a function of std, say): not an error of the
@@ -450,6 +438,61 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
     }
     region_release(&regions[REGION_LOWER], ml);
     region_release(&regions[REGION_EMIT], me);
+}
+
+// ---- the limits of build.modal (study C2) --------------------------------------------------------
+
+// The field `name` of struct st (not its accessor of the same name).
+static Sym *field_named(Sym *st, const char *name)
+{
+    for (Sym *f = scope_find(st->members, name, (uint32_t)strlen(name)); f; f = f->next)
+    {
+        if (f->kind == SYM_FIELD && f->len == strlen(name) && !memcmp(f->name, name, f->len))
+        {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+// Is s a value of std's `build.limit` that the compiler computed (`net := build.domain("net").allow(...)`)?
+// Then its domain's name (kept as text: a string of the program's data) and the effects it allows
+// (FX_ bits).
+int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed)
+{
+    static const char *const fields[] = {"prints", "device", "global", "fails", "stops", "allocates", "system"};
+    static const int bits[] = {FX_PRINTS, FX_DEVICE, FX_GLOBAL, FX_ERROR, FX_STOPS, FX_ALLOCATES, FX_SYSTEM};
+    Typed *t = typed_open(c);
+    TypedConst k;
+    Sym *st = typed_struct_of(t, typed_value_type(t, s));
+    if (!st || st->kind != SYM_STRUCT || st->len != 5 || memcmp(st->name, "limit", 5) ||
+        !typed_mod(t, st->unit)->in_std || !ct_find(c, s, &k) || !k.bytes)
+    {
+        return 0;
+    }
+    *domain = "";
+    *dlen = 0;
+    *allowed = 0;
+    Sym *d = field_named(st, "domain");
+    uint32_t off = d ? typed_field_offset(t, st, (uint32_t)typed_field_index(t, st, d)) : 0;
+    for (uint32_t i = 0; d && i < k.ntexts; i++)
+    {
+        if (k.texts[i].off == off)
+        {
+            *domain = (const char *)k.texts[i].text;
+            *dlen = k.texts[i].len;
+        }
+    }
+    for (int i = 0; i < 7; i++)
+    {
+        Sym *f = field_named(st, fields[i]);
+        off = f ? typed_field_offset(t, st, (uint32_t)typed_field_index(t, st, f)) : k.size;
+        if (off < k.size && k.bytes[off])
+        {
+            *allowed |= bits[i];
+        }
+    }
+    return 1;
 }
 
 // ---- a unit's module level ----------------------------------------------------------------------
