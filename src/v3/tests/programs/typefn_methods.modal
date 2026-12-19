@@ -1,0 +1,29 @@
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+
+pair(T: type): struct {
+    T a
+    T b
+}
+nil set(p: *pair(T), v: T) {
+    p.a = v
+}
+T first(p: *pair(T)): p.a
+T get(p: pair(T)): p.a
+list: struct { pair(u8) p, u8 n }
+
+main(): u8 {
+    pair(u8) x = {}
+    x.set(3)
+    r := x.(first).(3: 10, _: 20)
+    print(r)
+    l := list{ p: x, n: 1 }
+    l.p.set(9)
+    l.p.(set: 8)
+    s := l
+    s.p.set(1)
+    l.p.set(2)
+    x.get()
+    return 0
+}

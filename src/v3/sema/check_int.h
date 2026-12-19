@@ -70,6 +70,7 @@ typedef struct
     uint8_t known;
     int8_t side;   // a value given where a union is expected, or an arm's pattern: 1 + its side
     uint32_t spec; // 1 + the specialization whose body it is in (0: none): each has its own
+    Node *made;    // the call this node is, as it reads (`push(&xs, v)`: the AST is as parsed)
     int8_t open;   // a name read where a side is open: 1 + that side (its field is `ref`)
     Sym *body;     // the node's target is read through its struct's nameless field, this one
     uint8_t rollback; // `n, e := f()`: the arena the call takes goes back on an error (DEFINE_ROLLBACK)
@@ -200,7 +201,7 @@ const char *value_text(Ck *c, const Node *n); // how a value is written, NULL if
 const char *ck_text_n(const char *s, uint32_t len); // a type's spelling, NUL-terminated
 static inline const Token *ck_tok(const Mod *m, uint32_t tok)
 {
-    return &m->unit.toks[tok];
+    return tok_at(m->unit.toks, tok);
 }
 int ck_tok_is(const Mod *m, uint32_t tok, const char *word);
 
@@ -385,6 +386,11 @@ TypeId typefn_bound(Ck *c, const Mod *home, Sym *owner, uint32_t tok);   // T in
 Sym *typefn_of(Ck *c, TypeId t, const TypeId **types, uint32_t *n); // the function, if made by one
 TypeId typefn_call(Ck *c, Sym *fn, const Node *call); // `pair(u8)` as a value: the type it makes
 TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argument names
+Sym *typefn_function(Ck *c, TypeId t, uint32_t name); // its file's function `name`, or NULL
+TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base); // `xs.push(v)`: push(&xs, v)
+void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known); // `&xs` for a `*T` first parameter
+TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first);
+Node *copy_node(const Node *n); // arms.c: a node with the same children, in no list
 void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the check

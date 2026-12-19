@@ -51,6 +51,12 @@ Sym *typed_ref(const Typed *t, const Node *n)
     return i ? i->ref : NULL;
 }
 
+const Node *typed_made(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i && i->made ? i->made : n;
+}
+
 int typed_known(const Typed *t, const Node *n, int64_t *value)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);

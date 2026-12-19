@@ -1115,7 +1115,7 @@ TypeId check_match(Ck *c, Node *m)
 // ---- stages that are calls
 // ------------------------------------------------------------------------
 
-static Node *copy_node(const Node *n)
+Node *copy_node(const Node *n)
 {
     const AstKindInfo *k = &ast_kinds[n->kind];
     Node *x = node_make((AstKind)n->kind, n->tok, k->nkids > 0 ? n->kid[0] : NULL,
@@ -1186,6 +1186,42 @@ static int stage_method(Ck *c, Node *m, TypeId *type)
     return 1;
 }
 
+// The stage as the call it is, `push(xs, v)`, made beside the tree (the AST stays as parsed): the
+// match's NodeInfo holds it (`made`), and the lowering reads it there. `tf`: the function of the
+// file of a type function, which the name written does not reach from this file. Same returns as
+// stage_call_arm.
+static int stage_call(Ck *c, Node *m, Sym *tf, TypeId *type, Node **rest)
+{
+    Node *arm = m->Match.arms;
+    Node *pn = arm->Arm.patterns;
+    Node *first = copy_node(m->Match.subject), *second = copy_node(arm->Arm.result);
+    first->next = second;
+    second->next = NULL;
+    Node *callee = tf ? node_make(AST_Ident, pn->Pattern.lo->tok, NULL, NULL) : pn->Pattern.lo;
+    Node *call = new_Call(pn->Pattern.lo->tok, callee, first);
+    call->flags |= AST_F_STAGED;
+    if (tf)
+    {
+        ck_info(c, callee, 1)->ref = tf;
+        *type = call_function(c, call, pn->Pattern.lo->tok, tf);
+    }
+    else
+    {
+        *type = check_expr(c, call);
+    }
+    NodeInfo *info = ck_info(c, m, 1);
+    if (arm->next)
+    {
+        Node *rest_match = new_Match(m->tok, call, arm->next);
+        rest_match->aux = m->aux;
+        *rest = rest_match;
+        info->made = rest_match;
+        return 2;
+    }
+    info->made = call;
+    return 1;
+}
+
 // `xs.(push: v)`: a stage of one arm whose pattern names a function, not a value, is that function
 // given the stage's value and then the arm's, `push(xs, v)`. A name of a value stays a pattern:
 // `n.(limit: 0)` takes n when it equals limit. Returns 1 when it is a call (*type), 2 when it is
@@ -1228,6 +1264,11 @@ static int stage_call_arm(Ck *c, Node *m, TypeId *type, Node **rest)
             return 0;
         }
         TypeId vt = check_expr(c, value);
+        Sym *tf = std_fn ? NULL : typefn_function(c, vt, pn->Pattern.lo->tok);
+        if (tf) // `xs.(push: v)` of a pair(u8): push(&xs, v) of the type function's file
+        {
+            return stage_call(c, m, tf, type, rest);
+        }
         if (!std_fn &&
             vt != T_EXTERN) // (a value of a type made by a type function: `xs.(push: v)`)
         {
@@ -1238,20 +1279,7 @@ static int stage_call_arm(Ck *c, Node *m, TypeId *type, Node **rest)
         *type = T_EXTERN;
         return 1;
     }
-    Node *first = copy_node(value), *second = copy_node(arm->Arm.result);
-    first->next = second;
-    second->next = NULL;
-    Node *call = new_Call(pn->Pattern.lo->tok, pn->Pattern.lo, first);
-    call->flags |= AST_F_STAGED;
-    *type = check_expr(c, call);
-    if (arm->next)
-    {
-        Node *rest_match = new_Match(m->tok, call, arm->next);
-        rest_match->aux = m->aux;
-        *rest = rest_match;
-        return 2;
-    }
-    return 1;
+    return stage_call(c, m, NULL, type, rest);
 }
 
 // A match, a stage, or what a stage is: a call.

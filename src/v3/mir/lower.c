@@ -438,7 +438,7 @@ static const char *site_text(Lw *w, uint32_t tok, const char *what)
 {
     const Mod *m = w->f.m;
     uint32_t line, col;
-    diag_position(m->file, m->unit.toks[tok].start, &line, &col);
+    diag_position(m->file, tok_at(m->unit.toks, tok)->start, &line, &col);
     size_t n = strlen(m->unit.path) + strlen(what) + 32;
     char *s = REGION_NEW(PROG, char, n);
     snprintf(s, n, "%s:%u:%u: %s\n", m->unit.path, line, col, what);
@@ -893,9 +893,17 @@ static TypeId int_type_named(Lw *w, uint32_t tok)
     return T_NONE;
 }
 
+// The kind of the token a node is named by (the `&` the checker makes for `xs.push(v)` has none of
+// the file's: tok_at).
+static TokenKind tok_kind(const Lw *w, uint32_t tok)
+{
+    return (TokenKind)tok_at(w->f.m->unit.toks, tok)->kind;
+}
+
 // What a call is: one place decides it, for the reach pass and for the lowering alike.
 static Callee callee_of(Lw *w, const Node *call)
 {
+    call = typed_made(w->t, call); // `xs.push(v)`: push(&xs, v)
     const Node *c = call->Call.callee;
     int argc = count_nodes(call->Call.args);
     Callee r = {CALL_OTHER, NULL, NULL, T_NONE, 0};
@@ -1091,6 +1099,10 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
         {
             fn_add(w, target);
         }
+    }
+    if (n->kind == AST_Match && typed_made(w->t, n) != n) // a stage that is a call
+    {
+        ast_walk(typed_made(w->t, n), reach_visit, rc);
     }
     if (n->kind == AST_Call)
     {
@@ -1588,7 +1600,7 @@ static Place lower_place(Lw *w, const Node *n)
         }
         break;
     case AST_UnaryOp:
-        if (w->f.m->unit.toks[n->tok].kind == TOK_STAR)
+        if (tok_kind(w, n->tok) == TOK_STAR)
         {
             Val p = lower_expr(w, n->UnaryOp.operand, T_NONE);
             TypeId pt = typed_type(w->t, n);
@@ -1664,7 +1676,7 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
 
 static Val lower_unary(Lw *w, const Node *n, TypeId want)
 {
-    TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
+    TokenKind op = tok_kind(w, n->tok);
     TypeId t = typed_type(w->t, n);
     if (op == TOK_MINUS)
     {
@@ -1754,7 +1766,7 @@ static uint32_t compare_u64_signed(Lw *w, TokenKind op, Val l, Val r)
 
 static Val lower_binary(Lw *w, const Node *n, TypeId want)
 {
-    TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
+    TokenKind op = tok_kind(w, n->tok);
     if (op == TOK_AND || op == TOK_OR)
     {
         return bool_value(w, n);
@@ -1964,9 +1976,10 @@ static int arg_is_free(Lw *w, const Node *a, TypeId pt, int shared)
     return 1; // a number, a bool, an error: no address
 }
 
-static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
+static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
 {
     (void)want;
+    const Node *call = typed_made(w->t, written); // `xs.push(v)` is push(&xs, v): its arguments
     Sym *fn = c.fn;
     uint32_t id = fn_index(w, fn);
     if (id == UINT32_MAX)
@@ -1979,7 +1992,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     {
         unsupported(w, "a result this stage does not cover");
     }
-    int guarded = w->f.guard == call;
+    int guarded = w->f.guard == written;
     int free_args = !guarded; // nothing given points into this function's frame
     uint32_t args[64], n = 0, block = 0, gslot = 0;
     Val result = void_val();
@@ -2143,11 +2156,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         }
         w->f.last_block = block;
         w->f.last_e = e;
-        if (sh.nil && w->f.handled != call)
+        if (sh.nil && w->f.handled != written)
         {
             unsupported(w, "a nil that nothing takes");
         }
-        if (sh.fails && w->f.handled != call)
+        if (sh.fails && w->f.handled != written)
         {
             propagate(w, e);
         }
@@ -2313,7 +2326,7 @@ static void lower_jump(Lw *w, const Node *cond, int when, Label *l)
         }
         return;
     }
-    if (cond->kind == AST_UnaryOp && w->f.m->unit.toks[cond->tok].kind == TOK_BANG)
+    if (cond->kind == AST_UnaryOp && tok_kind(w, cond->tok) == TOK_BANG)
     {
         lower_jump(w, cond->UnaryOp.operand, !when, l);
         return;
@@ -2826,6 +2839,12 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
 
 static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
 {
+    const Node *made = typed_made(w->t, n); // a stage that is a call: `xs.(push: v)`
+    if (made != n)
+    {
+        return made->kind == AST_Match ? lower_match(w, made, want, statement)
+                                       : lower_expr(w, made, want);
+    }
     return lower_match_in(w, n, want, statement, 0);
 }
 
@@ -3513,7 +3532,7 @@ static unsigned boxed_visit(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
     Lw *w = ctx;
-    if (n->kind == AST_UnaryOp && w->f.m->unit.toks[n->tok].kind == TOK_AMP)
+    if (n->kind == AST_UnaryOp && tok_kind(w, n->tok) == TOK_AMP)
     {
         const Node *x = n->UnaryOp.operand;
         while (x->kind == AST_ParenGroup)
@@ -3663,7 +3682,7 @@ static void lower_return(Lw *w, const Node *n)
     {
         lit = lit->ParenGroup.expr;
     }
-    if (lit && lit->kind == AST_UnaryOp && w->f.m->unit.toks[lit->tok].kind == TOK_AMP &&
+    if (lit && lit->kind == AST_UnaryOp && tok_kind(w, lit->tok) == TOK_AMP &&
         lit->UnaryOp.operand->kind == AST_StructLit && lit->UnaryOp.operand->aux != 3)
     {
         // `return &point{ ... }`: built in `self`, which is the result (v2's C backend does the

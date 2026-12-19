@@ -230,3 +230,77 @@ void typefn_drain(Ck *c)
         }
     }
 }
+
+// The function `name` of the file that declares the type function of a struct it made (a made
+// type's methods are written beside the function: `push(xs: *pair(T), v: T)`), as an array's are
+// std's. NULL when t is no such struct (or a reference to one), or the file has none. std's own
+// (`vec`): its functions use type variables of std, which stay out (OUT_TYPEFNS, see make).
+Sym *typefn_function(Ck *c, TypeId t, uint32_t name)
+{
+    t = type_kind(&c->ts, t) == T_PTR ? type_ref(&c->ts, t) : t;
+    const TypeId *types;
+    uint32_t n;
+    Sym *fn = typefn_of(c, t, &types, &n);
+    if (!fn)
+    {
+        return NULL;
+    }
+    Mod *home = home_of(c, fn);
+    if (home->in_std)
+    {
+        return NULL;
+    }
+    const Token *tk = ck_tok(c->m, name);
+    Sym *s = scope_find(home->r.scope, c->m->unit.src + tk->start, tk->len);
+    return s && s->kind == SYM_METHOD ? s : NULL;
+}
+
+// The call `made` (of a stage, `xs.(push: v)`, or of `xs.push(v)`) when the function takes a
+// reference first: the value's place is given, `push(&xs, v)`, as a method call would. Only a place
+// (a name, a field, an element) of a struct or an array; a reference is given as it is. `made` is
+// the call as it reads, beside the tree: the `&` is a node of that call alone. `known`: the type of
+// the first argument when the caller has it (T_NONE: it is checked here, quietly).
+void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known)
+{
+    Node *arg = made->Call.args;
+    const Node *p = fn_params(c, fn);
+    if (!p || !arg || !p->Param.type || p->Param.type->kind != AST_TypePtr ||
+        (arg->kind != AST_Ident && arg->kind != AST_Selector && arg->kind != AST_Index))
+    {
+        return;
+    }
+    TypeId at = known;
+    if (at == T_NONE)
+    {
+        c->quiet++; // (the call checks its arguments: a mistake in this one is reported there)
+        at = check_expr(c, arg);
+        c->quiet--;
+    }
+    if (type_kind(&c->ts, at) != T_STRUCT && type_kind(&c->ts, at) != T_ARRAY)
+    {
+        return;
+    }
+    Node *amp = node_make(AST_UnaryOp, TOK_SYNTH_AMP, arg, NULL);
+    amp->next = arg->next;
+    arg->next = NULL;
+    made->Call.args = amp;
+}
+
+// `xs.push(v)` of a struct a type function made: the call is `push(&xs, v)` of the function of the
+// file that declares it, with the receiver first. It is made beside the tree and held in the
+// call's NodeInfo (`made`); the callee is a name of that call alone, with the function as its ref.
+TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base)
+{
+    Node *sel = call->Call.callee;
+    Node *first = copy_node(sel->Selector.target);
+    first->next = call->Call.args; // (the arguments written are shared, not changed)
+    Node *callee = node_make(AST_Ident, sel->tok, NULL, NULL);
+    Node *made = new_Call(sel->tok, callee, first);
+    made->flags |= AST_F_STAGED;
+    ck_info(c, callee, 1)->ref = fn;
+    ck_info(c, call, 1)->made = made;
+    c->handled = c->handled == call ? made : c->handled; // what the call is asked is asked of it
+    c->guard = c->guard == call ? made : c->guard;
+    stage_by_address(c, made, fn, base);
+    return call_function(c, made, sel->tok, fn);
+}

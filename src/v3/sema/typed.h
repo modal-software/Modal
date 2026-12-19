@@ -20,6 +20,8 @@ const Mod *typed_mod(const Typed *t, uint32_t unit);
 TypeId typed_type(const Typed *t, const Node *n); // T_NONE: not recorded
 int typed_rollback(const Typed *t, const Node *define); // `n, e := f()` gives its arena back on an error
 Sym *typed_ref(const Typed *t, const Node *n);    // the declaration a name or a member names
+const Node *typed_made(const Typed *t, const Node *n); // the call a stage or `xs.push(v)` is, as it
+                                                       // reads (`push(&xs, v)`): n when it is none
 int typed_known(const Typed *t, const Node *n, int64_t *value); // a size query that was answered
 
 // ---- clauses and patterns
