@@ -355,6 +355,9 @@ GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not (yet) one made once per ty
 const Spec *spec_of(const Ck *c, const Sym *fn); // the specialization a symbol is, or NULL
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
 int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave
+int spec_length_param(const Spec *sp, const Mod *home, const Node *param); // `xs: []T`: an array of its length
+TypeId length_param_type(Ck *c, const Spec *sp, Mod *home, const Node *param, Sym *owner,
+                         int loud);
 void specs_drain(Ck *c); // check the specializations made, each once
 TypeId bound_type(Ck *c, const Mod *home, uint32_t tok); // T of the specialization being read
 int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // a number a call gave

@@ -304,6 +304,10 @@ TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
         return given ? given->type : T_NONE;
     }
     TypeId t;
+    if (c->binding && spec_length_param(c->binding, home, param))
+    {
+        return length_param_type(c, c->binding, home, param, owner, loud); // `xs: []T`
+    }
     if (type->kind == AST_TypeArray || type->kind == AST_TypePtr)
     {
         c->resolving_signature++;
@@ -342,6 +346,9 @@ TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
 int fn_is_generic(Ck *c, Sym *fn)
 {
     Mod *home = home_of(c, fn);
+    const Spec *saved = c->binding;
+    c->binding = NULL; // (the function as written, not as one of its specializations reads it)
+    int generic = 0;
     for (const Node *p = fn_params(c, fn); p; p = p->next)
     {
         const Node *t = p->Param.type;
@@ -352,10 +359,12 @@ int fn_is_generic(Ck *c, Sym *fn)
         TypeId pt = param_type(c, home, p, fn->owner, 0);
         if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE)
         {
-            return 1; // `xs: []T` is an array of the length each call has
+            generic = 1; // `xs: []T` is an array of the length each call has
+            break;
         }
     }
-    return 0;
+    c->binding = saved;
+    return generic;
 }
 
 TypeId fn_ret_type(Ck *c, Sym *fn)

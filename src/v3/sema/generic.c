@@ -21,6 +21,9 @@ struct GenericInfo
     uint32_t n;                    // the parameters that are types
     const Node *param[GEN_PARAMS]; // each, and its place among the parameters
     uint32_t index[GEN_PARAMS];
+    uint32_t nlen; // the parameters `xs: []T` whose length the argument gives
+    const Node *lparam[GEN_PARAMS];
+    uint32_t lindex[GEN_PARAMS];
     uint32_t nparams; // how many parameters in all
 };
 
@@ -30,6 +33,7 @@ struct Spec
     Mod *home;               // where the generic is written: its names are read there
     const GenericInfo *g;    // what is bound
     TypeId types[GEN_PARAMS];
+    uint32_t lens[GEN_PARAMS]; // the length each `[]T` parameter was made for
     uint32_t depth;          // specializations made inside one another down to this one
     uint8_t queued;
 };
@@ -39,9 +43,49 @@ static Mod *home_of_fn(const Ck *c, const Sym *fn)
     return mod_at(c->ms, fn->unit);
 }
 
+static const Node *length_slice(const Mod *home, const Node *param);
+
 const Spec *spec_of(const Ck *c, const Sym *fn)
 {
     return fn && fn->spec ? c->specs.data[fn->spec - 1] : NULL;
+}
+
+// The type of `xs: []T` in a specialization: an array of the length it was made for.
+TypeId length_param_type(Ck *c, const Spec *sp, Mod *home, const Node *param, Sym *owner,
+                         int loud)
+{
+    for (uint32_t i = 0; i < sp->g->nlen; i++)
+    {
+        if (sp->g->lparam[i] != param)
+        {
+            continue;
+        }
+        const Node *slice = length_slice(home, param);
+        TypeId elem = resolve_type(c, home, slice->TypeSlice.elem, owner, loud);
+        if (elem == T_NONE)
+        {
+            return T_NONE;
+        }
+        TypeId at = type_array(&c->ts, elem, sp->lens[i]);
+        return param->Param.type->kind == AST_TypePtr ? type_make(&c->ts, T_PTR, at) : at;
+    }
+    return T_NONE;
+}
+
+int spec_length_param(const Spec *sp, const Mod *home, const Node *param)
+{
+    if (home != sp->home)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < sp->g->nlen; i++)
+    {
+        if (sp->g->lparam[i] == param)
+        {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int spec_type_param(const Spec *sp, const Node *param)
@@ -56,6 +100,24 @@ int spec_type_param(const Spec *sp, const Node *param)
     return 0;
 }
 
+// The slice type of a parameter `xs: []T` or `out: *[]T` whose length its argument gives (T not
+// u8: a `[]u8` is a string, its length read when the program runs; `[..]T` the run's too), or NULL.
+static const Node *length_slice(const Mod *home, const Node *param)
+{
+    const Node *t = param->Param.type;
+    if (t && t->kind == AST_TypePtr)
+    {
+        t = t->TypePtr.pointee;
+    }
+    if (!t || t->kind != AST_TypeSlice || t->aux == 1)
+    {
+        return NULL;
+    }
+    const Node *e = t->TypeSlice.elem;
+    int is_u8 = e->kind == AST_TypeName && !e->aux && ck_tok_is(home, e->tok, "u8");
+    return is_u8 ? NULL : t;
+}
+
 // ---- what makes a function generic ------------------------------------------------------------
 
 typedef struct
@@ -63,17 +125,12 @@ typedef struct
     const Mod *home;
     const Node *param;
     int hit;
-    int slice; // a `[]T` is in the type: an array of the length each call has (not made here yet)
 } Names;
 
 static unsigned names_visit(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
     Names *x = ctx;
-    if (n->kind == AST_TypeSlice && n->aux != 1)
-    {
-        x->slice = 1;
-    }
     if (n->kind == AST_TypeName && !n->aux && same_text(x->home, n->tok, x->param->tok))
     {
         x->hit = 1;
@@ -81,25 +138,16 @@ static unsigned names_visit(const Node *n, unsigned depth, void *ctx)
     return 0;
 }
 
-// Does the type node name the parameter's name? (`*slice`: also say if it holds a `[]`)
-static int type_names_in(const Mod *home, const Node *type, const Node *param, int *slice)
+// Does the type node name the parameter's name?
+static int type_names(const Mod *home, const Node *type, const Node *param)
 {
     if (!type)
     {
         return 0;
     }
-    Names x = {home, param, 0, 0};
+    Names x = {home, param, 0};
     ast_walk(type, names_visit, &x);
-    if (slice)
-    {
-        *slice |= x.slice;
-    }
     return x.hit;
-}
-
-static int type_names(const Mod *home, const Node *type, const Node *param)
-{
-    return type_names_in(home, type, param, NULL);
 }
 
 static int is_std_type(Ck *c, TypeId t)
@@ -112,7 +160,22 @@ static int is_std_type(Ck *c, TypeId t)
     return s->len == 4 && !memcmp(s->name, "type", 4) && mod_at(c->ms, s->unit)->in_std;
 }
 
+static GenericInfo *generic_find(Ck *c, Sym *fn);
+
 GenericInfo *generic_of(Ck *c, Sym *fn)
+{
+    if (fn->gen)
+    {
+        return fn->gen >= 2 ? c->generics.data[fn->gen - 2] : NULL;
+    }
+    const Spec *saved = c->binding;
+    c->binding = NULL; // (the function as written)
+    GenericInfo *g = generic_find(c, fn);
+    c->binding = saved;
+    return g;
+}
+
+static GenericInfo *generic_find(Ck *c, Sym *fn)
 {
     if (fn->gen == 1)
     {
@@ -163,7 +226,20 @@ GenericInfo *generic_of(Ck *c, Sym *fn)
             }
         }
     }
-    if (!g->n)
+    uint32_t at = 0;
+    for (const Node *p = fn_params(c, fn); p; p = p->next, at++)
+    {
+        if (!(p->flags & AST_F_PATTERN) && length_slice(home, p))
+        {
+            if (g->nlen == GEN_PARAMS)
+            {
+                return NULL;
+            }
+            g->lparam[g->nlen] = p;
+            g->lindex[g->nlen++] = at;
+        }
+    }
+    if (!g->n && !g->nlen)
     {
         return NULL;
     }
@@ -175,23 +251,25 @@ GenericInfo *generic_of(Ck *c, Sym *fn)
         {
             continue;
         }
-        int is_type_param = 0;
+        int is_bound = 0;
         for (uint32_t i = 0; i < g->n; i++)
         {
-            is_type_param |= g->param[i] == p;
+            is_bound |= g->param[i] == p;
         }
-        if (is_type_param)
+        if (is_bound)
         {
             continue;
         }
-        TypeId pt = resolve_type(c, home, t, fn->owner, 0);
-        int names_one = 0, slice = 0;
+        const Node *slice = length_slice(home, p);
+        const Node *shape = slice ? slice->TypeSlice.elem : t; // (a length param: its element)
+        TypeId pt = resolve_type(c, home, shape, fn->owner, 0);
+        int names_one = 0;
         for (uint32_t i = 0; i < g->n; i++)
         {
-            names_one |= type_names_in(home, t, g->param[i], &slice);
+            names_one |= type_names(home, shape, g->param[i]);
         }
-        if (t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE ||
-            (pt == T_NONE && !names_one) || (names_one && slice))
+        if (t->kind == AST_TypeFunc || (!slice && type_kind(&c->ts, pt) == T_SLICE) ||
+            (pt == T_NONE && !names_one))
         {
             return NULL;
         }
@@ -271,12 +349,14 @@ static TypeId argument_type(Ck *c, const Node *a)
                                                   : T_NONE;
 }
 
-static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, uint32_t at)
+static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
+                      uint32_t at)
 {
     for (uint32_t i = 0; i < c->specs.len; i++)
     {
         Spec *s = c->specs.data[i];
-        if (s->of == fn && !memcmp(s->types, types, g->n * sizeof(TypeId)))
+        if (s->of == fn && !memcmp(s->types, types, g->n * sizeof(TypeId)) &&
+            !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)))
         {
             return s->fn;
         }
@@ -297,6 +377,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, uint3
     sp->g = g;
     sp->depth = depth;
     memcpy(sp->types, types, g->n * sizeof(TypeId));
+    memcpy(sp->lens, lens, g->nlen * sizeof(uint32_t));
     Sym *made = REGION_ZNEW(CHECK, Sym, 1);
     *made = *fn;
     made->fx = 0;
@@ -313,6 +394,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, uint3
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
 {
     TypeId types[GEN_PARAMS];
+    uint32_t lens[GEN_PARAMS];
     int ok = 1;
     for (uint32_t j = 0; j < g->n; j++)
     {
@@ -328,7 +410,32 @@ Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
             ok = 0;
         }
     }
-    return ok ? spec_made(c, fn, g, types, at) : NULL;
+    for (uint32_t j = 0; j < g->nlen; j++) // `xs: []T`: the argument's length
+    {
+        Node *a = args;
+        for (uint32_t i = 0; a && i < g->lindex[j]; i++)
+        {
+            a = a->next;
+        }
+        TypeId got = a ? check_expr(c, a) : T_NONE;
+        if (type_kind(&c->ts, got) == T_PTR)
+        {
+            got = type_ref(&c->ts, got);
+        }
+        lens[j] = 0;
+        if (type_kind(&c->ts, got) != T_ARRAY)
+        {
+            if (got != T_NONE)
+            {
+                ck_error(c, DIAG_GENERIC_LENGTH_ARGUMENT, a ? a->tok : at, fn_name(fn), NULL, NULL,
+                         NULL);
+            }
+            ok = 0;
+            continue;
+        }
+        lens[j] = type_len(&c->ts, got);
+    }
+    return ok ? spec_made(c, fn, g, types, lens, at) : NULL;
 }
 
 // Each specialization made, checked once, where its generic is written, after the last body (and
