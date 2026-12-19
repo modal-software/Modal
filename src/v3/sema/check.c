@@ -3246,9 +3246,9 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
     case AST_Define:
     {
         Node *v = decl->Define.value;
-        if (v->kind == AST_FnLit)
+        if (v->kind == AST_FnLit || (!enclosing && each_binding(c, decl)))
         {
-            break;
+            break; // (a `grid := type.each(...)` is the struct it made: no value to check)
         }
         Sym *s = enclosing ? NULL
                            : scope_find(c->m->r.scope, ck_text(c->m, decl->tok),
@@ -3929,9 +3929,10 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     ptime_mark("bodies");
     late_units(c);
     ptime_mark("late_units");
-    for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
+    for (uint32_t done = ~0u; done != c->specs.len + c->made.len + c->ms->each.len;)
     {
-        done = c->specs.len + c->made.len;
+        done = c->specs.len + c->made.len + c->ms->each.len;
+        each_drain(c);
         specs_drain(c); // the functions made once per type, each once, where its generic is written
         typefn_drain(c); // the structs type functions made: their fields, once
     }

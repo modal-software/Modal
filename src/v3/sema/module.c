@@ -1265,21 +1265,208 @@ static int std_each_call(ModuleSet *ms, Mod *m, const Node *binding)
     return s == st;
 }
 
+
+// ---- type.each: a struct made from another's fields (std.md §11) --------------------------------
+//
+// `grid := type.each(point, F: [1024]F)` at module level: the binding's symbol becomes a struct with
+// point's fields, in their order, with their names and mutability. The declaration of each field has a
+// type node of its own, and the table (ModuleSet.each) says which field of `from` it is made from:
+// resolve_type reads the rule's body, written in the binding's file, with F the type of that field.
+// Nothing of the tree is changed.
+
+static Sym *each_expand(ModuleSet *ms, Mod *m, Sym *s, uint32_t depth);
+
+// The struct an expression names (`point`, `geo.point`, `p := import("./geo").point`), made first
+// when it is itself a type.each binding not made yet; NULL when it names no struct.
+static Sym *each_struct_of(ModuleSet *ms, Mod *m, const Node *e, uint32_t depth)
+{
+    Sym *s = e->kind == AST_Ident
+                 ? scope_find(m->r.scope, tok_chars(m, e->tok), tok_len(m, e->tok))
+             : e->kind == AST_Selector ? module_member(ms, m, e->Selector.target, e->tok)
+                                       : NULL;
+    if (s && s->kind == SYM_IMPORT)
+    {
+        s = module_binding_target(ms, s);
+    }
+    if (s && s->kind == SYM_CONST && !s->each && s->decl && s->decl->kind == AST_Define &&
+        s->decl->Define.value && std_each_call(ms, mod_at(ms, s->unit), s->decl))
+    {
+        s = each_expand(ms, mod_at(ms, s->unit), s, depth + 1);
+    }
+    return s && s->kind == SYM_STRUCT ? s : NULL;
+}
+
+static Sym *each_expand(ModuleSet *ms, Mod *m, Sym *s, uint32_t depth)
+{
+    if (s->each)
+    {
+        return s; // made already (another binding's rule named it)
+    }
+    Node *d = s->decl;
+    if (depth > 64)
+    {
+        mod_error(m, DIAG_EACH_CYCLE, d->tok, str_n(tok_chars(m, d->tok), tok_len(m, d->tok)), NULL,
+                  NULL, NULL);
+        return NULL;
+    }
+    const Node *call = d->Define.value;
+    const Node *from = call->Call.args;
+    const Node *rule = from ? from->next : NULL;
+    if (!rule || rule->next || rule->kind != AST_FnLit || !(rule->flags & AST_F_ONELINE) ||
+        !rule->FnLit.params || rule->FnLit.params->next || !rule->FnLit.sig ||
+        !rule->FnLit.sig->Sig.body)
+    {
+        mod_error(m, DIAG_EACH_ARGS, call->tok, NULL, NULL, NULL, NULL);
+        return NULL;
+    }
+    EachMade *row = NULL; // (one for the binding even when no struct comes of it: it has no value)
+    for (uint32_t k = 0; k < ms->each.len && !row; k++)
+    {
+        row = ms->each.data[k]->binding == d ? ms->each.data[k] : NULL;
+    }
+    if (!row)
+    {
+        row = REGION_ZNEW(CHECK, EachMade, 1);
+        row->binding = d;
+        VEC_PUSH(CHECK, &ms->each, row);
+    }
+    int errors = diag_count();
+    Sym *st = each_struct_of(ms, m, from, depth);
+    if (!st)
+    {
+        if (diag_count() == errors) // (when it was made from itself, that was said already)
+        {
+            mod_error(m, DIAG_EACH_NOT_STRUCT, from->tok,
+                      str_n(tok_chars(m, from->tok), tok_len(m, from->tok)), NULL, NULL, NULL);
+        }
+        return NULL;
+    }
+    if (st->flags & SYM_F_REGISTERS)
+    {
+        mod_error(m, DIAG_EACH_REGISTERS, from->tok, NULL, NULL, NULL, NULL);
+        return NULL;
+    }
+    row->made = s;
+    row->from = st;
+    row->binding = d;
+    row->home = m;
+    row->rule = rule;
+    row->body = rule->FnLit.sig->Sig.body;
+    uint32_t nf = 0;
+    for (const Node *f = st->decl->StructDecl.members; f; f = f->next)
+    {
+        nf += f->kind == AST_FieldDecl;
+    }
+    row->n = nf;
+    row->fields = REGION_ZNEW(CHECK, Node *, nf ? nf : 1);
+    row->types = REGION_ZNEW(CHECK, const Node *, nf ? nf : 1);
+    Mod *home = mod_at(ms, st->unit);
+    uint32_t buckets = 8;
+    while (buckets < nf)
+    {
+        buckets *= 2;
+    }
+    Scope *members = scope_new(CHECK, s, buckets);
+    Node *head = NULL, **tail = &head;
+    uint32_t i = 0;
+    for (Node *f = st->decl->StructDecl.members; f; f = f->next)
+    {
+        if (f->kind != AST_FieldDecl) // methods and constants work on the struct they are written in
+        {
+            continue;
+        }
+        Sym *was = scope_find(st->members, tok_chars(home, f->tok), tok_len(home, f->tok));
+        while (was && (was->kind != SYM_FIELD || was->len != tok_len(home, f->tok) ||
+                       memcmp(was->name, tok_chars(home, f->tok), was->len) != 0))
+        {
+            was = was->next; // (a method of the same name may be in front of the field)
+        }
+        Node *type = node_make(AST_TypeName, f->tok, NULL, NULL);
+        Node *nf_ = new_FieldDecl(f->tok, type, NULL);
+        nf_->flags = f->flags & AST_F_MUT;
+        nf_->aux = f->aux;
+        row->fields[i] = nf_;
+        row->types[i++] = f->FieldDecl.type;
+        *tail = nf_;
+        tail = &nf_->next;
+        if (was)
+        {
+            Sym *fs = REGION_ZNEW(CHECK, Sym, 1);
+            *fs = (Sym){.kind = SYM_FIELD,
+                        .flags = was->flags,
+                        .id = was->id,
+                        .unit = was->unit,
+                        .tok = f->tok,
+                        .hash = was->hash,
+                        .name = was->name,
+                        .len = was->len,
+                        .owner = s,
+                        .decl = nf_};
+            scope_insert(members, fs);
+        }
+    }
+    Node *sd = new_StructDecl(d->tok, head);
+    sd->aux = st->decl->aux;
+    // the binding's symbol is now the struct (in the file's scope and in every file that reaches it)
+    s->kind = SYM_STRUCT;
+    s->decl = sd;
+    s->members = members;
+    s->unit = st->unit; // (its field declarations' tokens are in the file of `from`)
+    for (uint32_t k = 0; k < ms->each.len; k++)
+    {
+        s->each = ms->each.data[k] == row ? k + 1 : s->each;
+    }
+    for (uint32_t k = 0; k < m->r.each_methods.len; k++)
+    {
+        EachMethod *e = &m->r.each_methods.data[k];
+        if (e->binding == d)
+        {
+            resolve_attach(&m->r, s, e->method);
+            e->binding = NULL; // attached
+        }
+    }
+    return s;
+}
+
+static void each_expand_all(ModuleSet *ms)
+{
+    for (uint32_t i = 0; i < ms->mods.len; i++)
+    {
+        Mod *m = mod_at(ms, i);
+        if (m->broken || !m->unit.root)
+        {
+            continue;
+        }
+        for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+        {
+            if (d->kind != AST_Define || !d->Define.value || !std_each_call(ms, m, d))
+            {
+                continue;
+            }
+            Sym *s = scope_find(m->r.scope, tok_chars(m, d->tok), tok_len(m, d->tok));
+            if (s && s->kind == SYM_CONST && s->decl == d)
+            {
+                each_expand(ms, m, s, 0);
+            }
+        }
+    }
+}
+
 int modules_link(ModuleSet *ms)
 {
     int before = diag_count();
     build_load(ms);
     link_new_units(ms);
-    // A method whose self names a binding that is not std's type.each. (When it is, the compiler
-    // makes the struct and attaches the method to it: that, and what can go wrong in it, is
-    // stage 3's, with the evaluation.)
+    each_expand_all(ms);
+    // A method whose self names a binding that is not std's type.each. (When it is, the struct is
+    // made above and the method attached to it.)
     for (uint32_t i = 0; i < ms->mods.len; i++)
     {
         Mod *m = mod_at(ms, i);
         for (uint32_t k = 0; k < m->r.each_methods.len; k++)
         {
             const EachMethod *e = &m->r.each_methods.data[k];
-            if (!std_each_call(ms, m, e->binding))
+            if (e->binding && !std_each_call(ms, m, e->binding))
             {
                 uint32_t tok = e->method->MethodDecl.params->Param.type->tok;
                 mod_error(m, DIAG_SELF_TYPE_NOT_EACH, tok,

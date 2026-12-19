@@ -152,6 +152,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
     }
     loud = loud && home == c->m;
     Types *ts = &c->ts;
+    TypeId each;
+    if (owner && owner->each && each_field_type(c, owner, tn, &each))
+    {
+        return each;
+    }
     switch (tn->kind)
     {
     case AST_TypeSlice:
@@ -236,6 +241,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         if (tn->aux) // a dotted path: a type of another module
         {
             return T_EXTERN;
+        }
+        if (c->each_bind && home == c->each_bind->home &&
+            same_text(home, tok, c->each_bind->rule->FnLit.params->tok))
+        {
+            return c->each_type; // `F` in a rule of type.each: the type of the field it is applied to
         }
         TypeId given = typefn_bound(c, home, owner, tok);
         if (given != T_NONE)
@@ -337,10 +347,6 @@ TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
         {
             return type_sym(&c->ts, T_FUNC, given);
         }
-        if (!home->in_std) // (std's are made once per function given, at their calls: generic.c)
-        {
-            ck_note_out(c, OUT_FNLITS);
-        }
         return type_make(&c->ts, T_FUNC, 0);
     }
     else
@@ -382,10 +388,6 @@ int fn_is_generic(Ck *c, Sym *fn)
         }
         if (t->kind == AST_TypeFunc) // a function given: made once per function (std's here)
         {
-            if (!home->in_std)
-            {
-                ck_note_out(c, OUT_FNLITS);
-            }
             generic = 1;
             break;
         }

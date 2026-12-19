@@ -304,3 +304,80 @@ TypeId typefn_method_call(Ck *c, Node *call, Sym *fn, TypeId base)
     stage_by_address(c, made, fn, base);
     return call_function(c, made, sel->tok, fn);
 }
+
+// ---- type.each (module.c makes the structs; here their fields are typed) ----------------------
+
+// The type of a field of a struct type.each made: its rule, written in the binding's file, applied to
+// the type the field has in the struct it is made from (F of the rule).
+int each_field_type(Ck *c, Sym *owner, const Node *tn, TypeId *out)
+{
+    const EachMade *row = c->ms->each.data[owner->each - 1];
+    uint32_t i = 0;
+    while (i < row->n && row->fields[i]->FieldDecl.type != tn)
+    {
+        i++;
+    }
+    if (i == row->n)
+    {
+        return 0;
+    }
+    Mod *from_home = home_of(c, row->from);
+    TypeId was = resolve_type(c, from_home, row->types[i], row->from, 0);
+    if (was == T_NONE)
+    {
+        *out = T_NONE;
+        return 1;
+    }
+    const EachMade *saved = c->each_bind;
+    TypeId saved_type = c->each_type;
+    Mod *saved_m = c->m;
+    c->each_bind = row;
+    c->each_type = was;
+    c->m = row->home; // (an error in the rule is in its file: said for the first field only)
+    const Node *body = row->body;
+    if (body->kind == AST_Ident) // a name written as a value: `u64`, `point`
+    {
+        Node *name = node_make(AST_TypeName, body->tok, NULL, NULL);
+        *out = resolve_type(c, row->home, name, NULL, i == 0 && c->each_loud);
+    }
+    else
+    {
+        *out = resolve_type(c, row->home, body, NULL, i == 0 && c->each_loud);
+    }
+    c->m = saved_m;
+    c->each_bind = saved;
+    c->each_type = saved_type;
+    return 1;
+}
+
+int each_binding(const Ck *c, const Node *decl)
+{
+    for (uint32_t i = 0; i < c->ms->each.len; i++)
+    {
+        if (c->ms->each.data[i]->binding == decl)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void each_drain(Ck *c)
+{
+    for (; c->each_head < c->ms->each.len; c->each_head++)
+    {
+        const EachMade *row = c->ms->each.data[c->each_head];
+        Sym *st = row->made;
+        if (!st) // (no struct came of it)
+        {
+            continue;
+        }
+        begin_unit(c, home_of(c, st));
+        c->each_loud = 1;
+        for (Node *f = st->decl->StructDecl.members; f; f = f->next)
+        {
+            check_field_decl(c, f, st);
+        }
+        c->each_loud = 0;
+    }
+}

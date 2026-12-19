@@ -146,6 +146,11 @@ DIAG(CONFIG_EXPECTS, 1, "'{0}' expects {1}")
 DIAG(CONFIG_UNKNOWN, 1, "'{0}' is not a known configuration of a domain (known: implicit_self, nil_return, profile, version; the build's own go in build.modal)")
 DIAG(SELF_TYPE_NOT_EACH, 1, "`self: {0}` names a binding that is not std's type.each: attach the method to a struct of this file, to the module, or to a struct made with `{0} := type.each(...)` (type from std)")
 
+DIAG(EACH_ARGS, 1, "type.each takes a struct and a rule for its fields' types: `type.each(point, F: [1024]F)`")
+DIAG(EACH_NOT_STRUCT, 1, "type.each makes a struct from a struct: '{0}' is not one")
+DIAG(EACH_REGISTERS, 1, "type.each over a register block: its fields are at fixed offsets, a rule cannot keep them")
+DIAG(EACH_CYCLE, 1, "type.each: '{0}' is made from itself")
+
 // ---- check: types, names, invocations, expressions and statements of the bodies. Each text says
 // what to write instead where it can. {0}.. are filled by the check (names, types as written).
 DIAG(UNKNOWN_TYPE, 1, "unknown type '{0}': declare it (`{0}: struct {...}`), import it, or check the spelling")
