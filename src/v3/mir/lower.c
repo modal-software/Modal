@@ -953,7 +953,7 @@ static Callee callee_of(Lw *w, const Node *call)
             return r;
         }
         Sym *target = typed_target(w->t, s);
-        if (w->ct && target && target->kind == SYM_METHOD && target->len == 6 &&
+        if (target && target->kind == SYM_METHOD && target->len == 6 &&
             !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
         {
             r.kind = CALL_ASSERT;
@@ -1910,6 +1910,96 @@ static Val lower_struct_equal(Lw *w, TokenKind op, const Node *ln, const Node *r
     return (Val){T_BOOL, res, 0};
 }
 
+// 1 when the views at slots `l` and `r` (pointer, length) have the same length and the same bytes;
+// each element is `esize` bytes.
+static uint32_t view_equal_regs(Lw *w, uint32_t lr, uint32_t rr, uint32_t esize)
+{
+    uint32_t res = reg_new(w);
+    reg_mut(w, res);
+    Label differ, end, loop, done;
+    label_init(&differ);
+    label_init(&end);
+    label_init(&loop);
+    label_init(&done);
+    uint32_t nl = reg_new(w), nr = reg_new(w);
+    emit(w, MIR_load, nl, lr, 0, 8);
+    emit(w, MIR_load, nr, rr, 0, 8);
+    branch(w, MIR_br_if, op_val(w, MIR_ne, nl, nr, 0), 0, &differ);
+    uint32_t pl = reg_new(w), pr = reg_new(w);
+    emit(w, MIR_load, pl, lr, 0, 0);
+    emit(w, MIR_load, pr, rr, 0, 0);
+    uint32_t total = op_val(w, MIR_mul, nl, konst(w, esize), 0);
+    uint32_t i = reg_new(w);
+    reg_mut(w, i);
+    emit(w, MIR_const, i, 0, 0, 0);
+    place(w, &loop);
+    branch(w, MIR_br_geu, i, total, &done);
+    uint32_t a = reg_new(w), b = reg_new(w);
+    emit(w, MIR_ld8u, a, op_val(w, MIR_add, pl, i, 0), 0, 0);
+    emit(w, MIR_ld8u, b, op_val(w, MIR_add, pr, i, 0), 0, 0);
+    branch(w, MIR_br_if, op_val(w, MIR_ne, a, b, 0), 0, &differ);
+    assign(w, i, op_val(w, MIR_addi, i, 0, 1));
+    jump(w, &loop);
+    place(w, &done);
+    emit(w, MIR_const, res, 0, 0, 1);
+    jump(w, &end);
+    place(w, &differ);
+    emit(w, MIR_const, res, 0, 0, 0);
+    place(w, &end);
+    return res;
+}
+
+
+static TypeId view_elem(const Lw *w, TypeId t)
+{
+    return t == T_STR ? T_U8 : (TypeId)type_ref(w->ts, t);
+}
+
+// What a view compares by: the type under a reference, and for a slice or an array its element.
+static TypeId view_base(const Lw *w, TypeId t)
+{
+    return type_kind(w->ts, t) == T_PTR ? (TypeId)type_ref(w->ts, t) : t;
+}
+
+static int is_view_or_array(const Lw *w, TypeId t)
+{
+    t = view_base(w, t);
+    return t == T_STR || type_kind(w->ts, t) == T_ARRAY || is_slice(w, t);
+}
+
+// `==` of two views, or of a view and an array (or two arrays that are not of one type): equal
+// lengths and equal bytes, both sides evaluated left to right (docs: bytes_equal.modal).
+static Val lower_view_equal(Lw *w, TokenKind op, const Node *ln, const Node *rn, TypeId lt,
+                            TypeId rt)
+{
+    TypeId bl = view_base(w, lt), br = view_base(w, rt);
+    TypeId elem = T_NONE;
+    TypeId sides[2] = {bl, br};
+    for (int i = 0; i < 2; i++)
+    {
+        TypeId t = sides[i], e = T_U8;
+        if (t != T_STR)
+        {
+            e = (TypeId)type_ref(w->ts, t);
+        }
+        if (!is_scalar(w, e) || type_kind(w->ts, e) == T_PTR || e == T_ERROR)
+        {
+            unsupported(w, "== or != on two views or structs");
+        }
+        if (elem != T_NONE && size_of(w, e) != size_of(w, elem))
+        {
+            unsupported(w, "== or != on two views or structs");
+        }
+        elem = elem == T_NONE ? e : elem;
+    }
+    Val l = lower_expr(w, ln, lt);
+    l = is_slice(w, bl) ? (Val){bl, l.reg, 1} : coerce_to(w, l, T_STR);
+    Val r = lower_expr(w, rn, rt);
+    r = is_slice(w, br) ? (Val){br, r.reg, 1} : coerce_to(w, r, T_STR);
+    uint32_t eq = view_equal_regs(w, l.reg, r.reg, size_of(w, elem));
+    return (Val){T_BOOL, op == TOK_CMP ? eq : op_val(w, MIR_not, eq, 0, 0), 0};
+}
+
 static Val lower_binary(Lw *w, const Node *n, TypeId want)
 {
     TokenKind op = tok_kind(w, n->tok);
@@ -1950,6 +2040,10 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
     if ((op == TOK_CMP || op == TOK_NEQ) && lw == rw && type_kind(w->ts, lw) == T_STRUCT)
     {
         return lower_struct_equal(w, op, ln, rn, lw);
+    }
+    if ((op == TOK_CMP || op == TOK_NEQ) && is_view_or_array(w, lt) && is_view_or_array(w, rt))
+    {
+        return lower_view_equal(w, op, ln, rn, lt, rt);
     }
     if ((compare && (is_mem(w, lw) || is_mem(w, rw))) || lw == T_STR)
     {
@@ -2661,7 +2755,11 @@ static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
         Val v = lower_expr(w, pat->Pattern.lo, sub.type);
         Val s = {sub.type, sub.reg, 0};
         uint32_t same;
-        if ((v.type == T_U64) != (sub.type == T_U64) && (is_signed(v.type) || is_signed(sub.type)))
+        if (is_slice(w, sub.type) && is_slice(w, v.type))
+        {
+            same = view_equal_regs(w, sub.reg, v.reg, size_of(w, view_elem(w, sub.type)));
+        }
+        else if ((v.type == T_U64) != (sub.type == T_U64) && (is_signed(v.type) || is_signed(sub.type)))
         {
             same = compare_u64_signed(w, TOK_CMP, s, v);
         }
@@ -3199,12 +3297,15 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     }
     Label end;
     label_init(&end);
+    int catch_all = 0; // an arm of a lone `_`, with no guard: nothing is left to pass on
     for (const Node *arm = n->Match.arms; arm; arm = arm->next)
     {
         Label next;
         label_init(&next);
         const Node *pat = arm->Arm.patterns;
         const Node *arm_pat = pat;
+        int lone_any = pat && !pat->next && (pat->aux & PAT_ANY) && !arm->aux;
+        catch_all |= lone_any;
         if (!(pat && !pat->next && (pat->aux & PAT_ANY)) || arm->aux) // not a lone `_`
         {
             int k = 0;
@@ -3290,13 +3391,20 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         // the arms take every side, and the value is not a union: nothing passes on
     }
-    else if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms) // what no arm takes passes on
+    else if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms && !catch_all) // what no arm takes passes on
     {
-        if (ns != 1 || to_mem)
+        if (ns != 1 || (to_mem && subs[0].type != rt))
         {
             unsupported(w, "a stage that passes this value on");
         }
-        assign(w, out, subs[0].reg);
+        if (to_mem) // a view or a struct passed on as it is
+        {
+            copy_mem(w, out, subs[0].reg, size_of(w, rt));
+        }
+        else
+        {
+            assign(w, out, subs[0].reg);
+        }
     }
     if ((n->aux & MATCH_PARTIAL) && by_arms && !on_params && ns == 1 && returned &&
         subs[0].type == w->f.sh.ret) // a union passed on as it is

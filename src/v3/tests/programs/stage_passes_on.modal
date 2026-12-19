@@ -1,0 +1,27 @@
+-- A pipe stage is partial: what no arm takes goes on, as the value (v3-4g). A stage that has a
+-- `_` arm takes everything; a text goes on as it is.
+print := import("std").io.print
+
+u64 seven() { return 7 }
+
+main(): u8 {
+    u8 c = 50
+    word := c
+        .(48..57: "a digit", _: "not a digit")
+    print(word)
+    u64 x = 20
+    print(x.(0..10: 1), x.(20: 1))
+    n := u64(4)
+    n
+      .(0..10: n + 1)
+      .(seven())
+      .(print)
+      .(_: print("big"))
+    u64(40).(0..10: print("small")).(_: print("big"))
+    t := "hello"
+    u := t.("bye": "gone").("hello": "kept")
+    print(t, u)
+    v := t.("hi": "ho")
+    print(v)
+    return 0
+}
