@@ -369,3 +369,50 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     free(out_of);
     return n;
 }
+
+void mir_regs_compact(MirFunc *f)
+{
+    int32_t *to = malloc(sizeof(int32_t) * (f->nregs + 1));
+    for (uint32_t r = 0; r < f->nregs; r++)
+    {
+        to[r] = -1;
+    }
+    uint32_t keep = f->nargs + 1 > f->fp ? f->nargs + 1 : f->fp; // r0, the parameters, fp
+    for (uint32_t r = 0; r <= keep && r < f->nregs; r++)
+    {
+        to[r] = (int32_t)r;
+    }
+    uint32_t n = keep < f->nregs ? keep + 1 : f->nregs;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        int32_t reg[3] = {i->d, i->a, i->b};
+        for (int s = 0; s < 3; s++)
+        {
+            if ((mi->role[s] == MIR_ROLE_R || mi->role[s] == MIR_ROLE_W) && to[reg[s]] < 0)
+            {
+                to[reg[s]] = (int32_t)n++;
+            }
+        }
+    }
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        if (mi->role[0] == MIR_ROLE_W || mi->role[0] == MIR_ROLE_R)
+        {
+            i->d = to[i->d];
+        }
+        if (mi->role[1] == MIR_ROLE_W || mi->role[1] == MIR_ROLE_R)
+        {
+            i->a = to[i->a];
+        }
+        if (mi->role[2] == MIR_ROLE_W || mi->role[2] == MIR_ROLE_R)
+        {
+            i->b = to[i->b];
+        }
+    }
+    f->nregs = n;
+    free(to);
+}

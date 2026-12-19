@@ -102,6 +102,9 @@ uint32_t mir_compact(MirFunc *f, const uint8_t *dead);
 // Returns the new length.
 typedef void *(*MirAlloc)(void *ctx, size_t n);
 uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx);
+// Number the registers again without the gaps (the parameters, r0 and fp keep theirs): what a
+// pass that renames and deletes leaves unused is not declared by the C emission.
+void mir_regs_compact(MirFunc *f);
 
 // C emission (emit_c.c): the inline functions of the table, then one C function. The prelude
 // holds the instructions that stand alone; those that need their program (effects *_RT) come
