@@ -811,6 +811,7 @@ typedef struct
     Sym *fn;
     const Node *recv; // the value a method is called on (NULL: a function)
     TypeId to;        // a conversion: the type
+    int on_type;      // `rec.fill(x)`: called on a struct's name, its `self` is the zero value
 } Callee;
 
 static TypeId int_type_named(Lw *w, uint32_t tok)
@@ -836,7 +837,7 @@ static Callee callee_of(Lw *w, const Node *call)
 {
     const Node *c = call->Call.callee;
     int argc = count_nodes(call->Call.args);
-    Callee r = {CALL_OTHER, NULL, NULL, T_NONE};
+    Callee r = {CALL_OTHER, NULL, NULL, T_NONE, 0};
     if (c->kind == AST_Ident)
     {
         if (w->f.m->unit.toks[c->tok].kind == TOK_WRITE)
@@ -877,6 +878,10 @@ static Callee callee_of(Lw *w, const Node *call)
             if (r.fn && r.fn->owner && (typed_fn_node(r.fn)->flags & AST_F_SELF))
             {
                 r.recv = c->Selector.target;
+                const Node *tg = c->Selector.target;
+                Sym *ts = tg->kind == AST_Ident ? typed_ref(w->t, tg) : NULL;
+                Sym *tt = ts ? typed_target(w->t, ts) : NULL;
+                r.on_type = tt && tt->kind == SYM_STRUCT && !var_find(w, tg->tok);
             }
         }
     }
@@ -948,6 +953,10 @@ static Global *global_of(Lw *w, Sym *s)
         {
             return &w->globals.data[i];
         }
+    }
+    if (typed_mod(w->t, s->unit)->provided)
+    {
+        unsupported(w, "a fact of the target (a compile-time value)");
     }
     TypeId t = typed_value_type(w->t, s);
     if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_INT_LIT || t == T_MODULE)
@@ -1540,7 +1549,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         result = (Val){ret, slot_addr(w, ret), 1};
         args[n++] = result.reg;
     }
-    if (c.recv) // the method's `self`: the address of the struct it is called on
+    if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
+    {
+        args[n++] = zero_value(w, typed_struct_type(w->t, fn->owner)).reg;
+    }
+    else if (c.recv) // the method's `self`: the address of the struct it is called on
     {
         TypeId rt = typed_type(w->t, c.recv);
         if (type_kind(w->ts, rt) == T_PTR)
@@ -1732,6 +1745,32 @@ static int is_statement_node(const Node *r)
            k == AST_If || k == AST_For;
 }
 
+// A text pattern: jumps to `miss` unless the string at `slice` (pointer, length) is that text.
+static void text_miss(Lw *w, uint32_t slice, const Node *pat, Label *miss)
+{
+    uint32_t len;
+    uint8_t *bytes = string_bytes(w, pat, &len);
+    if (len > 256)
+    {
+        unsupported(w, "a text pattern over 256 bytes");
+    }
+    uint32_t have = reg_new(w);
+    emit(w, MIR_load, have, slice, 0, 8);
+    branch(w, MIR_br_ifz, op_val(w, MIR_eq, have, konst(w, len), 0), 0, miss);
+    if (!len)
+    {
+        return;
+    }
+    uint32_t ptr = reg_new(w);
+    emit(w, MIR_load, ptr, slice, 0, 0);
+    for (uint32_t i = 0; i < len; i++)
+    {
+        uint32_t b = reg_new(w);
+        emit(w, MIR_ld8u, b, ptr, 0, i);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, b, konst(w, bytes[i]), 0), 0, miss);
+    }
+}
+
 // One column of an arm: jumps to `next` when the subject does not match the pattern.
 static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
 {
@@ -1761,6 +1800,11 @@ static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
         return;
     }
     TypedPattern tp;
+    if (sub.type == T_STR && (pat->aux & PAT_TEXT))
+    {
+        text_miss(w, sub.reg, pat, next);
+        return;
+    }
     if (typed_pattern(w->t, w->f.m, pat, sub.type, &tp) && tp.kind != TP_TEXT &&
         !(typed_side(w->t, pat)))
     {
@@ -1819,6 +1863,11 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
                 unsupported(w, "a stage on a stage");
             }
             Val sv = lower_expr(w, v, st == T_INT_LIT ? T_I64 : T_NONE);
+            if (sv.type == T_STR) // (the address of the slice: nothing writes it before the arms)
+            {
+                subs[ns++] = (Subject){sv.reg, sv.type};
+                continue;
+            }
             if (is_mem(w, sv.type) || !(type_is_int(sv.type) || sv.type == T_BOOL))
             {
                 unsupported(w, "a match on a value of this type");
@@ -2297,6 +2346,11 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
         }
         TypeId pt = typed_param_type(w->t, sym, p);
         TypedPattern pat;
+        if (pt == T_STR && (p->aux & PAT_TEXT))
+        {
+            text_miss(w, reg, p, miss);
+            continue;
+        }
         if (!typed_pattern(w->t, w->f.m, p, pt, &pat) || pat.kind == TP_TEXT)
         {
             unsupported(w, "a clause pattern this stage does not cover");
