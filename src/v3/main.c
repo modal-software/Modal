@@ -65,6 +65,38 @@ static void unit_name(const char *path, Unit *u)
 
 // --emit-c and --run: the program lowered to MIR and written as C. A construct the lowering does
 // not cover yet is said on the error output, as `modal3: unsupported: <it>`, with status 78.
+static void vm_write(void *ctx, const uint8_t *bytes, size_t n)
+{
+    (void)ctx;
+    fwrite(bytes, 1, n, stdout);
+}
+
+// --vm: the program run by the interpreter that has its program (the compiler's comptime), as the
+// C backend's would: its output, then its status (a stop: its message, status 1).
+static int run_in_vm(const MirProgram *prog)
+{
+    MirVm vm;
+    mir_vm_init(&vm, prog, UINT64_MAX, 100000000, (size_t)512 << 20);
+    vm.out = vm_write;
+    int64_t r = 0;
+    int stopped = 0;
+    if (prog->init != UINT32_MAX)
+    {
+        stopped = mir_vm_run(&vm, prog->init, NULL, 0, &r);
+    }
+    if (!stopped)
+    {
+        stopped = mir_vm_run(&vm, prog->entry, NULL, 0, &r);
+    }
+    fflush(stdout);
+    if (stopped)
+    {
+        if (vm.stop == MVM_TRAP) { fprintf(stderr, "%s", prog->msgs[vm.trap_msg]); } else { fprintf(stderr, "the interpreter stopped: %d in function %u\n", (int)vm.stop, vm.at_fn); }
+        return 1;
+    }
+    return (int)(r & 255);
+}
+
 static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int stats)
 {
     MirProgram prog;
@@ -81,6 +113,10 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     {
         fprintf(stderr, "mir: %u functions reached, %u lowered, %u instructions\n", ls.reached,
                 ls.funcs, ls.insts);
+    }
+    if (run == 2)
+    {
+        return run_in_vm(&prog);
     }
     if (!run)
     {
@@ -160,7 +196,8 @@ int main(int argc, char **argv)
         CHECKBODIES,
         SIG,
         EMITC,
-        RUN
+        RUN,
+        VMRUN
     } mode = CHECK;
     int classify = 0, fold = 3, stats = 0;
     const char *path = NULL;
@@ -193,6 +230,10 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--run") == 0)
         {
             mode = RUN;
+        }
+        else if (strcmp(argv[i], "--vm") == 0)
+        {
+            mode = VMRUN;
         }
         else if (strcmp(argv[i], "--no-fold") == 0)
         {
@@ -233,7 +274,7 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == EMITC || mode == RUN)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == EMITC || mode == RUN || mode == VMRUN)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         modules_init(&ms, std_folder(argv[0]));
@@ -253,9 +294,9 @@ int main(int argc, char **argv)
         {
             classify_print(classify_set(&ms) | out);
         }
-        if ((mode == EMITC || mode == RUN) && !diag_status())
+        if ((mode == EMITC || mode == RUN || mode == VMRUN) && !diag_status())
         {
-            return emit_and_run(checked, path, mode == RUN, fold, stats);
+            return emit_and_run(checked, path, mode == VMRUN ? 2 : mode == RUN, fold, stats);
         }
         return diag_status();
     }
