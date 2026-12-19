@@ -400,11 +400,11 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     f->phi_ops = NULL;
     f->nphi_ops = 0;
     f->ssa = 0; // (a register is written more than once now)
-    // a jump to the instruction after it is not needed
+    // a jump, or a branch, to the instruction after it is not needed
     uint8_t *dead = calloc((size_t)o.len + 1, 1);
     for (uint32_t pc = o.len; pc-- > 0;)
     {
-        if (o.code[pc].op == MIR_jump && (uint32_t)o.code[pc].k > pc)
+        if (mir_info[o.code[pc].op].kind == MIR_KIND_CTL && (uint32_t)o.code[pc].k > pc)
         {
             uint32_t x = pc + 1;
             while (x < (uint32_t)o.code[pc].k && dead[x])
