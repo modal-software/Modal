@@ -1,0 +1,38 @@
+-- error sets: an error a function holds (a parameter, a local) is not one the compiler knows, so
+-- a match on it must end with `_`; a match that is a statement only warns
+bad_input: error
+too_big: error
+pass(e: error): u64, error {
+    return e
+}
+check([]u8 s): u64, error {
+    if s {
+        "": return bad_input
+        "big": return too_big
+        _: return 1
+    }
+}
+loop(u64 n): u64, error {
+    if n {
+        0: return bad_input
+        _: return loop(n - 1)
+    }
+}
+main(): u8 {
+    a, e := pass(bad_input)
+    w := if e {
+        nil: 1
+        bad_input: 2
+    }
+    b, f := check("x")
+    if f {
+        nil: return 1
+        bad_input: return 2
+    }
+    c, g := loop(3)
+    if g {
+        nil: return 1
+        bad_input: return 2
+    }
+    return 0
+}

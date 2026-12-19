@@ -32,10 +32,57 @@ void error_goes_up(Ck *c, uint32_t at, Sym *fn)
              NULL);
 }
 
-// The number of an error's name: unique in the program, and never 0 (nil: no error).
-uint64_t error_id(const Sym *s)
+// The number of an error's name: unique in the program, and never 0 (nil: no error). std's panics
+// (std/panic.modal: `division: error`, ...) are the numbers 1 to 7, in the order the file names
+// them; a program's own errors start at 16, so they never meet these.
+uint64_t error_id(Ck *c, const Sym *s)
 {
-    return ((uint64_t)s->unit << 24 | s->id) + 1;
+    static const char *const panics[] = {"division",  "index",  "assert", "anytype",
+                                         "unhandled", "raised", "stack"};
+    const Mod *m = mod_at(c->ms, s->unit);
+    if (m->in_std && !s->owner)
+    {
+        const char *unit;
+        uint32_t ul;
+        unit_name_of(m->canon, &unit, &ul);
+        if (ul == 5 && memcmp(unit, "panic", 5) == 0)
+        {
+            for (unsigned k = 0; k < sizeof(panics) / sizeof(panics[0]); k++)
+            {
+                if (s->len == strlen(panics[k]) && memcmp(s->name, panics[k], s->len) == 0)
+                {
+                    return k + 1;
+                }
+            }
+        }
+    }
+    return ((uint64_t)s->unit << 24 | s->id) + 16;
+}
+
+// Is the name at name_tok read after it, before the end of its block? (`n, e := f()`: an e no line
+// reads is an error no one handles.)
+static int error_mentioned_later(Ck *c, uint32_t name_tok)
+{
+    const Unit *u = &c->m->unit;
+    int depth = 0;
+    for (size_t i = name_tok + 1; u->toks[i].kind != TOK_EOF; i++)
+    {
+        const Token *t = &u->toks[i];
+        if (t->kind == TOK_RBRACE && --depth < 0)
+        {
+            return 0;
+        }
+        if (t->kind == TOK_LBRACE)
+        {
+            depth++;
+        }
+        else if (t->kind == TOK_IDENTIFIER && same_text(c->m, (uint32_t)i, name_tok) &&
+                 u->toks[i - 1].kind != TOK_DOT)
+        {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 // `n, e := f()`: the value is bound, then the error; `type` is the type of the call.
@@ -69,9 +116,25 @@ TypeId define_with_error(Ck *c, Node *n, TypeId type)
     Local *e = &c->locals.data[c->locals.len - 1];
     e->bound = 1;
     e->err_of = callee && value->kind == AST_Call ? callee : NULL;
+    int nothing = 0; // what the call can raise, when it is known already
     if (callee && value->kind == AST_Call && !fn_fails(callee))
     {
-        ck_note_out(c, OUT_ERROR_SETS); // what the call can raise: a fact of the call graph
+        FxSet set;
+        fx_error_set(c, callee, &set);
+        nothing = set.whole && !set.panics && !set.n && !set.any;
+        if (!set.whole && set.std_unseen)
+        {
+            ck_note_out(c, OUT_ERROR_SETS); // a function of std, whose body is not checked here
+        }
+    }
+    if (nothing)
+    {
+        ck_error(c, DIAG_DEFINE_ALWAYS_NIL, n->Define.second->tok, second,
+                 ck_text_n(callee->name, callee->len), NULL, NULL);
+    }
+    else if (!error_mentioned_later(c, n->Define.second->tok))
+    {
+        fx_panic(c, PANIC_UNHANDLED); // an error that reaches it stops the program
     }
     return type;
 }

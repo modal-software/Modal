@@ -1,12 +1,16 @@
 #!/bin/bash
 # check_diff.sh: v3's check of bodies against the v2 oracle on every examples/**/*.modal.
 #
-#   src/v3/tests/check_diff.sh [-v] [files...]     (from the repository root, after `make v3`)
+#   src/v3/tests/check_diff.sh [-v] [--settle] [files...]     (from the repository root, after `make v3`)
 #
 # The oracle is a copy of v2 built in $ORACLE_DIR with one hook (the HOOK below): in link_modules,
 # once every body of every unit is checked and before the facts over the call graph (effects,
 # error sets, writes, views) are settled, it prints the contract (`--sig`) and exits with 1 if any
 # unit had errors, 0 otherwise. src/v2 is not touched; the copy is rebuilt when src/v2 is newer.
+# (Without --settle v3 runs with MODAL3_STOP_BEFORE_SETTLE=1: it skips those passes too.)
+# With --settle the hook is a second one, after the passes over the whole program (sema_errors_finish,
+# sema_forks_finish, sema_views_finish, build_limits): the oracle's reports are then everything
+# v2's check says (it runs without the cache, so the cards of sema_cards_* are not in play).
 #
 # Every example is classified from the v3 tree (`modal3 --check --classify`): "covered" when it
 # holds nothing that stage 3a leaves out (docs/v3.md §7), "out" otherwise, by the first category
@@ -23,14 +27,19 @@
 V3=${V3:-./modal3}
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-check-oracle}
 ORACLE=$ORACLE_DIR/modal
-verbose=0
+verbose=0 settle=0
 [ "$1" = "-v" ] && { verbose=1; shift; }
+[ "$1" = "--settle" ] && { settle=1; shift; }
+[ "$1" = "-v" ] && { verbose=1; shift; }
+[ $settle -eq 1 ] && ORACLE=$ORACLE_DIR/modal-settle # one binary for each stop, side by side
+# without --settle v3 stops where the oracle does: before the passes over the whole program
+[ $settle -eq 0 ] && export MODAL3_STOP_BEFORE_SETTLE=1
 files=("$@")
 [ ${#files[@]} -eq 0 ] && mapfile -t files < <(find examples -name '*.modal' | sort)
 
 HOOK='    if (getenv("MODAL_STOP_AFTER_CHECK"))
     {
-        /* every body of every unit checked, the facts over the call graph not yet settled */
+        /* the stop of the oracle: see the header of check_diff.sh */
         fflush(stderr);
         if (getenv("MODAL_SIG"))
         {
@@ -42,11 +51,13 @@ HOOK='    if (getenv("MODAL_STOP_AFTER_CHECK"))
     }'
 
 build_oracle() {
-    local src=$ORACLE_DIR/tree
-    rm -rf "$ORACLE_DIR"; mkdir -p "$src"
+    local src=$ORACLE_DIR/tree-$$
+    rm -f "$ORACLE"; mkdir -p "$src"
     cp -a src makefile "$src"/ # (-a: the stencil headers stay newer than their sources)
-    printf '%s\n' "$HOOK" >"$ORACLE_DIR/hook.c"
-    awk -v hook="$ORACLE_DIR/hook.c" '/^    cache_note_begin\(NULL, CACHE_BODIES\);$/ && !done { while ((getline l < hook) > 0) print l; done = 1 } { print }' \
+    printf '%s\n' "$HOOK" >"$src/hook.c"
+    local anchor='^    cache_note_begin[(]NULL, CACHE_BODIES[)];$' after=0
+    [ $settle -eq 1 ] && { anchor='^    build_limits[(][)]; '; after=1; }
+    awk -v hook="$src/hook.c" -v anchor="$anchor" -v after=$after '$0 ~ anchor && !done { if (after) print; while ((getline l < hook) > 0) print l; done = 1; if (after) next } { print }' \
         src/v2/compiler/sema/module.c >"$src/src/v2/compiler/sema/module.c"
     sed -i '1i #include <stdlib.h>\n#include <stdio.h>' "$src/src/v2/compiler/sema/module.c"
     (cd "$src" && make modal CFLAGS='-O1 -std=c17 -I src -D_GNU_SOURCE -w' LDFLAGS= >/dev/null 2>&1) \

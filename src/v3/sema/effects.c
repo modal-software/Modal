@@ -1,0 +1,648 @@
+// effects.c (v3): the facts of a program that a body does not decide on its own, and the one place
+// they are settled: the graph of calls. Each checked body notes what its callers inherit (a call
+// and what goes up through it, the errors it returns, the panics it can raise); once the last body
+// is checked fx_finish closes those facts over the calls, and the passes that need them read them:
+// the errors of a function (here), what it writes through its parameters (forks.c) and what its
+// result views (views_finish.c). The graph is built once and kept in the Fx of the checker.
+//
+// A function is a number (Sym.fx - 1), made when it is first named. Edges and returned errors are
+// kept in the order they were noted, and read as lists by function (a counting sort), so the walk
+// of a function's errors finds them in the order of the text, as the messages show them.
+#include "v3/sema/check_int.h"
+
+#include <stdio.h>
+#include <string.h>
+
+enum
+{
+    EF_SEEN = 1,  // its body was checked
+    EF_ANY = 2,   // it returns an error it holds: which one is not known
+    EF_FRAME = 16 // it holds a struct or an array of its own: a call that ends it grows the stack
+};
+enum
+{
+    FXC_NOTWHOLE = 1, // it, or a function it reaches, has no body checked
+    FXC_STD = 2,      // ... and one of those is std's
+    FXC_ANY = 4,
+};
+
+typedef struct
+{
+    Sym *sym;
+    uint8_t flags, panics;
+} FxFn;
+typedef struct
+{
+    uint32_t fn;
+    uint64_t id;
+    const Sym *name; // NULL for a panic
+} FxId;
+typedef struct
+{
+    Mod *m;
+    uint32_t tok;
+    Sym *callee;
+    uint8_t value; // the match is a value: what it leaves out is an error, not a warning
+    uint32_t ntaken;
+    uint64_t taken[32];
+} FxMatch;
+
+typedef struct
+{
+    Mod *m;
+    DiagCode code;
+    uint32_t tok;
+    const char *arg[4];
+} FxLate;
+
+typedef struct Fx Fx;
+struct Fx
+{
+    VEC(FxFn) fns;
+    VEC(FxEdge) edges;
+    VEC(FxId) ids;
+    VEC(FxMatch) matches;
+    VEC(FxLate) late;
+    uint32_t facts;  // noted so far
+    uint32_t closed; // the facts the closure was made from
+    // the closure
+    uint32_t n;
+    uint32_t *adj; // the calls of function f: to[adj[f] .. adj[f + 1])
+    uint32_t *to;
+    uint8_t *fl;
+    uint32_t *radj; // the callers of g: from[radj[g] .. radj[g + 1]), with the flags of the call
+    uint32_t *from;
+    uint8_t *rfl;
+    uint32_t *idx; // the errors of function f: sorted[idx[f] .. idx[f + 1])
+    FxId *sorted;
+    uint8_t *panics; // what comes up to f
+    uint8_t *val;    // FXC_*
+    uint32_t *comp;  // the strongly connected component of f
+};
+
+static Fx *fx_of(Ck *c)
+{
+    if (!c->fx)
+    {
+        c->fx = REGION_ZNEW(CHECK, Fx, 1);
+        c->fx->closed = UINT32_MAX;
+    }
+    return c->fx;
+}
+
+static uint32_t fn_number(Ck *c, Sym *fn)
+{
+    Fx *x = fx_of(c);
+    if (!fn->fx)
+    {
+        VEC_PUSH(CHECK, &x->fns, ((FxFn){fn, 0, 0}));
+        fn->fx = x->fns.len;
+    }
+    return fn->fx - 1;
+}
+
+// ---- noting facts, as the bodies are checked ---------------------------------------------------
+
+void fx_seen(Ck *c, Sym *fn)
+{
+    Fx *x = fx_of(c);
+    uint32_t at = fn_number(c, fn);
+    FxFn *f = &x->fns.data[at];
+    if (!(f->flags & EF_SEEN))
+    {
+        f->flags |= EF_SEEN;
+        x->facts++;
+    }
+}
+
+void fx_panic(Ck *c, int kind)
+{
+    if (c->fn)
+    {
+        Fx *x = fx_of(c);
+        uint32_t at = fn_number(c, c->fn);
+        x->fns.data[at].panics |= (uint8_t)(1u << (kind - 1));
+        x->facts++;
+    }
+}
+
+void fx_any(Ck *c)
+{
+    if (c->fn)
+    {
+        Fx *x = fx_of(c);
+        uint32_t at = fn_number(c, c->fn);
+        x->fns.data[at].flags |= EF_ANY;
+        x->facts++;
+    }
+}
+
+void fx_error(Ck *c, uint64_t id, const Sym *name)
+{
+    if (c->fn)
+    {
+        Fx *x = fx_of(c);
+        uint32_t at = fn_number(c, c->fn);
+        VEC_PUSH(CHECK, &x->ids, ((FxId){at, id, name}));
+        x->facts++;
+    }
+}
+
+void fx_edge(Ck *c, Sym *to, uint8_t flags)
+{
+    if (!c->fn || !to || !flags)
+    {
+        return;
+    }
+    Fx *x = fx_of(c);
+    uint32_t from = fn_number(c, c->fn), target = fn_number(c, to);
+    VEC_PUSH(CHECK, &x->edges, ((FxEdge){from, target, flags}));
+    x->facts++;
+}
+
+void fx_frame(Ck *c, TypeId t)
+{
+    const Types *ts = &c->ts;
+    if (c->fn && t >= T__PRIM_COUNT &&
+        (type_kind(ts, t) == T_STRUCT || type_kind(ts, t) == T_ARRAY))
+    {
+        Fx *x = fx_of(c);
+        uint32_t at = fn_number(c, c->fn);
+        FxFn *f = &x->fns.data[at];
+        x->facts += !(f->flags & EF_FRAME);
+        f->flags |= EF_FRAME;
+    }
+}
+
+// ---- tail calls: the calls that are the function's last act
+// --------------------------------------
+//
+// A recursion through a call that is a jump in every backend is a loop; any other grows the stack
+// (panic.stack). C asks the most (the same prototype, nothing that points into the frame given
+// up): what is not sure is said to grow, so a card never promises less than what can happen.
+
+void fx_tail_mark(Ck *c, const Node *n)
+{
+    while (n && n->kind == AST_ParenGroup)
+    {
+        n = n->ParenGroup.expr;
+    }
+    if (!n)
+    {
+        return;
+    }
+    if (n->kind == AST_Match)
+    {
+        for (const Node *a = n->Match.arms; a; a = a->next)
+        {
+            fx_tail_mark(c, a->Arm.result);
+        }
+    }
+    else if (n->kind == AST_If)
+    {
+        fx_tail_mark(c, n->If.branches->Branch.then);
+        fx_tail_mark(c, n->If.branches->Branch.other);
+    }
+    else if (n->kind == AST_Block)
+    {
+        const Node *last = n->Block.stmts;
+        while (last && last->next)
+        {
+            last = last->next;
+        }
+        fx_tail_mark(c, last);
+    }
+    else
+    {
+        VEC_PUSH(CHECK, &c->tails, n); // a call, or what the checker makes one
+    }
+}
+
+static int is_tail(const Ck *c, const Node *call)
+{
+    for (uint32_t k = c->tail_base; k < c->tails.len; k++)
+    {
+        if (c->tails.data[k] == call)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int passed_in_word(TypeId t)
+{
+    return t == T_VOID || t == T_BOOL || (type_is_int(t) && t != T_INT_LIT);
+}
+
+int fx_tail_jumps(Ck *c, const Node *call, Sym *fn)
+{
+    const Types *ts = &c->ts;
+    if (!fn || !c->fn || !is_tail(c, call) || call->kind != AST_Call ||
+        call->Call.callee->kind != AST_Ident || fn->owner || c->fn->owner || fn_fails(fn) ||
+        fn_nil(fn) || fn_fails(c->fn) || fn_nil(c->fn))
+    {
+        return 0;
+    }
+    TypeId ret = fn_ret_type(c, fn);
+    if (ret != fn_ret_type(c, c->fn) || !passed_in_word(ret))
+    {
+        return 0;
+    }
+    Mod *home = mod_at(c->ms, fn->unit), *mine = mod_at(c->ms, c->fn->unit);
+    const Node *p = fn_params(c, fn), *q = fn_params(c, c->fn), *arg = call->Call.args;
+    for (; p && q; p = p->next, q = q->next, arg = arg ? arg->next : NULL)
+    {
+        TypeId t = param_type(c, home, p, fn->owner, 0);
+        const Local *l = arg && arg->kind == AST_Ident ? local_named(c, arg) : NULL;
+        int own = l && l->param && !l->mut && !l->frame; // what the caller was given, unchanged
+        if (t != param_type(c, mine, q, c->fn->owner, 0) ||
+            !(passed_in_word(t) || type_kind(ts, t) == T_FUNC ||
+              (own && (type_kind(ts, t) == T_ARRAY || type_kind(ts, t) == T_PTR) &&
+               !(p->flags & AST_F_MUT))))
+        {
+            return 0;
+        }
+    }
+    return !p && !q;
+}
+
+// ---- the closure -------------------------------------------------------------------------------
+
+// val[f] |= val[g] for every call of f to g whose flags meet mask: what a function does, its
+// callees do for it. A worklist over the callers; a recursion settles in one pass over its cycle.
+static void close_over(const Fx *x, unsigned mask, uint8_t *val)
+{
+    uint32_t qcap = x->n + 1, *queue = REGION_NEW(CHECK, uint32_t, qcap), head = 0, tail = 0;
+    uint8_t *queued = REGION_ZNEW(CHECK, uint8_t, x->n + 1);
+    for (uint32_t g = 0; g < x->n; g++)
+    {
+        if (val[g])
+        {
+            queue[tail++ % qcap] = g;
+            queued[g] = 1;
+        }
+    }
+    while (head != tail)
+    {
+        uint32_t g = queue[head++ % qcap];
+        queued[g] = 0;
+        for (uint32_t r = x->radj[g]; r < x->radj[g + 1]; r++)
+        {
+            uint32_t f = x->from[r];
+            if ((x->rfl[r] & mask) && (val[f] | val[g]) != val[f])
+            {
+                val[f] |= val[g];
+                if (!queued[f])
+                {
+                    queued[f] = 1;
+                    queue[tail++ % qcap] = f;
+                }
+            }
+        }
+    }
+}
+
+// The strongly connected components of the calls (Tarjan, without recursion).
+static void components(Fx *x)
+{
+    uint32_t n = x->n, nstack = 0, nframes = 0, count = 0, next = 1;
+    uint32_t *num = REGION_ZNEW(CHECK, uint32_t, n + 1), *low = REGION_NEW(CHECK, uint32_t, n + 1);
+    uint32_t *stack = REGION_NEW(CHECK, uint32_t, n + 1), *fv = REGION_NEW(CHECK, uint32_t, n + 1);
+    uint32_t *fe = REGION_NEW(CHECK, uint32_t, n + 1);
+    uint8_t *on = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    x->comp = REGION_NEW(CHECK, uint32_t, n + 1);
+    for (uint32_t root = 0; root < n; root++)
+    {
+        if (num[root])
+        {
+            continue;
+        }
+        fv[nframes] = root;
+        fe[nframes++] = x->adj[root];
+        num[root] = low[root] = next++;
+        stack[nstack++] = root;
+        on[root] = 1;
+        while (nframes)
+        {
+            uint32_t v = fv[nframes - 1];
+            if (fe[nframes - 1] < x->adj[v + 1])
+            {
+                uint32_t w = x->to[fe[nframes - 1]++];
+                if (!num[w])
+                {
+                    num[w] = low[w] = next++;
+                    stack[nstack++] = w;
+                    on[w] = 1;
+                    fv[nframes] = w;
+                    fe[nframes++] = x->adj[w];
+                }
+                else if (on[w] && num[w] < low[v])
+                {
+                    low[v] = num[w];
+                }
+                continue;
+            }
+            nframes--;
+            if (low[v] == num[v])
+            {
+                uint32_t m;
+                do
+                {
+                    m = stack[--nstack];
+                    on[m] = 0;
+                    x->comp[m] = count;
+                } while (m != v);
+                count++;
+            }
+            if (nframes && low[v] < low[fv[nframes - 1]])
+            {
+                low[fv[nframes - 1]] = low[v];
+            }
+        }
+    }
+}
+
+// The calls as lists by caller and by callee, the returned errors by function, and the closure of
+// every fact over the calls: the panics that come up to a function, the errors it holds that are
+// not known, and whether every function it reaches was checked. Linear in functions and calls;
+// made again only when facts were noted since.
+static void fx_close(Ck *c)
+{
+    Fx *x = fx_of(c);
+    if (x->closed == x->facts)
+    {
+        return;
+    }
+    uint32_t n = x->n = x->fns.len, ne = x->edges.len, ni = x->ids.len;
+    x->adj = REGION_ZNEW(CHECK, uint32_t, n + 2);
+    x->radj = REGION_ZNEW(CHECK, uint32_t, n + 2);
+    x->idx = REGION_ZNEW(CHECK, uint32_t, n + 2);
+    x->to = REGION_NEW(CHECK, uint32_t, ne + 1);
+    x->fl = REGION_NEW(CHECK, uint8_t, ne + 1);
+    x->from = REGION_NEW(CHECK, uint32_t, ne + 1);
+    x->rfl = REGION_NEW(CHECK, uint8_t, ne + 1);
+    x->sorted = REGION_NEW(CHECK, FxId, ni + 1);
+    for (uint32_t e = 0; e < ne; e++)
+    {
+        x->adj[x->edges.data[e].from + 1]++;
+        x->radj[x->edges.data[e].to + 1]++;
+    }
+    for (uint32_t k = 0; k < ni; k++)
+    {
+        x->idx[x->ids.data[k].fn + 1]++;
+    }
+    for (uint32_t f = 0; f < n; f++) // each list's start
+    {
+        x->adj[f + 1] += x->adj[f];
+        x->radj[f + 1] += x->radj[f];
+        x->idx[f + 1] += x->idx[f];
+    }
+    uint32_t *at = REGION_NEW(CHECK, uint32_t, n + 1), *rat = REGION_NEW(CHECK, uint32_t, n + 1),
+             *iat = REGION_NEW(CHECK, uint32_t, n + 1);
+    memcpy(at, x->adj, n * sizeof(uint32_t));
+    memcpy(rat, x->radj, n * sizeof(uint32_t));
+    memcpy(iat, x->idx, n * sizeof(uint32_t));
+    for (uint32_t e = 0; e < ne; e++) // in order: each list keeps the order of its calls
+    {
+        const FxEdge *ed = &x->edges.data[e];
+        x->to[at[ed->from]] = ed->to;
+        x->fl[at[ed->from]++] = ed->flags;
+        x->from[rat[ed->to]] = ed->from;
+        x->rfl[rat[ed->to]++] = ed->flags;
+    }
+    for (uint32_t k = 0; k < ni; k++)
+    {
+        x->sorted[iat[x->ids.data[k].fn]++] = x->ids.data[k];
+    }
+    x->val = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    x->panics = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        const FxFn *fn = &x->fns.data[f];
+        x->panics[f] = fn->panics;
+        if (!(fn->flags & EF_SEEN))
+        {
+            x->val[f] |= FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0);
+        }
+    }
+    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, x->val);
+    components(x);
+    for (uint32_t f = 0; f < n; f++) // a recursion with a call that stays a call can fill the stack
+    {
+        for (uint32_t e = x->adj[f]; e < x->adj[f + 1]; e++)
+        {
+            uint32_t g = x->to[e];
+            if (((x->fl[e] & EE_GROWS) || (x->fns.data[f].flags & EF_FRAME)) &&
+                x->adj[g] != x->adj[g + 1] && x->comp[f] == x->comp[g])
+            {
+                x->panics[f] |= (uint8_t)(1u << (PANIC_STACK - 1));
+            }
+        }
+    }
+    close_over(x, EE_PANICS, x->panics);
+    uint8_t *any = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        any[f] = (x->fns.data[f].flags & EF_ANY) ? FXC_ANY : 0;
+    }
+    close_over(x, EE_ERRORS, any);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        x->val[f] |= any[f];
+    }
+    x->closed = x->facts;
+}
+
+// The errors fn returns, its own and those its error calls bring up (a walk over them: they are
+// few). At most cap are written; returns how many.
+static uint32_t error_ids_of(const Fx *x, uint32_t fn, const FxId **out, uint32_t cap)
+{
+    uint32_t stack[256], seen[256], ns = 0, nseen = 0, n = 0;
+    stack[ns++] = fn;
+    seen[nseen++] = fn;
+    while (ns)
+    {
+        uint32_t f = stack[--ns];
+        for (uint32_t i = x->idx[f]; i < x->idx[f + 1]; i++)
+        {
+            int have = 0;
+            for (uint32_t k = 0; k < n && !have; k++)
+            {
+                have = out[k]->id == x->sorted[i].id;
+            }
+            if (!have && n < cap)
+            {
+                out[n++] = &x->sorted[i];
+            }
+        }
+        for (uint32_t e = x->adj[f]; e < x->adj[f + 1]; e++)
+        {
+            if (!(x->fl[e] & EE_ERRORS))
+            {
+                continue;
+            }
+            int was = 0;
+            for (uint32_t k = 0; k < nseen && !was; k++)
+            {
+                was = seen[k] == x->to[e];
+            }
+            if (!was && nseen < 256 && ns < 256)
+            {
+                seen[nseen++] = x->to[e];
+                stack[ns++] = x->to[e];
+            }
+        }
+    }
+    return n;
+}
+
+void fx_error_set(Ck *c, Sym *fn, FxSet *out)
+{
+    *out = (FxSet){0};
+    fx_close(c);
+    Fx *x = c->fx;
+    if (!fn || !fn->fx || !(x->fns.data[fn->fx - 1].flags & EF_SEEN))
+    {
+        out->std_unseen = fn && mod_at(c->ms, fn->unit)->in_std;
+        return;
+    }
+    uint32_t f = fn->fx - 1;
+    const FxId *found[128];
+    uint32_t n = error_ids_of(x, f, found, 128);
+    uint64_t *ids = REGION_NEW(CHECK, uint64_t, n + 1);
+    const Sym **names = REGION_NEW(CHECK, const Sym *, n + 1);
+    for (uint32_t k = 0; k < n; k++)
+    {
+        ids[k] = found[k]->id;
+        names[k] = found[k]->name;
+    }
+    out->panics = x->panics[f];
+    out->any = (x->val[f] & FXC_ANY) != 0;
+    out->n = n;
+    out->ids = ids;
+    out->names = (const Sym *const *)names;
+    out->whole = !(x->val[f] & FXC_NOTWHOLE);
+    out->std_unseen = (x->val[f] & FXC_STD) != 0;
+}
+
+// ---- `if e { ... }` on the error of a call: its arms against the callee's set -----------------
+
+void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken)
+{
+    Fx *x = fx_of(c);
+    FxMatch em = {.m = c->m, .tok = tok, .callee = callee, .value = (uint8_t)value};
+    for (uint32_t k = 0; k < ntaken && em.ntaken < 32; k++)
+    {
+        em.taken[em.ntaken++] = taken[k];
+    }
+    VEC_PUSH(CHECK, &x->matches, em);
+}
+
+static const char *const panic_names[] = {"division",  "index",  "assert", "anytype",
+                                          "unhandled", "raised", "stack"};
+
+static void errors_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    for (uint32_t k = 0; k < x->matches.len; k++)
+    {
+        const FxMatch *em = &x->matches.data[k];
+        FxSet set;
+        fx_error_set(c, em->callee, &set);
+        if (set.std_unseen && (!set.whole || set.any))
+        {
+            ck_note_out(c, OUT_ERROR_SETS); // a function of std, whose body is not checked here
+        }
+        // what `e` can hold: nil, the errors, the panics
+        char *missing = REGION_NEW(CHECK, char, 400);
+        missing[0] = 0;
+        size_t ml = 0;
+        for (uint32_t i = 0; i < set.n + 8; i++)
+        {
+            uint64_t id = 0;
+            const char *name = "nil";
+            if (i)
+            {
+                if (i <= set.n)
+                {
+                    id = set.ids[i - 1];
+                    name = set.names[i - 1]
+                               ? ck_text_n(set.names[i - 1]->name, set.names[i - 1]->len)
+                               : NULL;
+                    if (!name)
+                    {
+                        name = panic_names[id - 1]; // (a panic a function returns by name)
+                    }
+                }
+                else
+                {
+                    unsigned p = i - set.n - 1;
+                    if (p >= 7 || !(set.panics & (1u << p)))
+                    {
+                        continue;
+                    }
+                    id = p + 1;
+                    name = panic_names[p];
+                }
+            }
+            int taken = 0;
+            for (uint32_t t = 0; t < em->ntaken && !taken; t++)
+            {
+                taken = em->taken[t] == id;
+            }
+            if (!taken && ml + 40 < 400)
+            {
+                int panic = i && id >= 1 && id <= 7;
+                ml += (size_t)snprintf(missing + ml, 400 - ml, "%s%s%s", ml ? ", " : "",
+                                       panic ? "panic." : "", name);
+            }
+        }
+        Mod *saved = c->m;
+        c->m = em->m;
+        const char *fname = ck_text_n(em->callee->name, em->callee->len);
+        if (!set.whole || set.any)
+        {
+            ck_error(c, em->value ? DIAG_ERRORS_NOT_KNOWN : DIAG_ERRORS_NOT_KNOWN_WARNING, em->tok,
+                     fname,
+                     set.any ? "it returns an error it holds"
+                             : "it calls a function not checked yet",
+                     NULL, NULL);
+        }
+        else if (missing[0])
+        {
+            ck_error(c, em->value ? DIAG_ERRORS_MISSING : DIAG_ERRORS_MISSING_WARNING, em->tok,
+                     fname, missing, NULL, NULL);
+        }
+        c->m = saved;
+    }
+    x->matches.len = 0;
+}
+
+// A diagnostic that v2 gives only once the call graph is settled (it is the same fact seen from
+// the views' side): kept with its place, said in fx_finish.
+void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1)
+{
+    VEC_PUSH(CHECK, &fx_of(c)->late, ((FxLate){c->m, code, tok, {a0, a1, NULL, NULL}}));
+}
+
+static void late_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    Mod *saved = c->m;
+    for (uint32_t k = 0; k < x->late.len; k++)
+    {
+        const FxLate *l = &x->late.data[k];
+        c->m = l->m;
+        ck_error(c, l->code, l->tok, l->arg[0], l->arg[1], l->arg[2], l->arg[3]);
+    }
+    c->m = saved;
+    x->late.len = 0;
+}
+
+// The call graph is settled: every body is checked.
+void fx_finish(Ck *c)
+{
+    errors_finish(c);
+    late_finish(c);
+}
