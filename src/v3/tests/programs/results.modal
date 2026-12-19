@@ -1,0 +1,53 @@
+-- results that can fail (`, error`) or be absent (`, nil`): an error goes up, a stage takes the
+-- sides, `n, e := f()` binds both and brings a stop inside the call back as the error
+print := import("std").io.print
+bad: error
+worse: error
+point: struct { u64 x, u64 y }
+
+half(u64 n): u64, error {
+    if n {
+        0: return bad
+        1: return worse
+        _: return n / 2
+    }
+}
+quarter(u64 n): u64, error {
+    h := half(n)            -- an error of half goes up
+    return half(h)
+}
+find(u64 k): u64, nil {
+    if k { 0: return nil, _: return k * 3 }
+}
+corner(u64 k): point, nil {
+    if k > 5 { return nil }
+    return point{ x: k, y: k + 1 }
+}
+divide(u64 a, u64 b): u64 { return a / b }
+check(u64 n): error {
+    if n { 0: return bad, _: return nil }
+}
+run(u64 n): error {
+    check(n)                -- alone: its error goes up
+    return nil
+}
+u64 double(u64 n) { return n * 2 }
+
+main(): u8 {
+    print(half(10).(u64: double, error: 0), half(0).(u64: double, error: 99))
+    print(half(1).(bad: 5, worse: 6, error: 7), quarter(40).(error: 1), quarter(2).(error: 1))
+    print(find(4).(nil: 0), find(0).(nil: 42), corner(2).(nil: point{ x: 9, y: 9 }).y, corner(9).(nil: point{ x: 9, y: 9 }).y)
+    n, e := quarter(1)
+    e.(worse: print("worse", n), nil: print("fine"), _: print("other"))
+    a, f := divide(6, 0)
+    print(a)
+    f.(nil: print("no stop"), _: print("a stop came back"))
+    b, g := divide(8, 2)
+    print(b)
+    g.(nil: print("no stop"))
+    r := run(0)
+    r.(bad: print("run failed"), nil: print("run ok"))
+    y, h := half(0)
+    print("not reached", y)
+    return 0
+}

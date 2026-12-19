@@ -75,6 +75,31 @@ TypeId typed_ret_type(const Typed *t, Sym *fn)
     return fn_ret_type(t->c, fn);
 }
 
+int typed_fn_fails(Sym *fn)
+{
+    return fn_fails(fn);
+}
+
+int typed_fn_nil(Sym *fn)
+{
+    return fn_nil(fn);
+}
+
+uint64_t typed_error_id(const Sym *s)
+{
+    return error_id(s);
+}
+
+// A name that stands for a type in an arm's pattern (`u64`, `text`, a struct); its type, or 0.
+int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type)
+{
+    Mod *saved = t->c->m;
+    t->c->m = (Mod *)home;
+    int r = is_named_type(t->c, n, type);
+    t->c->m = saved;
+    return r;
+}
+
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param)
 {
     return param_type(t->c, mod_at(t->c->ms, fn->unit), param, fn->owner, 0);

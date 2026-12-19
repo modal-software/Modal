@@ -101,6 +101,7 @@ typedef struct
     uint32_t data_init; // the first bytes, which have a value
     uint32_t bss_len;   // bytes of m_bss: the module variables, zero until the init function runs
     const char *const *msgs; // what a `trap k` writes to the error output, k = the index
+    const uint8_t *kinds;    // what kind of stop each is (1 division, 2 index, 5 unhandled)
     uint32_t nmsgs;
 } MirProgram;
 void mir_emit_c_program(FILE *out, const MirProgram *p);

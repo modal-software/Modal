@@ -26,7 +26,7 @@ static void emit_ops(FILE *out, int rt)
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
     if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt && strcmp(#name, "arg") != 0 &&                     \
-        strcmp(#name, "call") != 0)                                                                \
+        strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0)                                                                \
     {                                                                                              \
         fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "    \
@@ -61,6 +61,49 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     fprintf(out, "%s)", f->nargs ? "" : "void");
 }
 
+// Which registers may hold an address into the function's own frame: what is made from `fp`, what
+// is read from memory (it may be an address stored there), and what a call gives back when an
+// argument was one. Not looking at the order of the code, so it errs to the safe side.
+static void frame_taint(const MirFunc *f, uint8_t *t)
+{
+    if (!f->nframe)
+    {
+        return;
+    }
+    t[f->fp] = 1;
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        int pending = 0; // an argument since the last call is tainted
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *i = &f->code[pc];
+            const MirInfo *info = &mir_info[i->op];
+            if (i->op == MIR_arg)
+            {
+                pending |= t[i->a];
+                continue;
+            }
+            int taint = 0;
+            if (i->op == MIR_call || i->op == MIR_callg)
+            {
+                taint = pending || (i->op == MIR_callg && t[i->a]);
+                pending = 0;
+            }
+            else
+            {
+                taint = (info->role[1] == MIR_ROLE_R && t[i->a]) ||
+                        (info->role[2] == MIR_ROLE_R && t[i->b]) || (info->fx & MIR_FX_MEMR);
+            }
+            if (info->role[0] == MIR_ROLE_W && taint && !t[i->d])
+            {
+                t[i->d] = 1;
+                changed = 1;
+            }
+        }
+    }
+}
+
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer)
 {
@@ -84,6 +127,8 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     fputs("\n{\n", out);
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
+    uint8_t *taint = calloc((size_t)f->nregs + 1, 1);
+    frame_taint(f, taint);
     if (f->nframe)
     {
         fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
@@ -127,14 +172,33 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
+        if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
+        {
+            fprintf(out, "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n      if (!setjmp(jb)) r%d = f%u(", i->d,
+                    (unsigned)i->k);
+            for (uint32_t n = 0; n < npend; n++)
+            {
+                fprintf(out, "%sr%d", n ? ", " : "", pend[n]->a);
+            }
+            fprintf(out, ");\n      else { r%d = 0; *(int64_t *)(uintptr_t)r%d = (int64_t)m_panic; }\n"
+                         "      m_jb = outer; }\n",
+                    i->d, i->a);
+            npend = 0;
+            continue;
+        }
         if (i->op == MIR_call)
         {
             // A tail call: the result goes straight to r0 and the function ends. Modal's loops
             // are recursion, so it must not grow the stack (M_TAIL is musttail). Only with the
-            // same prototype, and no frame of this function for an argument to point into.
+            // same prototype, and no argument that may point into this function's frame (frame_taint).
             uint32_t j = pc + 1;
             int tail = 0;
-            if (!by_pointer && !f->nframe && npend == f->nargs && j < f->len &&
+            int own = 0; // an argument that may point into this function's frame
+            for (uint32_t n = 0; n < npend; n++)
+            {
+                own |= taint[pend[n]->a];
+            }
+            if (!by_pointer && !own && npend == f->nargs && j < f->len &&
                 f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d &&
                 !is_target[j])
             {
@@ -199,6 +263,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     }
     fprintf(out, "    return r0;\n}\n");
     free(is_target);
+    free(taint);
 }
 
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
@@ -243,8 +308,20 @@ static const char runtime_text[] =
     "static void m_sink_bool(int64_t o, m_sink p, int b)\n{\n"
     "    if (b) m_sink_str(o, p, (const uint8_t *)\"true\", 4);\n"
     "    else m_sink_str(o, p, (const uint8_t *)\"false\", 5);\n}\n"
-    "static void m_trap(const char *m) __attribute__((noreturn));\n"
-    "static void m_trap(const char *m)\n{\n    mrt_flush();\n"
+    "";
+
+// A stop ends the program with its message, unless a call that is a boundary (`n, e := f()`) is
+// open: then the stop comes back to it, as the kind of the stop (m_panic).
+static const char trap_text[] =
+    "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
+    "static void m_trap(uint64_t k, const char *m)\n{\n    (void)k;\n    mrt_flush();\n"
+    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
+static const char trap_guard_text[] =
+    "#include <setjmp.h>\n"
+    "static jmp_buf *m_jb;\nstatic uint64_t m_panic;\n"
+    "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
+    "static void m_trap(uint64_t k, const char *m)\n{\n"
+    "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n    mrt_flush();\n"
     "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
 
 static void emit_c_string(FILE *out, const char *s)
@@ -271,6 +348,15 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
 {
     fputs("// Generated by modal3 from MIR. Do not edit.\n", out);
     fputs(runtime_text, out);
+    int guarded = 0;
+    for (uint32_t i = 0; i < p->nfuncs && !guarded; i++)
+    {
+        for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
+        {
+            guarded |= p->funcs[i].code[pc].op == MIR_callg;
+        }
+    }
+    fputs(guarded ? trap_guard_text : trap_text, out);
     fprintf(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
     for (uint32_t i = 0; i < p->data_init; i++)
     {
@@ -283,6 +369,11 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     {
         emit_c_string(out, p->msgs[i]);
         fputs(",", out);
+    }
+    fputs("0};\nstatic const uint8_t m_kinds[] = {", out);
+    for (uint32_t i = 0; i < p->nmsgs; i++)
+    {
+        fprintf(out, "%u,", p->kinds ? p->kinds[i] : 0);
     }
     fputs("0};\n", out);
     for (uint32_t i = 0; i < p->nfuncs; i++)

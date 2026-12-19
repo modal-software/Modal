@@ -87,6 +87,16 @@ struct Trap
     Trap *next;
 };
 
+// What a function gives back: a value, or the value beside a word (`T, error`: 0 or the error;
+// `T, nil`: 0 or 1) in a block the caller owns: the value, then the word at `eoff`.
+typedef struct
+{
+    TypeId ret;       // the value's type (T_VOID: none; T_ERROR: the function gives just an error)
+    uint8_t two;      // value and word
+    uint8_t fails, nil;
+    uint32_t eoff, size; // of the block
+} Shape;
+
 typedef struct
 {
     const Mod *m; // the unit the body is in
@@ -103,6 +113,14 @@ typedef struct
     int64_t placed_at; // where the last label was placed (+1; 0: none): the code before it stays
     Label end;
     Trap *traps;
+    Shape sh;                  // what this function gives back
+    const Node *handled;       // the call whose error the construct around it takes (no going up)
+    const Node *guard;         // the call that is a boundary: a stop below comes back as its error
+    const Node *def_stage;     // the stage that is the value of `n, e := ...`
+    uint32_t last_block, last_e; // of the call just lowered: its block, its word
+    uint32_t stage_e;          // the error of the stage just lowered
+    uint32_t result_into;      // the call being lowered is a tail: its result goes to this sret (0: none)
+    uint32_t last_d;           // the register the last call's value came in
     VEC(uint32_t) boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
 } Fn;
 
@@ -126,6 +144,7 @@ typedef struct
     DataSlot *data_tab; // the texts in `data`, by hash (open addressing, a power of two)
     uint32_t data_cap, data_used;
     VEC(const char *) msgs;
+    VEC(uint8_t) kinds; // of each stop in msgs
     Fn f;
     uint32_t insts;
     uint32_t init_any;
@@ -167,7 +186,8 @@ static int is_slice(const Lw *w, TypeId t)
 
 static int is_scalar(const Lw *w, TypeId t)
 {
-    return (type_is_int(t) && t != T_INT_LIT) || t == T_BOOL || type_kind(w->ts, t) == T_PTR;
+    return (type_is_int(t) && t != T_INT_LIT) || t == T_BOOL || t == T_ERROR ||
+           type_kind(w->ts, t) == T_PTR;
 }
 
 static int is_signed(TypeId t)
@@ -394,12 +414,13 @@ static void place(Lw *w, Label *l)
 }
 
 // A stop: the check jumps to a stub at the end of the function that says why.
-static Label *trap_label(Lw *w, const char *text)
+static Label *trap_label(Lw *w, int kind, const char *text) // kind: 1 division, 2 index, 5 unhandled
 {
     Trap *t = REGION_NEW(LOWER, Trap, 1);
     label_init(&t->l);
     t->msg = w->msgs.len;
     VEC_PUSH(PROG, &w->msgs, text);
+    VEC_PUSH(PROG, &w->kinds, (uint8_t)kind);
     t->next = w->f.traps;
     w->f.traps = t;
     return &t->l;
@@ -943,6 +964,57 @@ static Sym *out_put_method(Lw *w, TypeId t)
     return NULL;
 }
 
+// ---- results that can fail ----------------------------------------------------------------------
+
+static Shape shape_of(Lw *w, Sym *fn)
+{
+    Shape sh = {typed_ret_type(w->t, fn), 0, typed_fn_fails(fn) != 0, typed_fn_nil(fn) != 0, 0, 0};
+    if (sh.ret == T_NIL)
+    {
+        sh.ret = T_VOID; // `nil f()`: nothing is given
+    }
+    sh.two = (sh.fails || sh.nil) && sh.ret != T_ERROR && sh.ret != T_NONE && sh.ret != T_EXTERN;
+    if (sh.two)
+    {
+        uint32_t size = sh.ret == T_VOID ? 0 : size_of(w, sh.ret);
+        sh.eoff = (size + 7) & ~7u;
+        sh.size = sh.eoff + 8;
+    }
+    return sh;
+}
+
+// The word of a result that can fail, read from its block.
+static uint32_t block_word(Lw *w, Shape sh, uint32_t block)
+{
+    uint32_t e = reg_new(w);
+    emit(w, MIR_load, e, block, 0, sh.eoff);
+    return e;
+}
+
+// An error that is not taken here goes up: this function ends with it as its own.
+static void propagate(Lw *w, uint32_t e)
+{
+    Fn *f = &w->f;
+    Label ok;
+    label_init(&ok);
+    branch(w, MIR_br_ifz, e, 0, &ok);
+    if (f->sh.two && f->sh.fails)
+    {
+        emit(w, MIR_zero, 0, f->sret, 0, f->sh.eoff);
+        emit(w, MIR_store, 0, f->sret, e, f->sh.eoff);
+    }
+    else if (f->sh.ret == T_ERROR)
+    {
+        assign(w, 0, e);
+    }
+    else
+    {
+        unsupported(w, "an error that goes up from a function that cannot fail");
+    }
+    jump(w, &f->end);
+    place(w, &ok);
+}
+
 // ---- the reach pass -----------------------------------------------------------------------------
 
 typedef struct
@@ -965,6 +1037,15 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
     {
         Sym *put = out_put_method(w, typed_resolve(w->t, w->f.m, n->FieldDecl.type, NULL));
         rc->put = put ? put : rc->put;
+    }
+    if (n->kind == AST_Arm && n->Arm.result->kind == AST_Ident) // `u64: double`
+    {
+        Sym *r = typed_ref(w->t, n->Arm.result);
+        Sym *target = r ? typed_target(w->t, r) : NULL;
+        if (target && target->kind == SYM_METHOD && !n->Arm.result->next)
+        {
+            fn_add(w, target);
+        }
     }
     if (n->kind == AST_Call)
     {
@@ -1104,12 +1185,20 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
         return konst_val(w, is_word(w, n->tok, "true"), T_BOOL);
     }
     (void)want;
+    if (is_word(w, n->tok, "nil"))
+    {
+        return konst_val(w, 0, T_NIL);
+    }
     Sym *s = typed_ref(w->t, n);
     if (!s)
     {
         unsupported(w, "a name the check did not resolve");
     }
     Sym *target = typed_target(w->t, s);
+    if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
+    {
+        return konst_val(w, (int64_t)typed_error_id(target), T_ERROR); // an error's name
+    }
     if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD))
     {
         unsupported(w, "a function or a type used as a value");
@@ -1252,7 +1341,7 @@ static Val slice_val(Lw *w, const Node *n)
     Elems e = elems_of(w, n->Index.target);
     Val k = lower_expr(w, n->Index.index, T_U64);
     int from = (n->aux & INDEX_FROM) != 0;
-    Label *stop = trap_label(w, site_text(w, n->tok,
+    Label *stop = trap_label(w, 2, site_text(w, n->tok,
                                           from ? "slice out of range (its start is past the end)"
                                                : "slice out of range (its end is past the end)"));
     uint32_t ptr = e.ptr, len;
@@ -1288,7 +1377,7 @@ static Place index_place(Lw *w, const Node *n)
         text = what;
     }
     // (an unsigned compare: a negative index is a huge one)
-    Label *stop = trap_label(w, site_text(w, n->tok, text));
+    Label *stop = trap_label(w, 2, site_text(w, n->tok, text));
     branch(w, MIR_br_geu, i.reg, e.len, stop);
     uint32_t esize = size_of(w, e.elem);
     uint32_t scaled = esize == 1 ? i.reg : op_val(w, MIR_mul, i.reg, konst(w, esize), 0);
@@ -1591,7 +1680,7 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
         break;
     case TOK_SLASH:
     {
-        Label *stop = trap_label(w, site_text(w, n->tok, "division by zero"));
+        Label *stop = trap_label(w, 1, site_text(w, n->tok, "division by zero"));
         branch(w, MIR_br_ifz, r.reg, 0, stop);
         d = op_val(w, is_signed(t) ? MIR_divs : MIR_divu, l.reg, r.reg, 0);
         break;
@@ -1605,6 +1694,10 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
 static Val lower_selector(Lw *w, const Node *n)
 {
     Sym *ref = typed_ref(w->t, n);
+    if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
+    {
+        return konst_val(w, (int64_t)typed_error_id(ref), T_ERROR); // `util.bad`
+    }
     TypeId tt = typed_type(w->t, n->Selector.target);
     TypeId base = type_kind(w->ts, tt) == T_PTR ? (TypeId)type_ref(w->ts, tt) : tt;
     if (!ref && (is_slice(w, base) || type_kind(w->ts, base) == T_ARRAY))
@@ -1675,17 +1768,40 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     {
         unsupported(w, "a call the reach pass did not find");
     }
-    TypeId ret = typed_ret_type(w->t, fn);
-    if (ret == T_NONE || ret == T_EXTERN || ret == T_NIL || ret == T_ERROR)
+    Shape sh = shape_of(w, fn);
+    TypeId ret = sh.ret;
+    if (ret == T_NONE || ret == T_EXTERN)
     {
         unsupported(w, "a result this stage does not cover");
     }
-    uint32_t args[64], n = 0;
+    int guarded = w->f.guard == call;
+    uint32_t args[64], n = 0, block = 0, gslot = 0;
     Val result = void_val();
-    if (is_mem(w, ret))
+    if (sh.two) // the value and its word, in a block of this frame
     {
-        result = (Val){ret, slot_addr(w, ret), 1};
+        uint32_t off = frame_alloc(w, sh.size, 8);
+        block = op_val(w, MIR_addi, w->f.fp, 0, off);
+        if (guarded)
+        {
+            emit(w, MIR_zero, 0, block, 0, sh.size);
+        }
+        args[n++] = block;
+    }
+    else if (is_mem(w, ret))
+    {
+        result = (Val){ret, w->f.result_into ? w->f.result_into : slot_addr(w, ret), 1};
+        w->f.result_into = 0;
+        if (guarded)
+        {
+            emit(w, MIR_zero, 0, result.reg, 0, size_of(w, ret));
+        }
         args[n++] = result.reg;
+    }
+    if (guarded && !sh.two) // where a stop below leaves its kind
+    {
+        uint32_t off = frame_alloc(w, 8, 8);
+        gslot = op_val(w, MIR_addi, w->f.fp, 0, off);
+        emit(w, MIR_store, 0, gslot, konst(w, 0), 0);
     }
     if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
     {
@@ -1723,6 +1839,17 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
             unsupported(w, "a parameter type this stage does not cover");
         }
         Val v;
+        int shared = 0; // an immutable value that this function owns, given to a parameter nobody writes
+        if (a && !(p->flags & (AST_F_CONTEXT | AST_F_MUT)) && is_mem(w, pt) && !is_slice(w, pt))
+        {
+            const Node *x = a;
+            while (x->kind == AST_ParenGroup)
+            {
+                x = x->ParenGroup.expr;
+            }
+            Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
+            shared = held && held->mem && !held->mut && held->type == pt;
+        }
         if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
         {
             Var *held = var_find(w, p->tok);
@@ -1748,7 +1875,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         {
             unsupported(w, "a call with more than 60 values");
         }
-        args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0);
+        args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0 || shared);
     }
     for (uint32_t i = 0; i < n; i++)
     {
@@ -1759,7 +1886,46 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         w->f.nouts = n;
     }
     uint32_t d = reg_new(w);
-    emit(w, MIR_call, d, 0, 0, id);
+    w->f.last_d = d;
+    if (guarded)
+    {
+        emit(w, MIR_callg, d, sh.two ? op_val(w, MIR_addi, block, 0, sh.eoff) : gslot, 0, id);
+    }
+    else
+    {
+        emit(w, MIR_call, d, 0, 0, id);
+    }
+    if (sh.two || guarded)
+    {
+        uint32_t e = sh.two ? block_word(w, sh, block) : 0;
+        if (!sh.two)
+        {
+            e = reg_new(w);
+            emit(w, MIR_load, e, gslot, 0, 0);
+        }
+        w->f.last_block = block;
+        w->f.last_e = e;
+        if (sh.nil && w->f.handled != call)
+        {
+            unsupported(w, "a nil that nothing takes");
+        }
+        if (sh.fails && w->f.handled != call)
+        {
+            propagate(w, e);
+        }
+    }
+    if (sh.two)
+    {
+        if (ret == T_VOID)
+        {
+            return void_val();
+        }
+        if (is_mem(w, ret))
+        {
+            return (Val){ret, block, 1};
+        }
+        return place_load(w, place_mem(block, 0, ret));
+    }
     if (is_mem(w, ret))
     {
         return result;
@@ -1981,14 +2147,395 @@ static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
                                          : "an arm pattern this stage does not cover");
 }
 
+// ---- results: what a function gives back, and stages on the ones that can fail ------------------
+
+static int is_error_stage(Lw *w, const Node *n);
+static Val lower_error_stage(Lw *w, const Node *n, TypeId want, int statement, int returned);
+static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int returned);
+
+// Stores `v` as this function's result.
+static void store_result(Lw *w, Val v)
+{
+    Fn *f = &w->f;
+    TypeId ret = f->sh.ret;
+    if (f->sh.two)
+    {
+        if (v.type == T_NIL || v.type == T_ERROR) // no value: the word says why
+        {
+            if (v.type == T_NIL ? !f->sh.nil : !f->sh.fails)
+            {
+                unsupported(w, "a nil or an error returned where the result cannot say so");
+            }
+            emit(w, MIR_zero, 0, f->sret, 0, f->sh.eoff);
+            emit(w, MIR_store, 0, f->sret, v.type == T_NIL ? konst(w, 1) : v.reg, f->sh.eoff);
+            return;
+        }
+        if (ret != T_VOID)
+        {
+            place_store(w, place_mem(f->sret, 0, ret), v);
+        }
+        emit(w, MIR_store, 0, f->sret, konst(w, 0), f->sh.eoff);
+        return;
+    }
+    if (ret == T_ERROR)
+    {
+        assign(w, 0, v.reg);
+        return;
+    }
+    v = coerce_to(w, v, ret);
+    if (is_mem(w, ret))
+    {
+        copy_mem(w, f->sret, v.reg, size_of(w, ret));
+    }
+    else
+    {
+        assign(w, 0, v.reg);
+    }
+}
+
+// The value of `expr` as this function's result: an error stage there is the function's way
+// out (each arm returns its own value), a call that gives the same kind of result passes it on.
+static void lower_result(Lw *w, const Node *expr)
+{
+    Fn *f = &w->f;
+    const Node *x = expr;
+    while (x->kind == AST_ParenGroup)
+    {
+        x = x->ParenGroup.expr;
+    }
+    if (x->kind == AST_Match && is_error_stage(w, x) && !f->sh.two)
+    {
+        lower_error_stage(w, x, f->sh.ret, 0, 1);
+        return;
+    }
+    if (x->kind == AST_Match && !is_error_stage(w, x) && x->Match.subject &&
+        !(x->aux & MATCH_PARTIAL))
+    {
+        lower_match_in(w, x, f->sh.ret, 0, 1);
+        return;
+    }
+    if (f->sh.two && x->kind == AST_Call)
+    {
+        Callee c = callee_of(w, x);
+        if (c.kind == CALL_FN)
+        {
+            Shape cs = shape_of(w, c.fn);
+            if (cs.two && cs.ret == f->sh.ret && cs.fails == f->sh.fails && cs.nil == f->sh.nil)
+            {
+                const Node *saved = f->handled;
+                f->handled = x;
+                lower_call_fn(w, x, c, T_NONE);
+                f->handled = saved;
+                copy_mem(w, f->sret, f->last_block, f->sh.size);
+                return;
+            }
+        }
+    }
+    if (!f->sh.two && is_mem(w, f->sh.ret) && x->kind == AST_Call)
+    {
+        Callee c = callee_of(w, x);
+        if (c.kind == CALL_FN)
+        {
+            Shape cs = shape_of(w, c.fn);
+            if (!cs.two && cs.ret == f->sh.ret) // the callee writes into this function's own result
+            {
+                f->result_into = f->sret;
+                lower_call_fn(w, x, c, T_NONE);
+                f->result_into = 0;
+                emit(w, MIR_move, 0, f->last_d, 0, 0); // (what a tail call is made of)
+                fact(w, 0, 0, 0);
+                return;
+            }
+        }
+    }
+    store_result(w, lower_expr(w, x, f->sh.ret));
+}
+
+// What an arm of a stage on a call that can fail tests (guards.md §5): a type as a pattern says
+// which side, an error's name one error, anything else the value.
+typedef enum
+{
+    EARM_ANY,
+    EARM_ERROR,
+    EARM_NAME, // an error's name (nil: no error): *id
+    EARM_VALUE_TYPE,
+    EARM_VALUE,
+} ErrorArm;
+
+static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
+{
+    *id = 0;
+    if (pat->aux & PAT_ANY)
+    {
+        return EARM_ANY;
+    }
+    const Node *e = pat->Pattern.lo;
+    if (!(pat->aux & PAT_NAME) || !e || (e->kind != AST_Ident && e->kind != AST_Selector))
+    {
+        return EARM_VALUE;
+    }
+    if (e->kind == AST_Selector) // `panic.division`: a module's error
+    {
+        Sym *r = typed_ref(w->t, e);
+        if (r && r->kind == SYM_CONST && typed_value_type(w->t, r) == T_ERROR)
+        {
+            *id = typed_error_id(r);
+            return EARM_NAME;
+        }
+        return EARM_VALUE;
+    }
+    if (is_word(w, e->tok, "error"))
+    {
+        return EARM_ERROR;
+    }
+    if (is_word(w, e->tok, "nil"))
+    {
+        return EARM_NAME; // no error: 0
+    }
+    if (var_find(w, e->tok))
+    {
+        return EARM_VALUE;
+    }
+    TypeId named;
+    if (typed_named_type(w->t, w->f.m, e, &named))
+    {
+        return EARM_VALUE_TYPE;
+    }
+    Sym *r = typed_ref(w->t, e);
+    Sym *target = r ? typed_target(w->t, r) : NULL;
+    if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
+    {
+        *id = typed_error_id(target);
+        return EARM_NAME;
+    }
+    return EARM_VALUE;
+}
+
+static int is_error_stage(Lw *w, const Node *n)
+{
+    const Node *s = n->Match.subject;
+    if (!s || s->next || s->kind != AST_Call)
+    {
+        return 0;
+    }
+    Callee c = callee_of(w, s);
+    return c.kind == CALL_FN && (typed_fn_fails(c.fn) || typed_fn_nil(c.fn));
+}
+
+// `fn` given the value `v` (an arm that names a function: `u64: double`).
+static Val call_with_value(Lw *w, Sym *fn, Val v)
+{
+    uint32_t id = fn_index(w, fn);
+    Shape sh = shape_of(w, fn);
+    const Node *p = typed_fn_params(w->t, fn);
+    if (id == UINT32_MAX || !p || p->next || sh.two || sh.ret == T_NONE || sh.ret == T_EXTERN ||
+        (p->flags & AST_F_CONTEXT))
+    {
+        unsupported(w, "a function given a value that this stage does not cover");
+    }
+    TypeId pt = typed_param_type(w->t, fn, p);
+    uint32_t args[2], n = 0;
+    Val result = void_val();
+    if (is_mem(w, sh.ret))
+    {
+        result = (Val){sh.ret, slot_addr(w, sh.ret), 1};
+        args[n++] = result.reg;
+    }
+    args[n++] = as_argument(w, v, pt, 0);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        emit(w, MIR_arg, 0, args[i], 0, i);
+    }
+    if (n > w->f.nouts)
+    {
+        w->f.nouts = n;
+    }
+    uint32_t d = reg_new(w);
+    emit(w, MIR_call, d, 0, 0, id);
+    if (is_mem(w, sh.ret))
+    {
+        return result;
+    }
+    return sh.ret == T_VOID ? void_val() : (Val){sh.ret, d, 0};
+}
+
+// A stage on a call that can fail: its value and its error, each arm testing one side. What no
+// arm takes goes on: an error up (or to the `e` of `n, e :=`), a value as the stage's value.
+// `returned`: the stage is the function's result, and each arm returns its own value.
+static Val lower_error_stage(Lw *w, const Node *n, TypeId want, int statement, int returned)
+{
+    const Node *call = n->Match.subject;
+    Callee c = callee_of(w, call);
+    Shape sh = shape_of(w, c.fn);
+    TypeId vt = sh.ret;
+    int gives_nil = sh.nil;
+    int handled = w->f.def_stage == n; // `n, e := parse(s).(...)`
+    w->f.def_stage = NULL;
+    const Node *saved = w->f.handled;
+    w->f.handled = call;
+    Val val = lower_call_fn(w, call, c, T_NONE);
+    w->f.handled = saved;
+    uint32_t err = w->f.last_e;
+    TypeId rt = typed_type(w->t, n);
+    int value = !statement && !(n->aux & MATCH_STATEMENT) && !returned;
+    if (value)
+    {
+        if (rt == T_INT_LIT || rt == T_NONE)
+        {
+            rt = type_is_int(want) && want != T_INT_LIT ? want : T_I64;
+        }
+        value = rt != T_VOID;
+    }
+    uint32_t out = 0;
+    int to_mem = 0;
+    if (value)
+    {
+        to_mem = is_mem(w, rt);
+        out = to_mem ? slot_addr(w, rt) : reg_new(w);
+        if (!to_mem)
+        {
+            reg_mut(w, out);
+        }
+    }
+    Label end;
+    label_init(&end);
+    int takes_errors = 0; // an arm takes every error
+    for (const Node *arm = n->Match.arms; arm; arm = arm->next)
+    {
+        Label next;
+        label_init(&next);
+        const Node *pat = arm->Arm.patterns;
+        uint64_t eid;
+        ErrorArm cls = error_arm(w, pat, &eid);
+        if (gives_nil && cls == EARM_NAME)
+        {
+            cls = EARM_ERROR; // `nil:`: the other side
+        }
+        takes_errors |= cls == EARM_ERROR || cls == EARM_ANY;
+        if (cls == EARM_ERROR)
+        {
+            branch(w, MIR_br_ifz, err, 0, &next);
+        }
+        else if (cls == EARM_VALUE_TYPE || cls == EARM_VALUE)
+        {
+            branch(w, MIR_br_if, err, 0, &next); // an error: not this arm
+        }
+        else if (cls == EARM_NAME)
+        {
+            branch(w, MIR_br_ifz, op_val(w, MIR_eq, err, konst(w, (int64_t)eid), 0), 0, &next);
+        }
+        if (cls == EARM_VALUE)
+        {
+            pattern_miss(w, pat, (Subject){val.reg, vt}, &next);
+        }
+        uint32_t vars = w->f.vars.len;
+        const Node *res = arm->Arm.result;
+        Sym *given = NULL;
+        if (res->kind == AST_Ident && !var_find(w, res->tok))
+        {
+            Sym *r = typed_ref(w->t, res);
+            given = r ? typed_target(w->t, r) : NULL;
+            given = given && given->kind == SYM_METHOD ? given : NULL;
+        }
+        if (given)
+        {
+            Val x = call_with_value(w, given, val);
+            if (returned)
+            {
+                store_result(w, x);
+                jump(w, &w->f.end);
+            }
+            else if (value && to_mem)
+            {
+                copy_mem(w, out, x.reg, size_of(w, rt));
+            }
+            else if (value)
+            {
+                assign(w, out, x.reg);
+            }
+        }
+        else if (returned)
+        {
+            if (is_statement_node(res) || w->f.sh.ret == T_VOID)
+            {
+                lower_stmt_or_expr(w, res);
+            }
+            else
+            {
+                lower_result(w, res);
+            }
+            jump(w, &w->f.end);
+        }
+        else if (value)
+        {
+            Val x = lower_expr(w, res, rt);
+            if (to_mem)
+            {
+                copy_mem(w, out, x.reg, size_of(w, rt));
+            }
+            else
+            {
+                assign(w, out, x.reg);
+            }
+        }
+        else
+        {
+            lower_stmt_or_expr(w, res);
+        }
+        w->f.vars.len = vars;
+        if (!returned)
+        {
+            jump(w, &end);
+        }
+        place(w, &next);
+    }
+    if (!handled && !gives_nil && !takes_errors)
+    {
+        propagate(w, err); // an error no arm took
+    }
+    if (returned) // a value no arm took is the result
+    {
+        store_result(w, val);
+        jump(w, &w->f.end);
+    }
+    else if (value && to_mem)
+    {
+        copy_mem(w, out, val.reg, size_of(w, rt));
+    }
+    else if (value)
+    {
+        assign(w, out, val.reg);
+    }
+    place(w, &end);
+    if (handled)
+    {
+        w->f.stage_e = err;
+    }
+    return !value ? void_val() : to_mem ? (Val){rt, out, 1} : (Val){rt, out, 0};
+}
+
 // A match as a statement (`want` T_VOID) or as a value of the type `want` (an unsized result
 // takes it). A match that is a function's whole body (no value written) tests the parameters and
 // returns what its arms give.
+static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int returned);
+
 static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
 {
+    return lower_match_in(w, n, want, statement, 0);
+}
+
+// `returned`: the match is the function's result, and each arm returns its own value (so a call
+// that ends an arm is a tail call).
+static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int returned)
+{
+    if (is_error_stage(w, n))
+    {
+        return lower_error_stage(w, n, want, statement, returned);
+    }
     TypeId rt = typed_type(w->t, n);
     int on_params = n->Match.subject == NULL;
-    if (!statement && !on_params)
+    int by_arms = on_params || returned; // each arm gives the function's result
+    if (!statement && !by_arms)
     {
         if (rt == T_INT_LIT || rt == T_NONE)
         {
@@ -2032,7 +2579,8 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
                 subs[ns++] = (Subject){sv.reg, sv.type};
                 continue;
             }
-            if (is_mem(w, sv.type) || !(type_is_int(sv.type) || sv.type == T_BOOL))
+            if (is_mem(w, sv.type) ||
+                !(type_is_int(sv.type) || sv.type == T_BOOL || sv.type == T_ERROR))
             {
                 unsupported(w, "a match on a value of this type");
             }
@@ -2044,7 +2592,7 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
     }
     uint32_t out = 0;
     int to_mem = 0;
-    if (!statement && !on_params)
+    if (!statement && !by_arms)
     {
         to_mem = is_mem(w, rt);
         if (to_mem)
@@ -2078,7 +2626,7 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
         }
         uint32_t saved = w->f.vars.len;
         const Node *r = arm->Arm.result;
-        if (on_params)
+        if (by_arms)
         {
             if (is_statement_node(r) || w->f.ret == T_VOID)
             {
@@ -2086,15 +2634,7 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
             }
             else
             {
-                Val v = lower_expr(w, r, w->f.ret);
-                if (is_mem(w, w->f.ret))
-                {
-                    copy_mem(w, w->f.sret, v.reg, size_of(w, w->f.ret));
-                }
-                else
-                {
-                    assign(w, 0, v.reg);
-                }
+                lower_result(w, r);
                 jump(w, &w->f.end);
             }
         }
@@ -2121,7 +2661,7 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
         }
         place(w, &next);
     }
-    if ((n->aux & MATCH_PARTIAL) && !statement && !on_params) // what no arm takes passes on
+    if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms) // what no arm takes passes on
     {
         if (ns != 1 || to_mem)
         {
@@ -2130,7 +2670,7 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
         assign(w, out, subs[0].reg);
     }
     place(w, &end);
-    return to_mem ? (Val){rt, out, 1} : statement || on_params ? void_val() : (Val){rt, out, 0};
+    return to_mem ? (Val){rt, out, 1} : statement || by_arms ? void_val() : (Val){rt, out, 0};
 }
 
 // ---- print --------------------------------------------------------------------------------------
@@ -2320,14 +2860,86 @@ static void bind(Lw *w, uint32_t tok, TypeId type, Val v, int mut)
     var_push(w, tok, type, r, 0, mut);
 }
 
+// Is the name at `tok` read after it, before the end of its block? (`n, e := f()`: an `e` no
+// line reads is an error nobody handles.)
+static int mentioned_later(Lw *w, uint32_t tok)
+{
+    const Token *toks = w->f.m->unit.toks;
+    int depth = 0;
+    for (uint32_t i = tok + 1; toks[i].kind != TOK_EOF; i++)
+    {
+        if (toks[i].kind == TOK_RBRACE && --depth < 0)
+        {
+            return 0;
+        }
+        if (toks[i].kind == TOK_LBRACE)
+        {
+            depth++;
+        }
+        else if (toks[i].kind == TOK_IDENTIFIER && same_tok(w, w->f.m, i, tok) &&
+                 toks[i - 1].kind != TOK_DOT)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// `n, e := f(...)`: the value, then the error; a stop inside the call comes back as the error.
+static void lower_define_two(Lw *w, const Node *n)
+{
+    const Node *val = n->Define.value;
+    while (val->kind == AST_ParenGroup)
+    {
+        val = val->ParenGroup.expr;
+    }
+    TypeId t = typed_type(w->t, n);
+    Val v;
+    uint32_t e;
+    if (val->kind == AST_Call && callee_of(w, val).kind == CALL_FN)
+    {
+        w->f.handled = val;
+        w->f.guard = val;
+        v = lower_expr(w, val, t);
+        w->f.handled = w->f.guard = NULL;
+        e = w->f.last_e;
+    }
+    else if (val->kind == AST_Match && is_error_stage(w, val))
+    {
+        w->f.def_stage = val;
+        v = lower_error_stage(w, val, t, 0, 0);
+        e = w->f.stage_e;
+    }
+    else
+    {
+        unsupported(w, "an error bound beside something that is not a call");
+    }
+    if (t != T_NONE && t != T_VOID && t != T_EXTERN && t != T_NIL)
+    {
+        bind(w, n->tok, t, v, 0);
+    }
+    const Node *second = n->Define.second;
+    bind(w, second->tok, T_ERROR, (Val){T_ERROR, e, 0}, 0);
+    if (!mentioned_later(w, second->tok)) // an error that reaches it stops the program
+    {
+        uint32_t tl;
+        const char *name = typed_text(w->t, w->f.m, second->tok, &tl);
+        char what[160];
+        snprintf(what, sizeof(what), "panic.unhandled: the error in '%.*s' is not handled",
+                 (int)tl, name);
+        branch(w, MIR_br_if, e, 0, trap_label(w, 5, site_text(w, second->tok, what)));
+    }
+}
+
 static void lower_define(Lw *w, const Node *n)
 {
     if (n->Define.second)
     {
-        unsupported(w, "a result with an error side");
+        lower_define_two(w, n);
+        return;
     }
     TypeId t = typed_type(w->t, n);
-    if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL || t == T_ERROR)
+    if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL)
     {
         unsupported(w, "a local of this type");
     }
@@ -2517,7 +3129,7 @@ static void lower_for(Lw *w, const Node *n)
             emit(w, MIR_load, base, at, 0, 0);
             uint32_t now = reg_new(w);
             emit(w, MIR_load, now, at, 0, 8);
-            branch(w, MIR_br_geu, idx, now, trap_label(w, site_text(w, n->tok, e.what)));
+            branch(w, MIR_br_geu, idx, now, trap_label(w, 2, site_text(w, n->tok, e.what)));
         }
         Place ep = place_mem(op_val(w, MIR_add, base, scaled, 0), 0, e.elem);
         Val ev = place_load(w, ep);
@@ -2562,15 +3174,7 @@ static void lower_return(Lw *w, const Node *n)
     }
     if (value)
     {
-        Val v = coerce_to(w, lower_expr(w, value, w->f.ret), w->f.ret);
-        if (is_mem(w, w->f.ret))
-        {
-            copy_mem(w, w->f.sret, v.reg, size_of(w, w->f.ret));
-        }
-        else
-        {
-            assign(w, 0, v.reg);
-        }
+        lower_result(w, value);
     }
     jump(w, &w->f.end);
 }
@@ -2605,8 +3209,14 @@ static void lower_stmt(Lw *w, const Node *n)
         lower_return(w, n);
         break;
     case AST_Call:
-        lower_expr(w, n, T_NONE);
+    {
+        Val v = lower_expr(w, n, T_NONE);
+        if (v.type == T_ERROR) // `check(n)` alone: its error goes up
+        {
+            propagate(w, v.reg);
+        }
         break;
+    }
     case AST_Match:
         lower_match(w, n, T_VOID, 1);
         break;
@@ -2717,14 +3327,14 @@ static void lower_function(Lw *w, uint32_t id)
     const Mod *m = w->fns.data[id].m;
     const Node *f = typed_fn_node(sym);
     const Node *sig = f->kid[1];
-    TypeId ret = typed_ret_type(w->t, sym);
-    if (ret == T_NONE || ret == T_EXTERN || ret == T_NIL || ret == T_ERROR ||
-        type_kind(w->ts, ret) == T_FUNC)
+    Shape sh = shape_of(w, sym);
+    TypeId ret = sh.ret;
+    if (ret == T_NONE || ret == T_EXTERN || type_kind(w->ts, ret) == T_FUNC)
     {
         unsupported(w, "a result type this stage does not cover");
     }
     int has_recv = sym->owner != NULL && (f->flags & AST_F_SELF);
-    int is_sret = is_mem(w, ret);
+    int is_sret = is_mem(w, ret) || sh.two;
     const Node *params = typed_fn_params(w->t, sym);
     uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params));
     if (nargs > 60)
@@ -2734,6 +3344,7 @@ static void lower_function(Lw *w, uint32_t id)
     RegionMark mark = region_mark(LOWER);
     begin(w, m, sym, nargs);
     w->f.ret = ret;
+    w->f.sh = sh;
     uint32_t next = 1;
     int patterned = 0;
     if (is_sret)
@@ -2797,15 +3408,7 @@ static void lower_function(Lw *w, uint32_t id)
         }
         else
         {
-            Val v = lower_expr(w, body, ret);
-            if (is_mem(w, ret))
-            {
-                copy_mem(w, w->f.sret, v.reg, size_of(w, ret));
-            }
-            else
-            {
-                assign(w, 0, v.reg);
-            }
+            lower_result(w, body);
         }
     }
     else if (body)
@@ -2959,7 +3562,7 @@ int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, 
         funcs[i] = w.fns.data[i].mf;
     }
     *out = (MirProgram){funcs,      w.fns.len,  init,      0,           w.data.data,
-                        w.data.len, w.data.len, w.bss_len, w.msgs.data, w.msgs.len};
+                        w.data.len, w.data.len, w.bss_len, w.msgs.data, w.kinds.data, w.msgs.len};
     if (stats)
     {
         *stats = (LowerStats){w.fns.len, w.insts, reached};
