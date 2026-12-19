@@ -226,6 +226,7 @@ DIAG(GENERIC_DEPTH, 1, "'{0}' is made inside a specialization made inside anothe
 DIAG(TYPE_ARGUMENT_FIELD, 1, "{0} has no layout in memory")
 DIAG(QUERY_ARGUMENTS, 1, "{0} takes one type or value: `{0}(T)`")
 DIAG(QUERY_OFFSETOF, 1, "offsetof takes a field of a struct: `offsetof(T.field)`")
+DIAG(TYPEOF_STD_TYPE, 1, "typeof gives std's type: bind it first, `type := import(\"std\").type`")
 DIAG(QUERY_UNSIZED, 1, "{0}: an unsized constant has no type yet: give it one (`u8 x = 3`)")
 DIAG(DYN_ONLY, 1, "a slice ([..]T) is, for now, an immutable parameter's or local's type (`xs: [..]u32`, `ys := xs[2..]`): it reads an array in place. A result, a field or a mutable one is not built yet")
 DIAG(ASSIGN_SLICE, 1, "a slice ([..]T) is read only: `&x[1..]` makes one that writes x (a *[..]T)")

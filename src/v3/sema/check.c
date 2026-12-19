@@ -928,6 +928,27 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
     {
         t = type_make(&c->ts, T_STRUCT, type_ref(&c->ts, t));
     }
+    if (!strcmp(what, "typeof")) // a value of std's type: its descriptor (id, size, fields)
+    {
+        Sym *st = NULL;
+        for (uint32_t i = 0; i < c->ms->mods.len && !st; i++)
+        {
+            Mod *sm = mod_at(c->ms, i);
+            Sym *x = sm->in_std ? scope_find(sm->r.scope, "type", 4) : NULL;
+            st = x && x->kind == SYM_STRUCT && !x->owner ? x : NULL;
+        }
+        if (!st)
+        {
+            ck_error(c, DIAG_TYPEOF_STD_TYPE, at, NULL, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        if (t == T_INT_LIT)
+        {
+            ck_error(c, DIAG_QUERY_UNSIZED, arg->tok, what, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        return type_sym(&c->ts, T_STRUCT, st);
+    }
     NodeInfo *info = ck_info(c, call, 1);
     if (!strcmp(what, "fieldsof"))
     {
@@ -1135,16 +1156,17 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_BUILTIN && ck_tok(c->m, tok)->kind != TOK_WRITE)
         {
-            static const char *const queries[] = {"sizeof", "alignof", "offsetof", "fieldsof"};
-            for (unsigned i = 0; i < 4; i++)
+            static const char *const queries[] = {"sizeof", "alignof", "offsetof", "fieldsof",
+                                                  "typeof"};
+            for (unsigned i = 0; i < 5; i++)
             {
                 if (ck_tok_is(c->m, tok, queries[i]))
                 {
                     return check_type_query(c, n, tok, queries[i]);
                 }
             }
-            if (ck_tok_is(c->m, tok, "typeof") || ck_tok_is(c->m, tok, "load") ||
-                ck_tok_is(c->m, tok, "trap") || ck_tok_is(c->m, tok, "panic"))
+            if (ck_tok_is(c->m, tok, "load") || ck_tok_is(c->m, tok, "trap") ||
+                ck_tok_is(c->m, tok, "panic"))
             {
                 ck_note_out(c, OUT_COMPTIME_CALL);
                 check_args(c, args, NULL, NULL, 0);
