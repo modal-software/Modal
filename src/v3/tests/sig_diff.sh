@@ -8,6 +8,18 @@
 # same as v2's, lines up to the "ok:" summary. With --audit the same for `--audit` (the "== audit" part).
 # ORACLE_DIR (default /tmp/modal3-sig-oracle) holds a copy of the v2 binary, rebuilt when src/v2 is newer.
 # Prints "sig_diff: N files: C covered (S same, D different), O out"; exits 1 if D is not 0.
+#
+# --audit compares the report one section at a time (they are 9, in v2's order), and sorts a file by
+# the sections that differ:
+#   same        every section is the same;
+#   different   dependencies, effects each domain brings in, or boundaries differ, or the text around
+#               the sections: these v3 makes from what the check knows, and they must be the same;
+#   optimizer   only sections made of the final MIR differ (not reached, run only, can stop, writes,
+#               recursion): v2 inlines, folds calls with known arguments and unrolls loops before they
+#               are counted, and v3's lowering does not yet (docs/v3.md, `--audit`);
+#   field-use   only "fields with no bytes" differs: v2 leaves out a field nothing reads, from the
+#               tokens of the program (sema/layout.c layout_field_use), and v3 keeps every field.
+# optimizer and field-use files are listed with -v; only "different" fails the gate.
 V3=${V3:-./modal3}
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-sig-oracle}
 ORACLE=$ORACLE_DIR/modal
@@ -27,7 +39,9 @@ body() { sed -n -e '/^== /,$p' "$1" | grep -a -v '^ok: ' | sed -e "s|$PWD|PWD|g"
 # the literal's body (check.c sema_effect_reason lacks the "a function literal" case pw_source has):
 # what it prints is not defined, so these files are counted apart, not compared.
 KNOWN_V2_BUG=" examples/run/closures.modal "
-covered=0 same=0 out=0 known=0 diffs=()
+# the audit report as "section number|line", the "ok:" line and what comes before "== audit" dropped
+audit_secs() { awk '/^== audit/ {on = 1; next} on && /^ok: / {next} on && /^[^ ]/ {n++} on {print n "|" $0}' "$1" | sed -e "s|$PWD|PWD|g"; }
+covered=0 same=0 out=0 known=0 diffs=() opt=() fld=()
 for f in "${files[@]}"; do
     cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
     [ "$cat" != "-" ] && [ -n "$cat" ] && { out=$((out + 1)); continue; }
@@ -36,6 +50,21 @@ for f in "${files[@]}"; do
     case "$KNOWN_V2_BUG" in *" $f "*) known=$((known + 1)); continue;; esac
     covered=$((covered + 1))
     timeout 60 "$V3" $mode "$f" >"$tmp/v3.out" 2>/dev/null
+    if [ "$mode" == "--audit" ]; then
+        audit_secs "$tmp/o.out" >"$tmp/o.sec"; audit_secs "$tmp/v3.out" >"$tmp/v3.sec"
+        if cmp -s "$tmp/o.sec" "$tmp/v3.sec"; then same=$((same + 1)); continue; fi
+        bad=""
+        for n in 1 2 3 4 5 6 7 8 9; do
+            cmp -s <(grep -a "^$n|" "$tmp/o.sec") <(grep -a "^$n|" "$tmp/v3.sec") || bad="$bad $n"
+        done
+        if [ -z "$bad" ]; then bad=" 0"; fi # (the text outside the sections)
+        case "$bad" in
+        *" 0"* | *" 1"* | *" 2"* | *" 6"*) diffs+=("$f: sections$bad: $(diff <(cat "$tmp/o.sec") <(cat "$tmp/v3.sec") | grep -a -m1 '^[<>]')");;
+        *" 3"* | *" 4"* | *" 5"* | *" 7"* | *" 9"*) opt+=("$f: sections$bad");;
+        *) fld+=("$f");;
+        esac
+        continue
+    fi
     if [ "$(body "$tmp/o.out")" == "$(body "$tmp/v3.out")" ]; then
         same=$((same + 1))
     else
@@ -43,5 +72,9 @@ for f in "${files[@]}"; do
     fi
 done
 echo "sig_diff $mode: ${#files[@]} files: $covered covered ($same same, ${#diffs[@]} different), $out out, $known known v2 bug"
+if [ "$mode" == "--audit" ]; then
+    echo "  of the $((covered - same - ${#diffs[@]})) that are not the same: ${#opt[@]} optimizer (v3 does not inline or fold calls yet), ${#fld[@]} field-use (v3 has no field-use facts)"
+    [ $verbose -eq 1 ] && { for d in "${opt[@]}"; do echo "  OPTIMIZER $d"; done; for d in "${fld[@]}"; do echo "  FIELD-USE $d"; done; }
+fi
 [ $verbose -eq 1 ] && for d in "${diffs[@]}"; do echo "  DIFF $d"; done
 [ ${#diffs[@]} -eq 0 ]
