@@ -9,6 +9,7 @@
 #include "v3/sema/audit.h"
 #include "v3/base/diag.h"
 #include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -170,6 +171,119 @@ static int reached_sym(Audit *a, const Sym *s)
     return 0;
 }
 
+static const char *domain_text(const Ck *c, uint32_t d, int *len)
+{
+    const Domain *dom = &c->ms->domains.data[d];
+    *len = (int)dom->name_len;
+    return dom->name;
+}
+
+static int by_domain_then_member(const void *x, const void *y)
+{
+    const DomainUse *p = x, *q = y;
+    if (p->domain != q->domain)
+    {
+        return p->domain < q->domain ? -1 : 1;
+    }
+    uint32_t dp = 0, dq = 0;
+    (void)dp, (void)dq;
+    if (p->member->unit != q->member->unit)
+    {
+        return p->member->unit < q->member->unit ? -1 : 1;
+    }
+    return p->member->id < q->member->id ? -1 : p->member->id > q->member->id;
+}
+
+static int member_domain(const Ck *c, const Sym *s)
+{
+    return (int)mod_at(c->ms, s->unit)->domain;
+}
+
+// What each domain uses of another (a use makes a member public: std.md §10).
+static void domain_uses(Audit *a)
+{
+    Ck *c = a->c;
+    DomainUse *uses = c->ms->uses.data;
+    size_t n = c->ms->uses.len, shown = 0;
+    // (by the domain that uses, the domain it is in, then declaration order)
+    for (size_t i = 1; i < n; i++)
+    {
+        DomainUse x = uses[i];
+        size_t j = i;
+        while (j > 0 && (uses[j - 1].domain > x.domain ||
+                         (uses[j - 1].domain == x.domain &&
+                          (member_domain(c, uses[j - 1].member) > member_domain(c, x.member) ||
+                           (member_domain(c, uses[j - 1].member) == member_domain(c, x.member) &&
+                            by_domain_then_member(&uses[j - 1], &x) > 0)))))
+        {
+            uses[j] = uses[j - 1];
+            j--;
+        }
+        uses[j] = x;
+    }
+    for (size_t i = 0; i < n; i++)
+    {
+        const DomainUse *x = &uses[i];
+        int to = member_domain(c, x->member);
+        if (i && x->member == uses[i - 1].member && x->domain == uses[i - 1].domain)
+        {
+            continue;
+        }
+        int first = !i || x->domain != uses[i - 1].domain || to != member_domain(c, uses[i - 1].member);
+        if (first)
+        {
+            int l1, l2;
+            const char *d1 = domain_text(c, x->domain, &l1), *d2 = domain_text(c, (uint32_t)to, &l2);
+            printf("%s  %.*s -> %.*s:", shown ? "\n" : "", l1, d1, l2, d2);
+        }
+        putchar(' ');
+        print_name(x->member);
+        shown++;
+    }
+    printf(shown ? "\n" : "  none\n");
+}
+
+// What the functions a domain is called through do: the union of their effects. (A limit in
+// build.modal is not read yet: every program this reaches has none.)
+static void domain_effects(Audit *a)
+{
+    Ck *c = a->c;
+    uint32_t nedges, listed = 0;
+    const FxEdge *edges = fx_edges(c, &nedges);
+    for (uint32_t d = 0; d < c->ms->domains.len; d++)
+    {
+        int fx = 0, calls = 0;
+        for (uint32_t i = 0; i < nedges; i++)
+        {
+            const Sym *from = fx_sym(c, edges[i].from);
+            Sym *to = fx_sym(c, edges[i].to);
+            if (member_domain(c, to) != (int)d || member_domain(c, from) == (int)d || to->kind != SYM_METHOD ||
+                mod_at(c->ms, from->unit)->is_build)
+            {
+                continue;
+            }
+            int e = fx_effects(c, to);
+            if (e >= 0)
+            {
+                fx |= e;
+                calls = 1;
+            }
+        }
+        if (!calls)
+        {
+            continue;
+        }
+        int l;
+        const char *name = domain_text(c, d, &l);
+        printf("  %.*s: %s  (no limit)\n", l, name, fx_names_of(fx));
+        listed++;
+    }
+    if (!listed)
+    {
+        printf("  none\n");
+    }
+}
+
 static void make_order(Audit *a)
 {
     const MirProgram *p = a->p;
@@ -206,11 +320,12 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
     char at[600];
     printf("== audit\n");
 
-    // 1. Dependencies, and 1b. what each domain brings in.
+    // 1. Dependencies: domain -> domain, with what is used.
     printf("dependencies (what each domain uses of another; std.md §10: public by this use)\n");
-    printf("  none\n");
+    domain_uses(&a);
+    // 1b. Effects across domains (study C3): what the functions a domain is called through do.
     printf("effects each domain brings in (its functions called from outside it; build.modal can limit them)\n");
-    printf("  none\n");
+    domain_effects(&a);
 
     // 2. Reach.
     for (uint32_t i = 0; i < p->nfuncs; i++)
@@ -352,7 +467,22 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
 
     // 3b. Boundaries.
     printf("boundaries (n, e := f(): a panic below comes back; the arena on an error)\n");
-    printf("  none\n");
+    {
+        const Mod *bm;
+        uint32_t tok, nb = 0;
+        char text[420];
+        for (uint32_t k = 0; fx_boundary(c, k, &bm, &tok, text, sizeof(text)); k++)
+        {
+            uint32_t line, col;
+            diag_position(bm->file, bm->unit.toks[tok].start, &line, &col);
+            printf("  %s:%u:%u: %s\n", bm->unit.path, line, col, text);
+            nb++;
+        }
+        if (!nb)
+        {
+            printf("  none\n");
+        }
+    }
 
     // 4. The stack: recursion that takes a frame per turn.
     printf("recursion that grows the stack (a call to itself that is not a tail call)\n");

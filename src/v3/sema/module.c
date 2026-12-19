@@ -805,6 +805,10 @@ static int may_see(ModuleSet *ms, Mod *m, uint32_t tok, Sym *s)
     if (owner->domain != m->domain && !owner->provided && !owner->is_manifest)
     {
         s->flags |= SYM_F_PUBLIC;
+        if (ms->audit)
+        {
+            VEC_PUSH(CHECK, &ms->uses, ((DomainUse){s, m->domain}));
+        }
     }
     return 1;
 }

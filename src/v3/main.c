@@ -300,6 +300,7 @@ int main(int argc, char **argv)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         modules_init(&ms, std_folder(argv[0]));
+        ms.audit = mode == AUDIT;
         if (!module_load(&ms, path))
         {
             diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});

@@ -354,6 +354,10 @@ void ck_note_use(Ck *c, Sym *member)
     if (mod_at(c->ms, member->unit)->domain != c->m->domain)
     {
         member->flags |= SYM_F_PUBLIC;
+        if (c->ms->audit)
+        {
+            VEC_PUSH(CHECK, &c->ms->uses, ((DomainUse){member, c->m->domain}));
+        }
     }
 }
 

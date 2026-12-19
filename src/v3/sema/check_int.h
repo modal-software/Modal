@@ -462,7 +462,8 @@ void fx_error_set(Ck *c, Sym *fn, FxSet *out);
 // the arena given back on an error (results.c notes the call, effects.c decides once the graph is
 // closed: does the callee, or one it calls, use a mutable module variable?)
 void fx_global(Ck *c); // the function being checked reads or writes a mutable module variable
-void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked);
+void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked, uint32_t tok);
+int fx_boundary(Ck *c, uint32_t k, const Mod **m, uint32_t *tok, char *text, size_t cap); // --audit
 // the kind effects (docs/comptime.md §2): what a function does that its callers do too
 enum
 {

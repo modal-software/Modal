@@ -134,15 +134,21 @@ static void arena_note(Ck *c, const Node *define, const Node *call, Sym *callee,
             continue;
         }
         TypeId pt = sym_param_type(c, callee, p);
-        blocked |= type_kind(&c->ts, pt) == T_PTR || pt == T_STR;
+        if (type_kind(&c->ts, pt) == T_PTR || pt == T_STR)
+        {
+            blocked = 1; // (an argument that is a reference)
+        }
         a = a ? a->next : a;
     }
     if (!arena)
     {
         return;
     }
-    blocked |= !(type_is_int(vt) || vt == T_BOOL || vt == T_ERROR || vt == T_VOID || vt == T_NONE);
-    fx_arena_note(c, define, callee, blocked);
+    if (!blocked && !(type_is_int(vt) || vt == T_BOOL || vt == T_ERROR || vt == T_VOID || vt == T_NONE))
+    {
+        blocked = 2; // (the value)
+    }
+    fx_arena_note(c, define, callee, blocked, call->tok);
 }
 
 // `n, e := f()`: the value is bound, then the error; `type` is the type of the call.
