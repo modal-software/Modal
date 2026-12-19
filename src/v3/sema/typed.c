@@ -75,6 +75,31 @@ TypeId typed_ret_type(const Typed *t, Sym *fn)
     return fn_ret_type(t->c, fn);
 }
 
+int typed_fn_fails(Sym *fn)
+{
+    return fn_fails(fn);
+}
+
+int typed_fn_nil(Sym *fn)
+{
+    return fn_nil(fn);
+}
+
+uint64_t typed_error_id(const Sym *s)
+{
+    return error_id(s);
+}
+
+// A name that stands for a type in an arm's pattern (`u64`, `text`, a struct); its type, or 0.
+int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type)
+{
+    Mod *saved = t->c->m;
+    t->c->m = (Mod *)home;
+    int r = is_named_type(t->c, n, type);
+    t->c->m = saved;
+    return r;
+}
+
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param)
 {
     return param_type(t->c, mod_at(t->c->ms, fn->unit), param, fn->owner, 0);
@@ -182,6 +207,27 @@ int typed_field_index(const Typed *t, Sym *st, const Sym *field)
 
 uint32_t typed_field_offset(const Typed *t, Sym *st, uint32_t index)
 {
+    if (st->flags &
+        SYM_F_REGISTERS) // a register block: each field says where it is (`u8 dr @ 0x18`)
+    {
+        uint32_t i = 0;
+        for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
+        {
+            if (m->kind == AST_FieldDecl && i++ == index)
+            {
+                int64_t at;
+                int above;
+                if ((m->flags & AST_F_PLACED) &&
+                    typed_exact(t, mod_at(t->c->ms, st->unit), m->FieldDecl.init, &at, &above) &&
+                    at >= 0 && at <= UINT32_MAX)
+                {
+                    return (uint32_t)at;
+                }
+                return UINT32_MAX;
+            }
+        }
+        return UINT32_MAX;
+    }
     return layout_offset(&t->c->lay, st, index);
 }
 
@@ -261,4 +307,45 @@ int typed_side(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
     return i ? i->side : 0;
+}
+
+int typed_opened(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i ? i->open : 0;
+}
+
+int typed_is_union(const Typed *t, TypeId type)
+{
+    return union_type(t->c, type);
+}
+
+// The index among st's fields of the one for `side` (-1: the word); -1 if it has none (nil).
+int typed_union_index(const Typed *t, Sym *st, int side)
+{
+    (void)t;
+    int nil = union_nil(st), k = 0, idx = 0;
+    for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
+    {
+        int word = m->FieldDecl.type->kind == AST_Side;
+        k += !word && k == nil;
+        if (word ? side == -1 : side == k)
+        {
+            return idx;
+        }
+        k += !word;
+        idx++;
+    }
+    return -1;
+}
+
+Sym *typed_body(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i ? i->body : NULL;
+}
+
+Sym *typed_body_field(const Typed *t, TypeId type)
+{
+    return body_field(t->c, type);
 }

@@ -115,7 +115,7 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     }
     fflush(stdout);
     status = system(exe);
-    code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : 1; // (killed by a signal: 1, as v2)
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
     if (system(cmd) != 0)
     {

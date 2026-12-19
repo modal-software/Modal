@@ -1,0 +1,7 @@
+-- a recursion that does not end: the stack is full, at the function's site
+print := import("std").io.print
+down(n: u64): u64 { return down(n + 1) + 1 }
+main(): u8 {
+    print(down(0))
+    return 0
+}

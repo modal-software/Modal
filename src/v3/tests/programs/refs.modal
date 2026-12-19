@@ -1,0 +1,40 @@
+-- references: the address of a number local, a struct, an array, an element and a field, a slice
+-- of a slice, and a slice that writes
+print := import("std").io.print
+pt: struct { u32 x, y: u32 }
+inc(p: *u64) { *p = *p + 1 }
+bump(p: *pt) { p.x = p.x + 1 }
+fill(xs: *[..]u32, v: u32) {
+    for i: 0..xs.len - 1 { xs[i] = v }
+}
+sum(xs: [..]u32): u32 {
+    u32 t
+    for x: xs { t = t + x }
+    return t
+}
+wrap(u64 a): u64 {
+    inc(&a)
+    inc(&a)
+    return a
+}
+main(): u8 {
+    u64 k = 5
+    inc(&k)
+    print(k, wrap(10))
+    pt p = pt{ x: 1, y: 2 }
+    bump(&p)
+    print(p.x, p.y)
+    [4]pt ps
+    bump(&ps[2])
+    print(ps[2].x)
+    [6]u32 a
+    for i: 0..5 { a[i] = u32(i) + 1 }
+    mid := a[2..]
+    tail := mid[1..]
+    print(mid.len, tail.len, tail[0], sum(a[1..4]), sum(tail[..1]), a[6..].len)
+    fill(&a[1..3], 9)
+    w := &a[2..]
+    fill(&w[2..], 7)
+    print(a[0], a[1], a[2], a[3], a[4], a[5])
+    return 0
+}

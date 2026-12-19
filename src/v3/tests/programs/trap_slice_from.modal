@@ -1,0 +1,10 @@
+-- a slice that starts past the end of what it slices
+print := import("std").io.print
+main(): u8 {
+    [3]u32 a
+    s := a[1..]
+    print(s.len)
+    t := s[3..]
+    print(t.len)
+    return 0
+}
