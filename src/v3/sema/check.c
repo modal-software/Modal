@@ -1391,15 +1391,17 @@ static TypeId check_call(Ck *c, Node *n)
                 return call_function(c, n, name, fn);
             }
         }
-        else if (base != T_NONE &&
-                 (base == T_STR || type_kind(&c->ts, base) == T_ARRAY ||
-                  type_kind(&c->ts, base) == T_SLICE || type_is_slice(&c->ts, base) ||
-                  (type_kind(&c->ts, base) == T_PTR &&
-                   type_kind(&c->ts, type_ref(&c->ts, base)) == T_ARRAY)))
+        else if (base != T_NONE && std_stage_function(c, base, name))
         {
-            ck_note_out(c, OUT_ARRAY_METHODS); // `xs.f(...)` is std's `f(xs, ...)` (3d)
+            // The language's arrays ([N]T, []T, []u8) are raw: no methods (the owner, R39). std's
+            // functions over them are reached through a stage, `xs.(each(f))`.
+            const char *fname = ck_text(c->m, name);
+            ck_error(c, DIAG_ARRAY_RAW_METHOD, name, ck_type(c, base), fname,
+                     ck_text(c->m, target->tok), fname);
+            c->quiet++; // (its literal, untyped without the function: nothing more to say about it)
             check_args(c, args, NULL, NULL, 0);
-            return T_EXTERN;
+            c->quiet--;
+            return T_NONE;
         }
         else if (base != T_NONE)
         {
@@ -2937,7 +2939,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     vw_body_begin(c, &vw_body, sym);
     void *pw_body = pw_body_begin(c, literal);
     c->in_body = 1;
+    Sym *outer_result = c->result_of;
+    c->result_of = literal ? NULL : sym; // `[.]T`: what the body returns
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
+    c->result_of = outer_result;
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
     {
         c->ret = T_NONE; // `(a, b: u8): expr`: typed by its body
@@ -3732,11 +3737,54 @@ void begin_unit(Ck *c, Mod *m)
     c->implicit_self = domain_bool(c, m, "implicit_self", 0);
 }
 
+// The units loaded while the bodies were checked (std/local.modal for a `[n]T` local, and what it
+// imports): declared and checked now, out loud as v2 does, before the facts over the call graph.
+static void late_units(Ck *c)
+{
+    ModuleSet *ms = c->ms;
+    uint32_t out_was = c->out; // (what std's own bodies leave out is not the program's)
+    while (c->units_done < ms->mods.len)
+    {
+        uint32_t from = c->units_done, to = ms->mods.len;
+        c->units_done = to;
+        for (uint32_t i = from; i < to; i++)
+        {
+            Mod *m = mod_at(ms, i);
+            if (m->broken || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+            {
+                check_decl_pass(c, d, NULL);
+            }
+        }
+        for (uint32_t i = from; i < to; i++)
+        {
+            Mod *m = mod_at(ms, i);
+            if (m->broken || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            Node **decls;
+            uint32_t nd = body_order(c, &decls);
+            for (uint32_t k = 0; k < nd; k++)
+            {
+                check_body_decl(c, decls[k], NULL);
+            }
+        }
+    }
+    c->out = out_was;
+}
+
 int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
 {
     Ck *c = check_new(ms);
     *checked = c;
     uint32_t n = ms->mods.len;
+    c->units_done = n;
     // every file's declarations first (load order), then the bodies: callees' files first
     uint8_t *clean = REGION_ZNEW(CHECK, uint8_t, n + 1); // no error in the declarations of the unit
     for (uint32_t i = 0; i < n; i++)
@@ -3817,6 +3865,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    late_units(c);
     for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
     {
         done = c->specs.len + c->made.len;

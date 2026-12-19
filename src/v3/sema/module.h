@@ -96,6 +96,11 @@ Mod *module_load(ModuleSet *ms, const char *path);
 // Binds every unit loaded: imports, manifests, std's face; then the module paths of the top level.
 // Returns the errors found by the whole set.
 int modules_link(ModuleSet *ms);
+// std/<name>.modal, loaded when the checker needs it and no import names it (std/local.modal for a
+// `[n]T` local, array.modal and bytes.modal for a method of an array): its unit, linked and with its
+// module paths checked; NULL if std or the file was not found. The units it brings are appended to
+// ms->mods after those loaded before: the checker takes them from there.
+Mod *module_std_file(ModuleSet *ms, const char *name);
 
 // ---- paths: the one place a unit's canonical name is made
 // The absolute form of `path` with `.`, `..` and repeated slashes removed (lexical).

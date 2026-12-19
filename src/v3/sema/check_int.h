@@ -104,6 +104,13 @@ typedef struct
 
 #define CK_COVER_LEVELS 32
 typedef struct ResultUnion ResultUnion;
+typedef struct
+{
+    Sym *fn;
+    TypeId type;
+    uint8_t busy;
+} ResultSlot; // `[.]T`: what a function's body returns (resarr.c)
+
 typedef struct Ck Ck;
 struct Ck
 {
@@ -123,6 +130,7 @@ struct Ck
     TypeId expect;       // the type of the place the next expression goes (for this one only)
     uint32_t out;        // OUT_*: what was met that this stage does not cover
     int errors;
+    uint32_t units_done; // the units of ms below this have been checked: later ones came on demand
     int quiet; // an expression checked only for its type: what it reports is reported again later
     int resolving_signature;
     // the node table
@@ -173,6 +181,8 @@ struct Ck
     // functions made once per type: what is known of each generic, each specialization made, the
     // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
     VEC(GenericInfo *) generics;
+    Sym *result_of;            // the function whose result type is being read: `[.]T` asks its body
+    VEC(ResultSlot) results;   // resarr.c
     VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
     VEC(Spec *) specs;
     const Spec *binding;
@@ -299,6 +309,8 @@ Local *place_local(Ck *c, const Node *target);
 int frame_reference(Ck *c, const Node *e);
 Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at);
 TypeId check_runtime_array(Ck *c, Node *decl);
+Sym *std_stage_function(Ck *c, TypeId t, uint32_t tok); // std's array.modal / bytes.modal function a stage reaches
+TypeId result_array(Ck *c, TypeId elem, const Node *tn, int loud); // `[.]T` (resarr.c)
 
 // ---- places: what may be written (places.c)
 int place_field(Ck *c, const Node *place);

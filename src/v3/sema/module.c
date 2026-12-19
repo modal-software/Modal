@@ -1285,3 +1285,32 @@ int modules_link(ModuleSet *ms)
     }
     return diag_count() - before;
 }
+
+Mod *module_std_file(ModuleSet *ms, const char *name)
+{
+    if (!ms->std_dir)
+    {
+        return NULL;
+    }
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/%s.modal", ms->std_dir, name);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+    {
+        return NULL;
+    }
+    uint32_t before = ms->mods.len;
+    Mod *m = module_load(ms, path);
+    if (ms->mods.len > before)
+    {
+        link_new_units(ms);
+        for (uint32_t i = before; i < ms->mods.len; i++)
+        {
+            Mod *u = mod_at(ms, i);
+            if (!u->broken)
+            {
+                check_paths(ms, u);
+            }
+        }
+    }
+    return m && !m->broken ? m : NULL;
+}
