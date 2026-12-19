@@ -2068,7 +2068,7 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
     if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR)
     {
         heap_kept(c, value, target, "what a reference points to");
-        vw_store(c, t, value, target); // `*h = holder{ b: s }`
+        vw_store(c, t, value, target);             // `*h = holder{ b: s }`
         mv_take(c, value, t->tok, MV_FIELD, NULL); // `*h = holder{ b: s }`
     }
 }
@@ -2089,11 +2089,11 @@ static void check_assign(Ck *c, Node *n)
     fork_assign(c, t, n->tok);
     {
         const Node *base = t; // `pick(0, &w).k = 9`: written through what a call gives back
-        while (base->kind == AST_Selector || base->kind == AST_Index || base->kind == AST_ParenGroup ||
-               base->kind == AST_UnaryOp)
+        while (base->kind == AST_Selector || base->kind == AST_Index ||
+               base->kind == AST_ParenGroup || base->kind == AST_UnaryOp)
         {
-            base = base->kind == AST_Selector ? base->Selector.target
-                   : base->kind == AST_Index  ? base->Index.target
+            base = base->kind == AST_Selector  ? base->Selector.target
+                   : base->kind == AST_Index   ? base->Index.target
                    : base->kind == AST_UnaryOp ? base->UnaryOp.operand
                                                : base->ParenGroup.expr;
         }

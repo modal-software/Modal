@@ -34,7 +34,7 @@ static TypeId type_at(Ck *c, const Node *n)
         return i->type;
     }
     return n->kind == AST_Ident && c->has_self && ck_tok_is(c->m, n->tok, "self") ? self_type(c)
-                                                                                : T_NONE;
+                                                                                  : T_NONE;
 }
 
 static Sym *ref_at(Ck *c, const Node *n)
@@ -188,7 +188,8 @@ static void vw_add(Ck *c, const VwTerm *t, uint32_t from)
     VEC_PUSH(CHECK, &w->t, copy);
 }
 
-// ---- reading an expression -----------------------------------------------------------------------
+// ---- reading an expression
+// -----------------------------------------------------------------------
 
 static void vw_expr(Ck *c, const Node *e, int force, uint32_t from);
 static void vw_path(Ck *c, const Node *e, int addr, uint32_t from);
@@ -490,7 +491,8 @@ static void vw_match(Ck *c, const Node *m, int force, uint32_t from)
         takes_all |= (arm->Arm.patterns && (arm->Arm.patterns->aux & PAT_ANY) != 0) ||
                      (errors && named && named->kind == SYM_METHOD); // (a function takes the value)
     }
-    if ((m->aux & MATCH_PARTIAL) && !takes_all) // `f(x).(nil: "")`, `s.("": "-")`: the value itself, where no arm takes it
+    if ((m->aux & MATCH_PARTIAL) &&
+        !takes_all) // `f(x).(nil: "")`, `s.("": "-")`: the value itself, where no arm takes it
     {
         Local *l = vw_local(c, subject, type_at(c, subject), 0);
         if (l)
@@ -522,7 +524,8 @@ static void vw_expr(Ck *c, const Node *e, int force, uint32_t from)
     {
         e = e->ParenGroup.expr;
     }
-    if (!force && !vw_carries_type(c, type_at(c, e))) // (as deep as check_expr went on the same nodes)
+    if (!force &&
+        !vw_carries_type(c, type_at(c, e))) // (as deep as check_expr went on the same nodes)
     {
         return;
     }
@@ -547,7 +550,8 @@ static void vw_expr(Ck *c, const Node *e, int force, uint32_t from)
     vw_path(c, e, 0, from);
 }
 
-// Does the local's own memory hold the value (not the caller's: an array taken in place, `xs: [3]T`)?
+// Does the local's own memory hold the value (not the caller's: an array taken in place, `xs:
+// [3]T`)?
 static int vw_owns(Ck *c, const Local *l)
 {
     return !(l->param && type_kind(&c->ts, l->type) == T_ARRAY && l->dies != DIES_COPY);
@@ -705,7 +709,8 @@ Local *vw_referred(Ck *c, const Local *p)
     return only ? vw_place(c, only) : NULL;
 }
 
-// ---- where a term goes ---------------------------------------------------------------------------
+// ---- where a term goes
+// ---------------------------------------------------------------------------
 
 // A term kept where it outlives the memory it views (where, or the local place): noted for the end.
 static void vw_note(Ck *c, const Node *e, const VwTerm *t, const char *where, const Local *place)
@@ -826,14 +831,16 @@ void vw_next_clause(Ck *c, Sym *fn, Sym *next)
     }
     Vw *w = vw_of(c);
     uint32_t me = fx_num(c, fn), to = fx_num(c, next);
-    // each parameter's bit (the 30th and those after share pw_bit(29): one fact for them all), and self
+    // each parameter's bit (the 30th and those after share pw_bit(29): one fact for them all), and
+    // self
     int i = 0;
     for (const Node *p = fn_params(c, fn); p && i < 30; p = p->next, i++)
     {
         for (uint32_t own = 0; own < 2; own++)
         {
-            VEC_PUSH(CHECK, &w->facts,
-                     ((VwFact){me, pw_bit(i), vw_chain(w, 0, (VwCond){to, pw_bit(i), 0, own}), 0, own}));
+            VEC_PUSH(
+                CHECK, &w->facts,
+                ((VwFact){me, pw_bit(i), vw_chain(w, 0, (VwCond){to, pw_bit(i), 0, own}), 0, own}));
         }
     }
     for (uint32_t own = 0; own < 2; own++)
@@ -843,13 +850,15 @@ void vw_next_clause(Ck *c, Sym *fn, Sym *next)
     }
 }
 
-// ---- a view given to a call that keeps it (R71) ---------------------------------------------------
+// ---- a view given to a call that keeps it (R71)
+// ---------------------------------------------------
 //
-// `keep(v: *holder, s: []u8) { v.b = s }`: the function keeps its parameter s in what its parameter v
-// points to (a store: VwFact.to, closed at the end as the masks are). A call of it, `keep(&h, a[..])`,
-// is held to that: what the argument for s views must not end before what the argument for v refers
-// to does (a module's variable: PW_GLOBAL, any parameter of the function around it: they outlive it).
-// Where the argument for v is not known, it is taken as the module's: a view is refused, never let by.
+// `keep(v: *holder, s: []u8) { v.b = s }`: the function keeps its parameter s in what its parameter
+// v points to (a store: VwFact.to, closed at the end as the masks are). A call of it, `keep(&h,
+// a[..])`, is held to that: what the argument for s views must not end before what the argument for
+// v refers to does (a module's variable: PW_GLOBAL, any parameter of the function around it: they
+// outlive it). Where the argument for v is not known, it is taken as the module's: a view is
+// refused, never let by.
 
 typedef enum
 {
@@ -1121,7 +1130,8 @@ void vw_store(Ck *c, const Node *target, const Node *value, TypeId want)
     vw_keep(c, NULL, src, ns, NULL, 0, 0, d);
 }
 
-// ---- the body's edges ----------------------------------------------------------------------------
+// ---- the body's edges
+// ----------------------------------------------------------------------------
 
 // A parameter (the one at param_at, `self` apart) starts with what it views: the caller's memory,
 // so a result that views it is the function's mask.
@@ -1157,7 +1167,8 @@ void vw_body_end(Ck *c, uint32_t mark)
     vw_of(c)->t.len = mark;
 }
 
-// ---- what a call reads of its callee ---------------------------------------------------------------
+// ---- what a call reads of its callee
+// ---------------------------------------------------------------
 
 int view_type(Ck *c, TypeId t)
 {

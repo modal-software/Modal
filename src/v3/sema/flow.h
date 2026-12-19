@@ -7,7 +7,8 @@
 
 #include "v3/sema/check_int.h"
 
-// A parameter is a bit (`self` and the module's variables apart); the 30th and those after share one.
+// A parameter is a bit (`self` and the module's variables apart); the 30th and those after share
+// one.
 #define PW_GLOBAL (1u << 30) // the module's variables
 #define PW_SELF (1u << 31)
 static inline uint32_t pw_bit(int i)
@@ -22,9 +23,9 @@ uint32_t fx_count(Ck *c);          // how many functions the graph knows
 int fx_checked(Ck *c, uint32_t n); // its body was checked here
 
 // ---- the parameters of a callee, as a call reads them
-int fn_has_self(Ck *c, Sym *fn); // the first parameter is `self`
+int fn_has_self(Ck *c, Sym *fn);                         // the first parameter is `self`
 const char *pw_param_name(Ck *c, Sym *fn, uint32_t bit); // `xs`, `self`, `?`
-uint32_t pw_call_tok(const Node *call);                  // where a call is shown: its function's name
+uint32_t pw_call_tok(const Node *call); // where a call is shown: its function's name
 const Node *pw_param_node(Ck *c, Sym *fn, uint32_t bit); // the parameter as written, NULL for self
 int is_self_node(Ck *c, const Node *n);                  // the name `self`
 int view_type(Ck *c, TypeId t);                          // a view, or a reference to an array
@@ -52,12 +53,12 @@ typedef struct
 } VwLink;
 typedef struct
 {
-    uint8_t kind; // 0: a parameter of the function being checked (bit); DIES_*: memory of its own
-    uint8_t own;  // the address itself; 0: it, or what is read through it
-    uint32_t bit; // kind 0: the parameters' pw_bits (one, unless merged)
-    uint32_t arr; // kind != 0: the token of the array it views (merged: the first one's)
-    uint32_t base; // kind != 0: where the locals of that array's block start
-    uint32_t call; // the token of the outermost call it goes through
+    uint8_t kind;   // 0: a parameter of the function being checked (bit); DIES_*: memory of its own
+    uint8_t own;    // the address itself; 0: it, or what is read through it
+    uint32_t bit;   // kind 0: the parameters' pw_bits (one, unless merged)
+    uint32_t arr;   // kind != 0: the token of the array it views (merged: the first one's)
+    uint32_t base;  // kind != 0: where the locals of that array's block start
+    uint32_t call;  // the token of the outermost call it goes through
     uint32_t calls; // the chain of calls
 } VwTerm;
 // fn's result views what its parameter bit is given when every call of the chain does
@@ -112,7 +113,8 @@ void vw_store(Ck *c, const Node *target, const Node *value, TypeId want);
 void vw_next_clause(Ck *c, Sym *fn, Sym *next);
 Local *vw_referred(Ck *c, const Local *p);
 
-int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out); // the calls of a chain, innermost first
+int vw_chain_calls(const Vw *w, uint32_t chain,
+                   VwCond *out); // the calls of a chain, innermost first
 
 // the bodies' facts of what is written through parameters (forks.c, G1)
 int pw_may_carry(Ck *c, TypeId t);

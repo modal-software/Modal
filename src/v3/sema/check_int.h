@@ -35,7 +35,7 @@ typedef struct
     uint32_t refers;    // 1 + the local it refers to, bound once with `p := &b` (0: not known)
     Sym *moved_fn;      // MV_ARG: the function it was passed to
     uint32_t key;       // G1: what it reaches among the parameters (forks.c)
-    uint32_t vt, nvt;   // what it may view through calls, or of the parameters (Vw.t[vt .. vt + nvt))
+    uint32_t vt, nvt; // what it may view through calls, or of the parameters (Vw.t[vt .. vt + nvt))
 } Local;
 
 // Memory that ends when the function returns, or its block ends (Local.dies): a view of it is not
@@ -123,8 +123,8 @@ struct Ck
     int vw_on;          // a parameter, or self, may be viewed by the result (vw_result looks)
     int relays_pending; // a reference to an immutable was given to a call that may give it back
     uint32_t pw_self, pw_global, pw_any, pw_all; // G1: the keys of self, the module, any place
-    struct Pw *pw;      // what bodies write through parameters (forks.c)
-    struct Vw *vw;      // what results view and calls keep (flow.h)
+    struct Pw *pw;                               // what bodies write through parameters (forks.c)
+    struct Vw *vw;                               // what results view and calls keep (flow.h)
     // the facts over the call graph (effects.c): noted as the bodies are checked, closed after them
     struct Fx *fx;
     const Node *guard;       // the call `n, e := f()` binds: f's panics are `e`'s

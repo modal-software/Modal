@@ -102,7 +102,8 @@ static void close_masks(Ck *c)
             nrefs++;
         }
     }
-    uint32_t *refs = REGION_NEW(CHECK, uint32_t, nrefs + 1), *fill = REGION_NEW(CHECK, uint32_t, n + 2);
+    uint32_t *refs = REGION_NEW(CHECK, uint32_t, nrefs + 1),
+             *fill = REGION_NEW(CHECK, uint32_t, n + 2);
     uint32_t *queue = REGION_NEW(CHECK, uint32_t, w->facts.len + 1); // (a fact adds its bits once)
     for (uint32_t f = 0; f < n; f++)
     {
@@ -131,7 +132,8 @@ static void close_masks(Ck *c)
     }
 }
 
-// ---- the messages --------------------------------------------------------------------------------
+// ---- the messages
+// --------------------------------------------------------------------------------
 
 // A function as a message names it: 'name', or "the function literal" for one that has no name.
 static const char *fn_text(Sym *fn)
@@ -158,12 +160,13 @@ static const char *fmt(const char *f, ...)
 
 static const char *kind_text(int kind)
 {
-    return kind == DIES_LOCAL    ? "an array local to this function"
-           : kind == DIES_COPY   ? "a type-first parameter, the function's own copy of the caller's array"
-           : kind == DIES_GIVEN  ? "an array whose length is known when it runs"
-           : kind == DIES_PLACE  ? "a local of this function"
-                                 : "a struct of this function's (a local, or a parameter given by "
-                                   "value) that holds the array";
+    return kind == DIES_LOCAL ? "an array local to this function"
+           : kind == DIES_COPY
+               ? "a type-first parameter, the function's own copy of the caller's array"
+           : kind == DIES_GIVEN ? "an array whose length is known when it runs"
+           : kind == DIES_PLACE ? "a local of this function"
+                                : "a struct of this function's (a local, or a parameter given by "
+                                  "value) that holds the array";
 }
 
 static const char *keeps_text(Ck *c, Sym *fn, uint32_t to)
@@ -179,8 +182,9 @@ static void report_store(Ck *c, const VwEsc *e, const char *chain)
     Sym *callee = fx_sym(c, e->sfn);
     const char *a = ck_text(e->m, e->arr), *name = ck_text(e->m, e->name);
     const char *head = e->named ? fmt("'%s'", name)
-                       : e->has_place ? fmt("the result of '%s'", ck_text(e->m, e->at))
-                                      : (strncmp(e->text, "this ", 5) ? fmt("'%s'", e->text) : e->text);
+                       : e->has_place
+                           ? fmt("the result of '%s'", ck_text(e->m, e->at))
+                           : (strncmp(e->text, "this ", 5) ? fmt("'%s'", e->text) : e->text);
     int itself = e->named && !strcmp(name, a);
     const char *via = chain ? fmt(" (%s)", chain) : "";
     const char *what = kind_text(e->kind);
@@ -222,8 +226,8 @@ static void report_place(Ck *c, const VwEsc *e, const VwCond *calls, int ncalls)
         Sym *fn = fx_sym(c, k->fn);
         via = k->param == PW_SELF
                   ? fmt(" (%s %s its 'self')", fn_text(fn), k->to ? "keeps" : "may give back")
-                  : fmt(" (%s %s its parameter '%s')", fn_text(fn), k->to ? "keeps" : "may give back",
-                        pw_param_name(c, fn, k->param));
+                  : fmt(" (%s %s its parameter '%s')", fn_text(fn),
+                        k->to ? "keeps" : "may give back", pw_param_name(c, fn, k->param));
     }
     Mod *saved = c->m;
     c->m = e->m;
@@ -268,18 +272,18 @@ static void report(Ck *c, const VwEsc *e)
         const char *piece;
         if (calls[i].to) // a call that keeps what it is given in what another refers to
         {
-            const char *which =
-                calls[i].to == PW_GLOBAL ? "a module's variable"
-                : calls[i].to == PW_SELF ? "'self'"
-                                         : fmt("what its parameter '%s' refers to",
-                                               pw_param_name(c, fn, calls[i].to));
+            const char *which = calls[i].to == PW_GLOBAL ? "a module's variable"
+                                : calls[i].to == PW_SELF ? "'self'"
+                                                         : fmt("what its parameter '%s' refers to",
+                                                               pw_param_name(c, fn, calls[i].to));
             piece = fmt(shown++ ? ", and %s keeps its parameter '%s' in %s"
                                 : "%s keeps its parameter '%s' in %s",
                         name, param, which);
         }
         else
         {
-            const char *which = calls[i].param == PW_SELF ? "'self'" : fmt("its parameter '%s'", param);
+            const char *which =
+                calls[i].param == PW_SELF ? "'self'" : fmt("its parameter '%s'", param);
             piece = fmt(shown++ ? ", and %s of %s" : "%s returns a view of %s", name, which);
         }
         int wrote = snprintf(chain + used, 400 - (size_t)used, "%s", piece);
@@ -295,13 +299,14 @@ static void report(Ck *c, const VwEsc *e)
         return;
     }
     // the outermost call: named where the view is (its function's name), else the last one followed
-    const char *name = ck_text(e->m, e->name), *at = ck_text(e->m, e->at), *a = ck_text(e->m, e->arr);
+    const char *name = ck_text(e->m, e->name), *at = ck_text(e->m, e->at),
+               *a = ck_text(e->m, e->arr);
     const char *outer = !e->named ? fmt("'%s'", at)
                         : ncalls  ? fmt("'%.*s'", (int)fx_sym(c, calls[ncalls - 1].fn)->len,
                                         fx_sym(c, calls[ncalls - 1].fn)->name)
                                   : "the call";
     int stored = ncalls && calls[ncalls - 1].to; // it is in what a call kept it in
-    const char *head = e->named ? fmt("'%s'", name)
+    const char *head = e->named               ? fmt("'%s'", name)
                        : stored || !e->called ? "this value"
                                               : fmt("the result of %s", outer);
     Mod *saved = c->m;
@@ -313,10 +318,10 @@ static void report(Ck *c, const VwEsc *e)
     }
     else if (e->kind == DIES_GIVEN)
     {
-        ck_error(c, DIAG_VIEW_CALL_GIVEN,
-                 e->at,
-                 fmt("%s views '%s', an array whose length is known when it runs (%s)", head, a, chain),
-                 e->where, NULL, NULL);
+        ck_error(
+            c, DIAG_VIEW_CALL_GIVEN, e->at,
+            fmt("%s views '%s', an array whose length is known when it runs (%s)", head, a, chain),
+            e->where, NULL, NULL);
     }
     else
     {
@@ -328,15 +333,17 @@ static void report(Ck *c, const VwEsc *e)
                 ? fmt("Keep a copy of what %s returns, or give it memory that outlives the call (a "
                       "parameter `p: *[N]T`, a module's array, std's vec)",
                       outer)
-            : e->kind == DIES_COPY
-                ? fmt("Take '%s' in place (`%s: [N]T`) or by reference (`%s: *[N]T`) to give %s the "
-                      "caller's array",
-                      a, a, a, outer)
-                : fmt("Keep a copy of what %s returns, or give it a struct that outlives the call (a "
-                      "parameter `%s: *T`)",
-                      outer, a);
-        ck_error(c, DIAG_VIEW_CALL, e->at, fmt("%s views '%s', %s (%s)", head, a, kind_text(e->kind), chain),
-                 e->where, fix, NULL);
+            : e->kind == DIES_COPY ? fmt("Take '%s' in place (`%s: [N]T`) or by reference (`%s: "
+                                         "*[N]T`) to give %s the "
+                                         "caller's array",
+                                         a, a, a, outer)
+                                   : fmt("Keep a copy of what %s returns, or give it a struct that "
+                                         "outlives the call (a "
+                                         "parameter `%s: *T`)",
+                                         outer, a);
+        ck_error(c, DIAG_VIEW_CALL, e->at,
+                 fmt("%s views '%s', %s (%s)", head, a, kind_text(e->kind), chain), e->where, fix,
+                 NULL);
     }
     c->m = saved;
 }

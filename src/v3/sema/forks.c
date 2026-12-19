@@ -79,13 +79,13 @@ typedef struct
     Mod *m;
     uint32_t name, callee, param;
     uint8_t how;
-    uint8_t asks; // the parameter is `*T p`: it asks for a reference that writes
+    uint8_t asks;   // the parameter is `*T p`: it asks for a reference that writes
     uint32_t pname; // the parameter's token (in the callee's module), 0: self
     Mod *pm;
 } PwImm;
-// `bump(pick(0, &w))`: a reference to an immutable given to a function whose result may be that very
-// reference (R74). Where the result goes: to a parameter of `outer` (`outer` writes through it: an
-// error) or to a place that keeps it or writes through it (outer 0: an error).
+// `bump(pick(0, &w))`: a reference to an immutable given to a function whose result may be that
+// very reference (R74). Where the result goes: to a parameter of `outer` (`outer` writes through
+// it: an error) or to a place that keeps it or writes through it (outer 0: an error).
 typedef struct
 {
     Mod *m;
@@ -109,7 +109,7 @@ typedef struct Pw
     VEC(PwFork) forks;
     VEC(PwImm) imms;
     VEC(PwRelay) relays;
-    int depth; // the bodies being checked: facts are noted only inside one
+    int depth;         // the bodies being checked: facts are noted only inside one
     uint32_t *cl, *cw; // closed: the parameters each function writes (cw: but the mutable fields)
     uint32_t ncl;
 } Pw;
@@ -219,7 +219,11 @@ void *pw_body_begin(Ck *c)
     Pw *p = pw_of(c);
     PwBody *b = REGION_NEW(CHECK, PwBody, 1);
     *b = (PwBody){{p->roots.len, p->alias.len, p->pass.len, p->write.len},
-                  c->pw_self, c->pw_global, c->pw_any, c->pw_all, c->pw_fork};
+                  c->pw_self,
+                  c->pw_global,
+                  c->pw_any,
+                  c->pw_all,
+                  c->pw_fork};
     p->depth++;
     c->pw_all = ~0u;
     c->pw_self = c->pw_global = c->pw_any = 0;
@@ -247,7 +251,8 @@ static void pw_body_facts(Ck *c, const PwBody *b, uint32_t fn, const uint32_t *r
         uint32_t r = roots[p->write.data[k].key] & ~own[kind];
         if (r)
         {
-            VEC_PUSH(CHECK, &p->own, ((PwOwn){fn, r, p->write.data[k].m, p->write.data[k].at, kind}));
+            VEC_PUSH(CHECK, &p->own,
+                     ((PwOwn){fn, r, p->write.data[k].m, p->write.data[k].at, kind}));
             own[kind] |= r;
         }
     }
@@ -257,14 +262,16 @@ static void pw_body_facts(Ck *c, const PwBody *b, uint32_t fn, const uint32_t *r
         uint32_t r = roots[pp->key];
         int seen = 0; // the same parameters given to the same callee's same parameter: once (as
                       // the last few edges show it)
-        for (uint32_t e = p->edges.len; e-- > 0 && e + 32 > p->edges.len && p->edges.data[e].from == fn && !seen;)
+        for (uint32_t e = p->edges.len;
+             e-- > 0 && e + 32 > p->edges.len && p->edges.data[e].from == fn && !seen;)
         {
             seen = p->edges.data[e].to == pp->callee && p->edges.data[e].param == pp->param &&
                    p->edges.data[e].bits == r && p->edges.data[e].field == pp->field;
         }
         if (r && !seen)
         {
-            VEC_PUSH(CHECK, &p->edges, ((PwEdge){fn, pp->callee, r, pp->param, pp->m, pp->at, pp->field}));
+            VEC_PUSH(CHECK, &p->edges,
+                     ((PwEdge){fn, pp->callee, r, pp->param, pp->m, pp->at, pp->field}));
         }
     }
 }
@@ -274,9 +281,9 @@ void pw_body_end(Ck *c, void *body, Sym *fn)
 {
     Pw *p = pw_of(c);
     const PwBody *b = body;
-    // Keys are made in the order of the text, and a value mostly names what was bound before it: one
-    // pass in order closes them, and a second finds nothing new (an assignment to a local declared
-    // earlier can take one more).
+    // Keys are made in the order of the text, and a value mostly names what was bound before it:
+    // one pass in order closes them, and a second finds nothing new (an assignment to a local
+    // declared earlier can take one more).
     for (int changed = 1; changed;)
     {
         changed = 0;
@@ -311,7 +318,8 @@ void pw_body_end(Ck *c, void *body, Sym *fn)
 static int pw_global_var(Ck *c, const Node *id) // a name of a module variable (or a device)
 {
     const Sym *s = ref_at(c, id);
-    return s && (s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner && (s->flags & SYM_F_MUT);
+    return s && (s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner &&
+           (s->flags & SYM_F_MUT);
 }
 
 typedef struct
@@ -352,7 +360,8 @@ static unsigned names_visit(const Node *n, unsigned depth, void *ctx)
     }
     if (is_self_node(c, n) && c->has_self)
     {
-        pw_names_add(out, c->owner ? pw_self_key(c) : pw_global_key(c)); // a module's self: its variables
+        pw_names_add(out, c->owner ? pw_self_key(c)
+                                   : pw_global_key(c)); // a module's self: its variables
         return 0;
     }
     Local *l = local_named(c, n);
@@ -451,7 +460,8 @@ void pw_assign(Ck *c, const Node *target, const Node *value, uint32_t tok)
         else if (t->kind == AST_Ident && local_named(c, t))
         {
             const Local *l = local_named(c, t);
-            key = through || pw_carries(c, l->type) ? l->key : 0; // a number of its own: nothing to note
+            key = through || pw_carries(c, l->type) ? l->key
+                                                    : 0; // a number of its own: nothing to note
         }
         else if (t->kind == AST_Ident && pw_global_var(c, t))
         {
@@ -497,10 +507,10 @@ static int pw_param_asks(Ck *c, Sym *fn, uint32_t param)
 static void pw_imm_add(Ck *c, const Node *ident, Sym *fn, uint32_t param, int how)
 {
     const Node *pn = pw_param_node(c, fn, param);
-    VEC_PUSH(CHECK, &pw_of(c)->imms,
-             ((PwImm){c->m, ident->tok, fx_num(c, fn), param, (uint8_t)how,
-                      (uint8_t)pw_param_asks(c, fn, param), pn ? pn->tok : 0,
-                      mod_at(c->ms, fn->unit)}));
+    VEC_PUSH(
+        CHECK, &pw_of(c)->imms,
+        ((PwImm){c->m, ident->tok, fx_num(c, fn), param, (uint8_t)how,
+                 (uint8_t)pw_param_asks(c, fn, param), pn ? pn->tok : 0, mod_at(c->ms, fn->unit)}));
 }
 
 static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
@@ -551,7 +561,9 @@ static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
     for (const Node *a = expr->Call.args; a; a = a->next, j++)
     {
         uint32_t next[6][2];
-        int nn = nconds < 5 ? nconds : 5; // (past the list's end a call's condition is left out: more refused)
+        int nn = nconds < 5
+                     ? nconds
+                     : 5; // (past the list's end a call's condition is left out: more refused)
         for (int m = 0; m < nn; m++)
         {
             next[m][0] = conds[m][0];
@@ -567,7 +579,7 @@ static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
         }
         if (an->kind == AST_Call || an->kind == AST_Match)
         {
-            relay_walk(c, a, outer, outerp, (const uint32_t(*)[2])next, nn);
+            relay_walk(c, a, outer, outerp, (const uint32_t (*)[2])next, nn);
             continue;
         }
         const Node *ident = NULL;
@@ -576,8 +588,15 @@ static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
                       : 0;
         if (how)
         {
-            PwRelay r = {c->m, ident->tok, outer, outerp, (uint8_t)how, (uint8_t)nn,
-                         (uint8_t)(outer && pw_param_asks(c, fx_sym(c, outer - 1), outerp)), 0, {{0, 0}}};
+            PwRelay r = {c->m,
+                         ident->tok,
+                         outer,
+                         outerp,
+                         (uint8_t)how,
+                         (uint8_t)nn,
+                         (uint8_t)(outer && pw_param_asks(c, fx_sym(c, outer - 1), outerp)),
+                         0,
+                         {{0, 0}}};
             for (int m = 0; m < nn; m++)
             {
                 r.cond[m].fn = next[m][0];
@@ -658,8 +677,9 @@ void pw_pass_expr(Ck *c, const Node *expr, Sym *fn, uint32_t param, uint32_t cal
         {
             VEC_PUSH(CHECK, &p->write, ((PwWrite){names.keys[k], c->m, call_tok, PW_ASKED}));
         }
-        VEC_PUSH(CHECK, &p->pass,
-                 ((PwPass){names.keys[k], c->m, call_tok, callee, param, gives_mutable_field(c, expr)}));
+        VEC_PUSH(
+            CHECK, &p->pass,
+            ((PwPass){names.keys[k], c->m, call_tok, callee, param, gives_mutable_field(c, expr)}));
     }
     if (c->pw_fork && names.any)
     {
@@ -683,7 +703,8 @@ void pw_sys_args(Ck *c, const Node *args, uint32_t at)
         for (int k = 0; k < names.n; k++)
         {
             VEC_PUSH(CHECK, &p->write,
-                     ((PwWrite){names.keys[k], c->m, at, gives_mutable_field(c, a) ? PW_FIELD : PW_WHOLE}));
+                     ((PwWrite){names.keys[k], c->m, at,
+                                gives_mutable_field(c, a) ? PW_FIELD : PW_WHOLE}));
         }
     }
 }
@@ -734,7 +755,8 @@ void pw_call(Ck *c, const Node *call, Sym *fn)
         else if (c->has_self && c->owner && p->depth)
         {
             VEC_PUSH(CHECK, &p->pass,
-                     ((PwPass){pw_self_key(c), c->m, at, fx_num(c, fn), PW_SELF, 0})); // a bare member name
+                     ((PwPass){pw_self_key(c), c->m, at, fx_num(c, fn), PW_SELF,
+                               0})); // a bare member name
         }
     }
     int j = 0;
@@ -839,7 +861,10 @@ static const char *pw_source(Ck *c, uint32_t fn, uint32_t bit, int whole)
 {
     Pw *p = pw_of(c);
     const uint32_t *writes = whole ? p->cw : p->cl; // whole: but for the fields declared mutable
-    enum { MAX_STATES = 256 };
+    enum
+    {
+        MAX_STATES = 256
+    };
     uint32_t fns[MAX_STATES], first[MAX_STATES], bits[MAX_STATES];
     int n = 0;
     fns[n] = fn, bits[n] = bit, first[n++] = 0;
@@ -850,7 +875,8 @@ static const char *pw_source(Ck *c, uint32_t fn, uint32_t bit, int whole)
         for (uint32_t k = 0; k < p->own.len; k++)
         {
             const PwOwn *o = &p->own.data[k];
-            if (o->fn == fns[at] && (o->bits & bits[at]) && o->kind != (whole ? PW_FIELD : PW_ASKED))
+            if (o->fn == fns[at] && (o->bits & bits[at]) &&
+                o->kind != (whole ? PW_FIELD : PW_ASKED))
             {
                 if (first[at])
                 {
@@ -867,8 +893,9 @@ static const char *pw_source(Ck *c, uint32_t fn, uint32_t bit, int whole)
             uint32_t from = own ? p->edges.data[e].from : calls[e - p->edges.len].from;
             uint32_t to = own ? p->edges.data[e].to : calls[e - p->edges.len].to;
             uint32_t param = own ? p->edges.data[e].param : PW_GLOBAL;
-            int gives = own ? (p->edges.data[e].bits & bits[at]) != 0 && !(whole && p->edges.data[e].field)
-                            : bits[at] == PW_GLOBAL && (calls[e - p->edges.len].flags & EE_CALLS);
+            int gives =
+                own ? (p->edges.data[e].bits & bits[at]) != 0 && !(whole && p->edges.data[e].field)
+                    : bits[at] == PW_GLOBAL && (calls[e - p->edges.len].flags & EE_CALLS);
             if (from != fns[at] || !gives || !(writes[to] & param))
             {
                 continue;
@@ -923,8 +950,8 @@ static void forks_report(Ck *c)
         }
         else if (!f->param && (p->cl[f->callee] & PW_GLOBAL))
         {
-            ck_error(c, DIAG_FORK_GLOBAL_WRITTEN, f->at, name, pw_source(c, f->callee, PW_GLOBAL, 0),
-                     NULL, NULL);
+            ck_error(c, DIAG_FORK_GLOBAL_WRITTEN, f->at, name,
+                     pw_source(c, f->callee, PW_GLOBAL, 0), NULL, NULL);
         }
     }
     c->m = saved;
@@ -952,11 +979,14 @@ static void imms_report(Ck *c)
         c->m = f->m;
         const char *ns = ck_text(f->m, f->name), *name = fn_name_of(c, f->callee);
         Sym *callee = fx_sym(c, f->callee);
-        const char *param = f->pname ? ck_text(f->pm, f->pname)
+        const char *param = f->pname              ? ck_text(f->pm, f->pname)
                             : f->param == PW_SELF ? "self"
                                                   : pw_param_name(c, callee, f->param);
-        const char *scope = f->how == 3 ? "parameter " : f->how == 2 ? "local " : f->how == 6 ? "field "
-                            : f->how >= 4 ? "module variable " : "";
+        const char *scope = f->how == 3   ? "parameter "
+                            : f->how == 2 ? "local "
+                            : f->how == 6 ? "field "
+                            : f->how >= 4 ? "module variable "
+                                          : "";
         const char *fix = f->how == 1 || f->how == 4 || f->how == 5
                               ? fmt("declare it type-first, `T %s = ...`", ns)
                               : fmt("declare it type-first, `T %s`", ns);
@@ -965,7 +995,8 @@ static void imms_report(Ck *c)
         if (!writes)
         {
             ck_error(c, DIAG_IMM_ASKED, f->name, fmt("%s'%s' is immutable (%s)", scope, ns, said),
-                     fmt("'%s' asks for a reference that writes (its parameter '%s' is type-first, `*T %s`)",
+                     fmt("'%s' asks for a reference that writes (its parameter '%s' is type-first, "
+                         "`*T %s`)",
                          name, param, param),
                      fix, param);
             continue;
