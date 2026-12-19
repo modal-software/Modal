@@ -78,6 +78,9 @@ typedef struct
 typedef struct GenericInfo GenericInfo;
 typedef struct Spec Spec;
 
+// A struct a type function made for one set of types (typefn.c)
+typedef struct TypeMade TypeMade;
+
 // A local of the function around a literal that the literal reads: it takes it as a parameter of
 // its own after the ones it declares, and every call passes it (lambda lifting: no closure object).
 typedef struct
@@ -168,6 +171,8 @@ struct Ck
     VEC(GenericInfo *) generics;
     VEC(Spec *) specs;
     const Spec *binding;
+    VEC(TypeMade *) made; // the structs type functions made, each once for its types
+    uint32_t made_head;   // the ones before it have their fields checked
     uint32_t spec_id, spec_head;
     // domain configuration read once per module
     uint32_t depth;
@@ -369,6 +374,14 @@ TypeId bound_type(Ck *c, const Mod *home, uint32_t tok); // T of the specializat
 int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // a number a call gave
 TypeId sym_param_type(Ck *c, Sym *fn, const Node *param); // a parameter, under fn's bindings
 void begin_unit(Ck *c, Mod *m);
+
+// ---- types made by type functions (typefn.c)
+TypeId typefn_apply(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud); // `pair(u8)`
+TypeId typefn_bound(Ck *c, const Mod *home, Sym *owner, uint32_t tok);   // T in a struct it made
+Sym *typefn_of(Ck *c, TypeId t, const TypeId **types, uint32_t *n); // the function, if made by one
+TypeId typefn_call(Ck *c, Sym *fn, const Node *call); // `pair(u8)` as a value: the type it makes
+TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argument names
+void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

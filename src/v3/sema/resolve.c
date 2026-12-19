@@ -302,6 +302,8 @@ static uint32_t bucket_count(const Node *first, uint32_t minimum)
     return buckets;
 }
 
+static void declare_members(Resolver *r, Sym *self, Node *decl);
+
 // Nesting is bounded by the parser's depth limit, so this recursion is too.
 static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
 {
@@ -314,7 +316,12 @@ static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
     Sym *self = sym_new(r, SYM_STRUCT, 0, decl->tok, owner, decl);
     self->members = scope_new(CHECK, self, bucket_count(decl->StructDecl.members, 8));
     scope_insert(scope, self);
+    declare_members(r, self, decl);
+}
 
+// The members of `self`, a struct declared by `decl`: its fields, structs and methods.
+static void declare_members(Resolver *r, Sym *self, Node *decl)
+{
     Scope *members = self->members;
     int is_union = (decl->aux & DECL_UNION) != 0;
     for (Node *m = decl->StructDecl.members; m; m = m->next)
@@ -349,6 +356,19 @@ static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
             break;
         }
     }
+}
+
+// The struct a type function gives for one set of types (typefn.c): `decl` is the struct of the
+// function, `name_tok` the function's name. Declared in the scope of its own, named by no scope; the
+// symbols it makes are not added to the unit's list (the unit's face is what is written in it).
+Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl)
+{
+    uint32_t kept = r->syms.len;
+    Sym *self = sym_new(r, SYM_STRUCT, 0, name_tok, NULL, decl);
+    self->members = scope_new(CHECK, self, bucket_count(decl->StructDecl.members, 8));
+    declare_members(r, self, decl);
+    r->syms.len = kept;
+    return self;
 }
 
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,

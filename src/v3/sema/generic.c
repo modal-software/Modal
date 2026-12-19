@@ -320,7 +320,7 @@ TypeId sym_param_type(Ck *c, Sym *fn, const Node *param)
 
 // The type a call's argument names: a basic type, a struct, an alias, or a type this
 // specialization is itself made for.
-static TypeId argument_type(Ck *c, const Node *a)
+TypeId argument_type(Ck *c, const Node *a)
 {
     if (a->kind != AST_Ident)
     {

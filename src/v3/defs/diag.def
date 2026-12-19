@@ -377,3 +377,8 @@ DIAG(LITERAL_ASSIGN, 1, "'{0}' is a local of the function around this literal: t
 DIAG(LITERAL_MOVE, 1, "'{0}' is a local of the function around this literal: the literal reads it, and cannot move it (pass it as a parameter, or a reference, &{0})")
 DIAG(CALL_BOUND_ARRAY, 1, "this call is bound to a name and called later, but an array is passed by its address, not by its value at the binding: call it where it is used")
 DIAG(BOUND_CALL_ARGS, 1, "'{0}' holds a call with its arguments already given: call it with none, `{0}()`")
+DIAG(NOT_TYPE_FUNCTION, 1, "'{0}' is not a type function (`{0}(T: type): struct { ... }`)")
+DIAG(TYPE_FUNCTION_BARE, 1, "'{0}' is a type function: give it its types, `{0}(u8)`")
+DIAG(TYPE_FUNCTION_COUNT, 1, "'{0}' takes {1}, and {2} given")
+DIAG(TYPE_FUNCTION_PARAMS, 1, "a type function's parameters are types, `T: type` (up to 8)")
+DIAG(TYPE_FUNCTION_GIVEN, 1, "a type function is given types: `{0}(u8)`")

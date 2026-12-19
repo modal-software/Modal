@@ -1015,9 +1015,7 @@ static TypeId check_call(Ck *c, Node *n)
         Sym *target = kind == NAME_SYMBOL ? resolve_target(c, sym) : NULL;
         if (kind == NAME_SYMBOL && target && target->kind == SYM_TYPEFN)
         {
-            ck_note_out(c, OUT_TYPEFNS);
-            check_args(c, args, NULL, NULL, 0);
-            return T_EXTERN;
+            return typefn_call(c, target, n);
         }
         if (kind == NAME_MISSING)
         {
@@ -1654,17 +1652,21 @@ static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
 
 static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
 {
-    if (n->StructLit.type) // a type function's struct
-    {
-        ck_note_out(c, OUT_TYPEFNS);
-        for (Node *f = n->StructLit.inits; f; f = f->next)
-        {
-            check_expr(c, f->FieldInit.value);
-        }
-        return T_EXTERN;
-    }
     Sym *s;
-    if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
+    if (n->StructLit.type) // `pair(u8){ a: 1 }`: a type function's struct
+    {
+        TypeId made = resolve_type(c, c->m, n->StructLit.type, NULL, 1);
+        if (type_kind(&c->ts, made) != T_STRUCT)
+        {
+            for (Node *f = n->StructLit.inits; f; f = f->next)
+            {
+                check_expr(c, f->FieldInit.value);
+            }
+            return T_NONE;
+        }
+        s = type_symbol(&c->ts, made);
+    }
+    else if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
     {
         s = type_kind(&c->ts, want) == T_STRUCT ? type_symbol(&c->ts, want) : NULL;
         if (!s)
@@ -3350,7 +3352,12 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             check_body_decl(c, decls[i], NULL);
         }
     }
-    specs_drain(c); // the functions made once per type, each once, where its generic is written
+    for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
+    {
+        done = c->specs.len + c->made.len;
+        specs_drain(c); // the functions made once per type, each once, where its generic is written
+        typefn_drain(c); // the structs type functions made: their fields, once
+    }
     // Here every body is checked and the facts a body decides on its own are settled (moves, memory
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
