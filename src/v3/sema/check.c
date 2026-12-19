@@ -3542,22 +3542,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     {
         unit_order(ms, i, state, order, &norder);
     }
-    for (uint32_t k = 0; k < norder; k++)
-    {
-        Mod *m = mod_at(ms, order[k]);
-        if (m->broken || m->in_std || !m->unit.root)
-        {
-            continue;
-        }
-        begin_unit(c, m);
-        Node **decls;
-        uint32_t nd = body_order(c, &decls);
-        for (uint32_t i = 0; i < nd; i++)
-        {
-            check_body_decl(c, decls[i], NULL);
-        }
-    }
-    if (sig) // --sig lists std's functions with what they do: its bodies, checked without a word
+    if (1) // (first: a call of a function of std then has its facts) std's bodies, checked without a word: --sig lists what its functions do, and a call of one has its facts
     {
         uint32_t out_was = c->out;
         int errors_was = c->errors;
@@ -3593,6 +3578,21 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         c->quiet--;
         c->out = out_was;
         c->errors = errors_was;
+    }
+    for (uint32_t k = 0; k < norder; k++)
+    {
+        Mod *m = mod_at(ms, order[k]);
+        if (m->broken || m->in_std || !m->unit.root)
+        {
+            continue;
+        }
+        begin_unit(c, m);
+        Node **decls;
+        uint32_t nd = body_order(c, &decls);
+        for (uint32_t i = 0; i < nd; i++)
+        {
+            check_body_decl(c, decls[i], NULL);
+        }
     }
     for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
     {
