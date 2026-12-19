@@ -713,12 +713,10 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         {
             continue;
         }
-        const Node *viewed_at, *ident;
+        const Node *ident;
         int ref_of_imm = a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
                          immutable_root(c, a->UnaryOp.operand, &ident);
-        if (fn &&
-            ((kept_view_of(c, a, pt, &viewed_at) && view_flows(c, fn)) ||
-             (ref_of_imm && (view_flows(c, fn) || vw_carries_type(c, fn_ret_type(c, fn))))))
+        if (fn && ref_of_imm && (view_flows(c, fn) || vw_carries_type(c, fn_ret_type(c, fn))))
         {
             // A view of memory that ends with this function, or a reference to an immutable
             // variable, given to a call that may give it back or keep it: that is a fact of the
@@ -907,6 +905,7 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
         check_args(c, args, fn, NULL, fills);
     }
     ck_info(c, call, 1)->ref = fn; // the function the call calls
+    vw_stores(c, call, fn);        // a view given to a call that keeps it (R71)
     if (fn_fails(fn) && c->handled != call)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
@@ -2163,6 +2162,7 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
         if (t->kind == AST_Ident && !revived)
         {
             heap_kept(c, value, target, "a module's variable");
+            vw_store(c, t, value, target); // (and what it views of the parameters)
         }
         else if (t->kind == AST_Ident)
         {
@@ -2181,11 +2181,13 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
             heap_kept(c, value, target,
                       t->kind == AST_Selector ? "a field"
                                               : "an element that outlives the function");
+            vw_store(c, t, value, target);
         }
     }
     if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR)
     {
         heap_kept(c, value, target, "what a reference points to");
+        vw_store(c, t, value, target); // `*h = holder{ b: s }`
         mv_take(c, value, t->tok, MV_FIELD, NULL); // `*h = holder{ b: s }`
     }
 }

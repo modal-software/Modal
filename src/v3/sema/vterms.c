@@ -843,6 +843,284 @@ void vw_next_clause(Ck *c, Sym *fn, Sym *next)
     }
 }
 
+// ---- a view given to a call that keeps it (R71) ---------------------------------------------------
+//
+// `keep(v: *holder, s: []u8) { v.b = s }`: the function keeps its parameter s in what its parameter v
+// points to (a store: VwFact.to, closed at the end as the masks are). A call of it, `keep(&h, a[..])`,
+// is held to that: what the argument for s views must not end before what the argument for v refers
+// to does (a module's variable: PW_GLOBAL, any parameter of the function around it: they outlive it).
+// Where the argument for v is not known, it is taken as the module's: a view is refused, never let by.
+
+typedef enum
+{
+    VW_D_GLOBAL,
+    VW_D_BITS,
+    VW_D_LOCAL
+} VwDstKind;
+typedef struct
+{
+    VwDstKind kind;
+    int local;     // VW_D_LOCAL: the local (its own memory, a struct held by value)
+    uint32_t bits; // VW_D_BITS: the parameters of this function it refers to
+} VwDst;
+
+// What a place (the target of an assignment, a reference given with an argument) refers to. deref:
+// target is a reference, and it is what that points to that is asked (`&w` is w's own memory;
+// `w.next` points to what a field of w holds).
+static VwDst vw_dst(Ck *c, const Node *target, int deref)
+{
+    const Types *ts = &c->ts;
+    Vw *w = vw_of(c);
+    const Node *root = target;
+    int through = deref; // the references to structs followed from the root to the place
+    while (root->kind == AST_ParenGroup)
+    {
+        root = root->ParenGroup.expr;
+    }
+    if (through && is_amp(c, root))
+    {
+        through = 0; // (`&x`: x's own)
+    }
+    while (is_amp(c, root) || is_star(c, root) || root->kind == AST_Index ||
+           root->kind == AST_ParenGroup || root->kind == AST_Selector)
+    {
+        const Node *next = under(root);
+        TypeId bt = root->kind == AST_UnaryOp ? T_NONE : type_at(c, next);
+        if (root->kind == AST_UnaryOp
+                ? is_star(c, root)
+                : type_kind(ts, bt) == T_PTR && type_kind(ts, type_ref(ts, bt)) == T_STRUCT)
+        {
+            through++; // (a reference to a struct: what it points to)
+        }
+        root = next;
+    }
+    VwDst global = {VW_D_GLOBAL, 0, 0};
+    TypeId rt = type_at(c, root);
+    if (is_self_node(c, root) && c->has_self)
+    {
+        // (a reference held in what self refers to: what that refers to is not known)
+        return through > (type_kind(ts, rt) == T_PTR) ? global : (VwDst){VW_D_BITS, 0, PW_SELF};
+    }
+    Local *l = local_named(c, root);
+    if (!l)
+    {
+        return global;
+    }
+    if (through > (type_kind(ts, rt) == T_PTR || type_kind(ts, rt) == T_DYN_MUT))
+    {
+        return global; // (a reference held in what a parameter refers to, or in a local)
+    }
+    if (through && (type_kind(ts, rt) == T_STRUCT || type_kind(ts, rt) == T_ARRAY))
+    {
+        return global; // (a reference held in a local: what it refers to is not known)
+    }
+    if (type_kind(ts, rt) == T_STRUCT || type_kind(ts, rt) == T_ARRAY)
+    {
+        return (VwDst){VW_D_LOCAL, (int)(l - c->locals.data), 0}; // the local's own memory
+    }
+    uint32_t bits = 0; // a reference: a parameter's, if it is only that
+    for (uint32_t k = 0; l->param && k < l->nvt; k++)
+    {
+        const VwTerm *t = &w->t.data[l->vt + k];
+        if (t->kind || t->calls)
+        {
+            return global;
+        }
+        bits |= t->bit;
+    }
+    return bits ? (VwDst){VW_D_BITS, 0, bits} : global;
+}
+
+// A term kept by a call that stores what `from` is given in `to`: noted for the end.
+static void vw_note_store(Ck *c, const Node *arg, const VwTerm *t, Sym *fn, uint32_t from,
+                          uint32_t to)
+{
+    if (!arg)
+    {
+        return;
+    }
+    VwEsc x = {0};
+    x.m = c->m;
+    x.named = arg->kind == AST_Ident && local_named(c, arg) != NULL;
+    x.at = x.named || !t->call ? arg->tok : t->call;
+    x.name = arg->tok;
+    x.arr = t->arr;
+    x.kind = t->kind;
+    x.calls = t->calls;
+    x.own = t->own;
+    x.called = t->call != 0;
+    x.store = 1;
+    x.sfn = fx_num(c, fn);
+    x.sparam = from;
+    x.sto = to;
+    x.has_place = !x.named && t->call; // (the argument is a call's result: said so)
+    const char *text = value_text(c, arg);
+    snprintf(x.text, sizeof(x.text), "%s",
+             text && strlen(text) < sizeof(x.text) ? text
+             : t->kind == DIES_PLACE               ? "this reference"
+                                                   : "this slice");
+    VEC_PUSH(CHECK, &vw_of(c)->esc, x);
+}
+
+// Local l may view what the terms view too.
+static void vw_taint(Ck *c, Local *l, const VwTerm *t, int n)
+{
+    Vw *w = vw_of(c);
+    uint32_t start = w->t.len;
+    for (uint32_t k = 0; k < l->nvt; k++)
+    {
+        VwTerm old = w->t.data[l->vt + k];
+        vw_add(c, &old, start);
+    }
+    for (int k = 0; k < n; k++)
+    {
+        vw_add(c, &t[k], start);
+    }
+    l->vt = start;
+    l->nvt = w->t.len - start;
+}
+
+// What the terms view is stored, when fn (called at arg) stores its parameter `from` in what its
+// parameter `to` refers to (callee: the call; else, an assignment in this function: fn is NULL and
+// the condition is the terms' own), in dst: kept past its memory is an error; in a local, it views
+// what they do.
+static void vw_keep(Ck *c, const Node *arg, const VwTerm *src, int ns, Sym *fn, uint32_t from,
+                    uint32_t to, VwDst dst)
+{
+    Vw *w = vw_of(c);
+    VwTerm *taint = REGION_NEW(CHECK, VwTerm, ns + 1);
+    int nt = 0;
+    for (int k = 0; k < ns; k++)
+    {
+        VwTerm x = src[k];
+        if (fn)
+        {
+            vw_add_cond(w, &x, (VwCond){fx_num(c, fn), from, to, x.own});
+        }
+        if (dst.kind == VW_D_LOCAL && (!x.kind || (uint32_t)dst.local >= x.base))
+        {
+            taint[nt++] = x; // (a local declared with the memory, or after: it ends with it)
+        }
+        else if (x.kind)
+        {
+            vw_note_store(c, arg, &x, fn, from, to);
+        }
+        else if (c->fn)
+        {
+            VEC_PUSH(CHECK, &w->facts,
+                     ((VwFact){fx_num(c, c->fn), x.bit, x.calls,
+                               dst.kind == VW_D_BITS ? dst.bits : PW_GLOBAL, x.own}));
+        }
+    }
+    if (nt)
+    {
+        vw_taint(c, &c->locals.data[dst.local], taint, nt);
+    }
+}
+
+// A call of fn: what each argument views is kept by fn in what its other arguments refer to, when
+// fn stores its parameter in theirs (known at the end).
+void vw_stores(Ck *c, const Node *call, Sym *fn)
+{
+    Vw *w = vw_of(c);
+    const Types *ts = &c->ts;
+    if (!fn || fn->kind != SYM_METHOD || !fn->decl)
+    {
+        return;
+    }
+    int views = fn_has_self(c, fn);
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        TypeId at = type_at(c, a);
+        views |= vw_carries_type(c, at) || type_kind(ts, at) == T_ARRAY;
+    }
+    if (!views)
+    {
+        return; // (numbers: nothing to keep)
+    }
+    VwPair *pr;
+    int np = vw_pairs(c, call, fn, &pr);
+    for (int i = 0; i < np; i++)
+    {
+        uint32_t start = w->t.len;
+        if (pr[i].arg)
+        {
+            vw_arg(c, pr[i].arg, fn, pr[i].param, pr[i].bit, 0);
+        }
+        else
+        {
+            VwTerm t = {0};
+            t.bit = PW_SELF;
+            vw_add(c, &t, start);
+            t.own = 1;
+            vw_add(c, &t, start);
+        }
+        int ns = (int)(w->t.len - start);
+        VwTerm *src = REGION_NEW(CHECK, VwTerm, ns + 1);
+        for (int k = 0; k < ns; k++)
+        {
+            src[k] = w->t.data[start + k];
+        }
+        w->t.len = start;
+        if (!ns)
+        {
+            continue;
+        }
+        vw_keep(c, pr[i].arg, src, ns, fn, pr[i].bit, PW_GLOBAL, (VwDst){VW_D_GLOBAL, 0, 0});
+        for (int j = 0; j < np; j++)
+        {
+            if (j == i)
+            {
+                continue;
+            }
+            VwDst d;
+            if (!pr[j].arg)
+            {
+                d = (VwDst){VW_D_BITS, 0, PW_SELF};
+            }
+            else if (pr[j].bit == PW_SELF || type_kind(ts, type_at(c, pr[j].arg)) == T_PTR ||
+                     type_kind(ts, type_at(c, pr[j].arg)) == T_DYN_MUT)
+            {
+                d = vw_dst(c, pr[j].arg, type_kind(ts, type_at(c, pr[j].arg)) != T_STRUCT);
+            }
+            else
+            {
+                continue; // (given by value: its own copy)
+            }
+            vw_keep(c, pr[i].arg, src, ns, fn, pr[i].bit, pr[j].bit, d);
+        }
+    }
+}
+
+// `target = value`, the target a place that outlives the function (through a reference, or a
+// module's variable): what value views of the parameters is stored in what the target refers to.
+void vw_store(Ck *c, const Node *target, const Node *value, TypeId want)
+{
+    Vw *w = vw_of(c);
+    if (!c->fn || !c->vw_on || !vw_carries_type(c, want))
+    {
+        return;
+    }
+    VwDst d = vw_dst(c, target, 0);
+    if (d.kind == VW_D_LOCAL)
+    {
+        return; // (its own memory: dies_bind)
+    }
+    uint32_t start = w->t.len;
+    vw_expr(c, value, 1, start);
+    VwTerm *src = REGION_NEW(CHECK, VwTerm, (w->t.len - start) + 1);
+    int ns = 0;
+    for (uint32_t k = start; k < w->t.len; k++)
+    {
+        if (!w->t.data[k].kind)
+        {
+            src[ns++] = w->t.data[k];
+        }
+    }
+    w->t.len = start;
+    vw_keep(c, NULL, src, ns, NULL, 0, 0, d);
+}
+
 // ---- the body's edges ----------------------------------------------------------------------------
 
 // A parameter (the one at param_at, `self` apart) starts with what it views: the caller's memory,
