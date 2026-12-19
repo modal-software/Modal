@@ -275,14 +275,13 @@ int fx_tail_jumps(Ck *c, const Node *call, Sym *fn)
     {
         return 0;
     }
-    Mod *home = mod_at(c->ms, fn->unit), *mine = mod_at(c->ms, c->fn->unit);
     const Node *p = fn_params(c, fn), *q = fn_params(c, c->fn), *arg = call->Call.args;
     for (; p && q; p = p->next, q = q->next, arg = arg ? arg->next : NULL)
     {
-        TypeId t = param_type(c, home, p, fn->owner, 0);
+        TypeId t = sym_param_type(c, fn, p);
         const Local *l = arg && arg->kind == AST_Ident ? local_named(c, arg) : NULL;
         int own = l && l->param && !l->mut && !l->frame; // what the caller was given, unchanged
-        if (t != param_type(c, mine, q, c->fn->owner, 0) ||
+        if (t != sym_param_type(c, c->fn, q) ||
             !(passed_in_word(t) || type_kind(ts, t) == T_FUNC ||
               (own && (type_kind(ts, t) == T_ARRAY || type_kind(ts, t) == T_PTR) &&
                !(p->flags & AST_F_MUT))))

@@ -268,12 +268,11 @@ static void vw_arg(Ck *c, const Node *arg, Sym *fn, const Node *p, uint32_t bit,
 {
     Vw *w = vw_of(c);
     const Types *ts = &c->ts;
-    Mod *home = mod_at(c->ms, fn->unit);
     TypeId pt = type_at(c, arg); // (it fits the parameter's: a kind of its own is what is read)
     int by_ref = !p;
     if (p && type_kind(ts, pt) == T_ARRAY && (p->flags & AST_F_MUT))
     {
-        TypeId taken = param_type(c, home, p, fn->owner, 0); // (`[]u8 s`: a view, as any slice)
+        TypeId taken = sym_param_type(c, fn, p); // (`[]u8 s`: a view, as any slice)
         if (taken == T_NONE || type_kind(ts, taken) == T_ARRAY)
         {
             return; // `[3]u8 a`: its own copy, nothing of the caller's
