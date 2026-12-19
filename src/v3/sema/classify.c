@@ -68,12 +68,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         }
         break;
     }
-    case AST_FnLit:
-        if (n != c->skip)
-        {
-            c->mask |= OUT_FNLITS;
-        }
-        break;
     case AST_TypeFunc:
         c->mask |= OUT_FNLITS;
         break;
@@ -84,7 +78,8 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         }
         else if (n->TypeArray.length->kind != AST_NumberLit)
         {
-            c->mask |= OUT_VIEWS; // `[n]T buf`: std/local.modal is loaded when one is declared (R58)
+            c->mask |=
+                OUT_VIEWS; // `[n]T buf`: std/local.modal is loaded when one is declared (R58)
         }
         break;
     case AST_TypefnDecl:

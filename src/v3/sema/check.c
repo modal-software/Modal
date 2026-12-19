@@ -221,6 +221,10 @@ NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type)
     int li = local_find(c, tok);
     if (li >= 0)
     {
+        if (c->literal && (uint32_t)li < c->fn_base)
+        {
+            fnlit_read_outer(c, tok, li); // a capture: the literal reads a local around it
+        }
         *type = c->locals.data[li].type;
         return NAME_LOCAL;
     }
@@ -1166,11 +1170,30 @@ static TypeId check_call(Ck *c, Node *n)
                 return call_function(c, n, tok, target); // `f := import("./a").f`
             }
         }
+        else if (kind == NAME_LOCAL && type_kind(&c->ts, type) == T_FUNC &&
+                 c->locals.data[local_find(c, tok)].call)
+        {
+            Sym *fn = type_symbol(&c->ts, type); // `a := loop(u64, 1)`; `a()`: that call
+            if (args)
+            {
+                ck_error(c, DIAG_BOUND_CALL_ARGS, tok, ck_text(c->m, tok), NULL, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
+            }
+            ck_info(c, n, 1)->ref = fn;
+            fx_edge(c, fn, EE_CALLS | EE_PANICS);
+            return fn_ret_type(c, fn);
+        }
         else if (kind == NAME_LOCAL && type_kind(&c->ts, type) == T_FUNC)
         {
-            ck_note_out(c, OUT_FNLITS); // a function held in a local
-            check_args(c, args, NULL, NULL, 0);
-            return T_EXTERN;
+            Sym *held = type_symbol(&c->ts, type);
+            if (!held) // `function(...)` of a parameter: a function given while compiling (3d)
+            {
+                ck_note_out(c, OUT_FNLITS);
+                check_args(c, args, NULL, NULL, 0);
+                return T_EXTERN;
+            }
+            fnlit_call_waiting(c, held, args);     // `(0..10) { ... }`: typed by this call
+            return call_function(c, n, tok, held); // f := double; f(1)
         }
         else if (kind == NAME_LOCAL && type != T_EXTERN && type != T_NONE)
         {
@@ -2204,6 +2227,10 @@ static void check_assign(Ck *c, Node *n)
         li = local_find(c, named->tok);
     }
     const Local *local = li >= 0 ? &c->locals.data[li] : NULL;
+    if (local && c->literal && (uint32_t)li < c->fn_base)
+    {
+        ck_error(c, DIAG_LITERAL_ASSIGN, n->tok, ck_text(c->m, named->tok), NULL, NULL, NULL);
+    }
     Sym *field = t->kind == AST_Selector ? (ck_info(c, t, 0) ? ck_info(c, t, 0)->ref : NULL) : NULL;
     Sym *afield = NULL;
     if (t->kind == AST_Index && named->kind == AST_Selector && type_kind(ts, base) == T_ARRAY)
@@ -2353,6 +2380,36 @@ static void check_assign(Ck *c, Node *n)
 
 // ---- check_expr ------------------------------------------------------------------------------
 
+// The call `a := f(x)` can be bound: a Modal function, no primitive, and no array argument (an
+// array is passed by its address, which would not be the value it had at the binding).
+// 1: it can; 0: not a call to bind; -1: it cannot, reported.
+static int bindable_call(Ck *c, Node *call)
+{
+    const NodeInfo *ci = ck_info(c, call, 0);
+    Sym *fn = ci ? ci->ref : NULL;
+    if (!fn || fn->kind != SYM_METHOD)
+    {
+        return 0;
+    }
+    const Node *callee = call->Call.callee;
+    const NodeInfo *ti =
+        callee->kind == AST_Selector ? ck_info(c, callee->Selector.target, 0) : NULL;
+    if (ti && type_kind(&c->ts, ti->type) == T_TYPE)
+    {
+        return 0; // `T.m()`: a fresh value per call, not one bound
+    }
+    Mod *home = mod_at(c->ms, fn->unit);
+    for (const Node *p = fn_params(c, fn); p; p = p->next)
+    {
+        if (type_kind(&c->ts, param_type(c, home, p, fn->owner, 0)) == T_ARRAY)
+        {
+            ck_error(c, DIAG_CALL_BOUND_ARRAY, call->tok, NULL, NULL, NULL, NULL);
+            return -1;
+        }
+    }
+    return 1;
+}
+
 static TypeId check_define(Ck *c, Node *n)
 {
     uint32_t name = n->tok;
@@ -2365,6 +2422,7 @@ static TypeId check_define(Ck *c, Node *n)
     }
     int frame = frame_reference(c, value);
     c->local_ref = frame == 1;
+    c->literal_name = value->kind == AST_FnLit ? n->tok : 0; // named by its binding
     TypeId type = check_expr(c, value);
     no_kept_write_ref(c, value);
     c->local_ref = 0;
@@ -2374,9 +2432,19 @@ static TypeId check_define(Ck *c, Node *n)
     {
         return define_with_error(c, n, type);
     }
+    int bound_call = 0; // `a := loop(u64, 1)`, then `a()`: the call, its arguments computed now
     if (type != T_NONE && value->kind == AST_Call && called_bare_later(c, name))
     {
-        ck_note_out(c, OUT_FNLITS); // `a := f(x)`, then `a()`: the call held with its arguments
+        int bindable = bindable_call(c, value);
+        if (bindable == 1)
+        {
+            bound_call = 1;
+            type = type_sym(&c->ts, T_FUNC, ck_info(c, value, 0)->ref);
+        }
+        else if (bindable < 0)
+        {
+            type = T_NONE;
+        }
     }
     if (type == T_VOID || type == T_NIL)
     {
@@ -2397,6 +2465,7 @@ static TypeId check_define(Ck *c, Node *n)
     push_local(c, name, type, 0); // immutable, as at module level; visible after its value
     Local *l = &c->locals.data[c->locals.len - 1];
     l->bound = 1;
+    l->call = (uint8_t)bound_call;
     l->frame = frame != 0;
     l->heap = (uint8_t)(viewed && viewed->dies == DIES_GIVEN ? 2 : 0);
     l = &c->locals.data[c->locals.len - 1]; // (the table may have moved)
@@ -2625,8 +2694,7 @@ TypeId check_expr(Ck *c, Node *n)
         break;
     }
     case AST_FnLit:
-        ck_note_out(c, OUT_FNLITS);
-        type = T_EXTERN;
+        type = fnlit_expr(c, n);
         break;
     default: // import chains: checked by the module linker
         type = T_EXTERN;
@@ -2673,13 +2741,22 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     int saved_mv_on = c->mv_on, saved_heap_on = c->heap_on;
     uint32_t saved_loop = c->loop_base, saved_body = c->body_base, saved_fn_base = c->fn_base;
     int saved_fork = c->pw_fork;
+    Sym *saved_literal = c->literal;
+    int literal = f->kind == AST_FnLit && fn_is_literal(sym);
     c->pw_fork = 0;
-    c->mv_on = c->heap_on = 0;
+    if (!literal) // (a literal moves none of the locals around it, but follows its own owners)
+    {
+        c->mv_on = c->heap_on = 0;
+    }
     c->loop_base = 0;
     c->body_base = UINT32_MAX; // (the parameters' block is the function's: see push_local)
     c->fn_base = c->locals.len;
     c->owner = owner;
     c->fn = sym;
+    if (literal)
+    {
+        fnlit_enter(c, sym);
+    }
     uint32_t saved_tail_base = c->tail_base, saved_tails = c->tails.len;
     c->tail_base = c->tails.len;
     if (sym)
@@ -2692,7 +2769,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             fx_edge(c, next_clause(c, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
         }
     }
-    c->has_self = (f->flags & AST_F_SELF) != 0;
+    c->has_self = (f->flags & AST_F_SELF) != 0 || (literal && saved_self);
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
@@ -2749,7 +2826,21 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     {
         fx_tail_mark(c, body);
     }
-    if (body && (f->flags & AST_F_ONELINE))
+    if (body && (f->flags & AST_F_ONELINE) && f->kind == AST_FnLit && !(sig && sig->Sig.ret))
+    {
+        // `(k: u64): k * limit`: its result's type is the expression's, once its body is checked
+        TypeId made = check_expr(c, body);
+        if (sym)
+        {
+            sym->vtype = made == T_INT_LIT ? T_INT : made == T_NONE ? T_VOID : made;
+            sym->vstate = 2;
+        }
+        TypeId declared = c->ret;
+        c->ret = made; // (what it views of its parameters is its function's, as a `return` of it)
+        heap_kept(c, body, made, the_result);
+        c->ret = declared;
+    }
+    else if (body && (f->flags & AST_F_ONELINE))
     {
         check_return(c, body, body); // `T name(params): expr` returns the expression
     }
@@ -2769,6 +2860,11 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->pw_fork = saved_fork;
     c->mv_on = saved_mv_on;
     c->heap_on = saved_heap_on;
+    if (literal)
+    {
+        fnlit_leave(c);
+    }
+    c->literal = saved_literal;
     c->loop_base = saved_loop;
     c->body_base = saved_body;
     c->fn_base = saved_fn_base;

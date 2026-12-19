@@ -34,6 +34,7 @@ typedef struct
                         // function's)
     uint32_t refers;    // 1 + the local it refers to, bound once with `p := &b` (0: not known)
     Sym *moved_fn;      // MV_ARG: the function it was passed to
+    uint8_t call;       // `a := f(x)`, called later as `a()`: holds that call, its arguments bound
 } Local;
 
 // Memory that ends when the function returns, or its block ends (Local.dies): a view of it is not
@@ -69,6 +70,24 @@ typedef struct
     int8_t open; // a name read where a side is open: 1 + that side (its field is `ref`)
     Sym *body;   // the node's target is read through its struct's nameless field, this one
 } NodeInfo;
+
+// A local of the function around a literal that the literal reads: it takes it as a parameter of
+// its own after the ones it declares, and every call passes it (lambda lifting: no closure object).
+typedef struct
+{
+    Sym *lit;
+    uint32_t tok;
+    TypeId type;
+} FnCapture;
+
+// A literal whose parameter is a pattern alone (`(0..10) { ... }`) is typed by its first call and
+// checked then, seeing the locals that were there where it is written.
+typedef struct
+{
+    Sym *lit;
+    Node *node;
+    uint32_t nlocals;
+} PendingLit;
 
 #define CK_COVER_LEVELS 32
 typedef struct ResultUnion ResultUnion;
@@ -123,6 +142,15 @@ struct Ck
     const Node *guard;       // the call `n, e := f()` binds: f's panics are `e`'s
     VEC(const Node *) tails; // the calls that are their body's last act (tail_mark)
     uint32_t tail_base;      // tails[tail_base ..] are the body being checked's
+    // function literals and captures (fnlit.c)
+    Sym *literal;          // the literal whose body is being checked (NULL: none)
+    uint32_t literal_name; // the token of the binding that names the literal about to be checked
+    int nlits;             // the literals being checked, outermost first
+    Sym *lits[16];
+    uint32_t lit_base[16]; // the first local of each (what is below it is the function around)
+    VEC(FnCapture) captures;
+    VEC(PendingLit) pending;
+    uint32_t nliterals;
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -302,6 +330,14 @@ uint64_t ty_max(TypeId t);
 // ---- placement (placement.c)
 void check_register(Ck *c, const Node *decl, Sym *owner, TypeId declared);
 void check_device(Ck *c, const Node *decl, TypeId declared);
+
+// ---- function literals and captures (fnlit.c)
+TypeId fnlit_expr(Ck *c, Node *n);                    // a literal written in a body: its type
+void fnlit_read_outer(Ck *c, uint32_t tok, int at);   // a local of the function around is read
+void fnlit_call_waiting(Ck *c, Sym *lit, Node *args); // the first call types a pattern-only literal
+void fnlit_enter(Ck *c, Sym *lit);                    // check_callable of a literal begins ...
+void fnlit_leave(Ck *c);                              // ... and ends
+int fn_is_literal(const Sym *fn);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);
