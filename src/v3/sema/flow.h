@@ -59,6 +59,7 @@ typedef struct
     uint32_t arr;   // kind != 0: the token of the array it views (merged: the first one's)
     uint32_t base;  // kind != 0: where the locals of that array's block start
     uint32_t call;  // the token of the outermost call it goes through
+    uint32_t of;    // the function whose memory, or whose parameters, these are (fx number + 1)
     uint32_t calls; // the chain of calls
 } VwTerm;
 // fn's result views what its parameter bit is given when every call of the chain does
@@ -85,8 +86,18 @@ typedef struct
     uint32_t from, to, own, next; // (next: the function's next store, plus one)
 } VwStore;
 
+// What a literal's result views of the function around it (`p := &h; g := (n: u64): p`): whoever
+// calls the literal gets it, as a term of that function.
+typedef struct
+{
+    uint32_t lit; // its fx number
+    VwTerm t;
+} VwCapture;
+
 typedef struct Vw
 {
+    VEC(VwCapture) caps;
+    Sym *owner;    // the function (not a literal) whose body is being checked
     VEC(VwTerm) t; // the terms of the bodies being checked: Local.vt, and an expression's on top
     VEC(VwLink) links;
     uint32_t *link_index; // by the link's hash: its number, or 0
@@ -102,9 +113,14 @@ typedef struct Vw
 Vw *vw_of(Ck *c);
 
 // the body being checked (vterms.c)
-void vw_body_begin(Ck *c, uint32_t *mark);
+typedef struct
+{
+    uint32_t mark;
+    Sym *owner;
+} VwBody;
+void vw_body_begin(Ck *c, VwBody *b, Sym *sym);
 void vw_param(Ck *c, Local *l, TypeId pt, int param_at);
-void vw_body_end(Ck *c, uint32_t mark);
+void vw_body_end(Ck *c, const VwBody *b, uint32_t saved_locals);
 void vw_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
 void vw_kept(Ck *c, const Node *e, TypeId want, const char *where);
 void vw_result(Ck *c, const Node *value);
@@ -119,7 +135,7 @@ int vw_chain_calls(const Vw *w, uint32_t chain,
 // the bodies' facts of what is written through parameters (forks.c, G1)
 int pw_may_carry(Ck *c, TypeId t);
 uint32_t pw_new_key(Ck *c);
-void *pw_body_begin(Ck *c);
+void *pw_body_begin(Ck *c, int literal);
 void pw_body_end(Ck *c, void *body, Sym *fn);
 void pw_param(Ck *c, const Local *l, int param_at);
 void pw_bind(Ck *c, uint32_t tok, const Node *value);

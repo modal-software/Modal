@@ -137,7 +137,7 @@ static void vw_add_cond(Vw *w, VwTerm *t, VwCond k)
 static int vw_same(const VwTerm *a, const VwTerm *b)
 {
     return a->kind == b->kind && a->bit == b->bit && a->calls == b->calls && a->own == b->own &&
-           (!a->kind || a->arr == b->arr);
+           a->of == b->of && (!a->kind || a->arr == b->arr);
 }
 
 // a becomes a term that holds whenever a or b would: the conditions both have, both sources (the
@@ -165,6 +165,7 @@ static void vw_add(Ck *c, const VwTerm *t, uint32_t from)
 {
     Vw *w = vw_of(c);
     VwTerm copy = *t; // (t may be in w->t, which grows)
+    copy.of = t->of ? t->of : c->fn ? fx_num(c, c->fn) + 1 : 0;
     for (uint32_t i = from; i < w->t.len; i++)
     {
         if (vw_same(&w->t.data[i], &copy))
@@ -177,7 +178,7 @@ static void vw_add(Ck *c, const VwTerm *t, uint32_t from)
         for (uint32_t j = i + 1; j < w->t.len; j++)
         {
             if ((w->t.data[i].kind != 0) == (w->t.data[j].kind != 0) &&
-                w->t.data[i].own == w->t.data[j].own)
+                w->t.data[i].own == w->t.data[j].own && w->t.data[i].of == w->t.data[j].of)
             {
                 vw_merge(w, &w->t.data[i], &w->t.data[j]);
                 w->t.data[j] = w->t.data[--w->t.len];
@@ -192,6 +193,8 @@ static void vw_add(Ck *c, const VwTerm *t, uint32_t from)
 // -----------------------------------------------------------------------
 
 static void vw_expr(Ck *c, const Node *e, int force, uint32_t from);
+static void vw_captured(Ck *c, TypeId t, Sym *lit, uint32_t from);
+static uint32_t vw_local_fn(Ck *c, const Local *l);
 static void vw_path(Ck *c, const Node *e, int addr, uint32_t from);
 
 static int is_amp(Ck *c, const Node *n)
@@ -423,6 +426,12 @@ static void vw_call(Ck *c, const Node *call, uint32_t from)
             vw_arg(c, pr[i].arg, fn, pr[i].param, pr[i].bit, 1);
         }
     }
+    vw_captured(c, T_NONE, fn, start);
+    for (const Node *a = call->Call.args; a;
+         a = a->next) // `ap(n: p)`: ap may give back what it gives
+    {
+        vw_captured(c, type_at(c, a), NULL, start);
+    }
     uint32_t at = pw_call_tok(call);
     for (uint32_t k = start; k < w->t.len; k++)
     {
@@ -482,6 +491,7 @@ static void vw_match(Ck *c, const Node *m, int force, uint32_t from)
         {
             vw_expr(c, v, force, start);
         }
+        vw_captured(c, type_at(c, v), NULL, start);
     }
     int takes_all = 0;
     for (const Node *arm = m->Match.arms; arm; arm = arm->next)
@@ -557,6 +567,37 @@ static int vw_owns(Ck *c, const Local *l)
     return !(l->param && type_kind(&c->ts, l->type) == T_ARRAY && l->dies != DIES_COPY);
 }
 
+// The function, or the literal, that local l is declared in.
+static uint32_t vw_local_fn(Ck *c, const Local *l)
+{
+    Vw *w = vw_of(c);
+    Sym *fn = c->nlits ? w->owner : c->fn;
+    for (int j = 0; j < c->nlits && (uint32_t)(l - c->locals.data) >= c->lit_base[j]; j++)
+    {
+        fn = c->lits[j];
+    }
+    return fn ? fx_num(c, fn) + 1 : 0;
+}
+
+// The terms of what the literal of type t (a function's) gives back of the function around it.
+static void vw_captured(Ck *c, TypeId t, Sym *lit, uint32_t from)
+{
+    Vw *w = vw_of(c);
+    lit = lit ? lit : type_kind(&c->ts, t) == T_FUNC ? type_symbol(&c->ts, t) : NULL;
+    if (lit && (lit->flags & SYM_F_LITERAL) && (lit->flags & SYM_F_CAPTURES))
+    {
+        uint32_t num = fx_num(c, lit);
+        for (uint32_t k = 0; k < w->caps.len; k++)
+        {
+            if (w->caps.data[k].lit == num)
+            {
+                VwTerm t2 = w->caps.data[k].t;
+                vw_add(c, &t2, from);
+            }
+        }
+    }
+}
+
 // The local in scope that a term's memory is (a DIES_PLACE's), or NULL: its block has ended.
 static Local *vw_place(Ck *c, const VwTerm *t)
 {
@@ -590,6 +631,7 @@ static void vw_held(Ck *c, uint32_t start)
             t.kind = l->dies;
             t.arr = l->dies_tok;
             t.base = l->dies_base;
+            t.of = vw_local_fn(c, l);
             vw_add(c, &t, start);
         }
     }
@@ -645,7 +687,7 @@ static void vw_path(Ck *c, const Node *e, int addr, uint32_t from)
             vw_expr(c, root, 1, start); // `&T{ r: p }`, `(if k { ... }).r`
         }
     }
-    else if (is_self_node(c, root) && c->has_self)
+    else if (is_self_node(c, root) && c->has_self && !c->literal)
     {
         VwTerm t = {0};
         t.bit = PW_SELF;
@@ -665,6 +707,16 @@ static void vw_path(Ck *c, const Node *e, int addr, uint32_t from)
         for (uint32_t k = 0; k < l->nvt; k++)
         {
             VwTerm t = w->t.data[l->vt + k];
+            vw_add(c, &t, start);
+        }
+        if (c->literal && (uint32_t)(l - c->locals.data) < c->fn_base && l->dies &&
+            l->dies_tok != l->tok)
+        {
+            VwTerm t = {0}; // a capture that views an array of the function around the literal
+            t.kind = l->dies;
+            t.arr = l->dies_tok;
+            t.base = l->dies_base;
+            t.of = vw_local_fn(c, l);
             vw_add(c, &t, start);
         }
         if (addr && vw_owns(c, l))
@@ -751,7 +803,8 @@ void vw_kept(Ck *c, const Node *e, TypeId want, const char *where)
     vw_expr(c, e, vw_carries_type(c, want), start);
     for (uint32_t k = start; k < w->t.len; k++)
     {
-        if (w->t.data[k].kind)
+        // (a literal's result, of the function around it: it goes to who calls the literal)
+        if (w->t.data[k].kind && (where != the_result || w->t.data[k].of == fx_num(c, c->fn) + 1))
         {
             VwTerm t = w->t.data[k];
             vw_note(c, e, &t, where, NULL);
@@ -805,16 +858,21 @@ void vw_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned)
 void vw_result(Ck *c, const Node *value)
 {
     Vw *w = vw_of(c);
-    if (!c->fn || !c->vw_on || !vw_carries_type(c, c->ret))
+    if (!c->fn || (!c->vw_on && !c->literal) || !vw_carries_type(c, c->ret))
     {
         return;
     }
     uint32_t start = w->t.len;
     vw_expr(c, value, 1, start);
+    uint32_t me = fx_num(c, c->fn);
     for (uint32_t k = start; k < w->t.len; k++)
     {
         const VwTerm *t = &w->t.data[k];
-        if (!t->kind)
+        if (t->of != me + 1) // a literal's: of the function around it
+        {
+            VEC_PUSH(CHECK, &w->caps, ((VwCapture){me, *t}));
+        }
+        else if (!t->kind)
         {
             VEC_PUSH(CHECK, &w->facts, ((VwFact){fx_num(c, c->fn), t->bit, t->calls, 0, t->own}));
         }
@@ -905,13 +963,13 @@ static VwDst vw_dst(Ck *c, const Node *target, int deref)
     }
     VwDst global = {VW_D_GLOBAL, 0, 0};
     TypeId rt = type_at(c, root);
-    if (is_self_node(c, root) && c->has_self)
+    if (is_self_node(c, root) && c->has_self && !c->literal)
     {
         // (a reference held in what self refers to: what that refers to is not known)
         return through > (type_kind(ts, rt) == T_PTR) ? global : (VwDst){VW_D_BITS, 0, PW_SELF};
     }
     Local *l = local_named(c, root);
-    if (!l)
+    if (!l || (c->literal && (uint32_t)(l - c->locals.data) < c->fn_base))
     {
         return global;
     }
@@ -1016,9 +1074,13 @@ static void vw_keep(Ck *c, const Node *arg, const VwTerm *src, int ns, Sym *fn, 
         }
         else if (c->fn)
         {
+            // (a literal's capture: the store is the function's around it, in what is not known
+            // here)
             VEC_PUSH(CHECK, &w->facts,
-                     ((VwFact){fx_num(c, c->fn), x.bit, x.calls,
-                               dst.kind == VW_D_BITS ? dst.bits : PW_GLOBAL, x.own}));
+                     ((VwFact){x.of - 1, x.bit, x.calls,
+                               dst.kind == VW_D_BITS && x.of == fx_num(c, c->fn) + 1 ? dst.bits
+                                                                                     : PW_GLOBAL,
+                               x.own}));
         }
     }
     if (nt)
@@ -1106,7 +1168,7 @@ void vw_stores(Ck *c, const Node *call, Sym *fn)
 void vw_store(Ck *c, const Node *target, const Node *value, TypeId want)
 {
     Vw *w = vw_of(c);
-    if (!c->fn || !c->vw_on || !vw_carries_type(c, want))
+    if (!c->fn || (!c->vw_on && !c->literal) || !vw_carries_type(c, want))
     {
         return;
     }
@@ -1155,16 +1217,31 @@ void vw_param(Ck *c, Local *l, TypeId pt, int param_at)
     c->vw_on = 1;
 }
 
-// A body starts: its locals' terms end with it (*mark).
-void vw_body_begin(Ck *c, uint32_t *mark)
+// A body starts: its locals' terms end with it.
+void vw_body_begin(Ck *c, VwBody *b, Sym *sym)
 {
-    *mark = vw_of(c)->t.len;
+    Vw *w = vw_of(c);
+    b->mark = w->t.len;
+    b->owner = w->owner;
+    if (!c->literal)
+    {
+        w->owner = sym;
+    }
     c->vw_on = c->has_self;
 }
 
-void vw_body_end(Ck *c, uint32_t mark)
+void vw_body_end(Ck *c, const VwBody *b, uint32_t saved_locals)
 {
-    vw_of(c)->t.len = mark;
+    Vw *w = vw_of(c);
+    w->t.len = b->mark;
+    w->owner = b->owner;
+    for (uint32_t i = 0; i < saved_locals && i < c->locals.len; i++)
+    {
+        if (c->locals.data[i].vt + c->locals.data[i].nvt > w->t.len)
+        {
+            c->locals.data[i].nvt = 0; // (given terms in a literal, which cannot assign them: none)
+        }
+    }
 }
 
 // ---- what a call reads of its callee

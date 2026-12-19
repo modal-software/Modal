@@ -2652,7 +2652,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     int saved_fork = c->pw_fork, saved_vw_on = c->vw_on;
     Sym *saved_literal = c->literal;
     int literal = f->kind == AST_FnLit && fn_is_literal(sym);
-    uint32_t vw_mark;
+    VwBody vw_body;
     c->pw_fork = 0;
     if (!literal) // (a literal moves none of the locals around it, but follows its own owners)
     {
@@ -2681,8 +2681,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         }
     }
     c->has_self = (f->flags & AST_F_SELF) != 0 || (literal && saved_self);
-    vw_body_begin(c, &vw_mark);
-    void *pw_body = pw_body_begin(c);
+    vw_body_begin(c, &vw_body, sym);
+    void *pw_body = pw_body_begin(c, literal);
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
@@ -2755,6 +2755,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         TypeId declared = c->ret;
         c->ret = made; // (what it views of its parameters is its function's, as a `return` of it)
         heap_kept(c, body, made, the_result);
+        vw_result(c, body);
         c->ret = declared;
     }
     else if (body && (f->flags & AST_F_ONELINE))
@@ -2774,7 +2775,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->tail_base = saved_tail_base;
     c->locals.len = saved_locals;
     c->block_base = saved_base;
-    vw_body_end(c, vw_mark);
+    vw_body_end(c, &vw_body, saved_locals);
     pw_body_end(c, pw_body, sym);
     c->vw_on = saved_vw_on;
     c->pw_fork = saved_fork;

@@ -361,7 +361,8 @@ void heap_kept(Ck *c, const Node *e, TypeId want, const char *where)
 {
     const Node *at = NULL;
     Local *l = kept_view_of(c, e, want, &at);
-    if (l)
+    int captured = l && c->literal && (uint32_t)(l - c->locals.data) < c->fn_base;
+    if (l && !(captured && where == the_result))
     {
         view_error(c, l, at, where, NULL);
     }

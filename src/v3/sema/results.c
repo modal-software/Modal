@@ -1,7 +1,7 @@
 // results.c (v3): a result that can fail (`, error`) or be absent (`, nil`), by what the checker
 // must know of the functions that say so (guards.md §5): who takes the error, who is told it goes
 // up, what `n, e := f()` binds. What a call can raise is a fact of the call graph (stage 3e).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 static const Node *fn_sig(const Sym *fn)
 {
@@ -112,6 +112,9 @@ TypeId define_with_error(Ck *c, Node *n, TypeId type)
     }
     push_local(c, name, type == T_VOID ? T_NONE : type, 0);
     c->locals.data[c->locals.len - 1].bound = 1;
+    pw_bind(c, name, value);
+    dies_bind(c, &c->locals.data[c->locals.len - 1], type, value,
+              0); // what it views, through the call
     push_local(c, n->Define.second->tok, T_ERROR, 0);
     Local *e = &c->locals.data[c->locals.len - 1];
     e->bound = 1;

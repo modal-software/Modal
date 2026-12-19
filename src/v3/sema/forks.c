@@ -112,6 +112,7 @@ typedef struct Pw
     int depth;         // the bodies being checked: facts are noted only inside one
     uint32_t *cl, *cw; // closed: the parameters each function writes (cw: but the mutable fields)
     uint32_t ncl;
+    struct PwBody *cur; // the body being checked
 } Pw;
 
 static Pw *pw_of(Ck *c)
@@ -204,39 +205,62 @@ static uint32_t pw_any_key(Ck *c)
     return c->pw_any ? c->pw_any : (c->pw_any = pw_key_of(c, ~0u));
 }
 
-typedef struct
+typedef struct PwBody
 {
     uint32_t mark[4]; // where its facts start
     uint32_t self, global, any, all;
     int fork;
+    int inner;           // a literal inside a body: its facts are that body's, and also its own
+    uint32_t params[29]; // (inner) the keys of its parameters
+    int nparams;
+    struct PwBody *outer;
 } PwBody;
 
 // A function's body starts. Its keys of self, of the module's variables and of a place reached
 // some other way are made when first needed; a local bound some other way reaches every parameter
-// (~0: the bits of parameters it does not have are never asked about).
-void *pw_body_begin(Ck *c)
+// (~0: the bits of parameters it does not have are never asked about). A literal inside a body
+// (literal) keeps the body's keys: what it does is the body's too, since it may run where that one
+// is called.
+void *pw_body_begin(Ck *c, int literal)
 {
     Pw *p = pw_of(c);
-    PwBody *b = REGION_NEW(CHECK, PwBody, 1);
-    *b = (PwBody){{p->roots.len, p->alias.len, p->pass.len, p->write.len},
-                  c->pw_self,
-                  c->pw_global,
-                  c->pw_any,
-                  c->pw_all,
-                  c->pw_fork};
-    p->depth++;
-    c->pw_all = ~0u;
-    c->pw_self = c->pw_global = c->pw_any = 0;
-    c->pw_fork = 0;
+    PwBody *b = REGION_ZNEW(CHECK, PwBody, 1);
+    b->mark[0] = p->roots.len, b->mark[1] = p->alias.len, b->mark[2] = p->pass.len,
+    b->mark[3] = p->write.len;
+    b->self = c->pw_self, b->global = c->pw_global, b->any = c->pw_any, b->all = c->pw_all;
+    b->fork = c->pw_fork;
+    b->inner = literal && p->depth;
+    b->outer = p->cur;
+    p->cur = b;
+    if (!b->inner)
+    {
+        p->depth++;
+        c->pw_all = ~0u;
+        c->pw_self = c->pw_global = c->pw_any = 0;
+        c->pw_fork = 0;
+    }
     return b;
 }
 
 // A parameter's key reaches what it is given.
 void pw_param(Ck *c, const Local *l, int param_at)
 {
-    if (l->key)
+    Pw *p = pw_of(c);
+    PwBody *b = p->cur;
+    if (b && b->inner)
     {
-        pw_of(c)->roots.data[l->key] = pw_bit(param_at);
+        for (; b->nparams < param_at && b->nparams < 29; b->nparams++)
+        {
+            b->params[b->nparams] = 0; // (a pattern)
+        }
+        if (param_at < 29)
+        {
+            b->params[b->nparams++] = l->key;
+        }
+    }
+    else if (l->key)
+    {
+        p->roots.data[l->key] = pw_bit(param_at);
     }
 }
 
@@ -281,6 +305,45 @@ void pw_body_end(Ck *c, void *body, Sym *fn)
 {
     Pw *p = pw_of(c);
     const PwBody *b = body;
+    p->cur = b->outer;
+    if (b->inner) // what it does with its own parameters is also its own: a call gives it a
+                  // reference
+    {
+        uint32_t *roots = REGION_ZNEW(CHECK, uint32_t, p->roots.len + 1);
+        for (uint32_t k = b->mark[0]; k < p->roots.len; k++)
+        {
+            roots[k] = p->roots.data[k] == ~0u ? ~0u : 0; // bound some other way: any of them
+        }
+        if (c->pw_any)
+        {
+            roots[c->pw_any] = ~0u;
+        }
+        for (int i = 0; i < b->nparams; i++)
+        {
+            if (b->params[i])
+            {
+                roots[b->params[i]] = pw_bit(i);
+            }
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (uint32_t k = b->mark[1]; k < p->alias.len; k++)
+            {
+                uint32_t r = roots[p->alias.data[k].dst] | roots[p->alias.data[k].src];
+                if (r != roots[p->alias.data[k].dst])
+                {
+                    roots[p->alias.data[k].dst] = r;
+                    changed = 1;
+                }
+            }
+        }
+        if (fn)
+        {
+            pw_body_facts(c, b, fx_num(c, fn), roots);
+        }
+        return;
+    }
     // Keys are made in the order of the text, and a value mostly names what was bound before it:
     // one pass in order closes them, and a second finds nothing new (an assignment to a local
     // declared earlier can take one more).
