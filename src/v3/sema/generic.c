@@ -27,6 +27,9 @@ struct GenericInfo
     uint32_t nparams; // how many parameters in all
     uint32_t nvar;    // the type variables the parameters name (types[n .. n + nvar) of a Spec)
     const Node *var[GEN_PARAMS]; // the first place that names each
+    uint32_t nfn;                // the parameters `f: function(T): U`: a function the call gives
+    const Node *fparam[GEN_PARAMS];
+    uint32_t findex[GEN_PARAMS];
 };
 
 struct Spec
@@ -36,6 +39,7 @@ struct Spec
     const GenericInfo *g;    // what is bound
     TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS]; // the length each `[]T` parameter was made for
+    Sym *fns[GEN_PARAMS];    // the function each `function(...)` parameter was given
     uint32_t depth;          // specializations made inside one another down to this one
     uint8_t queued;
 };
@@ -61,7 +65,12 @@ uint32_t spec_clause(const Ck *c, uint32_t i)
     for (uint32_t k = 0; k < m->r.syms.len && m->r.syms.data[k] != of; k++)
     {
         const Sym *o = m->r.syms.data[k];
-        rank += o->kind == SYM_METHOD && o->owner == of->owner && o->len == of->len &&
+        int goes_on = 0; // only a definition with a pattern goes on to the next: others are overloads
+        for (const Node *p = o->kind == SYM_METHOD ? fn_params((Ck *)c, o) : NULL; p; p = p->next)
+        {
+            goes_on |= (p->flags & AST_F_PATTERN) != 0;
+        }
+        rank += goes_on && o->owner == of->owner && o->len == of->len &&
                 !memcmp(o->name, of->name, of->len);
     }
     return rank;
@@ -110,10 +119,29 @@ int spec_length_param(const Spec *sp, const Mod *home, const Node *param)
     return 0;
 }
 
-// `xs.len` of `xs: []T` in a specialization: the length it was made for (context.md §64).
+// The function a `function(...)` parameter of a specialization was given (its type is that
+// function's), or NULL when the parameter is no such one.
+Sym *spec_function_param(const Spec *sp, const Mod *home, const Node *param)
+{
+    if (home != sp->home)
+    {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < sp->g->nfn; i++)
+    {
+        if (sp->g->fparam[i] == param)
+        {
+            return sp->fns[i];
+        }
+    }
+    return NULL;
+}
+
+// `xs.len` of `xs: []T` in a specialization: the length it was made for (context.md §64). Read
+// in its body, or in its signature (`[xs.len]U`, the binding of the call that makes it).
 int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out)
 {
-    const Spec *sp = c->fn ? spec_of(c, c->fn) : NULL;
+    const Spec *sp = c->binding ? c->binding : c->fn ? spec_of(c, c->fn) : NULL;
     if (!sp || home != sp->home || target->kind != AST_Ident)
     {
         return 0;
@@ -123,6 +151,25 @@ int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out)
         if (same_text(home, sp->g->lparam[i]->tok, target->tok))
         {
             *out = sp->lens[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Is fn given what a literal captures: its own captures, or a function it was made for that has
+// some? Such a call is no jump in every backend (the captures go with it).
+int fn_takes_captures(Ck *c, const Sym *fn)
+{
+    if (fn->flags & SYM_F_CAPTURES)
+    {
+        return 1;
+    }
+    const Spec *sp = spec_of(c, (Sym *)fn);
+    for (uint32_t i = 0; sp && i < sp->g->nfn; i++)
+    {
+        if (sp->fns[i]->flags & SYM_F_CAPTURES)
+        {
             return 1;
         }
     }
@@ -222,8 +269,19 @@ static int vars_in(Ck *c, const Mod *home, const Node *t, GenericInfo *g, int de
     }
     switch (t->kind)
     {
-    case AST_TypeFunc:
-        return 0;
+    case AST_TypeFunc: // a function type: the variables its parameters and result name
+        if (!home->in_std) // (a function given while compiling: only std's are made here yet)
+        {
+            return 0;
+        }
+        for (const Node *a = t->TypeFunc.params; a; a = a->next)
+        {
+            if (!vars_in(c, home, a, g, depth + 1))
+            {
+                return 0;
+            }
+        }
+        return vars_in(c, home, t->TypeFunc.result, g, depth + 1);
     case AST_TypeApply:
         for (const Node *a = t->TypeApply.args; a; a = a->next)
         {
@@ -347,7 +405,21 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             }
         }
     }
-    for (const Node *p = fn_params(c, fn); p && !home->in_std; p = p->next) // (std's: as before)
+    uint32_t place = 0;
+    for (const Node *p = fn_params(c, fn); p && home->in_std; p = p->next, place++)
+    {
+        if (!(p->flags & AST_F_PATTERN) && p->Param.type && p->Param.type->kind == AST_TypeFunc)
+        {
+            if (g->nfn == GEN_PARAMS)
+            {
+                return NULL;
+            }
+            g->fparam[g->nfn] = p;
+            g->findex[g->nfn++] = place;
+        }
+    }
+    // (std's own type variables stay out, but for a function that takes a function: array.modal's)
+    for (const Node *p = fn_params(c, fn); p && (!home->in_std || g->nfn); p = p->next)
     {
         if (!(p->flags & AST_F_PATTERN) && p->Param.type && !vars_in(c, home, p->Param.type, g, 0))
         {
@@ -371,7 +443,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             g->lindex[g->nlen++] = at;
         }
     }
-    if (!g->n && !g->nlen && !g->nvar)
+    if (!g->n && !g->nlen && !g->nvar && !g->nfn)
     {
         return NULL;
     }
@@ -387,6 +459,10 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         for (uint32_t i = 0; i < g->n; i++)
         {
             is_bound |= g->param[i] == p;
+        }
+        for (uint32_t i = 0; i < g->nfn; i++)
+        {
+            is_bound |= g->fparam[i] == p; // a function: the call gives it
         }
         if (is_bound)
         {
@@ -447,12 +523,19 @@ int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out)
 TypeId sym_param_type(Ck *c, Sym *fn, const Node *param)
 {
     const Spec *saved = c->binding;
+    uint32_t saved_id = c->spec_id;
     if (!fn_is_literal(fn))
     {
         c->binding = spec_of(c, fn);
     }
+    else if (fn->home_spec != c->spec_id) // a literal given to a specialization: what it knows is
+    {                                       // kept where its body is written
+        c->spec_id = fn->home_spec;
+        c->binding = fn->home_spec ? c->specs.data[fn->home_spec - 1] : NULL;
+    }
     TypeId t = param_type(c, home_of_fn(c, fn), param, fn->owner, 0);
     c->binding = saved;
+    c->spec_id = saved_id;
     return t;
 }
 
@@ -490,7 +573,7 @@ TypeId argument_type(Ck *c, const Node *a)
 }
 
 static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
-                      uint32_t at);
+                      Sym *const *fns, uint32_t at);
 
 // A clause set made once per type: the clause a pattern that does not match goes on to is made
 // for the same types and lengths (each of its bindings is matched by its parameter's place, a type
@@ -498,7 +581,12 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
 static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
 {
     Sym *next = sp->of->next_overload;
-    if (!next || next->kind != SYM_METHOD)
+    int clauses = 0; // a pattern is what goes on to the next definition: another is an overload
+    for (const Node *p = fn_params(c, sp->of); p; p = p->next)
+    {
+        clauses |= (p->flags & AST_F_PATTERN) != 0;
+    }
+    if (!next || next->kind != SYM_METHOD || !clauses)
     {
         return;
     }
@@ -510,6 +598,7 @@ static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
     const GenericInfo *g = sp->g;
     TypeId types[GEN_PARAMS];
     uint32_t lens[GEN_PARAMS];
+    Sym *fns[GEN_PARAMS];
     Mod *home = sp->home;
     int found = 1;
     for (uint32_t j = 0; j < ng->n && found; j++)
@@ -548,17 +637,30 @@ static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
             }
         }
     }
-    sp->fn->next_overload = found ? spec_made(c, next, ng, types, lens, at) : NULL;
+    for (uint32_t j = 0; j < ng->nfn && found; j++)
+    {
+        found = 0;
+        for (uint32_t i = 0; i < g->nfn && !found; i++)
+        {
+            if (g->findex[i] == ng->findex[j])
+            {
+                fns[j] = sp->fns[i];
+                found = 1;
+            }
+        }
+    }
+    sp->fn->next_overload = found ? spec_made(c, next, ng, types, lens, fns, at) : NULL;
 }
 
 static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
-                      uint32_t at)
+                      Sym *const *fns, uint32_t at)
 {
     for (uint32_t i = 0; i < c->specs.len; i++)
     {
         Spec *s = c->specs.data[i];
         if (s->of == fn && !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
-            !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)))
+            !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)) &&
+            !memcmp(s->fns, fns, g->nfn * sizeof(Sym *)))
         {
             return s->fn;
         }
@@ -580,6 +682,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->depth = depth;
     memcpy(sp->types, types, (g->n + g->nvar) * sizeof(TypeId));
     memcpy(sp->lens, lens, g->nlen * sizeof(uint32_t));
+    memcpy(sp->fns, fns, g->nfn * sizeof(Sym *));
     Sym *made = REGION_ZNEW(CHECK, Sym, 1);
     *made = *fn;
     made->fx = 0;
@@ -706,6 +809,10 @@ static int infer_variables(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t 
             ck_note_out(c, OUT_TYPEFNS); // an argument of a type not known here may give it
             return 0;
         }
+        if (*slot == T_NONE && g->nfn)
+        {
+            continue; // a function given may give it, by its result
+        }
         if (*slot == T_NONE)
         {
             ck_error(c, DIAG_GENERIC_VARIABLE_UNGIVEN, at, fn_name(fn),
@@ -716,10 +823,117 @@ static int infer_variables(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t 
     return 1;
 }
 
+// The function a call gives to the parameter `f: function(T): U` (a name, or a literal written
+// there), made once per function given. The literal's parameters are typed by the signature
+// (`v: v * 2` with T known), and what the function gives names the variables its signature has
+// left (U). Its parameters and result must be the signature's (docs/comptime.md §61). NULL after
+// saying what is wrong.
+#define WANT_MAX 16
+static Sym *function_argument(Ck *c, Sym *fn, GenericInfo *g, uint32_t j, Node *a, TypeId *types)
+{
+    Mod *home = home_of_fn(c, fn);
+    const Node *ft = g->fparam[j]->Param.type;
+    Spec tmp = {0}; // the variables as this call binds them so far
+    tmp.home = home;
+    tmp.g = g;
+    memcpy(tmp.types, types, (g->n + g->nvar) * sizeof(TypeId));
+    const Spec *old = c->binding;
+    TypeId want[WANT_MAX];
+    uint32_t nwant = 0;
+    c->binding = &tmp;
+    for (const Node *t = ft->TypeFunc.params; t && nwant < WANT_MAX; t = t->next)
+    {
+        want[nwant++] = resolve_type(c, home, t, fn->owner, 0);
+    }
+    TypeId want_ret = resolve_type(c, home, ft->TypeFunc.result, fn->owner, 0);
+    c->binding = old;
+    if (a->kind == AST_FnLit)
+    {
+        uint32_t i = 0;
+        const Node *wt = ft->TypeFunc.params;
+        for (const Node *q = a->kid[0]; q && wt; q = q->next, wt = wt->next, i++)
+        {
+            if (q->Param.type || (q->flags & AST_F_PATTERN) || i >= nwant || want[i] != T_NONE)
+            {
+                continue;
+            }
+            for (uint32_t v = 0; v < g->nvar; v++) // a variable of the parameter no argument gave
+            {
+                if (types[g->n + v] == T_NONE && type_names(home, wt, g->var[v]))
+                {
+                    ck_error(c, DIAG_GENERIC_FUNCTION_VARIABLE, q->tok, fn_name(fn),
+                             ck_text(home, g->var[v]->tok), ck_text(c->m, q->tok), NULL);
+                    return NULL;
+                }
+            }
+        }
+        i = 0;
+        for (const Node *q = a->kid[0]; q; q = q->next, i++)
+        {
+            if (!q->Param.type && !(q->flags & AST_F_PATTERN) && i < nwant)
+            {
+                ck_info(c, q, 1)->type = want[i]; // `x: ...`: x is what the signature says
+            }
+        }
+    }
+    TypeId got = (a->kind == AST_FnLit || a->kind == AST_Ident) ? check_expr(c, a) : T_NONE;
+    Sym *given = type_kind(&c->ts, got) == T_FUNC ? type_symbol(&c->ts, got) : NULL;
+    if (!given)
+    {
+        ck_error(c, DIAG_GENERIC_FUNCTION_ARGUMENT, a->tok, fn_name(fn), NULL, NULL, NULL);
+        return NULL;
+    }
+    uint32_t i = 0;
+    const Node *gp = fn_params(c, given);
+    for (; gp && i < nwant; gp = gp->next, i++)
+    {
+        TypeId pt = sym_param_type(c, given, gp);
+        if (pt != want[i] && !(gp->flags & AST_F_PATTERN))
+        {
+            ck_error(c, DIAG_GENERIC_FUNCTION_PARAM_TYPE, a->tok, fn_name(fn), ck_type(c, pt),
+                     ck_type(c, want[i]), NULL);
+            return NULL;
+        }
+    }
+    if (gp || i != nwant)
+    {
+        char *have = REGION_NEW(CHECK, char, 12), *wants = REGION_NEW(CHECK, char, 12);
+        snprintf(have, 12, "%u", i + (gp ? 1 : 0));
+        snprintf(wants, 12, "%u", nwant);
+        ck_error(c, DIAG_GENERIC_FUNCTION_PARAM_COUNT, a->tok, fn_name(fn), have, wants, NULL);
+        return NULL;
+    }
+    TypeId gr = fn_ret_type(c, given);
+    if (want_ret == T_NONE && ft->TypeFunc.result) // a variable its result names: the function gives it
+    {
+        for (uint32_t v = 0; v < g->nvar; v++)
+        {
+            TypeId *slot = &types[g->n + v];
+            TypeId t = *slot == T_NONE
+                           ? infer_var(c, home, ft->TypeFunc.result, gr == T_INT_LIT ? T_INT : gr,
+                                       g->var[v])
+                           : T_NONE;
+            *slot = t != T_NONE ? t : *slot;
+        }
+        memcpy(tmp.types, types, (g->n + g->nvar) * sizeof(TypeId));
+        c->binding = &tmp;
+        want_ret = resolve_type(c, home, ft->TypeFunc.result, fn->owner, 0);
+        c->binding = old;
+    }
+    if (want_ret != T_VOID && want_ret != T_NONE && gr != T_NONE && !fits(c, gr, want_ret))
+    {
+        ck_error(c, DIAG_GENERIC_FUNCTION_RESULT, a->tok, fn_name(fn), ck_type(c, gr),
+                 ck_type(c, want_ret), NULL);
+        return NULL;
+    }
+    return given;
+}
+
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
 {
     TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS];
+    Sym *fns[GEN_PARAMS];
     int ok = 1;
     for (uint32_t j = 0; j < g->n; j++)
     {
@@ -761,7 +975,26 @@ Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
         lens[j] = type_len(&c->ts, got);
     }
     ok = ok && infer_variables(c, fn, g, args, at, types);
-    return ok ? spec_made(c, fn, g, types, lens, at) : NULL;
+    for (uint32_t j = 0; j < g->nfn && ok; j++) // a function: typed by the others, then it gives
+    {
+        Node *a = args;
+        for (uint32_t i = 0; a && i < g->findex[j]; i++)
+        {
+            a = a->next;
+        }
+        fns[j] = a ? function_argument(c, fn, g, j, a, types) : NULL;
+        ok = fns[j] != NULL;
+    }
+    for (uint32_t v = 0; v < g->nvar && ok && g->nfn; v++) // (what the functions did not give)
+    {
+        if (types[g->n + v] == T_NONE)
+        {
+            ck_error(c, DIAG_GENERIC_VARIABLE_UNGIVEN, at, fn_name(fn),
+                     ck_text(home_of_fn(c, fn), g->var[v]->tok), NULL, NULL);
+            ok = 0;
+        }
+    }
+    return ok ? spec_made(c, fn, g, types, lens, fns, at) : NULL;
 }
 
 // Each specialization made, checked once, where its generic is written, after the last body (and

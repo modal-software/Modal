@@ -711,6 +711,47 @@ static int fill_contexts(Ck *c, Sym *fn, uint32_t at)
     return 1;
 }
 
+// Overloads of one count told apart by the function they are given (study, I1): a literal of one
+// parameter fits `function(T)`, one of two `function(u64, T)` (`xs.each(x: ...)`, `xs.each((i, x):
+// ...)`). The first definition, in the order written, every literal fits; NULL when no argument is
+// a literal given to a `function(...)`, or none fits (the usual way decides).
+static Sym *select_by_literals(Ck *c, const Node *args, Sym *first, int argc)
+{
+    int literals = 0;
+    for (const Node *a = args; a; a = a->next)
+    {
+        literals += a->kind == AST_FnLit;
+    }
+    if (!literals || !first->next_overload)
+    {
+        return NULL;
+    }
+    for (Sym *s = first; s; s = s->kind == SYM_METHOD ? s->next_overload : NULL)
+    {
+        if (s->kind != SYM_METHOD || arity_of(c, s) != argc)
+        {
+            continue;
+        }
+        int ok = 1, told = 0;
+        const Node *p = fn_params(c, s);
+        for (const Node *a = args; a && p && ok; a = a->next, p = p->next)
+        {
+            const Node *pt = p->Param.type;
+            if (a->kind != AST_FnLit || !pt || pt->kind != AST_TypeFunc)
+            {
+                continue;
+            }
+            told = 1;
+            ok = count_list(a->kid[0]) == count_list(pt->TypeFunc.params);
+        }
+        if (ok && told)
+        {
+            return s;
+        }
+    }
+    return NULL;
+}
+
 TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
 {
     if (call->flags & AST_F_STAGED)
@@ -719,8 +760,12 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     }
     Node *args = call->Call.args;
     int argc = count_list(args);
-    Sym *fn;
-    if (typed_overloads(c, first, argc))
+    Sym *fn = select_by_literals(c, args, first, argc);
+    if (fn)
+    {
+        // `xs.each(x: ...)` or `xs.each((i, x): ...)`: the literal's parameter count told which
+    }
+    else if (typed_overloads(c, first, argc))
     {
         // overloads of one arity are told by the types of the arguments
         TypeId types[64];
@@ -814,7 +859,13 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
         fn = specialize(c, fn, g, args, at);
         if (!fn)
         {
-            check_args(c, args, NULL, NULL, 0);
+            for (Node *a = args; a; a = a->next)
+            {
+                if (a->kind != AST_FnLit)
+                {
+                    check_expr(c, a); // (a literal is typed by the call that was reported: not again)
+                }
+            }
             return T_NONE;
         }
     }
@@ -1206,6 +1257,11 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_MISSING)
         {
+            const NodeInfo *made = ck_info(c, callee, 0);
+            if (made && made->ref && made->ref->kind == SYM_METHOD)
+            {
+                return call_function(c, n, tok, made->ref); // a stage made into a call
+            }
             report_missing(c, tok, 1);
             check_args(c, args, NULL, NULL, 0);
             return T_NONE;
