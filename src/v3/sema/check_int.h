@@ -114,6 +114,7 @@ struct Ck
     int returning_ref; // checking `return &point{ ... }`: built in self's storage
     int local_ref;     // checking a local's `&point{ ... }`: built in this function's frame
     uint32_t body_base; // where the locals of the function's body start (after its parameters)
+    uint32_t fn_base;   // its first local
     // domain configuration read once per module
     uint32_t depth;
 };
