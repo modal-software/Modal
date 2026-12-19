@@ -211,3 +211,62 @@ int check_immutable_target(Ck *c, Node *assign, const Node *t)
              NULL, NULL);
     return 1;
 }
+
+// G1: the branches of a fork share what they are given: a branch reads it, never writes it. A write
+// whose path goes through a pointer, self, a module's variable or a place reached some other way
+// (`f().x = v`) is memory the other branches may see.
+void fork_assign(Ck *c, const Node *target, uint32_t tok)
+{
+    if (!c->pw_fork)
+    {
+        return;
+    }
+    int through = 0;
+    for (const Node *t = target;;)
+    {
+        if (t->kind == AST_Index || t->kind == AST_Selector)
+        {
+            const Node *of = t->kind == AST_Index ? t->Index.target : t->Selector.target;
+            through |= type_kind(&c->ts, type_at(c, of)) == T_PTR;
+            t = of;
+        }
+        else if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR) // `*p = v`
+        {
+            through = 1;
+            t = t->UnaryOp.operand;
+        }
+        else if (t->kind == AST_Ident && ck_tok_is(c->m, t->tok, "self") && c->has_self)
+        {
+            through |= t != target; // a field of self: the caller's
+            break;
+        }
+        else if (t->kind == AST_Ident && local_named(c, t))
+        {
+            break;
+        }
+        else if (t->kind == AST_Ident)
+        {
+            const Sym *s = ref_of(c, t); // a module variable is everyone's
+            through |= s && (s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner && (s->flags & SYM_F_MUT);
+            break;
+        }
+        else
+        {
+            through = 1; // a place reached some other way (`f().x = v`)
+            break;
+        }
+    }
+    if (through)
+    {
+        ck_error(c, DIAG_FORK_WRITES, tok, NULL, NULL, NULL, NULL);
+    }
+}
+
+// G1: a system call is made in an order; in a branch of a fork it has none.
+void fork_sys_call(Ck *c, uint32_t at)
+{
+    if (c->pw_fork)
+    {
+        ck_error(c, DIAG_FORK_SYS_CALL, at, NULL, NULL, NULL, NULL);
+    }
+}

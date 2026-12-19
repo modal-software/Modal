@@ -345,3 +345,7 @@ DIAG(ASSIGN_WORDS_NOT_FIELD, 1, "only a slice a field holds has its `.len` and `
 DIAG(ASSIGN_WORDS_IMMUTABLE, 1, "'{0}' is immutable (declared `{0}: T`). Declare it type-first, to assign to its `.len` and `.at`")
 DIAG(ASSIGN_WORDS_FIT, 1, "cannot assign {0} to a slice's {1} (a u64)")
 DIAG(ASSIGN_HEAP, 1, "'{0}' is an array whose length is known when it runs: its elements are written (`{0}[i] = v`), and it is never assigned")
+
+// ---- G1: the branches of a fork
+DIAG(FORK_WRITES, 1, "a branch of a fork writes here, to memory it may share with the other branches: the branches only read what they share; write after the fork")
+DIAG(FORK_SYS_CALL, 1, "a system call is made in an order, and this one is in a branch of a fork: make it before or after the fork")

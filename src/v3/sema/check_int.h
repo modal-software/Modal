@@ -115,6 +115,7 @@ struct Ck
     int local_ref;     // checking a local's `&point{ ... }`: built in this function's frame
     uint32_t body_base; // where the locals of the function's body start (after its parameters)
     uint32_t fn_base;   // its first local
+    int pw_fork;        // checking a branch of a fork: it only reads what it shares (G1)
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -237,6 +238,8 @@ int place_field(Ck *c, const Node *place);
 int immutable_root(Ck *c, const Node *id, const Node **ident);
 void no_kept_write_ref(Ck *c, const Node *value);
 int check_immutable_target(Ck *c, Node *assign, const Node *target);
+void fork_assign(Ck *c, const Node *target, uint32_t tok); // G1: a write in a branch of a fork
+void fork_sys_call(Ck *c, uint32_t at);                    // G1: a system call in a branch
 
 // ---- unions, U2 (unions.c)
 int union_sym(const Sym *s);

@@ -1049,6 +1049,7 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_SYMBOL && is_std_path(c, sym, "call", "sys"))
         {
+            fork_sys_call(c, tok);
             ck_note_out(c, OUT_COMPTIME_CALL);
             check_args(c, args, NULL, NULL, 0);
             return T_I64;
@@ -1520,6 +1521,34 @@ static Sym *field_named(Sym *st, const Mod *m, uint32_t tok)
     return NULL;
 }
 
+// `bytes.{ grow: grow }` is `grow(bytes)` as the parser reads it; when `grow` names no function in
+// scope but a method of bytes' struct, it is `bytes.grow()`.
+static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
+{
+    Node *fn = value->kind == AST_Call ? value->Call.callee : NULL, *recv = value->Call.args;
+    if (!fn || !recv || recv->next || fn->kind != AST_Ident || recv->kind != AST_Ident ||
+        recv->tok >= lit_tok)
+    {
+        return;
+    }
+    Sym *sym;
+    TypeId type;
+    if (find_name(c, fn->tok, &sym, &type) != NAME_MISSING)
+    {
+        return;
+    }
+    Local *l = local_named(c, recv);
+    Sym *st = l ? struct_of(c, l->type) : NULL;
+    const Token *t = ck_tok(c->m, fn->tok);
+    Sym *m = st ? scope_find(st->members, c->m->unit.src + t->start, t->len) : NULL;
+    if (m && m->kind == SYM_METHOD)
+    {
+        Node *sel = node_make(AST_Selector, fn->tok, recv, NULL);
+        value->Call.callee = sel; // `grow(bytes)` becomes `bytes.grow()`
+        value->Call.args = NULL;
+    }
+}
+
 static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
 {
     if (n->StructLit.type) // a type function's struct
@@ -1571,10 +1600,7 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
             return T_NONE;
         }
     }
-    if (n->aux)
-    {
-        ck_note_out(c, OUT_VIEWS); // a fork: its branches only read what they share (G1, below)
-    }
+    int fork = n->aux != 0; // `bytes.summary{ crc: crc32 }`, `bytes.{ crc: crc32 }` (parse_fork)
     if (union_sym(s))
     {
         char *sides = REGION_NEW(CHECK, char, 256);
@@ -1594,8 +1620,14 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
             check_expr(c, f->FieldInit.value);
             continue;
         }
+        if (fork)
+        {
+            fork_method(c, f->FieldInit.value, n->tok);
+        }
+        c->pw_fork += fork; // a branch: it only reads what it shares
         c->expect = field ? symbol_type(c, field) : T_NONE; // `outer{ inner: v.{ ... } }`
         TypeId vt = check_expr(c, f->FieldInit.value);
+        c->pw_fork -= fork;
         if (!field)
         {
             ck_error(c, DIAG_LITERAL_NO_FIELD, f->tok, sname, ck_text(c->m, f->tok), NULL, NULL);
@@ -1957,6 +1989,7 @@ static void check_assign(Ck *c, Node *n)
     TypeId vt = check_expr(c, value);
     no_kept_write_ref(c, value);
     assign_moves_and_views(c, t, value, target);
+    fork_assign(c, t, n->tok);
     int li = -1;
     const Node *named = t->kind == AST_Index ? t->Index.target : t;
     if (named->kind == AST_Ident)
@@ -2414,6 +2447,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     uint32_t saved_locals = c->locals.len, saved_base = c->block_base;
     int saved_mv_on = c->mv_on, saved_heap_on = c->heap_on;
     uint32_t saved_loop = c->loop_base, saved_body = c->body_base, saved_fn_base = c->fn_base;
+    int saved_fork = c->pw_fork;
+    c->pw_fork = 0;
     c->mv_on = c->heap_on = 0;
     c->loop_base = 0;
     c->body_base = UINT32_MAX; // (the parameters' block is the function's: see push_local)
@@ -2484,6 +2519,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     }
     c->locals.len = saved_locals;
     c->block_base = saved_base;
+    c->pw_fork = saved_fork;
     c->mv_on = saved_mv_on;
     c->heap_on = saved_heap_on;
     c->loop_base = saved_loop;
