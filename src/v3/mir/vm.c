@@ -139,7 +139,7 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
     do                                                                                             \
     {                                                                                              \
         f = &p->funcs[(func)];                                                                     \
-        size_t need = (size_t)f->nregs * 8 + (size_t)f->nframe + 32;                               \
+        size_t need = ((size_t)f->nregs * 8 + (size_t)f->nframe + 32 + 15) & ~(size_t)15;          \
         if (vm->sp + need > vm->mem + vm->mem_len - VM_PAD)                                        \
         {                                                                                          \
             vm->depth = base_depth;                                                                \
