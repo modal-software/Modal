@@ -1,0 +1,11 @@
+-- A function given to std's array stages (study, I1) must be the signature's: what it takes, how many, and what it gives.
+print := import("std").io.print
+u64 narrow(x: u8): u64(x)
+main(): u8 {
+    [4]u32 xs
+    xs.(each(5))
+    ys := xs.(map(narrow))
+    xs.(each((a, b, c): print(a)))
+    n := xs.(find(v: v)).(nil: 0)
+    return 0
+}
