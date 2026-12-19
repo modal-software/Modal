@@ -60,6 +60,7 @@ typedef struct
 
 void types_init(Types *ts); // into REGION_CHECK
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref);
+TypeId type_find(const Types *ts, TypeKind kind, uint32_t ref); // read only: T_NONE if never made
 TypeId type_sym(Types *ts, TypeKind kind, Sym *s); // a struct, function or type, by its symbol
 TypeId type_array(Types *ts, TypeId elem, uint32_t len);
 static inline TypeKind type_kind(const Types *ts, TypeId t)

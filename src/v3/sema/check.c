@@ -957,6 +957,7 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
             ck_error(c, DIAG_QUERY_UNSIZED, arg->tok, what, NULL, NULL, NULL);
             return T_NONE;
         }
+        set_type(c, arg, t); // (the lowering reads what it describes there)
         return type_sym(&c->ts, T_STRUCT, st);
     }
     NodeInfo *info = ck_info(c, call, 1);

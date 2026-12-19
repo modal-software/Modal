@@ -234,6 +234,10 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
                 pend[npend++] = A;
             }
             break;
+        case MIR_sys: // the compiler's own run has no system to call
+            npend = 0;
+            vm->depth = depth;
+            return stop_with(vm, MVM_UNKNOWN, fn);
         case MIR_call:
         case MIR_callg:
         {
@@ -305,6 +309,7 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             memset((void *)(uintptr_t)A, 0, (size_t)K);
             break;
         case MIR_trap:
+        case MIR_trap_str:
         {
             // the nearest boundary of this run takes the stop: it comes back there, as its kind
             int64_t kind = p->kinds ? p->kinds[K] : 0;
@@ -316,6 +321,34 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             if (d == base_depth)
             {
                 vm->trap_msg = (uint32_t)K;
+                vm->trap_dyn = 0;
+                if (i->op == MIR_trap_str) // the text has parts only this run knows (pairs in pend)
+                {
+                    size_t at = 0, cap = sizeof(vm->trap_text) - 1;
+                    uint32_t nd = npend / 2;
+                    for (uint32_t j = 0; j <= nd; j++)
+                    {
+                        const char *m = p->msgs[K + j];
+                        size_t ml = strlen(m);
+                        ml = ml < cap - at ? ml : cap - at;
+                        memcpy(vm->trap_text + at, m, ml);
+                        at += ml;
+                        if (j < nd)
+                        {
+                            uint64_t len = (uint64_t)pend[2 * j + 1];
+                            len = len < cap - at ? len : cap - at;
+                            if (!MEM_OK((uint64_t)pend[2 * j], len))
+                            {
+                                vm->depth = depth;
+                                return stop_with(vm, MVM_MEMORY, fn);
+                            }
+                            memcpy(vm->trap_text + at, (const void *)(uintptr_t)pend[2 * j], len);
+                            at += len;
+                        }
+                    }
+                    vm->trap_text[at] = 0;
+                    vm->trap_dyn = 1;
+                }
                 vm->depth = depth;
                 return stop_with(vm, MVM_TRAP, fn);
             }

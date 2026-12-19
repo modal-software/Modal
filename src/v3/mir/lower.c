@@ -772,6 +772,26 @@ static Val bytes_val(Lw *w, const uint8_t *bytes, uint32_t len)
     return (Val){T_STR, slot, 1};
 }
 
+// The place of a call as text, `path:line:col: f(args)`: what the compiler gives a `site` parameter.
+static Val site_val(Lw *w, const Node *call)
+{
+    const Mod *m = w->f.m;
+    uint32_t tok = call->Call.callee->tok;
+    const Token *t = &m->unit.toks[tok];
+    const char *from = m->unit.src + t->start, *to = from + t->len;
+    const Token *open = t + 1;
+    if (open->kind == TOK_LPAREN && open->match)
+    {
+        to = m->unit.src + m->unit.toks[open->match].start + 1;
+    }
+    uint32_t line, col;
+    diag_position(m->file, t->start, &line, &col);
+    size_t n = strlen(m->unit.path) + (size_t)(to - from) + 32;
+    char *s = REGION_NEW(PROG, char, n);
+    int k = snprintf(s, n, "%s:%u:%u: %.*s", m->unit.path, line, col, (int)(to - from), from);
+    return bytes_val(w, (const uint8_t *)s, (uint32_t)k);
+}
+
 static Val string_val(Lw *w, const Node *n)
 {
     uint32_t len;
@@ -867,6 +887,10 @@ typedef enum
     CALL_CONVERT,
     CALL_SYSPUT,
     CALL_ASSERT, // the compiler's own run: std's assert, as a stop
+    CALL_SYSCALL, // std.sys.call
+    CALL_ANYCAST, // `point(a)` of an *any
+    CALL_TYPEOF, // `typeof(x)`: x's descriptor
+    CALL_TRAP,   // `trap(...)` and `panic(...)`: strings to the error output, then a stop
     CALL_OTHER
 } CallKind;
 
@@ -904,6 +928,8 @@ static TokenKind tok_kind(const Lw *w, uint32_t tok)
     return (TokenKind)tok_at(w->f.m->unit.toks, tok)->kind;
 }
 
+static int is_any_ptr(Lw *w, TypeId t);
+
 // What a call is: one place decides it, for the reach pass and for the lowering alike.
 static Callee callee_of(Lw *w, const Node *call)
 {
@@ -940,6 +966,19 @@ static Callee callee_of(Lw *w, const Node *call)
             {
                 r.kind = CALL_CONVERT;
             }
+            else if (is_word(w, c->tok, "trap") || is_word(w, c->tok, "panic"))
+            {
+                r.kind = CALL_TRAP;
+            }
+            else if (is_word(w, c->tok, "typeof"))
+            {
+                r.kind = CALL_TYPEOF;
+            }
+            return r;
+        }
+        if (is_word(w, c->tok, "panic") && s->kind == SYM_IMPORT && !typed_target(w->t, s))
+        {
+            r.kind = CALL_TRAP; // `panic := import("std").panic`
             return r;
         }
         if (typed_is_std(w->t, s, "io", "print"))
@@ -952,7 +991,18 @@ static Callee callee_of(Lw *w, const Node *call)
             r.kind = CALL_SYSPUT;
             return r;
         }
+        if (typed_is_std(w->t, s, "sys", "call"))
+        {
+            r.kind = CALL_SYSCALL;
+            return r;
+        }
         Sym *target = typed_target(w->t, s);
+        if (((s->kind == SYM_STRUCT) || (target && target->kind == SYM_STRUCT)) && argc == 1 &&
+            is_any_ptr(w, typed_type(w->t, call->Call.args)))
+        {
+            r.kind = CALL_ANYCAST;
+            return r;
+        }
         if (target && target->kind == SYM_METHOD && target->len == 6 &&
             !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
         {
@@ -1144,10 +1194,6 @@ static void reach_from(Lw *w, uint32_t first)
     for (uint32_t i = first; i < w->fns.len; i++)
     {
         Sym *s = w->fns.data[i].sym;
-        if (w->ct && typed_mod(w->t, s->unit)->in_std)
-        {
-            unsupported(w, "a function of std (its body is not checked here)");
-        }
         const Node *f = typed_fn_node(s);
         if (!f->kid[1])
         {
@@ -1458,9 +1504,19 @@ static Place struct_base(Lw *w, const Node *target)
     return lower_place(w, target);
 }
 
+static int body_of(Lw *w, const Node *parent, const Node *target, Place *out, TypeId *base);
+
 static Place field_place(Lw *w, const Node *n)
 {
     Sym *field = typed_ref(w->t, n);
+    Place bp;
+    TypeId base;
+    if (!field && body_of(w, n, n->Selector.target, &bp, &base) && is_slice(w, base) &&
+        (is_word(w, n->tok, "len") || is_word(w, n->tok, "at")))
+    {
+        // `xs.len = n`, `xs.at = p`: a word of the slice a struct's body holds
+        return place_mem(place_addr(w, bp), is_word(w, n->tok, "len") ? 8 : 0, T_U64);
+    }
     if (!field || field->kind != SYM_FIELD || !field->owner)
     {
         unsupported(w, "a member that is not a field");
@@ -2118,9 +2174,153 @@ static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type)
     return w->f.sym && w->f.sym->spec && (*type = typed_bound(w->t, w->f.m, id->tok)) != T_NONE;
 }
 
+// ---- type descriptors: `typeof(x)` (std.type) ---------------------------------------------------
+
+// Is `t` std's `*any`: a reference that carries the descriptor of what it points to?
+static int is_any_ptr(Lw *w, TypeId t)
+{
+    if (type_kind(w->ts, t) != T_PTR)
+    {
+        return 0;
+    }
+    Sym *st = typed_struct_of(w->t, t);
+    return st && st->name && st->len == 3 && !memcmp(st->name, "any", 3) && typed_mod(w->t, st->unit)->in_std;
+}
+
+// Is `n` (parens skipped) a `typeof(x)` of a type known while compiling? Then `*t` is that type: x's
+// type, or the type x names. (An *any's is read at run time: not here.)
+static int typeof_static(Lw *w, const Node *n, TypeId *t)
+{
+    while (n->kind == AST_ParenGroup)
+    {
+        n = n->ParenGroup.expr;
+    }
+    if (n->kind != AST_Call || n->Call.callee->kind != AST_Ident || !n->Call.args || n->Call.args->next ||
+        !is_word(w, n->Call.callee->tok, "typeof") || typed_ref(w->t, n->Call.callee) ||
+        var_find(w, n->Call.callee->tok))
+    {
+        return 0;
+    }
+    const Node *arg = n->Call.args;
+    TypeId at = typed_type(w->t, arg), given;
+    if (arg->kind == AST_Ident && !var_find(w, arg->tok) && typed_param_name_is_type(w, arg, &given))
+    {
+        at = given; // `typeof(T)`: the type the call gave
+    }
+    else if (type_kind(w->ts, at) == T_TYPE)
+    {
+        at = type_find(w->ts, T_STRUCT, type_ref(w->ts, at)); // (the check made it)
+    }
+    if (at == T_NONE || at == T_EXTERN || at == T_INT_LIT || is_any_ptr(w, at))
+    {
+        return 0; // an *any's descriptor is read at run time
+    }
+    *t = at;
+    return 1;
+}
+
+// A descriptor of type `t` and of every type its fields reach, written into the frame: five words
+// (id, size, align, fields, the members) and a (offset, descriptor) pair for each field, as std's
+// `type` and `member` lay them out. The id is the interned type: one number per type.
+enum { DESC_MAX = 64 };
+
+typedef struct
+{
+    TypeId type[DESC_MAX];
+    uint32_t word[DESC_MAX]; // where each one starts, in words
+    uint32_t n, words;
+} Descs;
+
+static uint32_t desc_fields(Lw *w, TypeId t)
+{
+    Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
+    return st ? typed_nfields(w->t, st) : 0;
+}
+
+static int desc_find(const Descs *d, TypeId t)
+{
+    for (uint32_t i = 0; i < d->n; i++)
+    {
+        if (d->type[i] == t)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void desc_collect(Lw *w, Descs *d, TypeId t)
+{
+    if (desc_find(d, t) >= 0)
+    {
+        return;
+    }
+    if (d->n >= DESC_MAX)
+    {
+        unsupported(w, "a descriptor that reaches more than 64 types");
+    }
+    uint32_t me = d->n++;
+    d->type[me] = t;
+    d->word[me] = d->words;
+    uint32_t nf = desc_fields(w, t);
+    d->words += 5 + 2 * nf;
+    Sym *st = nf ? typed_struct_of(w->t, t) : NULL;
+    for (uint32_t k = 0; k < nf; k++)
+    {
+        desc_collect(w, d, typed_field_type(w->t, st, k));
+    }
+}
+
+static Val lower_typeof_value(Lw *w, TypeId t, TypeId result)
+{
+    Descs d = {{0}, {0}, 0, 0};
+    desc_collect(w, &d, t);
+    uint32_t base = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, d.words * 8, 8));
+    for (uint32_t i = 0; i < d.n; i++)
+    {
+        TypeId ty = d.type[i];
+        uint32_t nf = desc_fields(w, ty), at = d.word[i] * 8;
+        uint32_t size = typed_size(w->t, ty);
+        uint32_t words[4] = {konst(w, (int64_t)ty), konst(w, size ? size : 0),
+                             konst(w, typed_align(w->t, ty) ? typed_align(w->t, ty) : 1),
+                             konst(w, nf)};
+        for (uint32_t k = 0; k < 4; k++)
+        {
+            emit(w, MIR_store, 0, base, words[k], (int64_t)(at + 8 * k));
+        }
+        emit(w, MIR_store, 0, base, nf ? op_val(w, MIR_addi, base, 0, at + 40) : konst(w, 0),
+             (int64_t)(at + 32));
+        Sym *st = nf ? typed_struct_of(w->t, ty) : NULL;
+        for (uint32_t k = 0; k < nf; k++)
+        {
+            int of = desc_find(&d, typed_field_type(w->t, st, k));
+            emit(w, MIR_store, 0, base, konst(w, typed_field_offset(w->t, st, k)),
+                 (int64_t)(at + 40 + 16 * k));
+            emit(w, MIR_store, 0, base, op_val(w, MIR_addi, base, 0, d.word[of] * 8),
+                 (int64_t)(at + 48 + 16 * k));
+        }
+    }
+    return (Val){result, base, 0};
+}
+
 static Val lower_selector(Lw *w, const Node *n)
 {
     TypeId given;
+    TypeId described;
+    if (n->kind == AST_Selector && typeof_static(w, n->Selector.target, &described))
+    {
+        static const char *const names[4] = {"id", "size", "align", "fields"};
+        for (int i = 0; i < 4; i++)
+        {
+            if (is_word(w, n->tok, names[i]))
+            {
+                uint32_t size = typed_size(w->t, described), align = typed_align(w->t, described);
+                int64_t v[4] = {(int64_t)described, size, align ? align : 1,
+                                (int64_t)desc_fields(w, described)};
+                return konst_val(w, v[i], T_U64);
+            }
+        }
+    }
     if (n->Selector.target->kind == AST_Ident && !var_find(w, n->Selector.target->tok) &&
         is_word(w, n->tok, "size") && typed_param_name_is_type(w, n->Selector.target, &given))
     {
@@ -2408,12 +2608,20 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
         {
             Var *held = var_find(w, p->tok);
-            if (!held)
+            if (!held && pt == T_STR && typed_tok_is(w->t, typed_mod(w->t, fn->unit), p->tok, "site"))
+            {
+                v = site_val(w, call); // the compiler knows where this call is
+                free_args &= 0;
+            }
+            else if (!held)
             {
                 unsupported(w, "a context the caller does not hold");
             }
-            v = var_value(w, held);
-            free_args &= held->param && !held->own;
+            else
+            {
+                v = var_value(w, held);
+                free_args &= held->param && !held->own;
+            }
         }
         else if (a)
         {
@@ -2549,6 +2757,123 @@ static Val lower_assert(Lw *w, const Node *call)
     return void_val();
 }
 
+// `trap(a, b)`, `panic(a, b)`: the texts as they are, to the error output, then the stop (a `panic`
+// the caller can catch: panic.raised). Literals are joined at compile time; a text that is not a
+// literal (a `site`, a string the caller gave) is written by the stop itself, between the literals
+// before it and after it.
+static Val lower_trap(Lw *w, const Node *call)
+{
+    enum { PARTS = 8 };
+    char *seg[PARTS + 1];
+    Val dyn[PARTS];
+    uint32_t nd = 0;
+    size_t cap = 1;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        uint32_t len = 0;
+        if (a->kind == AST_StringLit)
+        {
+            string_bytes(w, a, &len);
+        }
+        cap += len;
+    }
+    seg[0] = REGION_NEW(PROG, char, cap);
+    size_t at = 0;
+    seg[0][0] = 0;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        if (a->kind == AST_StringLit)
+        {
+            uint32_t len;
+            uint8_t *bytes = string_bytes(w, a, &len);
+            memcpy(seg[nd] + at, bytes, len);
+            at += len;
+            seg[nd][at] = 0;
+            continue;
+        }
+        if (nd >= PARTS)
+        {
+            unsupported(w, "trap or panic with more than eight texts the compiler does not know");
+        }
+        dyn[nd] = lower_expr(w, a, T_STR);
+        if (dyn[nd].type != T_STR)
+        {
+            unsupported(w, "trap or panic with a text that is not a string");
+        }
+        nd++;
+        seg[nd] = REGION_NEW(PROG, char, cap);
+        seg[nd][0] = 0;
+        at = 0;
+    }
+    if (!nd)
+    {
+        jump(w, trap_label(w, 6, seg[0]));
+        return void_val();
+    }
+    uint32_t regs[2 * PARTS];
+    for (uint32_t i = 0; i < nd; i++)
+    {
+        regs[2 * i] = reg_new(w);
+        regs[2 * i + 1] = reg_new(w);
+        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
+        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
+    }
+    for (uint32_t i = 0; i < 2 * nd; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
+    uint32_t msg = w->msgs.len;
+    for (uint32_t i = 0; i <= nd; i++)
+    {
+        VEC_PUSH(PROG, &w->msgs, seg[i]);
+        VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
+    }
+    emit(w, MIR_trap_str, 0, 0, 0, msg);
+    w->f.dead = 1;
+    return void_val();
+}
+
+// `call(n, a, ...)`: a system call of up to seven words. A []u8 gives the address of its bytes.
+static Val lower_syscall(Lw *w, const Node *call)
+{
+    uint32_t regs[7];
+    uint32_t n = 0;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        if (n >= 7)
+        {
+            unsupported(w, "std.sys.call with more than seven values");
+        }
+        Val v = lower_expr(w, a, T_NONE);
+        if (v.type == T_STR)
+        {
+            uint32_t ptr = reg_new(w);
+            emit(w, MIR_load, ptr, v.reg, 0, 0);
+            regs[n++] = ptr;
+        }
+        else if (type_is_int(v.type) || v.type == T_INT_LIT || v.type == T_BOOL ||
+                 type_kind(w->ts, v.type) == T_PTR)
+        {
+            regs[n++] = v.reg;
+        }
+        else
+        {
+            unsupported(w, "std.sys.call with a value of this type");
+        }
+    }
+    while (n < 7)
+    {
+        regs[n++] = konst(w, 0);
+    }
+    for (uint32_t i = 0; i < 7; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
+    uint32_t d = reg_new(w);
+    emit(w, MIR_sys, d, 0, 0, 0);
+    return (Val){T_I64, d, 0};
+}
+
 static Val lower_call(Lw *w, const Node *n, TypeId want)
 {
     Callee c = callee_of(w, n);
@@ -2566,6 +2891,42 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         return lower_sysput(w, n);
     case CALL_ASSERT:
         return lower_assert(w, n);
+    case CALL_TRAP:
+        return lower_trap(w, n);
+    case CALL_TYPEOF:
+    {
+        TypeId t;
+        if (!typeof_static(w, n, &t))
+        {
+            const Node *arg = n->Call.args;
+            if (!arg || arg->next || !is_any_ptr(w, typed_type(w->t, arg)))
+            {
+                unsupported(w, "typeof of a value this stage does not describe");
+            }
+            // an *any's: the address of its descriptor is its second word
+            Val a = lower_expr(w, arg, T_NONE);
+            uint32_t desc = reg_new(w);
+            emit(w, MIR_load, desc, a.reg, 0, 8);
+            return (Val){typed_type(w->t, n), desc, 0};
+        }
+        return lower_typeof_value(w, t, typed_type(w->t, n));
+    case CALL_ANYCAST:
+    {
+        // `point(a)`: the *point an *any holds; the program stops if it holds another type
+        const Node *arg = n->Call.args;
+        Val a = lower_expr(w, arg, T_NONE);
+        uint32_t desc = reg_new(w), id = reg_new(w), at = reg_new(w);
+        emit(w, MIR_load, desc, a.reg, 0, 8);
+        emit(w, MIR_load, id, desc, 0, 0);
+        TypeId to = typed_type(w->t, n);
+        uint32_t want = konst(w, (int64_t)type_ref(w->ts, to));
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, id, want, 0), 0, trap_label(w, 4, site_text(w, n->tok, "the *any holds another type")));
+        emit(w, MIR_load, at, a.reg, 0, 0);
+        return (Val){to, at, 0};
+    }
+    }
+    case CALL_SYSCALL:
+        return lower_syscall(w, n);
     case CALL_FN:
         return lower_call_fn(w, n, c, want);
     default:
@@ -2576,6 +2937,16 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
 static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
     TypeId nt = typed_type(w->t, n);
+    if (want != T_NONE && is_any_ptr(w, want) && type_kind(w->ts, nt) == T_PTR && !is_any_ptr(w, nt))
+    {
+        // a reference where an *any goes: the pair (address, descriptor of its type) in this frame
+        Val at = lower_expr(w, n, T_NONE);
+        Val desc = lower_typeof_value(w, (TypeId)type_ref(w->ts, nt), T_NONE);
+        uint32_t pair = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, 16, 8));
+        emit(w, MIR_store, 0, pair, at.reg, 0);
+        emit(w, MIR_store, 0, pair, desc.reg, 8);
+        return (Val){want, pair, 0};
+    }
     int side = typed_side(w->t, n);
     if (side && w->f.sided != n && want != T_NONE && !typed_is_union(w->t, nt) &&
         typed_is_union(w->t, want))
@@ -4310,10 +4681,6 @@ static void lower_function_in(Lw *w, uint32_t id)
             ((p->flags & AST_F_CONTEXT) && type_kind(w->ts, pt) != T_PTR && pt != T_STR))
         {
             unsupported(w, "a parameter type this stage does not cover");
-        }
-        if ((p->flags & AST_F_CONTEXT) && pt == T_STR)
-        {
-            unsupported(w, "the site context");
         }
         if (p->flags & AST_F_PATTERN) // a clause: the test comes after the parameters are known
         {

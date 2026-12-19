@@ -1,0 +1,27 @@
+-- typeof(x): id, size, align and fields are constants; the descriptor itself is a value
+print := import("std").io.print
+type := import("std").type
+
+inner: struct {
+    u8 a,
+    u32 b,
+}
+outer: struct {
+    u16 tag,
+    inner in,
+    u64 big,
+}
+
+pid := typeof(inner).id
+oid := typeof(outer).id
+osize := typeof(outer).size
+
+main(): u8 {
+    o := outer{ tag: 1, in: inner{ a: 2, b: 3 }, big: 4 }
+    print(pid == typeof(inner).id, pid == oid, osize, typeof(o).align, typeof(u32).size)
+    t := typeof(o)
+    print(t.size, t.fields, t.id == oid)
+    m := t.members
+    print(m.offset)
+    return 0
+}

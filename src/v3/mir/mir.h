@@ -134,6 +134,8 @@ typedef struct
     uint64_t steps;
     uint32_t at_fn;    // the function it stopped in
     uint32_t trap_msg; // MVM_TRAP: the message
+    int trap_dyn;      // MVM_TRAP: the text is trap_text (it has a part only the run knows)
+    char trap_text[560];
     uint32_t depth;
     // the program's memory: data, then the module variables, then the value stack
     uint8_t *mem, *data, *bss, *stack, *sp;

@@ -1,0 +1,16 @@
+-- trap with two texts only the run knows (std's `allow` writes one like it): all parts, in order
+print := import("std").io.print
+
+bool need(bool true, why: []u8, site: site): true
+bool need(bool ok, why: []u8, site: site) {
+    trap(site, ": '", why, "' is not allowed\n")
+    return ok
+}
+
+main(): u8 {
+    print("start")
+    need(1 < 2, "one")
+    need(2 < 1, "two")
+    print("never")
+    return 0
+}
