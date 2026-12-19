@@ -1,0 +1,19 @@
+-- sys.call, trap and load: each line of main below its first is an error, and says what to write
+call := import("std").sys.call
+r: struct {
+    u8 a,
+    u32 b,
+}
+main(): u8 {
+    r v = r{ a: 1, b: 2 }
+    x := call()
+    y := call(1.5)
+    z := call(39, v)
+    trap()
+    trap(1)
+    a := load(v, &v, 0)
+    b := load(u8, 5, 0)
+    c := load(u8, &v, "x")
+    d := load(u8, &v)
+    return 0
+}
