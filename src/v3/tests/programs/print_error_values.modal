@@ -1,0 +1,46 @@
+-- print of an error value (4f): its name, `nil`, a panic's name; mixed with other arguments.
+print := import("std").io.print
+sysput := import("std").sys.put
+panic := import("std").panic
+
+bad: error
+worse: error
+
+out: struct {
+    u64 bytes,
+}
+
+new(self: out): self {
+    self.bytes = 0
+    return &self
+}
+
+put(self: out, b: u8) {
+    self.bytes = self.bytes + 1
+    sysput(b)
+}
+
+say(out: out, e: error) {
+    print("via out:", e)
+}
+
+pick(u64 n): u64, error {
+    if n {
+        0: return bad
+        1: return worse
+        _: return n
+    }
+}
+
+main(): u8 {
+    out := out.new()
+    a, e := pick(0)
+    b, f := pick(1)
+    c, g := pick(7)
+    print(e, f, g)
+    print("n:", c, "e:", g, a, b)
+    print(panic.division, panic.assert)
+    say(out, g)
+    say(out, f)
+    return 0
+}
