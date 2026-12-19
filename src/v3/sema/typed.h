@@ -95,6 +95,23 @@ TypeId typed_struct_type(const Typed *t,
                          Sym *st); // the type of a struct (it exists: the check made it)
 int typed_is_std(const Typed *t, Sym *s, const char *module, const char *member); // std.io.print
 
+// ---- values the compiler computed (comptime.c, docs/comptime.md §1): a module-level value or
+// variable whose initializer the compiler ran. The program gets the result, as data.
+typedef struct
+{
+    uint32_t off, len;   // a slice inside the value: its address word is at `off`, its length at off + 8
+    const uint8_t *text; // the bytes it views (a copy: the compiler's memory is gone)
+} TypedText;
+typedef struct
+{
+    int64_t number;       // a number, a bool or an error, as a register holds it (bytes == NULL)
+    const uint8_t *bytes; // a struct or a string, as it lies in memory (the slices' words are zero)
+    uint32_t size;
+    const TypedText *texts;
+    uint32_t ntexts;
+} TypedConst;
+int typed_const(const Typed *t, const Sym *s, TypedConst *out); // 0: not computed
+
 // ---- layout and constants
 uint32_t typed_size(const Typed *t, TypeId type); // 0: no layout
 uint32_t typed_align(const Typed *t, TypeId type);

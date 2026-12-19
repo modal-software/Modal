@@ -855,8 +855,9 @@ static uint32_t struct_nfields(Sym *st)
 }
 
 // `sizeof(u32)`, `alignof(header)`, `fieldsof(p)`: what is asked about is a type, or a value (its
-// type). The result is an unsized constant: nothing is left for run time. A struct's size depends
-// on which fields the program reads (a fact of the whole program), so it is not known here.
+// type). The result is an unsized constant: nothing is left for run time. (v2 lays a struct out
+// without the fields nobody reads, but a query keeps all of them: it is the whole struct's.)
+static Sym *field_named(Sym *st, const Mod *m, uint32_t tok);
 static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
 {
     Node *arg = call->Call.args;
@@ -870,10 +871,37 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         }
         return T_NONE;
     }
-    if (is_offset)
+    if (is_offset) // `offsetof(header.len)`: where a field of a struct lies
     {
-        ck_note_out(c, OUT_COMPTIME_CALL); // a field's offset: the struct's layout is the program's
-        check_expr(c, arg->kind == AST_Selector ? arg->Selector.target : arg);
+        Sym *st = arg->kind == AST_Selector ? struct_of(c, check_expr(c, arg->Selector.target))
+                                            : NULL;
+        Sym *field = st ? field_named(st, c->m, arg->tok) : NULL;
+        if (!field)
+        {
+            ck_error(c, DIAG_QUERY_OFFSETOF, arg->tok, NULL, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        if (st->flags & SYM_F_REGISTERS)
+        {
+            ck_note_out(c, OUT_PLACEMENT); // a register block's fields say where they are
+            return T_INT_LIT;
+        }
+        uint32_t index = 0;
+        for (const Node *m = st->decl->StructDecl.members; m && m != field->decl; m = m->next)
+        {
+            index += m->kind == AST_FieldDecl;
+        }
+        uint32_t at = layout_offset(&c->lay, st, index);
+        if (at == UINT32_MAX)
+        {
+            ck_error(c, DIAG_TYPE_ARGUMENT_FIELD, arg->tok, ck_type(c, type_sym(&c->ts, T_STRUCT, st)),
+                     NULL, NULL, NULL);
+            return T_NONE;
+        }
+        ck_info(c, arg, 1)->ref = field;
+        NodeInfo *info = ck_info(c, call, 1);
+        info->value = at;
+        info->known = 1;
         return T_INT_LIT;
     }
     TypeId t = arg->kind == AST_Ident ? prim_type(c->m, arg->tok) : T_NONE;
@@ -906,6 +934,27 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
     {
         t = type_make(&c->ts, T_STRUCT, type_ref(&c->ts, t));
     }
+    if (!strcmp(what, "typeof")) // a value of std's type: its descriptor (id, size, fields)
+    {
+        Sym *st = NULL;
+        for (uint32_t i = 0; i < c->ms->mods.len && !st; i++)
+        {
+            Mod *sm = mod_at(c->ms, i);
+            Sym *x = sm->in_std ? scope_find(sm->r.scope, "type", 4) : NULL;
+            st = x && x->kind == SYM_STRUCT && !x->owner ? x : NULL;
+        }
+        if (!st)
+        {
+            ck_error(c, DIAG_TYPEOF_STD_TYPE, at, NULL, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        if (t == T_INT_LIT)
+        {
+            ck_error(c, DIAG_QUERY_UNSIZED, arg->tok, what, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        return type_sym(&c->ts, T_STRUCT, st);
+    }
     NodeInfo *info = ck_info(c, call, 1);
     if (!strcmp(what, "fieldsof"))
     {
@@ -913,12 +962,11 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         info->known = 1;
         return T_INT_LIT;
     }
-    if (type_kind(&c->ts, t) == T_STRUCT)
-    {
-        ck_note_out(c, OUT_COMPTIME_CALL);
-        return T_INT_LIT;
-    }
     Layout l = t == T_EXTERN || t == T_INT_LIT ? (Layout){0, 1} : layout_of(&c->lay, t);
+    if (!l.size && type_kind(&c->ts, t) == T_STRUCT && !struct_nfields(type_symbol(&c->ts, t)))
+    {
+        l = (Layout){1, 1}; // an empty struct still has one byte: two values never share an address
+    }
     if (!l.size)
     {
         ck_error(c, t == T_INT_LIT ? DIAG_QUERY_UNSIZED : DIAG_TYPE_ARGUMENT_FIELD, arg->tok,
@@ -1116,16 +1164,17 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_BUILTIN && ck_tok(c->m, tok)->kind != TOK_WRITE)
         {
-            static const char *const queries[] = {"sizeof", "alignof", "offsetof", "fieldsof"};
-            for (unsigned i = 0; i < 4; i++)
+            static const char *const queries[] = {"sizeof", "alignof", "offsetof", "fieldsof",
+                                                  "typeof"};
+            for (unsigned i = 0; i < 5; i++)
             {
                 if (ck_tok_is(c->m, tok, queries[i]))
                 {
                     return check_type_query(c, n, tok, queries[i]);
                 }
             }
-            if (ck_tok_is(c->m, tok, "typeof") || ck_tok_is(c->m, tok, "load") ||
-                ck_tok_is(c->m, tok, "trap") || ck_tok_is(c->m, tok, "panic"))
+            if (ck_tok_is(c->m, tok, "load") || ck_tok_is(c->m, tok, "trap") ||
+                ck_tok_is(c->m, tok, "panic"))
             {
                 ck_note_out(c, OUT_COMPTIME_CALL);
                 check_args(c, args, NULL, NULL, 0);
@@ -2957,28 +3006,6 @@ static Sym *decl_symbol(Ck *c, Sym *owner, const Node *decl)
     return NULL;
 }
 
-// Does the expression `n` hold a call (and, with `list`, any of the ones that follow it)? A
-// module-level `print(f())` runs f in the compiler.
-static int holds_call(const Node *n, int list)
-{
-    for (; n; n = list ? n->next : NULL)
-    {
-        if (n->kind == AST_Call)
-        {
-            return 1;
-        }
-        const AstKindInfo *k = &ast_kinds[n->kind];
-        for (unsigned i = 0; i < k->nkids; i++)
-        {
-            if (holds_call(n->kid[i], (k->is_list >> i) & 1))
-            {
-                return 1;
-            }
-        }
-    }
-    return 0;
-}
-
 // A struct that holds itself by value has no size: each is walked once (vstate: 1 being walked, 2
 // done), and a field that leads back to one being walked closes the circle.
 static void check_holds(Ck *c, Sym *st)
@@ -3094,13 +3121,6 @@ static void check_decl_pass(Ck *c, Node *decl, Sym *enclosing)
     case AST_ImportPick:
         break;
     case AST_Call:
-        if (!(decl->Call.callee->kind == AST_Ident &&
-              (ck_tok(c->m, decl->Call.callee->tok)->kind == TOK_WRITE ||
-               ck_tok_is(c->m, decl->Call.callee->tok, "print"))) ||
-            holds_call(decl->Call.args, 1))
-        {
-            ck_note_out(c, OUT_COMPTIME_CALL); // run by the compiler: a call that can fail
-        }
         check_expr(c, decl);
         break;
     default:
@@ -3382,6 +3402,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     *checked = c;
     uint32_t n = ms->mods.len;
     // every file's declarations first (load order), then the bodies: callees' files first
+    uint8_t *clean = REGION_ZNEW(CHECK, uint8_t, n + 1); // no error in the declarations of the unit
     for (uint32_t i = 0; i < n; i++)
     {
         Mod *m = mod_at(ms, i);
@@ -3390,10 +3411,12 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             continue;
         }
         begin_unit(c, m);
+        int before = c->errors;
         for (Node *d = m->unit.root->Module.decls; d; d = d->next)
         {
             check_decl_pass(c, d, NULL);
         }
+        clean[i] = c->errors == before && !m->errors;
     }
     uint8_t *state = REGION_ZNEW(CHECK, uint8_t, n + 1);
     uint32_t *order = REGION_NEW(CHECK, uint32_t, n + 1), norder = 0;
@@ -3463,6 +3486,16 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
     // that follow it.
+    // The compiler runs the module level of each unit that has no error in its declarations (v2
+    // does it before the bodies; here they are checked, so what a call reaches has its facts).
+    for (uint32_t k = 0; k < norder; k++)
+    {
+        Mod *m = mod_at(ms, order[k]);
+        if (clean[order[k]] && !m->broken && !m->in_std && m->unit.root)
+        {
+            ct_unit(c, m);
+        }
+    }
     if (!getenv(
             "MODAL3_STOP_BEFORE_SETTLE")) // (check_diff.sh: the oracle without --settle stops here)
     {
@@ -3475,6 +3508,11 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     if (sig)
     {
         sig_print(c);
+        if (getenv("MODAL3_SIG_MARK")) // (check_diff.sh: where the contract ends and the build's output begins)
+        {
+            printf("== end sig\n");
+        }
     }
+    ct_release(c);
     return c->errors;
 }

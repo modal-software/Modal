@@ -102,7 +102,7 @@ for f in "${files[@]}"; do
     elif [ $s2 -eq 0 ]; then
         MODAL_STD=$PWD/std MODAL_STOP_AFTER_CHECK=1 MODAL_SIG=1 timeout 20 "$ORACLE" --warn --eager "$f" \
             >"$tmp/o.sig" 2>/dev/null
-        timeout 60 "$V3" --sig "$f" >"$tmp/v3.sig" 2>/dev/null
+        MODAL3_SIG_MARK=1 timeout 60 "$V3" --sig "$f" >"$tmp/v3.sig" 2>/dev/null
         if [ "$(sig_lines "$tmp/o.sig")" != "$(sig_lines "$tmp/v3.sig")" ]; then
             why="signatures: $(diff <(sig_lines "$tmp/o.sig") <(sig_lines "$tmp/v3.sig") | grep -a -m1 '^[<>]')"
         fi

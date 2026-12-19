@@ -106,6 +106,45 @@ typedef struct
 } MirProgram;
 void mir_emit_c_program(FILE *out, const MirProgram *p);
 
+// A program run by the interpreter that has its program (vm.c): the compiler's comptime. The program's
+// memory is one block (its data, its module variables, the value stack); a budget of instructions
+// and one of nested calls bound the run, and a stop of the program ends it.
+typedef enum
+{
+    MVM_OK,
+    MVM_TRAP,    // the program stopped (trap_msg: the index of its message)
+    MVM_STEPS,   // the budget of instructions ran out
+    MVM_DEPTH,   // the budget of nested calls ran out
+    MVM_MEMORY,  // an address outside the program's memory
+    MVM_STACK,   // the value stack is full
+    MVM_UNKNOWN, // an instruction the interpreter has no case for
+} MirStop;
+
+typedef struct
+{
+    const MirProgram *prog;
+    uint64_t max_steps;
+    uint32_t max_depth;
+    void (*out)(void *ctx, const uint8_t *bytes, size_t n); // what the program writes
+    void *out_ctx;
+    // the run
+    MirStop stop;
+    uint64_t steps;
+    uint32_t at_fn;    // the function it stopped in
+    uint32_t trap_msg; // MVM_TRAP: the message
+    uint32_t depth;
+    // the program's memory: data, then the module variables, then the value stack
+    uint8_t *mem, *data, *bss, *stack, *sp;
+    size_t mem_len;
+    void *frames;
+    uint32_t frames_cap;
+} MirVm;
+
+void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t max_depth,
+                 size_t stack_bytes);
+// Runs function fn; 0 when it ended (*result is register 0), 1 when it stopped (vm->stop says why).
+int mir_vm_run(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result);
+
 // Stencils (stencil.c): x86-64 machine code in executable memory.
 typedef struct MirCode MirCode;
 MirCode *mir_stencil_compile(const MirFunc *f); // NULL when it cannot (message on stderr)
