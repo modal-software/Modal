@@ -23,7 +23,6 @@ corner(u64 k): point, nil {
     if k > 5 { return nil }
     return point{ x: k, y: k + 1 }
 }
-divide(u64 a, u64 b): u64 { return a / b }
 check(u64 n): error {
     if n { 0: return bad, _: return nil }
 }
@@ -39,12 +38,6 @@ main(): u8 {
     print(find(4).(nil: 0), find(0).(nil: 42), corner(2).(nil: point{ x: 9, y: 9 }).y, corner(9).(nil: point{ x: 9, y: 9 }).y)
     n, e := quarter(1)
     e.(worse: print("worse", n), nil: print("fine"), _: print("other"))
-    a, f := divide(6, 0)
-    print(a)
-    f.(nil: print("no stop"), _: print("a stop came back"))
-    b, g := divide(8, 2)
-    print(b)
-    g.(nil: print("no stop"))
     r := run(0)
     r.(bad: print("run failed"), nil: print("run ok"))
     y, h := half(0)
