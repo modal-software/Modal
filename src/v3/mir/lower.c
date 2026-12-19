@@ -76,6 +76,7 @@ typedef struct
     Sym *sym;
     TypeId type;
     uint32_t off; // in m_bss
+    uint8_t inited; // its initial value is in the init function (lower_init)
 } Global;
 
 typedef struct Trap Trap;
@@ -102,6 +103,7 @@ typedef struct
     int64_t placed_at; // where the last label was placed (+1; 0: none): the code before it stays
     Label end;
     Trap *traps;
+    VEC(uint32_t) boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
 } Fn;
 
 typedef struct
@@ -126,6 +128,7 @@ typedef struct
     VEC(const char *) msgs;
     Fn f;
     uint32_t insts;
+    uint32_t init_any;
 } Lw;
 
 // ---- stopping at what is not covered ------------------------------------------------------------
@@ -588,8 +591,31 @@ static void copy_mem(Lw *w, uint32_t dst, uint32_t src, uint32_t size)
     }
 }
 
+// An array (or a pointer to one) given where a slice is taken: the slice over it.
+static Val coerce_to(Lw *w, Val v, TypeId want)
+{
+    if (want == T_NONE || !is_slice(w, want) || is_slice(w, v.type))
+    {
+        return v;
+    }
+    TypeId at = v.type;
+    if (type_kind(w->ts, at) == T_PTR)
+    {
+        at = (TypeId)type_ref(w->ts, at);
+    }
+    if (type_kind(w->ts, at) != T_ARRAY)
+    {
+        return v;
+    }
+    uint32_t slot = slot_addr(w, T_STR);
+    emit(w, MIR_store, 0, slot, v.reg, 0);
+    emit(w, MIR_store, 0, slot, konst(w, type_len(w->ts, at)), 8);
+    return (Val){want, slot, 1};
+}
+
 static void place_store(Lw *w, Place p, Val v)
 {
+    v = coerce_to(w, v, p.type);
     if (p.reg)
     {
         assign(w, p.r, v.reg);
@@ -965,7 +991,7 @@ static Global *global_of(Lw *w, Sym *s)
     }
     uint32_t size = size_of(w, t), align = typed_align(w->t, t);
     w->bss_len = (w->bss_len + align - 1) / align * align;
-    VEC_PUSH(PROG, &w->globals, ((Global){s, t, w->bss_len}));
+    VEC_PUSH(PROG, &w->globals, ((Global){s, t, w->bss_len, 0}));
     w->bss_len += size;
     return &w->globals.data[w->globals.len - 1];
 }
@@ -1008,6 +1034,10 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
     Var *v = var_find(w, n->tok);
     if (v)
     {
+        if (v->mem && !is_mem(w, v->type)) // a number whose address is taken
+        {
+            return place_load(w, place_mem(v->reg, 0, v->type));
+        }
         return (Val){v->type, v->reg, 0};
     }
     if (is_word(w, n->tok, "true") || is_word(w, n->tok, "false"))
@@ -1151,12 +1181,43 @@ static Elems elems_of(Lw *w, const Node *target)
     unsupported(w, "indexing a value of this type");
 }
 
+// `xs[a..]` and `xs[..b]`: the two words of a new slice (a is checked against the length, b is an
+// element, and the slice is b + 1 long), as v2 does.
+static Val slice_val(Lw *w, const Node *n)
+{
+    TypeId st = typed_type(w->t, n);
+    if (st == T_NONE || !is_slice(w, st))
+    {
+        unsupported(w, "a slice of this type");
+    }
+    Elems e = elems_of(w, n->Index.target);
+    Val k = lower_expr(w, n->Index.index, T_U64);
+    int from = (n->aux & INDEX_FROM) != 0;
+    Label *stop = trap_label(w, site_text(w, n->tok,
+                                          from ? "slice out of range (its start is past the end)"
+                                               : "slice out of range (its end is past the end)"));
+    uint32_t ptr = e.ptr, len;
+    if (from)
+    {
+        branch(w, MIR_br_ifz, op_val(w, MIR_leu, k.reg, e.len, 0), 0, stop);
+        uint32_t esize = size_of(w, e.elem);
+        uint32_t off = esize == 1 ? k.reg : op_val(w, MIR_mul, k.reg, konst(w, esize), 0);
+        ptr = op_val(w, MIR_add, e.ptr, off, 0);
+        len = op_val(w, MIR_sub, e.len, k.reg, 0);
+    }
+    else
+    {
+        branch(w, MIR_br_geu, k.reg, e.len, stop);
+        len = op_val(w, MIR_addi, k.reg, 0, 1);
+    }
+    uint32_t slot = slot_addr(w, T_STR);
+    emit(w, MIR_store, 0, slot, ptr, 0);
+    emit(w, MIR_store, 0, slot, len, 8);
+    return (Val){st, slot, 1};
+}
+
 static Place index_place(Lw *w, const Node *n)
 {
-    if (n->aux & (INDEX_FROM | INDEX_TO))
-    {
-        unsupported(w, "a slice of a slice (xs[a..])");
-    }
     Elems e = elems_of(w, n->Index.target);
     Val i = lower_expr(w, n->Index.index, T_U64);
     char what[96];
@@ -1207,7 +1268,11 @@ static Place lower_place(Lw *w, const Node *n)
         return field_place(w, n);
     }
     case AST_Index:
-        return index_place(w, n);
+        if (!(n->aux & (INDEX_FROM | INDEX_TO))) // (`xs[a..]` is a value: the default below)
+        {
+            return index_place(w, n);
+        }
+        break;
     case AST_UnaryOp:
         if (w->f.m->unit.toks[n->tok].kind == TOK_STAR)
         {
@@ -1308,7 +1373,27 @@ static Val lower_unary(Lw *w, const Node *n, TypeId want)
         }
         return place_load(w, place_mem(p.reg, 0, t));
     }
-    unsupported(w, "taking a reference (&)");
+    if (op == TOK_AMP) // the address of memory (a number in a register has none)
+    {
+        const Node *x = n->UnaryOp.operand;
+        TypeId xt = typed_type(w->t, x);
+        if (t == T_NONE)
+        {
+            unsupported(w, "a reference of unknown type");
+        }
+        if (xt != T_NONE && is_slice(w, xt)) // `&xs[1..]`: the same two words, now one that writes
+        {
+            Val s = lower_expr(w, x, T_NONE);
+            return (Val){t, s.reg, s.fresh};
+        }
+        Place p = lower_place(w, x);
+        if (p.reg)
+        {
+            unsupported(w, "taking a reference (&) to a number variable");
+        }
+        return (Val){t, place_addr(w, p), 0};
+    }
+    unsupported(w, "this unary operator");
 }
 
 // A condition as a value, 0 or 1.
@@ -1516,14 +1601,7 @@ static uint32_t as_argument(Lw *w, Val v, TypeId pt)
     }
     if (is_slice(w, pt))
     {
-        if (type_kind(w->ts, v.type) == T_ARRAY)
-        {
-            uint32_t slot = slot_addr(w, T_STR);
-            emit(w, MIR_store, 0, slot, v.reg, 0);
-            emit(w, MIR_store, 0, slot, konst(w, type_len(w->ts, v.type)), 8);
-            return slot;
-        }
-        return v.reg; // a slice is only read by what it is given to
+        return coerce_to(w, v, pt).reg; // a slice is only read by what it is given to
     }
     return owned_copy(w, v);
 }
@@ -1671,6 +1749,10 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
     case AST_Selector:
         return lower_selector(w, n);
     case AST_Index:
+        if (n->aux & (INDEX_FROM | INDEX_TO))
+        {
+            return slice_val(w, n);
+        }
         return place_load(w, index_place(w, n));
     case AST_UnaryOp:
         return lower_unary(w, n, want);
@@ -1847,7 +1929,12 @@ static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
         for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
         {
             Var *v = (p->flags & AST_F_CONTEXT) ? NULL : var_find(w, p->tok);
-            if (v)
+            if (v && v->mem && !is_mem(w, v->type)) // (a number moved to memory)
+            {
+                Val x = place_load(w, place_mem(v->reg, 0, v->type));
+                subs[ns++] = (Subject){x.reg, v->type};
+            }
+            else if (v)
             {
                 subs[ns++] = (Subject){v->reg, v->type};
             }
@@ -2066,14 +2153,24 @@ static void lower_block(Lw *w, const Node *block)
     w->f.vars.len = saved;
 }
 
+static int is_boxed(Lw *w, uint32_t tok);
+
 // A name bound to a value: a number takes the register of a temporary (a copy of a variable's),
 // anything in memory takes the slot it is in (a copy of memory somebody else holds).
 static void bind(Lw *w, uint32_t tok, TypeId type, Val v, int mut)
 {
+    v = coerce_to(w, v, type);
     if (is_mem(w, type))
     {
         uint32_t addr = owned_copy(w, v);
         var_push(w, tok, type, addr, 1, mut);
+        return;
+    }
+    if (is_boxed(w, tok) && is_scalar(w, type))
+    {
+        uint32_t slot = slot_addr(w, type);
+        place_store(w, place_mem(slot, 0, type), v);
+        var_push(w, tok, type, slot, 1, 0);
         return;
     }
     uint32_t r = v.reg;
@@ -2143,6 +2240,74 @@ static void lower_if(Lw *w, const Node *n)
     }
 }
 
+typedef struct
+{
+    Lw *w;
+    uint32_t tok;
+    int found;
+} AssignScan;
+
+// `&n` of a name: the numbers called so live in memory from their declaration.
+static unsigned boxed_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    Lw *w = ctx;
+    if (n->kind == AST_UnaryOp && w->f.m->unit.toks[n->tok].kind == TOK_AMP)
+    {
+        const Node *x = n->UnaryOp.operand;
+        while (x->kind == AST_ParenGroup)
+        {
+            x = x->ParenGroup.expr;
+        }
+        if (x->kind == AST_Ident)
+        {
+            VEC_PUSH(LOWER, &w->f.boxed, x->tok);
+        }
+    }
+    return 0;
+}
+
+static int is_boxed(Lw *w, uint32_t tok)
+{
+    for (uint32_t i = 0; i < w->f.boxed.len; i++)
+    {
+        if (same_tok(w, w->f.m, w->f.boxed.data[i], tok))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned assign_scan_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    AssignScan *a = ctx;
+    if (n->kind == AST_Assign && n->Assign.target->kind == AST_Ident &&
+        same_tok(a->w, a->w->f.m, n->Assign.target->tok, a->tok))
+    {
+        a->found = 1;
+    }
+    return 0;
+}
+
+// Does the body give the slice it walks another value? Then each element is read from the slice
+// as it is then, and checked against its length (v2: R96 leaves the check out only when nobody does).
+static int body_reassigns(Lw *w, const Node *what, const Node *body)
+{
+    while (what->kind == AST_ParenGroup)
+    {
+        what = what->ParenGroup.expr;
+    }
+    if (what->kind != AST_Ident || !var_find(w, what->tok))
+    {
+        return 0;
+    }
+    AssignScan a = {w, what->tok, 0};
+    ast_walk(body, assign_scan_visit, &a);
+    return a.found;
+}
+
 static void lower_for(Lw *w, const Node *n)
 {
     const Node *what = n->For.head->ForHead.walked;
@@ -2191,6 +2356,7 @@ static void lower_for(Lw *w, const Node *n)
     else
     {
         Elems e = elems_of(w, what);
+        int again = e.what && body_reassigns(w, what, n->For.body);
         uint32_t idx = reg_new(w), len = reg_new(w);
         reg_mut(w, idx);
         assign(w, len, e.len);
@@ -2205,7 +2371,17 @@ static void lower_for(Lw *w, const Node *n)
         }
         uint32_t esize = size_of(w, e.elem);
         uint32_t scaled = esize == 1 ? idx : op_val(w, MIR_mul, idx, konst(w, esize), 0);
-        Place ep = place_mem(op_val(w, MIR_add, e.ptr, scaled, 0), 0, e.elem);
+        uint32_t base = e.ptr;
+        if (again) // the slice as it is now
+        {
+            uint32_t at = place_addr(w, lower_place(w, what));
+            base = reg_new(w);
+            emit(w, MIR_load, base, at, 0, 0);
+            uint32_t now = reg_new(w);
+            emit(w, MIR_load, now, at, 0, 8);
+            branch(w, MIR_br_geu, idx, now, trap_label(w, site_text(w, n->tok, e.what)));
+        }
+        Place ep = place_mem(op_val(w, MIR_add, base, scaled, 0), 0, e.elem);
         Val ev = place_load(w, ep);
         bind(w, names == 2 ? second : first, e.elem, ev, 0);
         lower_stmt(w, n->For.body);
@@ -2220,9 +2396,35 @@ static void lower_for(Lw *w, const Node *n)
 static void lower_return(Lw *w, const Node *n)
 {
     const Node *value = n->Return.value;
+    const Node *lit = value;
+    while (lit && lit->kind == AST_ParenGroup)
+    {
+        lit = lit->ParenGroup.expr;
+    }
+    if (lit && lit->kind == AST_UnaryOp && w->f.m->unit.toks[lit->tok].kind == TOK_AMP &&
+        lit->UnaryOp.operand->kind == AST_StructLit && lit->UnaryOp.operand->aux != 3)
+    {
+        // `return &point{ ... }`: built in `self`, which is the result (v2's C backend does the same)
+        Var *self = NULL;
+        for (int i = (int)w->f.vars.len - 1; i >= 0 && !self; i--)
+        {
+            if (is_word(w, w->f.vars.data[i].tok, "self") && w->f.vars.data[i].mem)
+            {
+                self = &w->f.vars.data[i];
+            }
+        }
+        if (self)
+        {
+            Val v = lower_expr(w, lit->UnaryOp.operand, T_NONE);
+            copy_mem(w, self->reg, v.reg, size_of(w, v.type));
+            assign(w, 0, self->reg);
+            jump(w, &w->f.end);
+            return;
+        }
+    }
     if (value)
     {
-        Val v = lower_expr(w, value, w->f.ret);
+        Val v = coerce_to(w, lower_expr(w, value, w->f.ret), w->f.ret);
         if (is_mem(w, w->f.ret))
         {
             copy_mem(w, w->f.sret, v.reg, size_of(w, w->f.ret));
@@ -2428,6 +2630,22 @@ static void lower_function(Lw *w, uint32_t id)
         pattern_tests(w, sym, params, &miss);
     }
     const Node *body = sig ? sig->Sig.body : NULL;
+    if (body)
+    {
+        ast_walk(body, boxed_visit, w);
+        // a parameter whose address is taken moves to memory (after the clause's tests, which read it)
+        for (uint32_t i = 0; i < w->f.vars.len; i++)
+        {
+            Var *v = &w->f.vars.data[i];
+            if (!v->mem && is_scalar(w, v->type) && is_boxed(w, v->tok))
+            {
+                uint32_t slot = slot_addr(w, v->type);
+                place_store(w, place_mem(slot, 0, v->type), (Val){v->type, v->reg, 0});
+                v->reg = slot;
+                v->mem = 1;
+            }
+        }
+    }
     if (body && (f->flags & AST_F_ONELINE))
     {
         if (ret == T_VOID)
@@ -2482,28 +2700,78 @@ static void lower_function(Lw *w, uint32_t id)
     region_release(LOWER, mark);
 }
 
+// The module-level value a name stands for, when it is one the program holds in m_bss.
+typedef struct
+{
+    Lw *w;
+    uint32_t user; // the global whose value is being made
+} InitDeps;
+
+static void init_global(Lw *w, uint32_t i);
+
+static unsigned init_deps_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    InitDeps *d = ctx;
+    if (n->kind == AST_Ident || n->kind == AST_Selector)
+    {
+        Sym *s = typed_ref(d->w->t, n);
+        Sym *target = s ? typed_target(d->w->t, s) : NULL;
+        if (target && (target->kind == SYM_CONST || target->kind == SYM_FIELD) && !target->owner &&
+            !var_find(d->w, n->tok) && !typed_mod(d->w->t, target->unit)->provided)
+        {
+            TypeId t = typed_value_type(d->w->t, target);
+            Val lit;
+            if (t != T_NONE && t != T_EXTERN && t != T_VOID && t != T_INT_LIT && t != T_MODULE &&
+                !(is_scalar(d->w, t) && global_literal(d->w, target, &lit)))
+            {
+                Global *g = global_of(d->w, target);
+                init_global(d->w, (uint32_t)(g - d->w->globals.data));
+            }
+        }
+    }
+    return 0;
+}
+
+// The initial value of one module variable, after those its own initial value reads (a constant
+// struct named in another one's literal).
+static void init_global(Lw *w, uint32_t i)
+{
+    if (w->globals.data[i].inited)
+    {
+        return;
+    }
+    w->globals.data[i].inited = 1;
+    Sym *s = w->globals.data[i].sym;
+    const Node *init = s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
+                       : s->decl->kind == AST_Define  ? s->decl->Define.value
+                                                      : NULL;
+    if (!init || (init->kind == AST_StructLit && init->aux == 3))
+    {
+        return; // zero: m_bss starts so
+    }
+    const Mod *saved = w->f.m;
+    w->f.m = typed_mod(w->t, s->unit);
+    InitDeps d = {w, i};
+    ast_walk(init, init_deps_visit, &d);
+    Val v = lower_expr(w, init, w->globals.data[i].type);
+    Global g = w->globals.data[i]; // (lowering the value may have made more of them)
+    place_store(w, place_mem(bss_addr(w, g.off), 0, g.type), v);
+    w->f.m = saved;
+    w->init_any = 1;
+}
+
 // What runs before `main`: the initial value of every module variable the program reads.
 static uint32_t lower_init(Lw *w, const Mod *entry)
 {
     RegionMark mark = region_mark(LOWER);
     begin(w, entry, NULL, 0);
-    uint32_t any = 0;
+    w->init_any = 0;
     for (uint32_t i = 0; i < w->globals.len; i++)
     {
-        Sym *s = w->globals.data[i].sym;
-        const Node *init = s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
-                           : s->decl->kind == AST_Define  ? s->decl->Define.value
-                                                          : NULL;
-        if (!init || (init->kind == AST_StructLit && init->aux == 3))
-        {
-            continue; // zero: m_bss starts so
-        }
-        w->f.m = typed_mod(w->t, s->unit);
-        Val v = lower_expr(w, init, w->globals.data[i].type);
-        Global g = w->globals.data[i]; // (lowering the value may have made more of them)
-        place_store(w, place_mem(bss_addr(w, g.off), 0, g.type), v);
-        any = 1;
+        init_global(w, i);
     }
+    uint32_t any = w->init_any;
     MirFunc mf = finish(w);
     region_release(LOWER, mark);
     if (!any)
