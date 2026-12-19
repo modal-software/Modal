@@ -3453,6 +3453,215 @@ static uint32_t body_order(Ck *c, Node ***out)
     return nout;
 }
 
+// ---- std's bodies that are reached -------------------------------------------------------------
+//
+// A body of std is checked only when something reaches it (its facts are read by the callers; --sig
+// lists them all). Reached is read from the tokens, by name: a function of std is reached when a
+// name it carries is written in a program file, in a declaration of std that is not a function, or
+// in the body of a function of std that is reached. A name is an over-approximation (a body that is
+// checked and never called says what any body says), never an under-approximation: a call, a stage
+// `xs.(push: v)` and a function passed as a value all write the name.
+
+typedef struct
+{
+    Mod *m;
+    Node *d;
+    uint32_t from, to; // the tokens of the declaration, as body_order reads them
+    uint32_t next;     // 1 + the next declaration of the same name
+} StdFn;
+typedef struct
+{
+    const char *p;
+    uint32_t len, first; // first: 1 + the first declaration
+    uint8_t reached;
+} StdName;
+typedef struct
+{
+    StdFn *fns;
+    StdName *names;
+    uint32_t cap;
+    uint32_t *work, nwork;
+    uint64_t seen[4]; // (first byte, length) of the names: most words are not any
+} StdReach;
+
+static unsigned std_key(const char *p, uint32_t len)
+{
+    return ((uint8_t)p[0] * 7u + len) & 255u;
+}
+
+static int std_fn_reached(StdReach *r, const Mod *m, const Node *d);
+static StdName *std_name(StdReach *r, const char *p, uint32_t len, int make)
+{
+    uint32_t h = text_hash(p, len);
+    for (uint32_t s = h & (r->cap - 1);; s = (s + 1) & (r->cap - 1))
+    {
+        StdName *e = &r->names[s];
+        if (!e->p)
+        {
+            if (!make)
+            {
+                return NULL;
+            }
+            e->p = p;
+            e->len = len;
+            return e;
+        }
+        if (e->len == len && !memcmp(e->p, p, len))
+        {
+            return e;
+        }
+    }
+}
+
+static void std_scan(StdReach *r, const Mod *m, uint32_t from, uint32_t to)
+{
+    for (uint32_t t = from; t < to; t++)
+    {
+        const Token *k = ck_tok(m, t);
+        if (k->kind == TOK_EOF)
+        {
+            break;
+        }
+        if (k->kind != TOK_IDENTIFIER)
+        {
+            continue;
+        }
+        unsigned key = std_key(m->unit.src + k->start, k->len);
+        if (!(r->seen[key >> 6] >> (key & 63) & 1))
+        {
+            continue;
+        }
+        // a use of a function: a call `f(...)`, a member `x.f`, a stage `.(f: ...)` or `.(f)`, a
+        // name given as a value (after `:=`, `=`, `:` or `return`, or alone among arguments) and a
+        // pick (`val (f as g): import(...)`: a use in the file that renames it)
+        int prev = t ? (int)ck_tok(m, t - 1)->kind : TOK_EOF, next = (int)ck_tok(m, t + 1)->kind;
+        int use = next == TOK_LPAREN || next == TOK_AS || prev == TOK_AS || prev == TOK_DOT ||
+                  (prev == TOK_LPAREN && t >= 2 && ck_tok(m, t - 2)->kind == TOK_DOT) ||
+                  ((prev == TOK_LPAREN || prev == TOK_COMMA) &&
+                   (next == TOK_COMMA || next == TOK_RPAREN)) ||
+                  prev == TOK_DEFINE || prev == TOK_EQ || prev == TOK_COLON || prev == TOK_RETURN;
+        if (!use)
+        {
+            continue;
+        }
+        StdName *e = std_name(r, m->unit.src + k->start, k->len, 0);
+        if (e && !e->reached)
+        {
+            e->reached = 1;
+            for (uint32_t f = e->first; f; f = r->fns[f - 1].next)
+            {
+                r->work[r->nwork++] = f - 1;
+            }
+        }
+    }
+}
+
+static StdReach *std_reach(Ck *c, uint32_t n)
+{
+    ModuleSet *ms = c->ms;
+    uint32_t nfn = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Mod *m = mod_at(ms, i);
+        if (!m->broken && m->in_std && m->unit.root)
+        {
+            for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+            {
+                nfn += is_function_decl(d);
+            }
+        }
+    }
+    StdReach *r = REGION_ZNEW(CHECK, StdReach, 1);
+    r->cap = 16;
+    while (r->cap < nfn * 2 + 2)
+    {
+        r->cap *= 2;
+    }
+    r->fns = REGION_NEW(CHECK, StdFn, nfn + 1);
+    r->names = REGION_ZNEW(CHECK, StdName, r->cap);
+    r->work = REGION_NEW(CHECK, uint32_t, nfn + 1);
+    nfn = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Mod *m = mod_at(ms, i);
+        if (m->broken || !m->in_std || !m->unit.root)
+        {
+            continue;
+        }
+        for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+        {
+            if (!is_function_decl(d))
+            {
+                continue;
+            }
+            const Token *t = ck_tok(m, d->tok);
+            StdName *e = std_name(r, m->unit.src + t->start, t->len, 1);
+            unsigned key = std_key(m->unit.src + t->start, t->len);
+            r->seen[key >> 6] |= 1ull << (key & 63);
+            StdFn *f = &r->fns[nfn++];
+            f->m = m;
+            f->d = d;
+            f->from = d->tok + 1;
+            f->to = d->next ? d->next->tok : UINT32_MAX;
+            f->next = e->first;
+            e->first = nfn;
+        }
+    }
+    // the roots: the files of the program, and what std declares that is not a function
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Mod *m = mod_at(ms, i);
+        if (m->broken || !m->unit.root)
+        {
+            continue;
+        }
+        if (!m->in_std)
+        {
+            std_scan(r, m, 0, UINT32_MAX);
+            continue;
+        }
+        for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+        {
+            uint32_t from = d->tok + 1, to = d->next ? d->next->tok : UINT32_MAX;
+            if (!is_function_decl(d) &&
+                !(d->kind == AST_Define && d->Define.value && ast_import_root(d->Define.value)))
+            {
+                std_scan(r, m, from, to); // (an alias, `map := import(array).map`, names, reaches nothing)
+            }
+        }
+    }
+    while (r->nwork)
+    {
+        StdFn *f = &r->fns[r->work[--r->nwork]];
+        std_scan(r, f->m, f->from, f->to);
+    }
+    return r;
+}
+
+// a file of std with a body to check (one with none has no declarations to settle before it)
+static int std_unit_reached(StdReach *r, const Mod *m)
+{
+    for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+    {
+        if (is_function_decl(d) && std_fn_reached(r, m, d))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int std_fn_reached(StdReach *r, const Mod *m, const Node *d)
+{
+    if (!is_function_decl(d))
+    {
+        return 1;
+    }
+    const Token *t = ck_tok(m, d->tok);
+    StdName *e = std_name(r, m->unit.src + t->start, t->len, 0);
+    return e && e->reached;
+}
+
 // ---- the units ---------------------------------------------------------------------------------
 
 static int domain_bool(Ck *c, const Mod *m, const char *key, int fallback)
@@ -3542,15 +3751,17 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     {
         unit_order(ms, i, state, order, &norder);
     }
-    if (1) // (first: a call of a function of std then has its facts) std's bodies, checked without a word: --sig lists what its functions do, and a call of one has its facts
+    // std's bodies, checked without a word, before the program's: a call of one has its facts.
+    // --sig lists them all; otherwise only the ones reached are checked (std_reach).
     {
         uint32_t out_was = c->out;
         int errors_was = c->errors;
         c->quiet++;
+        StdReach *reach = sig ? NULL : std_reach(c, n); // (--sig lists every body of std)
         for (uint32_t i = 0; i < n; i++)
         {
             Mod *m = mod_at(ms, i);
-            if (m->broken || !m->in_std || !m->unit.root)
+            if (m->broken || !m->in_std || !m->unit.root || (reach && !std_unit_reached(reach, m)))
             {
                 continue;
             }
@@ -3563,7 +3774,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         for (uint32_t k = 0; k < norder; k++)
         {
             Mod *m = mod_at(ms, order[k]);
-            if (m->broken || !m->in_std || !m->unit.root)
+            if (m->broken || !m->in_std || !m->unit.root || (reach && !std_unit_reached(reach, m)))
             {
                 continue;
             }
@@ -3572,7 +3783,10 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             uint32_t nd = body_order(c, &decls);
             for (uint32_t i = 0; i < nd; i++)
             {
-                check_body_decl(c, decls[i], NULL);
+                if (!reach || std_fn_reached(reach, m, decls[i]))
+                {
+                    check_body_decl(c, decls[i], NULL);
+                }
             }
         }
         c->quiet--;
