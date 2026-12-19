@@ -961,6 +961,7 @@ static const char *const stack_support =
     "    if (M_RARE(m_sp - (need) < m_stack_end)) m_stack_low(m_sp - (need), m); } while (0)\n\n"; // (0: past M_NEAR)
 #define STACK_NEED_MAX (3u << 20) // (a wrong estimate never takes all of the stack)
 #define STACK_NEAR 131072u        // M_NEAR
+#define STACK_HW_MAX (256u << 10)  // a function needing no more than this until the next check has none
 #define STACK_FEW_MAX (256u << 10) // one check a turn, unless the turn needs more than this
 #define TWIN_FRAME_MAX 4096u       // a function joined with itself (Guarded.twin): its frame
 #define TWIN_TEXT_MAX 4096u        // and its text
@@ -1028,6 +1029,7 @@ typedef struct
     uint64_t *need;  // what each needs to go on (0: it does not check)
     uint8_t *joined; // `inline`
     uint8_t *twin;
+    int hardware; // some function has none: the end of the stack is a guard (stack_handler)
 } Guarded;
 
 // Is the piece small enough to be written twice, or joined into another? (A frame with arrays is
@@ -1076,7 +1078,7 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
     uint32_t *order = malloc(n * sizeof(uint32_t));
     uint32_t *group = malloc(n * sizeof(uint32_t));
     uint8_t *guard = malloc(n);
-    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1)};
+    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1), 0};
     uint64_t *frame = malloc(n * sizeof(uint64_t)), *need = malloc(n * sizeof(uint64_t));
     if (!first || !edges || !order || !group || !guard || !out->joined || !out->twin || !frame || !need)
     {
@@ -1132,6 +1134,15 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
     }
     for (size_t k = 0; k < n; k++)
     {
+        // What a page of guard can see needs no check: nothing between two checks takes more than
+        // the stack's reserved gap, so no frame steps over the end (stack_handler, below).
+        if (guard[k] && need[k] <= STACK_HW_MAX)
+        {
+            need[k] = 0;
+            out->joined[k] = out->twin[k] = 0;
+            out->hardware = 1;
+            continue;
+        }
         need[k] = !guarded || !guard[k] ? 0 : (need[k] > STACK_NEED_MAX ? STACK_NEED_MAX : need[k]) + 65536;
     }
     free(first);
@@ -1144,9 +1155,65 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
     return guarded != 0;
 }
 
-static void write_check(const Emit *e, const char *text, size_t n, uint64_t need)
+// The functions' addresses and what each says when the stack ends in it, then the handler.
+static const char *const stack_handler_head =
+    "\n#include <signal.h>\n"
+    "#include <ucontext.h>\n"
+    "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n";
+static const char *const stack_handler_tail =
+    "};\n"
+    "#define M_NFNS (sizeof(m_fns) / sizeof(m_fns[0]))\n"
+    // the code position and the stack pointer of the fault, where the system gives them
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc, sp) ((pc) = (uintptr_t)(uc)->uc_mcontext.gregs[16], (sp) = (uintptr_t)(uc)->uc_mcontext.gregs[15])\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc, sp) ((pc) = (uintptr_t)(uc)->uc_mcontext.pc, (sp) = (uintptr_t)(uc)->uc_mcontext.sp)\n"
+    "#elif defined(__APPLE__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc, sp) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__rip, (sp) = (uintptr_t)(uc)->uc_mcontext->__ss.__rsp)\n"
+    "#elif defined(__APPLE__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc, sp) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__pc, (sp) = (uintptr_t)(uc)->uc_mcontext->__ss.__sp)\n"
+    "#else\n"
+    "#define M_CTX(uc, pc, sp) ((pc) = 0, (sp) = 0)\n"
+    "#endif\n"
+    // the function a code position is in: the nearest one below it (-1: none)
+    "static long m_fn_at(uintptr_t pc, uintptr_t lo, uintptr_t hi) {\n"
+    "    long best = -1;\n"
+    "    if (pc < lo || pc >= hi) return -1;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) if (m_fns[i].at <= pc && (best < 0 || m_fns[i].at > m_fns[best].at)) best = (long)i;\n"
+    "    return best;\n"
+    "}\n"
+    "static void m_stack_fault(int sig, siginfo_t *si, void *uc) {\n"
+    "    uintptr_t a = (uintptr_t)si->si_addr, pc, sp;\n"
+    "    uintptr_t end = m_stack_end - 65536 - M_NEAR; /* the end of the stack, as m_stack_full has it */\n"
+    "    if (!(a < m_stack_end && a + ((uintptr_t)64 << 20) > end)) { /* not the stack: the fault as it was */\n"
+    "        signal(sig, SIG_DFL); return;\n"
+    "    }\n"
+    "    M_CTX((ucontext_t *)uc, pc, sp);\n"
+    "    uintptr_t lo = UINTPTR_MAX, hi = 0;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) { lo = m_fns[i].at < lo ? m_fns[i].at : lo; hi = m_fns[i].at > hi ? m_fns[i].at : hi; }\n"
+    "    hi += 65536;\n"
+    "    long f = m_fn_at(pc, lo, hi);\n"
+    "    for (uintptr_t w = sp; f < 0 && sp && w < sp + ((uintptr_t)1 << 17); w += sizeof(uintptr_t)) /* in the system's code: the caller */\n"
+    "        f = m_fn_at(*(uintptr_t *)w, lo, hi);\n"
+    "    m_trap_k(7, f < 0 ? \"the stack is full\\n\" : m_fns[f].text);\n"
+    "}\n"
+    "#ifdef __GNUC__\n"
+    "__attribute__((constructor)) static void m_stack_guard(void) {\n"
+    "    static char alt[65536];\n" // (a signal for the end of a stack runs on its own)
+    "    char here; stack_t ss = {.ss_sp = alt, .ss_size = sizeof(alt)};\n"
+    "    m_stack_full((uintptr_t)&here); /* the stack's end, found while it is near its top */\n"
+    "    if (sigaltstack(&ss, NULL) != 0) return;\n"
+    "    struct sigaction sa = {0};\n"
+    "    sa.sa_sigaction = m_stack_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;\n"
+    "    sigemptyset(&sa.sa_mask);\n"
+    "    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);\n"
+    "}\n"
+    "#endif\n";
+
+
+static void put_c_string(const Emit *e, const char *text, size_t n)
 {
-    fprintf(e->out, "    M_STACK(%llu, \"", (unsigned long long)(need > STACK_NEAR ? need - STACK_NEAR : 0));
+    fputc('"', e->out);
     for (size_t i = 0; i < n; i++)
     {
         if (text[i] == '\n')
@@ -1160,7 +1227,36 @@ static void write_check(const Emit *e, const char *text, size_t n, uint64_t need
         }
         fputc(text[i], e->out);
     }
-    fputs("\");\n", e->out);
+    fputc('"', e->out);
+}
+
+static void write_check(const Emit *e, const char *text, size_t n, uint64_t need)
+{
+    fprintf(e->out, "    M_STACK(%llu, ", (unsigned long long)(need > STACK_NEAR ? need - STACK_NEAR : 0));
+    put_c_string(e, text, n);
+    fputs(");\n", e->out);
+}
+
+// The end of the program's text, when some function has no check: the stack ends in a guard, and
+// the handler (a signal on its own stack) says which function ran out of it: the table is of the
+// functions' addresses, the signal's code position is looked up in it. What it writes, and the
+// status, are what the check wrote.
+static void write_stack_handler(const Emit *e)
+{
+    fputs(stack_handler_head, e->out);
+    for (size_t k = 0; k < npieces; k++)
+    {
+        if (!pieces[k].kept || !pieces[k].fn)
+        {
+            continue;
+        }
+        char text[700];
+        size_t n = stack_panic_text(pieces[k].fn, text, sizeof(text));
+        fprintf(e->out, "    {(uintptr_t)&%s, ", piece_names + pieces[k].name);
+        put_c_string(e, text, n);
+        fputs("},\n", e->out);
+    }
+    fputs(stack_handler_tail, e->out);
 }
 
 // Text of a piece, whose calls to itself are to `name` instead (NULL: they stay).
@@ -1403,6 +1499,10 @@ static void keep_reached(Emit *e)
         at = pieces[k].to;
     }
     fwrite(e->mem + at, 1, e->mem_len - at, e->out);
+    if (guarded && g.hardware)
+    {
+        write_stack_handler(e);
+    }
     free(g.need);
     free(g.joined);
     free(g.twin);
