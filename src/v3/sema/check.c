@@ -978,6 +978,98 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
     return T_INT_LIT;
 }
 
+// `trap(a, b, ...)`, `panic(...)`: strings to the error output, after the program's own output,
+// then stop. (v2: std's assert stops as `assert`, any other as `raised`.)
+static TypeId check_trap(Ck *c, Node *call, uint32_t at)
+{
+    if (c->fn)
+    {
+        fx_panic(c, c->m->in_std && c->fn->len == 6 && memcmp(c->fn->name, "assert", 6) == 0
+                        ? PANIC_ASSERT
+                        : PANIC_RAISED);
+    }
+    if (!call->Call.args)
+    {
+        ck_error(c, DIAG_TRAP_MESSAGE, at, NULL, NULL, NULL, NULL);
+    }
+    for (Node *a = call->Call.args; a; a = a->next)
+    {
+        TypeId t = check_expr(c, a);
+        if (t != T_STR && t != T_NONE && t != T_EXTERN)
+        {
+            ck_error(c, DIAG_TRAP_TYPE, a->tok, ck_type(c, t), NULL, NULL, NULL);
+        }
+    }
+    return T_VOID;
+}
+
+// `load(T, p, offset)`: the T at p + offset bytes, the one primitive that reads memory as a type
+// (std's reflection is written over it). T is known while compiling: a type's name.
+static TypeId check_load(Ck *c, Node *call, uint32_t at)
+{
+    Node *tn = call->Call.args, *p = tn ? tn->next : NULL, *off = p ? p->next : NULL;
+    if (!tn || !p || !off || off->next)
+    {
+        ck_error(c, DIAG_LOAD_ARGUMENTS, at, NULL, NULL, NULL, NULL);
+        for (Node *a = tn; a; a = a->next)
+        {
+            check_expr(c, a);
+        }
+        return T_NONE;
+    }
+    TypeId texpr = check_expr(c, tn); // (a struct's name resolves here)
+    TypeId t = T_NONE;
+    if (tn->kind == AST_Ident)
+    {
+        Sym *s;
+        TypeId vt;
+        NameKind k = find_name(c, tn->tok, &s, &vt);
+        t = prim_type(c->m, tn->tok);
+        if (t == T_NONE && (k == NAME_SYMBOL || k == NAME_MEMBER))
+        {
+            Sym *target = resolve_target(c, s);
+            t = is_alias(c, s)                         ? alias_type(c, s)
+                : target && target->kind == SYM_STRUCT ? type_sym(&c->ts, T_STRUCT, target)
+                                                       : T_NONE;
+        }
+        if (t == T_NONE && type_kind(&c->ts, texpr) == T_TYPE) // `T` of a specialization
+        {
+            t = type_make(&c->ts, T_STRUCT, type_ref(&c->ts, texpr));
+        }
+    }
+    int described = 0; // `T.at(i).of`: a descriptor, read while compiling (the interpreter's)
+    if (t == T_NONE && tn->kind != AST_Ident)
+    {
+        Sym *st = type_kind(&c->ts, texpr) == T_PTR ? type_symbol(&c->ts, type_ref(&c->ts, texpr))
+                                                    : type_symbol(&c->ts, texpr);
+        described = st && st->name && st->len == 4 && !memcmp(st->name, "type", 4) && st->owner == NULL;
+    }
+    if (t == T_NONE && !described)
+    {
+        ck_error(c, DIAG_LOAD_TYPE, tn->tok, NULL, NULL, NULL, NULL);
+        check_expr(c, p);
+        check_expr(c, off);
+        return T_NONE;
+    }
+    TypeId pt = check_expr(c, p);
+    if (type_kind(&c->ts, pt) != T_PTR)
+    {
+        ck_error(c, DIAG_LOAD_REFERENCE, p->tok, ck_type(c, pt), NULL, NULL, NULL);
+        return T_NONE;
+    }
+    TypeId ot = check_expr(c, off);
+    if (!type_is_int(ot) && ot != T_NONE)
+    {
+        ck_error(c, DIAG_LOAD_OFFSET, off->tok, NULL, NULL, NULL, NULL);
+    }
+    if (described)
+    {
+        ck_note_out(c, OUT_COMPTIME_CALL); // its type is a value the compiler evaluates (3i)
+        return T_EXTERN;
+    }
+    return t;
+}
+
 // `u8(x)`: an integer (or bool) converted to the type named, wrapping as a C cast does.
 static TypeId check_convert(Ck *c, Node *call, TypeId to)
 {
@@ -1061,6 +1153,35 @@ static TypeId check_sys_put(Ck *c, Node *call, uint32_t at)
     return T_VOID;
 }
 
+// `call := import("std").sys.call`, `call(n, a, ...)`: a system call's number and up to six
+// arguments, each a number, a reference (`&buf`), a []u8 or a bool. Its value is an i64.
+static void check_sys_call(Ck *c, Node *args, uint32_t at)
+{
+    unsigned n = 0;
+    for (Node *a = args; a; a = a->next)
+    {
+        n++;
+    }
+    if (n < 1 || n > 7)
+    {
+        ck_error(c, DIAG_SYS_CALL_ARGUMENTS, at, NULL, NULL, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
+        return;
+    }
+    for (Node *a = args; a; a = a->next)
+    {
+        TypeId t = check_expr(c, a);
+        TypeKind k = type_kind(&c->ts, t);
+        if (t != T_EXTERN && t != T_NONE &&
+            (a == args ? !type_is_int(t) : !(type_is_int(t) || k == T_PTR || t == T_STR || t == T_BOOL)))
+        {
+            ck_error(c, a == args ? DIAG_SYS_CALL_NUMBER : DIAG_SYS_CALL_ARGUMENT, a->tok,
+                     ck_type(c, t), NULL, NULL, NULL);
+        }
+    }
+    pw_sys_args(c, args, at);
+}
+
 // ---- calls ----------------------------------------------------------------------------------
 
 static TypeId check_call(Ck *c, Node *n)
@@ -1123,9 +1244,7 @@ static TypeId check_call(Ck *c, Node *n)
             }
             if (ck_tok_is(c->m, tok, "panic") && sym->kind == SYM_IMPORT && !target)
             {
-                ck_note_out(c, OUT_COMPTIME_CALL); // `panic := import("std").panic`
-                check_args(c, args, NULL, NULL, 0);
-                return T_VOID;
+                return check_trap(c, n, tok); // `panic := import("std").panic`
             }
             if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) &&
                 !is_std_path(c, sym, "put", "sys") && target && target->kind == SYM_METHOD)
@@ -1173,18 +1292,13 @@ static TypeId check_call(Ck *c, Node *n)
                     return check_type_query(c, n, tok, queries[i]);
                 }
             }
-            if (ck_tok_is(c->m, tok, "load") || ck_tok_is(c->m, tok, "trap") ||
-                ck_tok_is(c->m, tok, "panic"))
+            if (ck_tok_is(c->m, tok, "load"))
             {
-                if (ck_tok_is(c->m, tok, "trap") && c->fn) // (v2: std's assert stops as `assert`, any other as `raised`)
-                {
-                    fx_panic(c, c->m->in_std && c->fn->len == 6 && memcmp(c->fn->name, "assert", 6) == 0
-                                    ? PANIC_ASSERT
-                                    : PANIC_RAISED);
-                }
-                ck_note_out(c, OUT_COMPTIME_CALL);
-                check_args(c, args, NULL, NULL, 0);
-                return T_EXTERN;
+                return check_load(c, n, tok);
+            }
+            if (ck_tok_is(c->m, tok, "trap") || ck_tok_is(c->m, tok, "panic"))
+            {
+                return check_trap(c, n, tok);
             }
             TypeId to = prim_type(c->m, tok);
             if (type_is_int(to))
@@ -1200,9 +1314,7 @@ static TypeId check_call(Ck *c, Node *n)
         {
             fx_note(c, FX_SYSTEM, tok);
             fork_sys_call(c, tok);
-            ck_note_out(c, OUT_COMPTIME_CALL);
-            check_args(c, args, NULL, NULL, 0);
-            pw_sys_args(c, args, tok);
+            check_sys_call(c, args, tok);
             return T_I64;
         }
         if (kind == NAME_BUILTIN ||

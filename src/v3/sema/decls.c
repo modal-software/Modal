@@ -292,6 +292,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         {
             return T_STR; // a call's place, filled by the compiler
         }
+        if (loud && home->in_std && type_variable(c, home, tn))
+        {
+            ck_note_out(c, OUT_TYPEFNS); // std's own type variables (`buf: *[]B`): not made here yet
+            return T_NONE;
+        }
         if (loud)
         {
             ck_error(c, DIAG_UNKNOWN_TYPE, tok, ck_text(home, tok), NULL, NULL, NULL);
