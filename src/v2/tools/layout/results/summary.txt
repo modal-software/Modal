@@ -1,0 +1,600 @@
+1597 edits, 131 programs; columns: mean median p90 max
+
+== all: 1597 edits
+ [a]
+   addresses kept / unchanged fns      0.842     1.000     1.000     1.000
+   byte diff between executables     492.179     1.000  1972.000 11506.000
+   bytes written (new fns+patches)   874.405    70.000  2700.000 12972.000
+   calls needing a patch / calls       0.032     0.000     0.077     0.792
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.983     1.000     1.000     1.000
+   byte diff between executables    1011.126     1.000  3533.000 26697.000
+   bytes written (new fns+patches)   873.012    74.000  2704.000 12952.000
+   calls needing a patch / calls       0.029     0.000     0.077     0.769
+   empty space / band bytes            0.632     0.641     0.702     0.731
+   band text / real text               2.773     2.786     3.361     3.717
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.983     1.000     1.000     1.000
+   byte diff between executables    1004.034     1.000  3566.000 17005.000
+   bytes written (new fns+patches)   873.483    75.000  2704.000 12952.000
+   calls needing a patch / calls       0.029     0.000     0.071     0.917
+   empty space / band bytes            0.544     0.545     0.568     0.594
+   band text / real text               2.198     2.196     2.316     2.462
+ [quarter/load1]
+   addresses kept / unchanged fns      0.980     1.000     1.000     1.000
+   byte diff between executables     403.076     1.000  1363.000 13694.000
+   bytes written (new fns+patches)   872.842    72.000  2691.000 12952.000
+   calls needing a patch / calls       0.021     0.000     0.027     0.875
+   empty space / band bytes            0.130     0.123     0.183     0.427
+   band text / real text               1.154     1.140     1.224     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      0.974     1.000     1.000     1.000
+   byte diff between executables     398.401     1.000  1310.000 14231.000
+   bytes written (new fns+patches)   872.872    71.000  2691.000 12956.000
+   calls needing a patch / calls       0.021     0.000     0.026     0.880
+   empty space / band bytes            0.107     0.105     0.151     0.312
+   band text / real text               1.122     1.116     1.178     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      0.971     1.000     1.000     1.000
+   byte diff between executables     419.471     1.000  1310.000 16535.000
+   bytes written (new fns+patches)   873.345    77.000  2701.000 12956.000
+   calls needing a patch / calls       0.027     0.000     0.080     0.846
+   empty space / band bytes            0.305     0.313     0.414     0.483
+   band text / real text               1.460     1.455     1.707     1.934
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.976     1.000     1.000     1.000
+   byte diff between executables     399.885     1.000  1330.000 14231.000
+   bytes written (new fns+patches)   873.180    70.000  2691.000 12964.000
+   calls needing a patch / calls       0.022     0.000     0.027     0.880
+   empty space / band bytes            0.116     0.115     0.159     0.312
+   band text / real text               1.133     1.129     1.189     1.455
+
+== body edits (number, blank, bignum, dup): 811 edits
+ [a]
+   addresses kept / unchanged fns      0.798     1.000     1.000     1.000
+   byte diff between executables     595.028     1.000  2320.000 11138.000
+   bytes written (new fns+patches)  1312.853   632.000  3124.000 12972.000
+   calls needing a patch / calls       0.044     0.000     0.107     0.792
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.978     1.000     1.000     1.000
+   byte diff between executables    1437.270   268.000  4474.000 17005.000
+   bytes written (new fns+patches)  1311.763   638.000  3124.000 12952.000
+   calls needing a patch / calls       0.045     0.000     0.139     0.769
+   empty space / band bytes            0.634     0.642     0.703     0.731
+   band text / real text               2.785     2.791     3.365     3.717
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.979     1.000     1.000     1.000
+   byte diff between executables    1430.493   242.000  4437.000 17005.000
+   bytes written (new fns+patches)  1312.192   640.000  3127.000 12952.000
+   calls needing a patch / calls       0.045     0.000     0.097     0.917
+   empty space / band bytes            0.544     0.545     0.568     0.594
+   band text / real text               2.198     2.196     2.313     2.462
+ [quarter/load1]
+   addresses kept / unchanged fns      0.974     1.000     1.000     1.000
+   byte diff between executables     457.063     1.000  1503.000 13057.000
+   bytes written (new fns+patches)  1311.191   641.000  3124.000 12952.000
+   calls needing a patch / calls       0.032     0.000     0.063     0.875
+   empty space / band bytes            0.128     0.123     0.180     0.427
+   band text / real text               1.151     1.138     1.214     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      0.966     1.000     1.000     1.000
+   byte diff between executables     449.205     1.000  1477.000 12947.000
+   bytes written (new fns+patches)  1311.423   641.000  3124.000 12956.000
+   calls needing a patch / calls       0.033     0.000     0.071     0.880
+   empty space / band bytes            0.106     0.105     0.150     0.312
+   band text / real text               1.121     1.116     1.177     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      0.963     1.000     1.000     1.000
+   byte diff between executables     481.571     1.000  1418.000 10205.000
+   bytes written (new fns+patches)  1311.985   641.000  3124.000 12956.000
+   calls needing a patch / calls       0.041     0.000     0.167     0.846
+   empty space / band bytes            0.307     0.314     0.414     0.483
+   band text / real text               1.464     1.458     1.708     1.934
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.969     1.000     1.000     1.000
+   byte diff between executables     451.790     1.000  1477.000 12952.000
+   bytes written (new fns+patches)  1311.674   641.000  3124.000 12964.000
+   calls needing a patch / calls       0.034     0.000     0.077     0.880
+   empty space / band bytes            0.115     0.114     0.158     0.312
+   band text / real text               1.132     1.129     1.188     1.455
+
+== number: 467 edits
+ [a]
+   addresses kept / unchanged fns      0.899     1.000     1.000     1.000
+   byte diff between executables     222.959     1.000   607.000  4729.000
+   bytes written (new fns+patches)  1406.340   790.000  3120.000 11372.000
+   calls needing a patch / calls       0.036     0.000     0.083     0.792
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.978     1.000     1.000     1.000
+   byte diff between executables    1293.829   287.000  3892.000 17005.000
+   bytes written (new fns+patches)  1406.974   785.000  3120.000 11376.000
+   calls needing a patch / calls       0.049     0.011     0.154     0.592
+   empty space / band bytes            0.633     0.641     0.702     0.724
+   band text / real text               2.775     2.789     3.361     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.984     1.000     1.000     1.000
+   byte diff between executables    1246.944   242.000  4031.000 17005.000
+   bytes written (new fns+patches)  1405.621   778.000  3120.000 11376.000
+   calls needing a patch / calls       0.039     0.000     0.088     0.732
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.196     2.196     2.313     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      0.981     1.000     1.000     1.000
+   byte diff between executables     159.165     1.000   238.000  5452.000
+   bytes written (new fns+patches)  1404.302   778.000  3120.000 11372.000
+   calls needing a patch / calls       0.024     0.000     0.055     0.707
+   empty space / band bytes            0.128     0.121     0.183     0.427
+   band text / real text               1.150     1.138     1.224     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      0.974     1.000     1.000     1.000
+   byte diff between executables     157.054     1.000   254.000  5048.000
+   bytes written (new fns+patches)  1404.585   778.000  3120.000 11372.000
+   calls needing a patch / calls       0.026     0.000     0.061     0.707
+   empty space / band bytes            0.106     0.104     0.150     0.312
+   band text / real text               1.120     1.116     1.177     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      0.964     1.000     1.000     1.000
+   byte diff between executables     193.555     1.000   471.000  5728.000
+   bytes written (new fns+patches)  1407.154   785.000  3120.000 11372.000
+   calls needing a patch / calls       0.045     0.000     0.192     0.693
+   empty space / band bytes            0.305     0.313     0.414     0.456
+   band text / real text               1.460     1.455     1.707     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.977     1.000     1.000     1.000
+   byte diff between executables     159.852     1.000   288.000  5325.000
+   bytes written (new fns+patches)  1404.979   786.000  3120.000 11372.000
+   calls needing a patch / calls       0.027     0.000     0.071     0.707
+   empty space / band bytes            0.115     0.115     0.159     0.312
+   band text / real text               1.132     1.130     1.189     1.455
+
+== blank: 129 edits
+ [a]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+ [pow2/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.632     0.638     0.702     0.724
+   band text / real text               2.766     2.764     3.361     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.545     0.545     0.568     0.587
+   band text / real text               2.199     2.197     2.317     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.132     0.124     0.190     0.427
+   band text / real text               1.159     1.141     1.235     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.109     0.105     0.156     0.312
+   band text / real text               1.125     1.116     1.185     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.304     0.313     0.414     0.456
+   band text / real text               1.457     1.455     1.707     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.117     0.115     0.161     0.312
+   band text / real text               1.136     1.130     1.193     1.455
+
+== bignum: 92 edits
+ [a]
+   addresses kept / unchanged fns      0.709     1.000     1.000     1.000
+   byte diff between executables    1068.326     3.000  3856.000 10685.000
+   bytes written (new fns+patches)  1346.717   667.500  3069.000  9448.000
+   calls needing a patch / calls       0.078     0.000     0.270     0.792
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.956     1.000     1.000     1.000
+   byte diff between executables    1530.848   355.000  5347.000 15144.000
+   bytes written (new fns+patches)  1345.500   665.000  3065.000  9456.000
+   calls needing a patch / calls       0.078     0.015     0.258     0.769
+   empty space / band bytes            0.637     0.645     0.705     0.724
+   band text / real text               2.811     2.816     3.391     3.622
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.941     1.000     1.000     1.000
+   byte diff between executables    1782.641   365.500  5432.000 14904.000
+   bytes written (new fns+patches)  1350.370   684.000  3065.000  9444.000
+   calls needing a patch / calls       0.107     0.018     0.414     0.917
+   empty space / band bytes            0.546     0.547     0.568     0.589
+   band text / real text               2.206     2.206     2.313     2.430
+ [quarter/load1]
+   addresses kept / unchanged fns      0.938     1.000     1.000     1.000
+   byte diff between executables     690.772     3.000  2551.000 13057.000
+   bytes written (new fns+patches)  1349.022   678.000  3065.000  9444.000
+   calls needing a patch / calls       0.086     0.000     0.375     0.875
+   empty space / band bytes            0.131     0.128     0.176     0.383
+   band text / real text               1.155     1.146     1.213     1.620
+ [quarter/geo]
+   addresses kept / unchanged fns      0.932     1.000     1.000     1.000
+   byte diff between executables     667.196     3.000  2551.000 12947.000
+   bytes written (new fns+patches)  1349.543   678.000  3069.000  9448.000
+   calls needing a patch / calls       0.086     0.000     0.375     0.880
+   empty space / band bytes            0.110     0.108     0.151     0.295
+   band text / real text               1.125     1.120     1.178     1.418
+ [pow2/geo]
+   addresses kept / unchanged fns      0.943     1.000     1.000     1.000
+   byte diff between executables     494.000     9.000  1070.000  5640.000
+   bytes written (new fns+patches)  1346.109   663.000  3069.000  9448.000
+   calls needing a patch / calls       0.074     0.000     0.294     0.846
+   empty space / band bytes            0.315     0.315     0.416     0.456
+   band text / real text               1.480     1.459     1.712     1.838
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.932     1.000     1.000     1.000
+   byte diff between executables     667.250     3.000  2551.000 12952.000
+   bytes written (new fns+patches)  1349.543   680.000  3065.000  9444.000
+   calls needing a patch / calls       0.087     0.000     0.375     0.880
+   empty space / band bytes            0.118     0.116     0.159     0.295
+   band text / real text               1.136     1.132     1.189     1.418
+
+== dup: 123 edits
+ [a]
+   addresses kept / unchanged fns      0.265     0.250     0.467     1.000
+   byte diff between executables    2277.724  1943.000  4618.000 11138.000
+   bytes written (new fns+patches)  2309.472  1799.000  4496.000 12972.000
+   calls needing a patch / calls       0.096     0.046     0.326     0.706
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.969     1.000     1.000     1.000
+   byte diff between executables    3419.268  2410.000  7452.000 16827.000
+   bytes written (new fns+patches)  2300.789  1739.000  4480.000 12952.000
+   calls needing a patch / calls       0.050     0.014     0.108     0.649
+   empty space / band bytes            0.639     0.644     0.703     0.731
+   band text / real text               2.825     2.807     3.368     3.717
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.962     1.000     1.000     1.000
+   byte diff between executables    3364.260  2834.000  6446.000 16669.000
+   bytes written (new fns+patches)  2305.114  1739.000  4480.000 12952.000
+   calls needing a patch / calls       0.071     0.014     0.214     0.833
+   empty space / band bytes            0.544     0.547     0.568     0.594
+   band text / real text               2.197     2.208     2.314     2.462
+ [quarter/load1]
+   addresses kept / unchanged fns      0.948     1.000     1.000     1.000
+   byte diff between executables    1892.659  1307.000  3953.000 11868.000
+   bytes written (new fns+patches)  2304.528  1739.000  4480.000 12952.000
+   calls needing a patch / calls       0.055     0.000     0.150     0.833
+   empty space / band bytes            0.122     0.118     0.167     0.368
+   band text / real text               1.143     1.134     1.201     1.582
+ [quarter/geo]
+   addresses kept / unchanged fns      0.924     1.000     1.000     1.000
+   byte diff between executables    1866.496  1307.000  3994.000 11912.000
+   bytes written (new fns+patches)  2304.593  1739.000  4480.000 12956.000
+   calls needing a patch / calls       0.055     0.000     0.150     0.819
+   empty space / band bytes            0.103     0.104     0.142     0.289
+   band text / real text               1.117     1.116     1.165     1.407
+ [pow2/geo]
+   addresses kept / unchanged fns      0.933     1.000     1.000     1.000
+   byte diff between executables    2070.862  1418.000  4486.000 10205.000
+   bytes written (new fns+patches)  2301.114  1739.000  4480.000 12956.000
+   calls needing a patch / calls       0.042     0.000     0.125     0.649
+   empty space / band bytes            0.312     0.323     0.420     0.483
+   band text / real text               1.476     1.477     1.723     1.934
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.933     1.000     1.000     1.000
+   byte diff between executables    1872.878  1307.000  4000.000 12392.000
+   bytes written (new fns+patches)  2304.756  1739.000  4484.000 12964.000
+   calls needing a patch / calls       0.056     0.000     0.150     0.833
+   empty space / band bytes            0.111     0.111     0.152     0.289
+   band text / real text               1.126     1.125     1.179     1.407
+
+== comment: 131 edits
+ [a]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+ [pow2/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.630     0.638     0.702     0.724
+   band text / real text               2.757     2.762     3.358     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.198     2.197     2.316     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.132     0.124     0.189     0.427
+   band text / real text               1.159     1.141     1.233     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.109     0.105     0.153     0.312
+   band text / real text               1.124     1.116     1.181     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.303     0.312     0.413     0.456
+   band text / real text               1.455     1.455     1.704     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.117     0.115     0.160     0.312
+   band text / real text               1.135     1.130     1.191     1.455
+
+== global: 131 edits
+ [a]
+   addresses kept / unchanged fns      0.334     0.263     0.667     1.000
+   byte diff between executables    2243.756  1886.000  4135.000 11506.000
+   bytes written (new fns+patches)  2114.183  1816.000  4064.000 11878.000
+   calls needing a patch / calls       0.110     0.059     0.324     0.742
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.936     1.000     1.000     1.000
+   byte diff between executables    2822.504  2094.000  5543.000 15413.000
+   bytes written (new fns+patches)  2098.763  1778.000  4040.000 11858.000
+   calls needing a patch / calls       0.051     0.022     0.122     0.500
+   empty space / band bytes            0.634     0.643     0.702     0.723
+   band text / real text               2.786     2.804     3.360     3.614
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.929     1.000     1.000     1.000
+   byte diff between executables    2899.336  2353.000  5647.000 15657.000
+   bytes written (new fns+patches)  2103.313  1782.000  4040.000 11858.000
+   calls needing a patch / calls       0.057     0.025     0.125     0.668
+   empty space / band bytes            0.545     0.546     0.570     0.594
+   band text / real text               2.201     2.196     2.323     2.462
+ [quarter/load1]
+   addresses kept / unchanged fns      0.916     1.000     1.000     1.000
+   byte diff between executables    1975.214  1485.000  3513.000 13694.000
+   bytes written (new fns+patches)  2103.099  1782.000  4056.000 11858.000
+   calls needing a patch / calls       0.051     0.000     0.167     0.668
+   empty space / band bytes            0.126     0.124     0.176     0.249
+   band text / real text               1.146     1.141     1.213     1.332
+ [quarter/geo]
+   addresses kept / unchanged fns      0.905     1.000     1.000     1.000
+   byte diff between executables    1970.947  1496.000  3518.000 14231.000
+   bytes written (new fns+patches)  2103.038  1782.000  4056.000 11862.000
+   calls needing a patch / calls       0.051     0.000     0.190     0.686
+   empty space / band bytes            0.105     0.105     0.153     0.188
+   band text / real text               1.119     1.117     1.180     1.231
+ [pow2/geo]
+   addresses kept / unchanged fns      0.904     1.000     1.000     1.000
+   byte diff between executables    1919.092  1394.000  4039.000 12415.000
+   bytes written (new fns+patches)  2099.405  1778.000  4056.000 11878.000
+   calls needing a patch / calls       0.047     0.000     0.143     0.538
+   empty space / band bytes            0.306     0.311     0.413     0.469
+   band text / real text               1.461     1.451     1.705     1.883
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.911     1.000     1.000     1.000
+   byte diff between executables    1973.000  1496.000  3519.000 14231.000
+   bytes written (new fns+patches)  2105.237  1816.000  4056.000 11862.000
+   calls needing a patch / calls       0.057     0.000     0.204     0.686
+   empty space / band bytes            0.113     0.112     0.156     0.190
+   band text / real text               1.129     1.126     1.185     1.234
+
+== error: 131 edits
+ [a]
+   addresses kept / unchanged fns      0.989     1.000     1.000     1.000
+   byte diff between executables      72.137     0.000     1.000  8623.000
+   bytes written (new fns+patches)   192.863     0.000    84.000  4734.000
+   calls needing a patch / calls       0.002     0.000     0.000     0.194
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.996     1.000     1.000     1.000
+   byte diff between executables     404.160     0.000   140.000 26697.000
+   bytes written (new fns+patches)   195.336     0.000   168.000  4738.000
+   calls needing a patch / calls       0.011     0.000     0.000     0.280
+   empty space / band bytes            0.629     0.638     0.701     0.724
+   band text / real text               2.747     2.759     3.326     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables     297.580     0.000    84.000 14661.000
+   bytes written (new fns+patches)   194.603     0.000   164.000  4738.000
+   calls needing a patch / calls       0.009     0.000     0.000     0.267
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.197     2.196     2.316     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables      93.924     0.000     1.000 10136.000
+   bytes written (new fns+patches)   193.901     0.000   164.000  4738.000
+   calls needing a patch / calls       0.005     0.000     0.000     0.267
+   empty space / band bytes            0.132     0.123     0.189     0.427
+   band text / real text               1.158     1.140     1.233     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      0.995     1.000     1.000     1.000
+   byte diff between executables      91.947     0.000     1.000 10173.000
+   bytes written (new fns+patches)   193.412     0.000    84.000  4742.000
+   calls needing a patch / calls       0.003     0.000     0.000     0.113
+   empty space / band bytes            0.108     0.104     0.153     0.312
+   band text / real text               1.124     1.116     1.181     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      0.986     1.000     1.000     1.000
+   byte diff between executables     169.481     0.000     3.000 16535.000
+   bytes written (new fns+patches)   196.374     0.000   172.000  4754.000
+   calls needing a patch / calls       0.014     0.000     0.000     0.500
+   empty space / band bytes            0.301     0.299     0.412     0.456
+   band text / real text               1.450     1.427     1.700     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.995     1.000     1.000     1.000
+   byte diff between executables      91.985     0.000     1.000 10178.000
+   bytes written (new fns+patches)   193.412     0.000    84.000  4742.000
+   calls needing a patch / calls       0.003     0.000     0.000     0.113
+   empty space / band bytes            0.117     0.115     0.160     0.312
+   band text / real text               1.135     1.130     1.191     1.455
+
+== newfn: 131 edits
+ [a]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.458     0.000     1.000     9.000
+   bytes written (new fns+patches)   225.015     0.000    84.000  9040.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+ [pow2/load.75]
+   addresses kept / unchanged fns      0.996     1.000     1.000     1.000
+   byte diff between executables     201.901     0.000   140.000  7380.000
+   bytes written (new fns+patches)   227.733     0.000   168.000  9048.000
+   calls needing a patch / calls       0.011     0.000     0.000     0.280
+   empty space / band bytes            0.630     0.638     0.702     0.724
+   band text / real text               2.757     2.762     3.358     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables     187.153     0.000    84.000  7312.000
+   bytes written (new fns+patches)   227.000     0.000   164.000  9048.000
+   calls needing a patch / calls       0.009     0.000     0.000     0.267
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.198     2.197     2.316     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables      15.092     0.000     1.000   483.000
+   bytes written (new fns+patches)   226.298     0.000   164.000  9048.000
+   calls needing a patch / calls       0.005     0.000     0.000     0.267
+   empty space / band bytes            0.132     0.124     0.189     0.427
+   band text / real text               1.159     1.141     1.233     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables      12.992     0.000     1.000   483.000
+   bytes written (new fns+patches)   225.779     0.000    84.000  9048.000
+   calls needing a patch / calls       0.003     0.000     0.000     0.113
+   empty space / band bytes            0.109     0.105     0.153     0.312
+   band text / real text               1.124     1.116     1.181     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      0.988     1.000     1.000     1.000
+   byte diff between executables      43.802     0.000     3.000  1152.000
+   bytes written (new fns+patches)   228.740     0.000   172.000  9060.000
+   calls needing a patch / calls       0.013     0.000     0.000     0.500
+   empty space / band bytes            0.303     0.312     0.413     0.456
+   band text / real text               1.455     1.455     1.704     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      0.997     1.000     1.000     1.000
+   byte diff between executables      12.992     0.000     1.000   483.000
+   bytes written (new fns+patches)   225.779     0.000    84.000  9048.000
+   calls needing a patch / calls       0.003     0.000     0.000     0.113
+   empty space / band bytes            0.117     0.115     0.160     0.312
+   band text / real text               1.135     1.130     1.191     1.455
+
+== std-comment: 131 edits
+ [a]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+ [pow2/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.630     0.638     0.702     0.724
+   band text / real text               2.757     2.762     3.358     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.198     2.197     2.316     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.132     0.124     0.189     0.427
+   band text / real text               1.159     1.141     1.233     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.109     0.105     0.153     0.312
+   band text / real text               1.124     1.116     1.181     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.303     0.312     0.413     0.456
+   band text / real text               1.455     1.455     1.704     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.117     0.115     0.160     0.312
+   band text / real text               1.135     1.130     1.191     1.455
+
+== std-blank: 131 edits
+ [a]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+ [pow2/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.630     0.638     0.702     0.724
+   band text / real text               2.757     2.762     3.358     3.625
+ [quarter/load.75]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.544     0.545     0.568     0.587
+   band text / real text               2.198     2.197     2.316     2.419
+ [quarter/load1]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.132     0.124     0.189     0.427
+   band text / real text               1.159     1.141     1.233     1.745
+ [quarter/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.109     0.105     0.153     0.312
+   band text / real text               1.124     1.116     1.181     1.455
+ [pow2/geo]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.303     0.312     0.413     0.456
+   band text / real text               1.455     1.455     1.704     1.839
+ [quarter/geo4]
+   addresses kept / unchanged fns      1.000     1.000     1.000     1.000
+   byte diff between executables       0.000     0.000     0.000     0.000
+   bytes written (new fns+patches)     0.000     0.000     0.000     0.000
+   calls needing a patch / calls       0.000     0.000     0.000     0.000
+   empty space / band bytes            0.117     0.115     0.160     0.312
+   band text / real text               1.135     1.130     1.191     1.455
+
+== body edits that change the size of the executable: 216 edits
+ [a] kept     0.253     0.250     0.467     0.703 | patch     0.141     0.064     0.467     0.792 | diff  1999.870  1317.000  4065.000 11138.000 | share of edits with every address kept 0.0
+ [pow2/load.75] kept     0.953     1.000     1.000     1.000 | patch     0.072     0.019     0.250     0.769 | diff  2767.606  1759.000  5968.000 16827.000 | share of edits with every address kept 0.69
+ [quarter/load.75] kept     0.944     1.000     1.000     1.000 | patch     0.094     0.018     0.322     0.917 | diff  2821.519  1958.500  5759.000 16669.000 | share of edits with every address kept 0.713
+ [quarter/load1] kept     0.933     1.000     1.000     1.000 | patch     0.079     0.000     0.315     0.875 | diff  1462.713   741.500  3576.000 13057.000 | share of edits with every address kept 0.699
+ [quarter/geo] kept     0.904     1.000     1.000     1.000 | patch     0.082     0.000     0.315     0.880 | diff  1445.546   746.500  3596.000 12947.000 | share of edits with every address kept 0.574
+ [pow2/geo] kept     0.916     1.000     1.000     1.000 | patch     0.067     0.000     0.265     0.846 | diff  1480.630   845.000  3746.000 10205.000 | share of edits with every address kept 0.542
+ [quarter/geo4] kept     0.916     1.000     1.000     1.000 | patch     0.083     0.000     0.315     0.880 | diff  1446.333   767.000  3558.000 12952.000 | share of edits with every address kept 0.593
+
+functions per program (baseline): median 14
