@@ -21,30 +21,32 @@ Region regions[REGION__COUNT];
 // Past HEAD the kernel's default stays, so a big file still gets huge pages (fewer page faults).
 #define REGION_HEAD ((size_t)2 << 20)
 
-static char *arena; // the one reservation, made by the first region used
+static void regions_reserve(void)
+{
+    size_t total = REGION_RESERVE * REGION__COUNT;
+    char *p = mmap(NULL, total + REGION_HEAD, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
+    {
+        fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", total);
+        exit(70);
+    }
+    p = (char *)(((uintptr_t)p + REGION_HEAD - 1) & ~(uintptr_t)(REGION_HEAD - 1));
+    for (int i = 0; i < REGION__COUNT; i++)
+    {
+        regions[i].base = p + (size_t)i * REGION_RESERVE;
+        regions[i].reserved = REGION_RESERVE;
+        regions[i].used = 0;
+#ifdef MADV_NOHUGEPAGE
+        madvise(regions[i].base, REGION_HEAD, MADV_NOHUGEPAGE);
+#endif
+    }
+}
 
-// A region gets its address when first used, and its head is made small-page then: a phase that
-// never runs (the emit region in a check) costs no madvise.
 static void region_reserve(Region *r)
 {
-    if (!arena)
-    {
-        size_t total = REGION_RESERVE * REGION__COUNT;
-        char *p = mmap(NULL, total + REGION_HEAD, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-        if (p == MAP_FAILED)
-        {
-            fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", total);
-            exit(70);
-        }
-        arena = (char *)(((uintptr_t)p + REGION_HEAD - 1) & ~(uintptr_t)(REGION_HEAD - 1));
-    }
-    r->base = arena + (size_t)(r - regions) * REGION_RESERVE;
-    r->reserved = REGION_RESERVE;
-    r->used = 0;
-#ifdef MADV_NOHUGEPAGE
-    madvise(r->base, REGION_HEAD, MADV_NOHUGEPAGE);
-#endif
+    (void)r;
+    regions_reserve();
 }
 
 void *region_alloc(Region *r, size_t size, size_t align)
