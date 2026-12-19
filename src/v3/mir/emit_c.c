@@ -86,7 +86,61 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     fputs("\n{\n", out);
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
-    if (f->nframe)
+    // A big frame in a function that checks the stack is taken after the check (as v2 declares
+    // its arrays inside the body): reserved at the entry, its pages would be touched (stack clash
+    // probes) before the check could say the stack is full.
+    int late = 0;
+    if (f->nframe > 4096 && cur_grows && !by_pointer)
+    {
+        for (uint32_t pc = 0; pc < f->len && !late; pc++)
+        {
+            late = f->code[pc].op == MIR_stack;
+        }
+    }
+    // Where the stack check goes (as v2: where the recursion calls, past the early returns, so the
+    // leaves of a recursion do not pay for it). It moves from the `stack` instruction down to the
+    // first call when every branch before that call goes forward within that stretch or returns,
+    // and nothing after the call branches back into it: then every path to a call meets it. A big
+    // frame taken after the check (late) keeps it at the entry, since the stretch may use it.
+    uint32_t check_at = UINT32_MAX;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        if (f->code[pc].op == MIR_stack)
+        {
+            check_at = pc;
+            break;
+        }
+    }
+    if (check_at != UINT32_MAX && !late)
+    {
+        uint32_t call = check_at + 1;
+        while (call < f->len && f->code[call].op != MIR_call && f->code[call].op != MIR_callg)
+        {
+            call++;
+        }
+        int ok = call < f->len;
+        for (uint32_t pc = 0; ok && pc < f->len; pc++)
+        {
+            if (mir_info[f->code[pc].op].role[3] != MIR_ROLE_T)
+            {
+                continue;
+            }
+            uint32_t to = (uint32_t)f->code[pc].k;
+            if (pc > check_at && pc < call) // in the stretch: forward within it, or a return
+            {
+                ok = to == f->len || (to > pc && to <= call);
+            }
+            else if (pc >= call) // past it: never back into the stretch
+            {
+                ok = !(to > check_at && to <= call);
+            }
+        }
+        if (ok)
+        {
+            check_at = call;
+        }
+    }
+    if (f->nframe && !late)
     {
         fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
     }
@@ -100,7 +154,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
-        if (f->nframe && r == f->fp)
+        if (f->nframe && r == f->fp && !late)
         {
             fprintf(out, "    int64_t r%u = (int64_t)(uintptr_t)fr;\n", r);
         }
@@ -129,11 +183,25 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
+        if (pc == check_at && i->op != MIR_stack && cur_grows && !by_pointer)
+        {
+            const MirInst *st = f->code;
+            while (st->op != MIR_stack)
+            {
+                st++;
+            }
+            fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)st->k);
+        }
         if (i->op == MIR_stack)
         {
-            if (cur_grows && !by_pointer)
+            if (cur_grows && !by_pointer && pc == check_at)
             {
                 fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)i->k);
+                if (late)
+                {
+                    fprintf(out, "    r%u = (int64_t)(uintptr_t)__builtin_alloca(%u);\n", f->fp,
+                            f->nframe);
+                }
             }
             continue;
         }
@@ -300,7 +368,16 @@ static const char stack_text[] =
     "        for (char **p = environ; p && *p; p++) if ((uintptr_t)*p > top) top = (uintptr_t)*p;\n"
     "        m_stack_end = top - size + 65536 + 131072u;\n    }\n"
     "    if (at < m_stack_end) m_trap(m_kinds[k], m_msgs[k]);\n}\n"
-    "#define M_STACK(need, k) do { uintptr_t sp = (uintptr_t)__builtin_frame_address(0); \\\n"
+    // The stack pointer is read from its register, as v2 does: __builtin_frame_address would make
+    // every checked function set up a frame pointer (fib(38): 10% slower).
+    "#if defined(__GNUC__) && defined(__x86_64__)\n"
+    "#define M_SP register uintptr_t sp __asm__(\"rsp\");\n"
+    "#elif defined(__GNUC__) && defined(__aarch64__)\n"
+    "#define M_SP register uintptr_t sp __asm__(\"sp\");\n"
+    "#else\n"
+    "#define M_SP volatile char m_here; uintptr_t sp = (uintptr_t)&m_here;\n"
+    "#endif\n"
+    "#define M_STACK(need, k) do { M_SP \\\n"
     "    if (__builtin_expect(sp - (need) < m_stack_end, 0)) m_stack_low(sp - (need), (k)); } "
     "while (0)\n";
 
