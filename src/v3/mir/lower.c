@@ -46,6 +46,8 @@ typedef struct
     uint32_t reg; // a number: the register; anything in memory: the register of its address
     uint8_t mem;
     uint8_t mut;
+    uint8_t own;   // its memory is in this function's frame
+    uint8_t param; // a parameter (what it is or points to is the caller's)
 } Var;
 
 typedef struct
@@ -119,6 +121,7 @@ typedef struct
     const Node *def_stage;     // the stage that is the value of `n, e := ...`
     uint32_t last_block, last_e; // of the call just lowered: its block, its word
     uint32_t stage_e;          // the error of the stage just lowered
+    const Node *sided;         // the node being given as a side of a union (not wrapped twice)
     uint32_t result_into;      // the call being lowered is a tail: its result goes to this sret (0: none)
     uint32_t last_d;           // the register the last call's value came in
     VEC(uint32_t) boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
@@ -684,7 +687,7 @@ static int is_word(Lw *w, uint32_t tok, const char *word)
 
 static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
 {
-    VEC_PUSH(LOWER, &w->f.vars, ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut}));
+    VEC_PUSH(LOWER, &w->f.vars, ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0}));
     if (mut)
     {
         reg_mut(w, reg);
@@ -1162,6 +1165,73 @@ static int global_literal(Lw *w, Sym *s, Val *out)
     return 0;
 }
 
+// ---- unions: a struct with a field per side and the side word (study U2) ---------------------
+
+// Where side `side` of the union `st` lies in the struct at `base`; the word when side is -1.
+static Place union_place(Lw *w, uint32_t base, Sym *st, int side)
+{
+    Sym *f = typed_union_field(w->t, st, side);
+    int idx = f ? typed_field_index(w->t, st, f) : -1;
+    if (idx < 0)
+    {
+        unsupported(w, "a union side with no field");
+    }
+    uint32_t off = typed_field_offset(w->t, st, (uint32_t)idx);
+    TypeId ft = side < 0 ? T_U64 : typed_field_type(w->t, st, (uint32_t)idx);
+    if (off == UINT32_MAX || ft == T_NONE || (side < 0 && typed_size(w->t, T_U64) != 8))
+    {
+        unsupported(w, "a union side with no layout");
+    }
+    return place_mem(base, off, ft);
+}
+
+// A union value of type `ut` holding side `side` (v: its value; nil has none).
+static Val union_make(Lw *w, TypeId ut, int side, Val v)
+{
+    Sym *st = typed_struct_of(w->t, ut);
+    uint32_t slot = slot_addr(w, ut);
+    emit(w, MIR_zero, 0, slot, 0, size_of(w, ut));
+    if (typed_union_field(w->t, st, side))
+    {
+        place_store(w, union_place(w, slot, st, side), v);
+    }
+    if (side)
+    {
+        place_store(w, union_place(w, slot, st, -1), konst_val(w, side, T_U64));
+    }
+    return (Val){ut, slot, 1};
+}
+
+// The place of a name read where a side is open, in the union the name is.
+static Place open_place(Lw *w, const Node *n, Sym *field)
+{
+    Sym *st = field->owner;
+    int side = typed_opened(w->t, n) - 1;
+    uint32_t base;
+    Var *v = var_find(w, n->tok);
+    if (v)
+    {
+        base = v->reg;
+        if (v->mem && !is_mem(w, v->type))
+        {
+            base = place_load(w, place_mem(v->reg, 0, v->type)).reg;
+        }
+    }
+    else // a module's variable
+    {
+        uint32_t tl;
+        const char *name = typed_text(w->t, w->f.m, n->tok, &tl);
+        Sym *g = scope_find(w->f.m->r.scope, name, tl);
+        Sym *target = g ? typed_target(w->t, g) : NULL;
+        if (!target || target->kind != SYM_CONST || target->owner)
+        {
+            unsupported(w, "a union that is not a variable");
+        }
+        base = place_addr(w, global_place(w, target));
+    }
+    return union_place(w, base, st, side);
+}
+
 // What a name holds: a number is its register, anything in memory its address (a number whose
 // address is taken lives in memory, and is read from there).
 static Val var_value(Lw *w, const Var *v)
@@ -1175,6 +1245,14 @@ static Val var_value(Lw *w, const Var *v)
 
 static Val lower_ident(Lw *w, const Node *n, TypeId want)
 {
+    if (typed_opened(w->t, n))
+    {
+        Sym *f = typed_ref(w->t, n);
+        if (f && f->kind == SYM_FIELD && f->owner)
+        {
+            return place_load(w, open_place(w, n, f));
+        }
+    }
     Var *v = var_find(w, n->tok);
     if (v)
     {
@@ -1393,6 +1471,14 @@ static Place lower_place(Lw *w, const Node *n)
         return lower_place(w, n->ParenGroup.expr);
     case AST_Ident:
     {
+        if (typed_opened(w->t, n))
+        {
+            Sym *f = typed_ref(w->t, n);
+            if (f && f->kind == SYM_FIELD && f->owner)
+            {
+                return open_place(w, n, f); // writing it writes that side
+            }
+        }
         Var *v = var_find(w, n->tok);
         if (v)
         {
@@ -1759,6 +1845,27 @@ static uint32_t as_argument(Lw *w, Val v, TypeId pt, int context)
     return owned_copy(w, v);
 }
 
+// Does the argument `a`, given to a parameter of type `pt`, leave this function's frame out of
+// the callee's reach? (A call that ends the function may then be a jump: nothing it is given
+// needs the frame the jump leaves.) `shared`: an immutable value passed as it is.
+static int arg_is_free(Lw *w, const Node *a, TypeId pt, int shared)
+{
+    while (a && a->kind == AST_ParenGroup)
+    {
+        a = a->ParenGroup.expr;
+    }
+    Var *v = a && a->kind == AST_Ident ? var_find(w, a->tok) : NULL;
+    if (is_mem(w, pt))
+    {
+        return shared && v && !v->own;
+    }
+    if (type_kind(w->ts, pt) == T_PTR)
+    {
+        return v && v->param && !v->mut && !v->own;
+    }
+    return 1; // a number, a bool, an error: no address
+}
+
 static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
 {
     (void)want;
@@ -1775,12 +1882,14 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         unsupported(w, "a result this stage does not cover");
     }
     int guarded = w->f.guard == call;
+    int free_args = !guarded; // nothing given points into this function's frame
     uint32_t args[64], n = 0, block = 0, gslot = 0;
     Val result = void_val();
     if (sh.two) // the value and its word, in a block of this frame
     {
         uint32_t off = frame_alloc(w, sh.size, 8);
         block = op_val(w, MIR_addi, w->f.fp, 0, off);
+        free_args = 0;
         if (guarded)
         {
             emit(w, MIR_zero, 0, block, 0, sh.size);
@@ -1789,6 +1898,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     }
     else if (is_mem(w, ret))
     {
+        free_args &= w->f.result_into != 0;
         result = (Val){ret, w->f.result_into ? w->f.result_into : slot_addr(w, ret), 1};
         w->f.result_into = 0;
         if (guarded)
@@ -1806,10 +1916,18 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
     {
         args[n++] = zero_value(w, typed_struct_type(w->t, fn->owner)).reg;
+        free_args = 0;
     }
     else if (c.recv) // the method's `self`: the address of the struct it is called on
     {
         TypeId rt = typed_type(w->t, c.recv);
+        const Node *rn = c.recv;
+        while (rn->kind == AST_ParenGroup)
+        {
+            rn = rn->ParenGroup.expr;
+        }
+        Var *rv = rn->kind == AST_Ident ? var_find(w, rn->tok) : NULL;
+        free_args &= rv && !rv->own && (type_kind(w->ts, rt) != T_PTR || (rv->param && !rv->mut));
         if (type_kind(w->ts, rt) == T_PTR)
         {
             args[n++] = lower_expr(w, c.recv, T_NONE).reg;
@@ -1858,9 +1976,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
                 unsupported(w, "a context the caller does not hold");
             }
             v = var_value(w, held);
+            free_args &= held->param && !held->own;
         }
         else if (a)
         {
+            free_args &= arg_is_free(w, a, pt, shared);
             v = lower_expr(w, a, pt);
             a = a->next;
         }
@@ -1868,6 +1988,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         {
             const Mod *caller = w->f.m;
             w->f.m = typed_mod(w->t, fn->unit);
+            free_args &= !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR;
             v = lower_expr(w, p->Param.deflt, pt);
             w->f.m = caller;
         }
@@ -1893,7 +2014,7 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     }
     else
     {
-        emit(w, MIR_call, d, 0, 0, id);
+        emit(w, MIR_call, d, 0, free_args ? 1 : 0, id);
     }
     if (sh.two || guarded)
     {
@@ -1973,6 +2094,24 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
 static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
     TypeId nt = typed_type(w->t, n);
+    int side = typed_side(w->t, n);
+    if (side && w->f.sided != n && nt != T_NONE && typed_is_union(w->t, nt)) // a side of a union
+    {
+        Sym *st = typed_struct_of(w->t, nt);
+        Sym *f = typed_union_field(w->t, st, side - 1);
+        w->f.sided = n;
+        Val v;
+        if (f)
+        {
+            v = lower_expr(w, n, typed_field_type(w->t, st, (uint32_t)typed_field_index(w->t, st, f)));
+        }
+        else
+        {
+            v = lower_expr(w, n, T_NONE); // nil
+        }
+        w->f.sided = NULL;
+        return union_make(w, nt, side - 1, v);
+    }
     if (n->kind == AST_Match)
     {
         return lower_match(w, n, want, 0);
@@ -2108,6 +2247,13 @@ static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
         lower_jump(w, pat->Pattern.lo, 0, next);
         return;
     }
+    if (typed_side(w->t, pat) && typed_is_union(w->t, sub.type)) // the side word is that side's
+    {
+        Val word = place_load(w, union_place(w, sub.reg, typed_struct_of(w->t, sub.type), -1));
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, word.reg, konst(w, typed_side(w->t, pat) - 1), 0),
+               0, next);
+        return;
+    }
     if (pat->aux & PAT_NAME) // equal to the value of a name, compared by value
     {
         Val v = lower_expr(w, pat->Pattern.lo, sub.type);
@@ -2209,7 +2355,8 @@ static void lower_result(Lw *w, const Node *expr)
         return;
     }
     if (x->kind == AST_Match && !is_error_stage(w, x) && x->Match.subject &&
-        !(x->aux & MATCH_PARTIAL))
+        (!(x->aux & MATCH_PARTIAL) || (!x->Match.subject->next &&
+                                       typed_is_union(w->t, typed_type(w->t, x->Match.subject)))))
     {
         lower_match_in(w, x, f->sh.ret, 0, 1);
         return;
@@ -2351,7 +2498,7 @@ static Val call_with_value(Lw *w, Sym *fn, Val v)
         w->f.nouts = n;
     }
     uint32_t d = reg_new(w);
-    emit(w, MIR_call, d, 0, 0, id);
+    emit(w, MIR_call, d, 0, !is_mem(w, sh.ret) && !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR, id);
     if (is_mem(w, sh.ret))
     {
         return result;
@@ -2514,6 +2661,32 @@ static Val lower_error_stage(Lw *w, const Node *n, TypeId want, int statement, i
     return !value ? void_val() : to_mem ? (Val){rt, out, 1} : (Val){rt, out, 0};
 }
 
+// An arm of a match on a union whose result names a function: the function is given the side's
+// value (`u64: double`). 1 when it does, the call's value in *out.
+static int arm_given(Lw *w, const Node *res, const Node *pat, const Subject *subs, int ns, Val *out)
+{
+    if (res->kind != AST_Ident || ns != 1 || !pat || !typed_is_union(w->t, subs[0].type) ||
+        var_find(w, res->tok))
+    {
+        return 0;
+    }
+    int side = typed_side(w->t, pat) - 1;
+    Sym *r = typed_ref(w->t, res);
+    Sym *fn = r ? typed_target(w->t, r) : NULL;
+    if (side < 0 || !fn || fn->kind != SYM_METHOD)
+    {
+        return 0;
+    }
+    Sym *st = typed_struct_of(w->t, subs[0].type);
+    if (!typed_union_field(w->t, st, side))
+    {
+        unsupported(w, "a function given nil");
+    }
+    Val sv = place_load(w, union_place(w, subs[0].reg, st, side));
+    *out = call_with_value(w, fn, sv);
+    return 1;
+}
+
 // A match as a statement (`want` T_VOID) or as a value of the type `want` (an unsized result
 // takes it). A match that is a function's whole body (no value written) tests the parameters and
 // returns what its arms give.
@@ -2579,6 +2752,11 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
                 subs[ns++] = (Subject){sv.reg, sv.type};
                 continue;
             }
+            if (typed_is_union(w->t, sv.type)) // (its address: the arms read the word and the side)
+            {
+                subs[ns++] = (Subject){sv.reg, sv.type};
+                continue;
+            }
             if (is_mem(w, sv.type) ||
                 !(type_is_int(sv.type) || sv.type == T_BOOL || sv.type == T_ERROR))
             {
@@ -2612,6 +2790,7 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
         Label next;
         label_init(&next);
         const Node *pat = arm->Arm.patterns;
+        const Node *arm_pat = pat;
         if (!(pat && !pat->next && (pat->aux & PAT_ANY)) || arm->aux) // not a lone `_`
         {
             int k = 0;
@@ -2626,7 +2805,30 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
         }
         uint32_t saved = w->f.vars.len;
         const Node *r = arm->Arm.result;
-        if (by_arms)
+        Val given;
+        if (arm_given(w, r, arm_pat, subs, ns, &given))
+        {
+            if (by_arms)
+            {
+                if (w->f.ret != T_VOID)
+                {
+                    store_result(w, given);
+                }
+                jump(w, &w->f.end);
+            }
+            else if (!statement && !is_statement_node(r) && rt != T_VOID)
+            {
+                if (to_mem)
+                {
+                    copy_mem(w, out, given.reg, size_of(w, rt));
+                }
+                else
+                {
+                    assign(w, out, given.reg);
+                }
+            }
+        }
+        else if (by_arms)
         {
             if (is_statement_node(r) || w->f.ret == T_VOID)
             {
@@ -2668,6 +2870,11 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
             unsupported(w, "a stage that passes this value on");
         }
         assign(w, out, subs[0].reg);
+    }
+    if ((n->aux & MATCH_PARTIAL) && by_arms && !on_params && ns == 1 && returned &&
+        subs[0].type == w->f.sh.ret) // a union passed on as it is
+    {
+        store_result(w, (Val){subs[0].type, subs[0].reg, 1});
     }
     place(w, &end);
     return to_mem ? (Val){rt, out, 1} : statement || by_arms ? void_val() : (Val){rt, out, 0};
@@ -3353,7 +3560,9 @@ static void lower_function(Lw *w, uint32_t id)
     }
     if (has_recv) // `self`: the address of the struct the method is called on
     {
-        var_push(w, f->kid[0]->tok, typed_struct_type(w->t, sym->owner), next++, 1, 0);
+        Var *sv = var_push(w, f->kid[0]->tok, typed_struct_type(w->t, sym->owner), next++, 1, 0);
+        sv->own = 0;
+        sv->param = 1;
     }
     for (const Node *p = params; p; p = p->next)
     {
@@ -3375,7 +3584,9 @@ static void lower_function(Lw *w, uint32_t id)
         {
             patterned = 1;
         }
-        var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
+        Var *pv = var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
+        pv->own = 0;
+        pv->param = 1;
     }
     Label miss;
     label_init(&miss);
@@ -3397,6 +3608,7 @@ static void lower_function(Lw *w, uint32_t id)
                 place_store(w, place_mem(slot, 0, v->type), (Val){v->type, v->reg, 0});
                 v->reg = slot;
                 v->mem = 1;
+                v->own = 1;
             }
         }
     }
@@ -3434,7 +3646,13 @@ static void lower_function(Lw *w, uint32_t id)
                 emit(w, MIR_arg, 0, i + 1, 0, i);
             }
             uint32_t d = reg_new(w);
-            emit(w, MIR_call, d, 0, 0, fn_index(w, nx));
+            int free_params = 1; // (the arguments are the parameters as they came, unless one is written)
+            for (const Node *q = params; q; q = q->next)
+            {
+                TypeId qt = typed_param_type(w->t, sym, q);
+                free_params &= !((q->flags & AST_F_MUT) && (is_mem(w, qt) || type_kind(w->ts, qt) == T_PTR));
+            }
+            emit(w, MIR_call, d, 0, free_params, fn_index(w, nx));
             if (ret != T_VOID)
             {
                 emit(w, MIR_move, 0, d, 0, 0);

@@ -307,3 +307,19 @@ int typed_side(const Typed *t, const Node *n)
     const NodeInfo *i = ck_info(t->c, n, 0);
     return i ? i->side : 0;
 }
+
+int typed_opened(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i ? i->open : 0;
+}
+
+int typed_is_union(const Typed *t, TypeId type)
+{
+    return union_type(t->c, type);
+}
+
+Sym *typed_union_field(const Typed *t, Sym *st, int side)
+{
+    return union_field(t->c, st, side, NULL);
+}

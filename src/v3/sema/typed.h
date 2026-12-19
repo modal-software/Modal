@@ -49,6 +49,13 @@ int typed_fn_nil(Sym *fn);   // the result says `, nil`
 uint64_t typed_error_id(const Sym *s); // the number of an error's name: unique, never 0
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
+// A name read where a side of a union is open (an arm of a match on it): 1 + the side; its field
+// is typed_ref. 0: none.
+int typed_opened(const Typed *t, const Node *n);
+// A union is a struct with a field per side (nil has none) and, last, the side word.
+int typed_is_union(const Typed *t, TypeId type);
+Sym *typed_union_field(const Typed *t, Sym *st, int side); // side -1: the word; NULL: nil's
+
 // ---- declarations
 const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
 Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`

@@ -61,49 +61,6 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     fprintf(out, "%s)", f->nargs ? "" : "void");
 }
 
-// Which registers may hold an address into the function's own frame: what is made from `fp`, what
-// is read from memory (it may be an address stored there), and what a call gives back when an
-// argument was one. Not looking at the order of the code, so it errs to the safe side.
-static void frame_taint(const MirFunc *f, uint8_t *t)
-{
-    if (!f->nframe)
-    {
-        return;
-    }
-    t[f->fp] = 1;
-    for (int changed = 1; changed;)
-    {
-        changed = 0;
-        int pending = 0; // an argument since the last call is tainted
-        for (uint32_t pc = 0; pc < f->len; pc++)
-        {
-            const MirInst *i = &f->code[pc];
-            const MirInfo *info = &mir_info[i->op];
-            if (i->op == MIR_arg)
-            {
-                pending |= t[i->a];
-                continue;
-            }
-            int taint = 0;
-            if (i->op == MIR_call || i->op == MIR_callg)
-            {
-                taint = pending || (i->op == MIR_callg && t[i->a]);
-                pending = 0;
-            }
-            else
-            {
-                taint = (info->role[1] == MIR_ROLE_R && t[i->a]) ||
-                        (info->role[2] == MIR_ROLE_R && t[i->b]) || (info->fx & MIR_FX_MEMR);
-            }
-            if (info->role[0] == MIR_ROLE_W && taint && !t[i->d])
-            {
-                t[i->d] = 1;
-                changed = 1;
-            }
-        }
-    }
-}
-
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer)
 {
@@ -127,8 +84,6 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     fputs("\n{\n", out);
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
-    uint8_t *taint = calloc((size_t)f->nregs + 1, 1);
-    frame_taint(f, taint);
     if (f->nframe)
     {
         fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
@@ -190,22 +145,17 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         {
             // A tail call: the result goes straight to r0 and the function ends. Modal's loops
             // are recursion, so it must not grow the stack (M_TAIL is musttail). Only with the
-            // same prototype, and no argument that may point into this function's frame (frame_taint).
+            // same prototype, and no argument that may point into this function's frame (the lowering says
+            // so: b is 1 on the call).
             uint32_t j = pc + 1;
             int tail = 0;
-            int own = 0; // an argument that may point into this function's frame
-            for (uint32_t n = 0; n < npend; n++)
-            {
-                own |= taint[pend[n]->a];
-            }
-            if (!by_pointer && !own && npend == f->nargs && j < f->len &&
+            if (!by_pointer && i->b == 1 && npend == f->nargs && j < f->len &&
                 f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d &&
                 !is_target[j])
             {
                 j++;
-                tail =
-                    j == f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len &&
-                                    j + 1 == f->len && !is_target[j]);
+                tail = j == f->len || (f->code[j].op == MIR_jump &&
+                                       (uint32_t)f->code[j].k == f->len && !is_target[j]);
             }
             const char *callee = (uint32_t)i->k == self ? callee_self : NULL;
             char nm[24];
@@ -263,7 +213,6 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     }
     fprintf(out, "    return r0;\n}\n");
     free(is_target);
-    free(taint);
 }
 
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
