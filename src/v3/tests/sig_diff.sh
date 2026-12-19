@@ -38,7 +38,8 @@ body() { sed -n -e '/^== /,$p' "$1" | grep -a -v '^ok: ' | sed -e "s|$PWD|PWD|g"
 # v2 prints the name of a function literal in a "through '...'" reason from a token that is gone with
 # the literal's body (check.c sema_effect_reason lacks the "a function literal" case pw_source has):
 # what it prints is not defined, so these files are counted apart, not compared.
-KNOWN_V2_BUG=" examples/run/closures.modal "
+# captures.modal: v2 names a literal given to a generic by a stray token («function )», «function u64»).
+KNOWN_V2_BUG=" examples/run/closures.modal examples/run/captures.modal "
 # the audit report as "section number|line", the "ok:" line and what comes before "== audit" dropped
 audit_secs() { awk '/^== audit/ {on = 1; next} on && /^ok: / {next} on && /^[^ ]/ {n++} on {print n "|" $0}' "$1" | sed -e "s|$PWD|PWD|g"; }
 covered=0 same=0 out=0 known=0 diffs=() opt=() fld=() uns=()
