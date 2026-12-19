@@ -1309,6 +1309,31 @@ static Val bool_value(Lw *w, const Node *n)
     return (Val){T_BOOL, r, 0};
 }
 
+// A u64 against a signed number, by value: a negative number is below every u64.
+static uint32_t compare_u64_signed(Lw *w, TokenKind op, Val l, Val r)
+{
+    int swap = op == TOK_GT || op == TOK_GE; // `a > b` is `b < a`
+    Val x = swap ? r : l, y = swap ? l : r;
+    int x_u64 = x.type == T_U64;
+    int equal = op == TOK_LE || op == TOK_GE;
+    uint32_t sreg = x_u64 ? y.reg : x.reg;
+    uint32_t neg = op_val(w, MIR_lts, sreg, konst(w, 0), 0);
+    uint32_t base;
+    if (op == TOK_CMP || op == TOK_NEQ)
+    {
+        base = op_val(w, MIR_eq, x.reg, y.reg, 0);
+        uint32_t same = op_val(w, MIR_mul, op_val(w, MIR_not, neg, 0, 0), base, 0);
+        return op == TOK_CMP ? same : op_val(w, MIR_not, same, 0, 0);
+    }
+    base = op_val(w, equal ? MIR_leu : MIR_ltu, x.reg, y.reg, 0);
+    if (x_u64) // u64 < signed: false when the signed one is negative
+    {
+        return op_val(w, MIR_mul, op_val(w, MIR_not, neg, 0, 0), base, 0);
+    }
+    // signed < u64: true when the signed one is negative
+    return op_val(w, MIR_ne, op_val(w, MIR_add, neg, base, 0), konst(w, 0), 0);
+}
+
 static Val lower_binary(Lw *w, const Node *n, TypeId want)
 {
     TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
@@ -1356,7 +1381,7 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
         int uns = !is_signed(l.type) && !is_signed(r.type);
         if ((l.type == T_U64 || r.type == T_U64) && !uns)
         {
-            unsupported(w, "comparing a u64 with a signed number");
+            return (Val){T_BOOL, compare_u64_signed(w, op, l, r), 0};
         }
         if (type_kind(w->ts, l.type) == T_PTR || l.type == T_NIL)
         {
