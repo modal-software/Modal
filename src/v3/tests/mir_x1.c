@@ -104,7 +104,7 @@ typedef struct
     uint32_t opt_len; // the length the fold and dead-code passes must reach
 } Prog;
 
-#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args, 0, 0}, opt}
+#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args, 0, 0, NULL, 0, 0}, opt}
 
 static Prog progs[] = {
     PROG("sum", sum_code, 7, 2, 9),       PROG("fold", fold_code, 5, 0, 1),
@@ -291,6 +291,126 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
     printf("emit C + gcc -O2 %8.2f ms per function (process start included)\n", (now() - t0) / 1e6);
 }
 
+
+// ---- the SSA form (docs/v3.md 4j): programs written with phis, taken out by mir_ssa_exit ------
+// The result must be the same through the interpreter, the C emission and the stencils, and the
+// length is what the pass promises (the copies a def can be renamed into are not made, a jump to
+// the next instruction is gone).
+
+static void *ssa_alloc(void *ctx, size_t n)
+{
+    (void)ctx;
+    return malloc(n);
+}
+
+typedef struct
+{
+    const char *name;
+    MirInst *code;
+    uint32_t len, nregs, nargs;
+    int32_t *phi_ops;
+    uint32_t nphi_ops, out_len;
+    int nargv;
+    int64_t argv[3];
+    int64_t want;
+} SsaProg;
+
+// diamond: r0 = flag ? x + 100 : x + 200, joined by a phi. Arguments: r1 = flag, r2 = x. Both
+// defs are renamed into r0, so no copy is made; the jump that is left goes to the end.
+static MirInst ssa_diamond_code[] = {
+    I(br_ifz, 0, 1, 0, 3), // 0: if !flag goto 3
+    I(addi, 3, 2, 0, 100), // 1: r3 = x + 100
+    I(jump, 0, 0, 0, 5),   // 2: goto 5          (an edge of the phi)
+    I(addi, 4, 2, 0, 200), // 3: r4 = x + 200
+    I(jump, 0, 0, 0, 5),   // 4: goto 5          (an edge of the phi)
+    I(phi, 0, 0, 0, 0),    // 5: r0 = phi(2: r3, 4: r4)
+};
+static int32_t ssa_diamond_ops[] = {2, 2, 3, 4, 4};
+
+// loop: r0 = 0 + 1 + ... + n. The two phis of the head take their entry values from consts that
+// are renamed into them, and their back-edge values from the add and the addi, renamed too; the
+// exit leaves a branch, so its copy has a block of its own, before the end.
+static MirInst ssa_loop_code[] = {
+    I(const, 2, 0, 0, 0),  // 0: i0 = 0
+    I(const, 3, 0, 0, 0),  // 1: s0 = 0
+    I(jump, 0, 0, 0, 3),   // 2: goto 3          (the entry edge)
+    I(phi, 4, 0, 0, 0),    // 3: i = phi(2: i0, 9: i1)
+    I(phi, 5, 0, 0, 5),    // 4: s = phi(2: s0, 9: s1)
+    I(leu, 8, 4, 1, 0),    // 5: r8 = i <= n
+    I(br_ifz, 0, 8, 0, 10), // 6: if !r8 goto 10 (the exit edge)
+    I(add, 7, 5, 4, 0),    // 7: s1 = s + i
+    I(addi, 6, 4, 0, 1),   // 8: i1 = i + 1
+    I(jump, 0, 0, 0, 3),   // 9: goto 3          (the back edge)
+    I(phi, 0, 0, 0, 10),   // 10: r0 = phi(6: s)
+};
+static int32_t ssa_loop_ops[] = {2, 2, 2, 9, 6, 2, 2, 3, 9, 7, 1, 6, 5};
+
+// swap: n times, (a, b) = (b, a); r0 = a. Arguments: r1 = a, r2 = b, r3 = n. The back edge
+// swaps two registers at once, so it needs a save: the parallel copy.
+static MirInst ssa_swap_code[] = {
+    I(jump, 0, 0, 0, 1),    // 0: goto 1
+    I(phi, 4, 0, 0, 0),     // 1: a = phi(0: r1, 6: b)
+    I(phi, 5, 0, 0, 5),     // 2: b = phi(0: r2, 6: a)
+    I(phi, 6, 0, 0, 10),    // 3: n = phi(0: r3, 6: n - 1)
+    I(br_ifz, 0, 6, 0, 7),  // 4: if !n goto 7
+    I(addi, 7, 6, 0, -1),   // 5: r7 = n - 1
+    I(jump, 0, 0, 0, 1),    // 6: goto 1
+    I(phi, 0, 0, 0, 15),    // 7: r0 = phi(4: a)
+};
+static int32_t ssa_swap_ops[] = {2, 0, 1, 6, 5, 2, 0, 2, 6, 4, 2, 0, 3, 6, 7, 1, 4, 4};
+
+#define SSA(n, code, nregs, nargs, ops, out, ...)                                                  \
+    {n, code, sizeof(code) / sizeof(code[0]), nregs, nargs, ops, sizeof(ops) / sizeof(ops[0]), out, __VA_ARGS__}
+
+static void ssa_tests(void)
+{
+    SsaProg progs_[] = {
+        SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {1, 5}, 105),
+        SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {0, 5}, 205),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {10}, 55),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {0}, 0),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 3}, 9),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 2}, 7),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 0}, 7),
+    };
+    for (size_t n = 0; n < sizeof(progs_) / sizeof(progs_[0]); n++)
+    {
+        SsaProg *p = &progs_[n];
+        MirFunc f = {0};
+        f.code = malloc(p->len * sizeof(MirInst));
+        memcpy(f.code, p->code, p->len * sizeof(MirInst));
+        f.len = p->len;
+        f.nregs = p->nregs;
+        f.nargs = p->nargs;
+        f.phi_ops = malloc(p->nphi_ops * sizeof(int32_t));
+        memcpy(f.phi_ops, p->phi_ops, p->nphi_ops * sizeof(int32_t));
+        f.nphi_ops = p->nphi_ops;
+        f.ssa = 1;
+        mir_ssa_exit(&f, ssa_alloc, NULL);
+        char what[64], name[64];
+        snprintf(what, sizeof(what), "%s#%zu", p->name, n);
+        check(what, "ssa exit length", f.len, p->out_len);
+        check(what, "ssa exit interp", interp_run(&f, p->argv), p->want);
+        snprintf(name, sizeof(name), "%s_%zu", p->name, n);
+        check(what, "ssa exit C", compile_c(&f, name)(p->argv), p->want);
+        int64_t regs[32] = {0};
+        memcpy(regs + 1, p->argv, f.nargs * sizeof(int64_t));
+        MirCode *code = mir_stencil_compile(&f);
+        if (!code)
+        {
+            printf("FAIL %s: no stencil code\n", what);
+            failures++;
+        }
+        else
+        {
+            check(what, "ssa exit stencil", mir_stencil_run(code, regs), p->want);
+            mir_stencil_free(code);
+        }
+        free(f.code);
+        free(f.phi_ops);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int64_t want_sum = 0; /* sum of the array */
@@ -349,6 +469,7 @@ int main(int argc, char **argv)
         }
         free(o.code);
     }
+    ssa_tests();
     if (argc > 1 && strncmp(argv[1], "--bench", 7) == 0)
     {
         bench(cases[0].args, want_sum, argv[1][7] == '=' ? argv[1] + 8 : NULL);

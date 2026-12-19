@@ -92,8 +92,10 @@ int mir_fold_taken(MirOp op, int64_t a, int64_t b, int64_t k, int *taken)
 
 // ---- the passes --------------------------------------------------------------------------------
 
-// Delete the marked instructions; branch targets move to the next one that stays.
-static uint32_t compact(MirFunc *f, const uint8_t *dead)
+// Delete the marked instructions; branch targets move to the next one that stays. The edges of
+// the phis are named by the pc of the jump or branch that takes them: they follow it, and the
+// operand of an edge whose instruction is deleted goes with it.
+uint32_t mir_compact(MirFunc *f, const uint8_t *dead)
 {
     uint32_t *at = malloc(((size_t)f->len + 1) * sizeof(uint32_t));
     uint32_t n = 0;
@@ -114,6 +116,20 @@ static uint32_t compact(MirFunc *f, const uint8_t *dead)
         if (mir_info[i.op].role[3] == MIR_ROLE_T)
         {
             i.k = at[i.k];
+        }
+        if (i.op == MIR_phi)
+        {
+            int32_t *ops = f->phi_ops + i.k, m = 0;
+            for (int32_t j = 0; j < ops[0]; j++)
+            {
+                if (!dead[ops[1 + 2 * j]])
+                {
+                    ops[1 + 2 * m] = (int32_t)at[ops[1 + 2 * j]];
+                    ops[2 + 2 * m] = ops[2 + 2 * j];
+                    m++;
+                }
+            }
+            ops[0] = m;
         }
         f->code[n++] = i;
     }
@@ -188,7 +204,7 @@ uint32_t mir_fold(MirFunc *f)
             }
         }
     }
-    uint32_t n = compact(f, dead);
+    uint32_t n = mir_compact(f, dead);
     free(known);
     free(val);
     free(is_target);
@@ -233,7 +249,7 @@ uint32_t mir_dce(MirFunc *f)
             }
         }
     }
-    uint32_t n = compact(f, dead);
+    uint32_t n = mir_compact(f, dead);
     free(reads);
     free(dead);
     return n;

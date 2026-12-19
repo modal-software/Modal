@@ -95,3 +95,9 @@ MIR_INST(sk_uint, EFF, N, R, R, I, MEMW_RT, NO, m_sink_uint(A, m_put[K], (uint64
 MIR_INST(sk_int, EFF, N, R, R, I, MEMW_RT, NO, m_sink_int(A, m_put[K], B))
 MIR_INST(sk_bool, EFF, N, R, R, I, MEMW_RT, NO, m_sink_bool(A, m_put[K], B != 0))
 MIR_INST(sk_str, EFF, N, R, R, I, MEMW_RT, NO, m_sink_str(A, m_put[K], *(const uint8_t *const *)(uintptr_t)B, *(const uint64_t *)(uintptr_t)((uint64_t)B + 8)))
+// ---- the SSA form (docs/v3.md 4j): the lowering builds it, mir_ssa_exit takes it out. A `phi`
+// is the value of d on entry to the block it starts: k is an offset into the function's phi_ops,
+// where [k] = n and the n pairs after it are (pc of the jump or branch that takes the edge, the
+// register that edge brings). No consumer sees one: `_RT` leaves it out of the interpreter, the
+// stencils and the C emission, and mir_ssa_exit (ssa.c) writes the copies in its place.
+MIR_INST(phi, VAL, W, N, N, I, NONE_RT, NO, 0)

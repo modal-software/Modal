@@ -26,7 +26,8 @@ static void emit_ops(FILE *out, int rt)
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
     if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt && strcmp(#name, "arg") != 0 &&                     \
-        strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0)                                 \
+        strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0 &&                               \
+        strcmp(#name, "phi") != 0)                                                                 \
     {                                                                                              \
         fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(uint64_t a_, uint64_t b_, uint64_t k_)\n{\n"            \

@@ -5,6 +5,7 @@
 
 #include <stdint.h>
 #include <stdio.h>
+#include <stddef.h>
 
 typedef enum
 {
@@ -69,6 +70,12 @@ typedef struct
     uint32_t nargs;  // registers 1..nargs hold the arguments; the result is register 0
     uint32_t nframe; // bytes of memory the function owns (0: none); register `fp` holds its address
     uint32_t fp;
+    // The SSA form (docs/v3.md 4j): every register is written once, and a `phi` joins values.
+    // phi_ops holds the operands of the phis: at a phi's k, [n, pc, reg, pc, reg, ...], one pair
+    // for each jump or branch (its pc) that takes an edge into the block the phi starts.
+    int32_t *phi_ops;
+    uint32_t nphi_ops;
+    uint8_t ssa; // 1: the code is in SSA form (a register written once; its facts hold everywhere)
 } MirFunc;
 
 // Interpreter: `regs` is the frame (nregs values) with the arguments in place.
@@ -79,9 +86,22 @@ int64_t mir_interp(const MirFunc *f, int64_t *regs);
 int mir_fold_value(MirOp op, int64_t a, int64_t b, int64_t k, int64_t *out);
 int mir_fold_taken(MirOp op, int64_t a, int64_t b, int64_t k, int *taken);
 
-// Fold constants and delete dead code, in place (fold.c). Returns the new length.
+// Fold constants and delete dead code, in place (fold.c). Returns the new length. In an SSA
+// function (f->ssa) the facts hold everywhere, a phi of one value is that value, and a deleted
+// jump or branch takes its operands out of the phis.
 uint32_t mir_fold(MirFunc *f);
 uint32_t mir_dce(MirFunc *f);
+// Delete the instructions marked in `dead` (length f->len); branch targets move to the next
+// instruction that stays, and the edges of the phis follow (fold.c). Returns the new length.
+uint32_t mir_compact(MirFunc *f, const uint8_t *dead);
+
+// Takes the SSA form out (ssa.c): each phi becomes copies at the end of the predecessors that
+// bring its operands (the value a def can be written into is renamed there instead, when nothing
+// else reads it), an edge that leaves a branch gets a block of its own, and a jump to the next
+// instruction is deleted. `alloc` gives the memory of the new code (the caller owns it).
+// Returns the new length.
+typedef void *(*MirAlloc)(void *ctx, size_t n);
+uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx);
 
 // C emission (emit_c.c): the inline functions of the table, then one C function. The prelude
 // holds the instructions that stand alone; those that need their program (effects *_RT) come
