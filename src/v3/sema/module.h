@@ -65,8 +65,24 @@ typedef struct
     uint32_t domain;
 } DomainUse;
 
+// The struct a `grid := type.each(point, F: [1024]F)` makes (module.c). The binding's symbol becomes the
+// struct; its fields are copies of the fields of `from` (a symbol each, and a declaration whose type is
+// a node of its own: the rule applied to the type of the field of `from`, read by resolve_type).
+typedef struct
+{
+    Sym *made, *from;
+    Node *binding;
+    Mod *home;          // where the binding is written (the rule's names are read there)
+    const Node *rule;   // `F: [1024]F`
+    const Node *body;   // the rule's body, a type written as an expression
+    uint32_t n;         // the fields
+    Node **fields;      // the made struct's declarations, in order
+    const Node **types; // the type of the field of `from` each is made from (its declaration's)
+} EachMade;
+
 struct ModuleSet
 {
+    VEC(EachMade *) each;
     VEC(Mod *) mods;
     uint8_t audit;           // --audit: record what each domain uses of another
     VEC(DomainUse) uses;

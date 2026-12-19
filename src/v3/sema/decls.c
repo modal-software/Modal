@@ -152,6 +152,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
     }
     loud = loud && home == c->m;
     Types *ts = &c->ts;
+    TypeId each;
+    if (owner && owner->each && each_field_type(c, owner, tn, &each))
+    {
+        return each;
+    }
     switch (tn->kind)
     {
     case AST_TypeSlice:
@@ -236,6 +241,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         if (tn->aux) // a dotted path: a type of another module
         {
             return T_EXTERN;
+        }
+        if (c->each_bind && home == c->each_bind->home &&
+            same_text(home, tok, c->each_bind->rule->FnLit.params->tok))
+        {
+            return c->each_type; // `F` in a rule of type.each: the type of the field it is applied to
         }
         TypeId given = typefn_bound(c, home, owner, tok);
         if (given != T_NONE)

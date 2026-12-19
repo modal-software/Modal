@@ -12,16 +12,9 @@ typedef struct
     const Node *skip; // the function literal of a top-level `name := (...) T { }`: a declaration
 } Classify;
 
-static int word_is(const Unit *u, const Node *n, const char *s)
-{
-    const Token *t = &u->toks[n->tok];
-    return t->len == strlen(s) && memcmp(u->src + t->start, s, t->len) == 0;
-}
-
 static unsigned visit(const Node *n, unsigned depth, void *ctx)
 {
     Classify *c = ctx;
-    const Unit *u = c->u;
     switch (n->kind)
     {
     case AST_FieldDecl:
@@ -40,13 +33,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         break;
     case AST_TypeExpr:
         c->mask |= OUT_TYPEFNS;
-        break;
-    case AST_Selector:
-        if (n->Selector.target && n->Selector.target->kind == AST_Ident &&
-            word_is(u, n->Selector.target, "type"))
-        {
-            c->mask |= OUT_TYPE_EACH;
-        }
         break;
     default:
         break;

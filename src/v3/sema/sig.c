@@ -279,7 +279,8 @@ static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl, Sym
     sig_type_of(c, decl, sig, sizeof(sig));
     if (!kind && fn && fn->kind == SYM_METHOD && generic_of(c, fn))
     {
-        sig_line(indent, sig, "generic: made once per type, below");
+        // (a face's line has no kind for it: v2 asks the kind of a generic and gets none)
+        sig_line(indent, sig, contract ? "" : "generic: made once per type, below");
         c->m = saved;
         return;
     }

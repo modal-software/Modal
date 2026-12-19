@@ -71,6 +71,9 @@ static inline int is_self_name(const Resolver *r, uint32_t tok)
 // The struct a type function gives (typefn.c); the symbol is returned, its members declared.
 Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl);
 
+// A method written outside any struct, `show(self: grid)`, attached to the struct `grid := type.each(...)` made.
+void resolve_attach(Resolver *r, Sym *made, Node *method);
+
 // The parameters of a callable declaration (a method, or `name := (params) T { }`).
 Node *callable_params(const Node *decl);
 // The result type of a callable declaration; NULL when it has none.

@@ -371,6 +371,11 @@ Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl)
     return self;
 }
 
+void resolve_attach(Resolver *r, Sym *made, Node *method)
+{
+    declare_callable(r, made->members, made, method->tok, method, method->flags & AST_F_MUT, 1);
+}
+
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
                  const char *domain, uint32_t domain_len)
 {

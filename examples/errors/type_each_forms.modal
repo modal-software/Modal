@@ -1,0 +1,15 @@
+-- type.each takes a struct and a rule for its fields' types, `F: [3]F`, and the struct must be one:
+-- a number, a missing rule or a rule with two names is an error at the call, and a name that is no
+-- struct is one at that name.
+type := import("std").type
+
+point: struct { u8 x, u8 y }
+count: u64
+
+no_rule := type.each(point)
+two := type.each(point, F: F, G: G)
+number := type.each(count, F: F)
+
+main(): u8 {
+    return 0
+}

@@ -188,6 +188,10 @@ struct Ck
     const Spec *binding;
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
     uint32_t made_head;   // the ones before it have their fields checked
+    uint32_t each_head;   // type.each's structs (ModuleSet.each) before it have their fields checked
+    const EachMade *each_bind; // while a rule of type.each is applied: its parameter (F) is each_type
+    TypeId each_type;
+    int each_loud;        // the rule of type.each reports (once per struct: while its fields are checked)
     uint32_t spec_id, spec_head;
     // the values the compiler computed (comptime.c)
     struct CtStore *ct;
@@ -413,6 +417,11 @@ void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known); // `&xs` for a 
 TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first);
 Node *copy_node(const Node *n); // arms.c: a node with the same children, in no list
 void typefn_drain(Ck *c); // the fields of the structs made, checked once
+// type.each (module.c): the type of the field a declaration of a struct it made stands for, the rule
+// applied to the type of the field of the struct it is made from. 0: tn is not one of them.
+int each_field_type(Ck *c, Sym *owner, const Node *tn, TypeId *out);
+void each_drain(Ck *c);                 // the fields of the structs made, checked once
+int each_binding(const Ck *c, const Node *decl); // a `grid := type.each(...)`: no value of its own
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
 int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it

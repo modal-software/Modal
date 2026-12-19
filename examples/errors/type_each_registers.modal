@@ -1,0 +1,13 @@
+-- type.each over a register block: its fields are at fixed offsets, and a rule cannot keep them.
+type := import("std").type
+
+uart: struct {
+    u32 data @ 0x00,
+    u32 status @ 0x04,
+}
+
+wide := type.each(uart, F: u64)
+
+main(): u8 {
+    return 0
+}
