@@ -3056,7 +3056,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->ret = saved_ret;
     c->fails = saved_fails;
     c->gives_nil = saved_nil;
-    if (sym && !c->m->is_manifest)
+    if (sym && c->ms->audit && !c->m->is_manifest) // (--audit: the order bodies end in)
     {
         VEC_PUSH(CHECK, &c->done, sym);
     }

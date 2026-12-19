@@ -41,7 +41,7 @@ body() { sed -n -e '/^== /,$p' "$1" | grep -a -v '^ok: ' | sed -e "s|$PWD|PWD|g"
 KNOWN_V2_BUG=" examples/run/closures.modal "
 # the audit report as "section number|line", the "ok:" line and what comes before "== audit" dropped
 audit_secs() { awk '/^== audit/ {on = 1; next} on && /^ok: / {next} on && /^[^ ]/ {n++} on {print n "|" $0}' "$1" | sed -e "s|$PWD|PWD|g"; }
-covered=0 same=0 out=0 known=0 diffs=() opt=() fld=()
+covered=0 same=0 out=0 known=0 diffs=() opt=() fld=() uns=()
 for f in "${files[@]}"; do
     cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
     [ "$cat" != "-" ] && [ -n "$cat" ] && { out=$((out + 1)); continue; }
@@ -49,8 +49,11 @@ for f in "${files[@]}"; do
     [ $s2 -ne 0 ] && continue # a rejected program has no contract
     case "$KNOWN_V2_BUG" in *" $f "*) known=$((known + 1)); continue;; esac
     covered=$((covered + 1))
-    timeout 60 "$V3" $mode "$f" >"$tmp/v3.out" 2>/dev/null
+    timeout 60 "$V3" $mode "$f" >"$tmp/v3.out" 2>"$tmp/v3.err"; s3=$?
     if [ "$mode" == "--audit" ]; then
+        # the audit reads the final MIR: a program the lowering does not take yet (run_diff's
+        # "unsupported", status 78) has none, and is counted apart
+        if [ $s3 -eq 78 ] && grep -q '^modal3: unsupported: ' "$tmp/v3.err"; then uns+=("$f"); continue; fi
         audit_secs "$tmp/o.out" >"$tmp/o.sec"; audit_secs "$tmp/v3.out" >"$tmp/v3.sec"
         if cmp -s "$tmp/o.sec" "$tmp/v3.sec"; then same=$((same + 1)); continue; fi
         bad=""
@@ -73,8 +76,8 @@ for f in "${files[@]}"; do
 done
 echo "sig_diff $mode: ${#files[@]} files: $covered covered ($same same, ${#diffs[@]} different), $out out, $known known v2 bug"
 if [ "$mode" == "--audit" ]; then
-    echo "  of the $((covered - same - ${#diffs[@]})) that are not the same: ${#opt[@]} optimizer (v3 does not inline or fold calls yet), ${#fld[@]} field-use (v3 has no field-use facts)"
-    [ $verbose -eq 1 ] && { for d in "${opt[@]}"; do echo "  OPTIMIZER $d"; done; for d in "${fld[@]}"; do echo "  FIELD-USE $d"; done; }
+    echo "  of the $((covered - same - ${#diffs[@]})) that are not the same: ${#opt[@]} optimizer (v3 does not inline or fold calls yet), ${#fld[@]} field-use (v3 has no field-use facts), ${#uns[@]} unsupported by the lowering"
+    [ $verbose -eq 1 ] && { for d in "${opt[@]}"; do echo "  OPTIMIZER $d"; done; for d in "${fld[@]}"; do echo "  FIELD-USE $d"; done; for d in "${uns[@]}"; do echo "  UNSUPPORTED $d"; done; }
 fi
 [ $verbose -eq 1 ] && for d in "${diffs[@]}"; do echo "  DIFF $d"; done
 [ ${#diffs[@]} -eq 0 ]
