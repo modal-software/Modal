@@ -86,6 +86,23 @@ TypeId type_make(Types *ts, TypeKind kind, uint32_t ref)
     return intern(ts, kind, ref, 0);
 }
 
+TypeId type_find(const Types *ts, TypeKind kind, uint32_t ref)
+{
+    if (kind < T__PRIM_COUNT)
+    {
+        return (TypeId)kind;
+    }
+    for (uint32_t i = type_slot((uint8_t)kind, ref, 0, ts->cap); ts->slots[i]; i = (i + 1) & (ts->cap - 1))
+    {
+        const Type *t = &ts->types.data[ts->slots[i] - 1];
+        if (t->kind == kind && t->ref == ref && t->len == 0)
+        {
+            return ts->slots[i] - 1;
+        }
+    }
+    return T_NONE; // not made (yet): the type is a number of this compilation, nothing more
+}
+
 TypeId type_array(Types *ts, TypeId elem, uint32_t len)
 {
     return intern(ts, T_ARRAY, elem, len);
