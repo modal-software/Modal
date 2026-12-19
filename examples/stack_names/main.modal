@@ -1,5 +1,6 @@
--- The stack ends in a function that never checked it (leaf, a frame of some size): the message
--- names the function of the recursion that called it, as the check at its entry did.
+-- The stack ends in a function with no check (leaf, a frame of some size): in C the message names
+-- the function whose code was running (leaf, when it is not inlined); the native code, which checks
+-- at the entry of the recursion, names `down`.
 print := import("std").io.print
 u64 count = 100000000
 u64 slot = 3

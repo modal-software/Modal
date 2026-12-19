@@ -764,29 +764,24 @@ $EX/stack_small/main.modal:4:1: the stack is full" # (C has the system's stack: 
         fi
     done
 done
-# the end of the stack in a function that does not check: the message names the one that called it
-# (C is compiled at -O0, where the leaf stays a function of its own, and at -O1)
-want="$EX/stack_names/main.modal:13:1: the stack is full"
+# the end of the stack in a function with no check: the message names the function whose code was
+# running (the leaf at -O0, where it is a function of its own; the recursion in the native code, whose
+# check is at its entry), and the status is 1
 sn=$(mktemp -d)
+$BIN --backend c -o "$sn/n.c" $EX/stack_names/main.modal >/dev/null 2>&1
 for b in c native; do
     if [ $b = c ]; then
-        $BIN --backend c -o "$sn/n.c" $EX/stack_names/main.modal >/dev/null 2>&1
+        ${CC:-cc} -O0 -w -o "$sn/n" "$sn/n.c" && out=$("$sn/n" 2>&1); status=$?
+    else
+        out=$($BIN --backend native --run $EX/stack_names/main.modal 2>&1); status=$?
     fi
-    for opt in -O0 -O1; do
-        [ $b = native ] && [ $opt = -O1 ] && continue
-        if [ $b = c ]; then
-            ${CC:-cc} $opt -w -o "$sn/n" "$sn/n.c" && out=$("$sn/n" 2>&1); status=$?
-            [ $status = 1 ] || status=bad
-        else
-            out=$($BIN --backend native --run $EX/stack_names/main.modal 2>&1); status=$?
-        fi
-        if [ "$out" = "$want" ] && [ $status = 1 ]; then
-            echo "ok    the end of the stack in a function without a check ($b $opt)"
-        else
-            echo "FAIL  the end of the stack in a function without a check ($b $opt)"
-            fail=1
-        fi
-    done
+    line=$([ $b = c ] && echo 8 || echo 14)
+    if [ "$out" = "$EX/stack_names/main.modal:$line:1: the stack is full" ] && [ $status = 1 ]; then
+        echo "ok    the end of the stack in a function without a check ($b)"
+    else
+        echo "FAIL  the end of the stack in a function without a check ($b)"
+        fail=1
+    fi
 done
 rm -rf "$sn"
 # without optimization an array of an arm takes its bytes of the stack: the check counts them
