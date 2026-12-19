@@ -28,6 +28,7 @@ static int usage(const char *argv0)
             "  check only (default): report errors, or one line saying what was verified\n"
             "  -o FILE          generate code into FILE\n"
             "  --run            generate, build with the backend's toolchain, and run\n"
+            "  --size           with --run: build for size (-Os), not speed (-O1); $CC wins\n"
             "  --backend NAME   backend to generate with (default: %s); also -b NAME\n"
             "  --backends       list the registered backends\n"
             "  --target NAME    machine and system to build for (native backend): arm64-macos,\n"
@@ -172,10 +173,13 @@ static uint64_t toolchain_term(const char *toolchain, uint64_t h)
 // `--run` builds with -O1 unless $CC says how: at -O0 a loop ran 5 to 6 times slower (183 against
 // 32 ms in the study's loop) for 9 to 31 ms less of cc, which the run cache below pays only once
 // per version of the program.
-static int build_and_run(const Backend *backend, const char *source, const char *tmp)
+//
+// `--size` builds with -Os instead (docs/size.md, finding 4): about half the code, but a loop ran
+// 7 times slower with gcc (1407 against 202 ms), so speed stays the default.
+static int build_and_run(const Backend *backend, const char *source, const char *tmp, int for_size)
 {
     char run_cc[256];
-    snprintf(run_cc, sizeof(run_cc), "%s -O1", backend->toolchain);
+    snprintf(run_cc, sizeof(run_cc), "%s %s", backend->toolchain, for_size ? "-Os" : "-O1");
     const char *toolchain = getenv("CC") ? getenv("CC") : run_cc;
     size_t len;
     char *text = file_read(source, &len);
@@ -474,7 +478,7 @@ static int compiler_main(int argc, char **argv)
     uint64_t entered = clock_ns(); // (--spans: the first thing done)
     const char *entry = NULL;
     uint8_t show_ast = 0, show_syms = 0, show_stats = 0, show_sig = 0;
-    uint8_t run = 0, show_time = 0, eager = 0, repeat = 1, use_cache = 0;
+    uint8_t run = 0, show_time = 0, eager = 0, repeat = 1, use_cache = 0, for_size = 0;
     char gen_path[512] = "", exe_path[512] = "";
     FILE *gen = NULL;
     const char *out_path = NULL;
@@ -559,6 +563,10 @@ static int compiler_main(int argc, char **argv)
         else if (strcmp(argv[i], "--run") == 0)
         {
             run = 1;
+        }
+        else if (strcmp(argv[i], "--size") == 0)
+        {
+            for_size = 1;
         }
         else if (strcmp(argv[i], "--sig") == 0)
         {
@@ -928,7 +936,7 @@ static int compiler_main(int argc, char **argv)
         else
         {
             span_enter(SPAN_CACHE);
-            status = build_and_run(backend, gen_path, tmp); // the program's output and status
+            status = build_and_run(backend, gen_path, tmp, for_size); // the program's output and status
         }
     }
     else if (!status && out_path && backend->object)
