@@ -201,8 +201,7 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         }
         if (!tn->TypeArray.length) // [.]T: its length is what the body returns (3d)
         {
-            ck_note_out(c, OUT_RESULT_ARRAYS);
-            return T_NONE;
+            return result_array(c, elem, tn, loud);
         }
         Exact len;
         int known = length_value(c, home, tn->TypeArray.length, &len);
@@ -404,7 +403,10 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
         c->binding = spec_of(c, fn);
     }
     c->resolving_signature++;
+    Sym *saved_result = c->result_of;
+    c->result_of = fn_is_literal(fn) ? NULL : fn;
     TypeId t = resolve_type(c, home_of(c, fn), sig ? sig->Sig.ret : NULL, fn->owner, 0);
+    c->result_of = saved_result;
     c->resolving_signature--;
     c->binding = saved;
     return t;

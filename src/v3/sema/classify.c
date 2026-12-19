@@ -40,15 +40,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         c->mask |= OUT_FNLITS;
         break;
     case AST_TypeArray:
-        if (!n->TypeArray.length)
-        {
-            c->mask |= OUT_RESULT_ARRAYS;
-        }
-        else if (n->TypeArray.length->kind != AST_NumberLit)
-        {
-            c->mask |=
-                OUT_VIEWS; // `[n]T buf`: std/local.modal is loaded when one is declared (R58)
-        }
         break;
     case AST_TypeExpr:
         c->mask |= OUT_TYPEFNS;

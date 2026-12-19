@@ -98,11 +98,104 @@ static const Node *unsized_const(Ck *c, Sym *s, Mod **home)
     return s->decl->Define.value;
 }
 
+// The string literal a name of a constant is bound to (`target.arch`, `arch := "arm64"`), or a
+// string literal itself: its token, in *home. NULL for anything else.
+static const Token *const_text(Ck *c, Mod *home, const Node *n, Mod **at)
+{
+    if (n->kind == AST_StringLit)
+    {
+        *at = home;
+        return ck_tok(home, n->tok);
+    }
+    if ((n->kind != AST_Ident && n->kind != AST_Selector) || is_local(c, home, n))
+    {
+        return NULL;
+    }
+    Sym *s;
+    if (n->kind == AST_Ident)
+    {
+        const Token *t = ck_tok(home, n->tok);
+        s = scope_find(home->r.scope, home->unit.src + t->start, t->len);
+    }
+    else if (n->Selector.target->kind == AST_Ident || n->Selector.target->kind == AST_Selector)
+    {
+        s = module_member(c->ms, home, n->Selector.target, n->tok);
+    }
+    else
+    {
+        return NULL;
+    }
+    if (!s || s->kind != SYM_CONST || s->owner || !s->decl || s->decl->kind != AST_Define ||
+        !s->decl->Define.value || s->decl->Define.value->kind != AST_StringLit)
+    {
+        return NULL;
+    }
+    *at = mod_at(c->ms, s->unit);
+    return ck_tok(*at, s->decl->Define.value->tok);
+}
+
 static int exact1(Ck *c, Mod *home, const Node *n, Exact *out, int depth, int top)
 {
     const Token *t = ck_tok(home, n->tok);
     switch (n->kind)
     {
+    case AST_Match:
+    {
+        // `n := if target.arch { "arm64": 63, _: 7 }`: the arm a subject the compiler knows takes (a
+        // number, or a string a constant is bound to), and that arm's value when it is exact
+        const Node *subject = n->Match.subject;
+        if (!subject || subject->next || depth > 64)
+        {
+            return 0;
+        }
+        Exact num = 0;
+        Mod *th = NULL;
+        int is_num = exact1(c, home, subject, &num, depth + 1, 0);
+        const Token *text = is_num ? NULL : const_text(c, home, subject, &th);
+        if (!is_num && !text)
+        {
+            return 0;
+        }
+        for (const Node *arm = n->Match.arms; arm; arm = arm->next)
+        {
+            const Node *pn = arm->Arm.patterns;
+            if (arm->kind != AST_Arm || !pn || pn->next || pn->kind != AST_Pattern)
+            {
+                return 0;
+            }
+            const Token *pt = ck_tok(home, pn->tok);
+            int hit;
+            if (pn->aux & PAT_ANY)
+            {
+                hit = 1;
+            }
+            else if (pn->aux & (PAT_NAME | PAT_ENDS | PAT_COND | PAT_RANGE))
+            {
+                return 0;
+            }
+            else if (text)
+            {
+                hit = pt->kind == TOK_STRING && pt->len == text->len &&
+                      memcmp(home->unit.src + pt->start, th->unit.src + text->start, pt->len) == 0;
+            }
+            else
+            {
+                uint64_t v;
+                int overflow;
+                if (pt->kind != TOK_NUMBER ||
+                    !number_value(home->unit.src + pt->start, pt->len, &v, &overflow) || overflow)
+                {
+                    return 0;
+                }
+                hit = num == (Exact)v;
+            }
+            if (hit)
+            {
+                return arm->Arm.result && exact1(c, home, arm->Arm.result, out, depth + 1, 0);
+            }
+        }
+        return 0;
+    }
     case AST_Ident:
     case AST_Selector:
     {

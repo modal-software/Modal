@@ -410,6 +410,24 @@ TypeId check_runtime_array(Ck *c, Node *n)
     {
         ck_error(c, DIAG_RUNTIME_ARRAY_MUT, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
     }
+    if (elem != T_NONE)
+    {
+        // its memory is std/local.modal's local_take and local_give, which no import names
+        Mod *lm = module_std_file(c->ms, "local");
+        Sym *take = lm ? scope_find(lm->r.scope, "local_take", 10) : NULL;
+        Sym *give = lm ? scope_find(lm->r.scope, "local_give", 10) : NULL;
+        if (!take || !give || take->kind != SYM_METHOD || give->kind != SYM_METHOD)
+        {
+            ck_error(c, DIAG_RUNTIME_ARRAY_NO_STD, n->tok, ck_text(c->m, n->tok), NULL, NULL,
+                     NULL);
+            elem = T_NONE;
+        }
+        else
+        {
+            fx_edge(c, take, EE_CALLS | EE_PANICS | EE_GROWS);
+            fx_edge(c, give, EE_CALLS | EE_PANICS | EE_GROWS);
+        }
+    }
     TypeId t = elem == T_NONE ? T_NONE : type_make(&c->ts, T_DYN_MUT, elem);
     push_local(c, n->tok, t, 0); // its elements are written through it; it is never assigned
     if (c->locals.len && c->locals.data[c->locals.len - 1].tok == n->tok)

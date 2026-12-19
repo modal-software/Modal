@@ -45,12 +45,10 @@ static void str_type(Str *s, const Mod *m, const Node *type)
             continue;
         case AST_TypeArray:
         {
+            // (a `[.]T` has no length node: v2 shows the file's first token there, as `--ast` does)
+            const Token *len = ck_tok(m, type->TypeArray.length ? type->TypeArray.length->tok : 0);
             puts_(s, "[");
-            if (type->TypeArray.length)
-            {
-                const Token *len = ck_tok(m, type->TypeArray.length->tok);
-                put(s, m->unit.src + len->start, len->len);
-            }
+            put(s, m->unit.src + len->start, len->len);
             puts_(s, "]");
             type = type->TypeArray.elem;
             continue;

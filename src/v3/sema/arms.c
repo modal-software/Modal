@@ -1133,20 +1133,29 @@ static int array_like(Ck *c, TypeId t)
            (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
 }
 
-// The functions of std's array.modal and bytes.modal, which `xs.(each(f))` and `xs.(find: f)` reach
-// by their names (until std's units are looked up by the checker, in 3d).
+// The function `tok` names in std's array.modal (an array's) or bytes.modal (a string's), loaded when
+// first asked for: a value of type t reaches it by a stage, `xs.(each(f))`. NULL if there is none.
+static Sym *std_function_in(Ck *c, const char *file, uint32_t tok)
+{
+    Mod *m = module_std_file(c->ms, file);
+    const Token *name = ck_tok(c->m, tok);
+    Sym *s = m ? scope_find(m->r.scope, c->m->unit.src + name->start, name->len) : NULL;
+    return s && s->kind == SYM_METHOD ? s : NULL;
+}
+
+Sym *std_stage_function(Ck *c, TypeId t, uint32_t tok)
+{
+    if (t == T_STR)
+    {
+        return std_function_in(c, "bytes", tok);
+    }
+    return array_like(c, t) ? std_function_in(c, "array", tok) : NULL;
+}
+
+// Does std's array.modal or bytes.modal have a function by this name?
 static int std_array_name(Ck *c, uint32_t tok)
 {
-    static const char *const names[] = {"each", "each_at", "each_from", "find", "find_from",
-                                        "fold", "map",     "map_into",  "walk", "walk_from"};
-    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
-    {
-        if (ck_tok_is(c->m, tok, names[i]))
-        {
-            return 1;
-        }
-    }
-    return 0;
+    return std_function_in(c, "array", tok) || std_function_in(c, "bytes", tok);
 }
 
 // `xs.(each(f))`: a stage that is a call, its function no free one but an array's method, is that
