@@ -18,10 +18,10 @@
 // they are not macros and the expression is printed as the table wrote it.
 static void emit_ops(FILE *out, int rt)
 {
-#define MIR_EMIT_RET_VAL(...) "return (" #__VA_ARGS__ ");"
+#define MIR_EMIT_RET_VAL(...) "return (uint64_t)(" #__VA_ARGS__ ");"
 #define MIR_EMIT_RET_CTL(...) "return (" #__VA_ARGS__ ") != 0;"
 #define MIR_EMIT_RET_EFF(...) #__VA_ARGS__ ";"
-#define MIR_EMIT_TYPE_VAL "int64_t"
+#define MIR_EMIT_TYPE_VAL "uint64_t"
 #define MIR_EMIT_TYPE_CTL "int"
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
@@ -29,8 +29,9 @@ static void emit_ops(FILE *out, int rt)
         strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0)                                 \
     {                                                                                              \
         fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
-                " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "    \
-                "(void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n");                      \
+                " mir_op_" #name "(uint64_t a_, uint64_t b_, uint64_t k_)\n{\n"            \
+                "    int64_t A = (int64_t)a_, B = (int64_t)b_, K = (int64_t)k_;\n"                \
+                "    (void)A; (void)B; (void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n"); \
     }
 #include "v3/defs/mir.def"
 #undef MIR_INST
@@ -51,11 +52,11 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     {
         if (names)
         {
-            fprintf(out, "%sint64_t r%u", r > 1 ? ", " : "", r);
+            fprintf(out, "%suint64_t r%u", r > 1 ? ", " : "", r);
         }
         else
         {
-            fprintf(out, "%sint64_t", r > 1 ? ", " : "");
+            fprintf(out, "%suint64_t", r > 1 ? ", " : "");
         }
     }
     fprintf(out, "%s)", f->nargs ? "" : "void");
@@ -74,10 +75,10 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             is_target[f->code[pc].k] = 1;
         }
     }
-    fprintf(out, "%sint64_t %s(", storage, name);
+    fprintf(out, "%suint64_t %s(", storage, name);
     if (by_pointer) // the stand-alone function of X1 takes its arguments as an array
     {
-        fputs("const int64_t *args)", out);
+        fputs("const uint64_t *args)", out);
     }
     else
     {
@@ -150,19 +151,23 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         {
             if (by_pointer)
             {
-                fprintf(out, "    int64_t r%u = args[%u];\n", r, r - 1);
+                fprintf(out, "    uint64_t r%u = args[%u];\n", r, r - 1);
             }
             continue;
         }
         if (f->nframe && r == f->fp && !late)
         {
-            fprintf(out, "    int64_t r%u = (int64_t)(uintptr_t)fr;\n", r);
+            fprintf(out, "    uint64_t r%u = (uint64_t)(uintptr_t)fr;\n", r);
         }
         else
         {
-            fprintf(out, "    int64_t r%u = 0;\n", r);
+            fprintf(out, "    uint64_t r%u = 0;\n", r);
         }
     }
+    // `br_ifz c, T; ...; jump E; T:` with nothing else entering the middle is written as the
+    // structured `if (!c) { ...; goto E; }` (as v2 writes its ifs): the C compiler lays the two
+    // arms out better than it does a goto over a goto.
+    uint32_t close_at = UINT32_MAX;
     for (uint32_t pc = 0; pc <= f->len; pc++)
     {
         if (is_target[pc])
@@ -199,7 +204,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
                 fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)i->k);
                 if (late)
                 {
-                    fprintf(out, "    r%u = (int64_t)(uintptr_t)__builtin_alloca(%u);\n", f->fp,
+                    fprintf(out, "    r%u = (uint64_t)(uintptr_t)__builtin_alloca(%u);\n", f->fp,
                             f->nframe);
                 }
             }
@@ -262,6 +267,11 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             if (tail)
             {
                 pc = j < f->len ? j : j - 1; // (what follows is only the end)
+                if (close_at != UINT32_MAX && close_at <= pc)
+                {
+                    fputs("    }\n", out);
+                    close_at = UINT32_MAX;
+                }
             }
             continue;
         }
@@ -286,10 +296,35 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         {
             fprintf(out, "    mir_op_%s(%s, %s, %s);\n", info->name, a, b, k);
         }
+        else if (pc == close_at)
+        {
+            fprintf(out, "        goto L%lld;\n    }\n", (long long)i->k);
+            close_at = UINT32_MAX;
+        }
         else
         {
-            fprintf(out, "    if (mir_op_%s(%s, %s, 0)) goto L%lld;\n", info->name, a, b,
-                    (long long)i->k);
+            uint32_t arm_end = UINT32_MAX;
+            if (close_at == UINT32_MAX && npend == 0 && i->op == MIR_br_ifz && (uint32_t)i->k > pc)
+            {
+                for (uint32_t q = pc + 1; q < (uint32_t)i->k && !is_target[q]; q++)
+                {
+                    if (f->code[q].op == MIR_jump && is_target[q + 1] && (uint32_t)i->k == q + 1)
+                    {
+                        arm_end = q;
+                        break;
+                    }
+                }
+            }
+            if (arm_end != UINT32_MAX)
+            {
+                fprintf(out, "    if (!mir_op_%s(%s, %s, 0)) {\n", info->name, a, b);
+                close_at = arm_end;
+            }
+            else
+            {
+                fprintf(out, "    if (mir_op_%s(%s, %s, 0)) goto L%lld;\n", info->name, a, b,
+                        (long long)i->k);
+            }
         }
     }
     fprintf(out, "    return r0;\n}\n");
@@ -531,7 +566,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     fputs(stack_text, out);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        fprintf(out, "static int64_t f%u(", i);
+        fprintf(out, "static uint64_t f%u(", i);
         emit_params(out, &p->funcs[i], 0);
         fputs(";\n", out);
     }
@@ -590,7 +625,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         const char *storage = i == p->entry || i == p->init ? "static " : "static inline ";
         if (recursive)
         {
-            fprintf(out, "%sint64_t %s(", storage, twin);
+            fprintf(out, "%suint64_t %s(", storage, twin);
             emit_params(out, f, 0);
             fputs(";\n", out);
             emit_fn(out, f, name, storage, i, twin, 0);
