@@ -279,6 +279,11 @@ uint32_t typed_field_offset(const Typed *t, Sym *st, uint32_t index)
     return layout_offset(&t->c->lay, st, index);
 }
 
+int typed_const(const Typed *t, const Sym *s, TypedConst *out)
+{
+    return ct_find(t->c, s, out);
+}
+
 int typed_exact(const Typed *t, const Mod *home, const Node *n, int64_t *value, int *above_i64)
 {
     Exact e;

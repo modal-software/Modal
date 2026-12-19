@@ -134,7 +134,7 @@ typedef struct
     uint32_t trap_msg; // MVM_TRAP: the message
     uint32_t depth;
     // the program's memory: data, then the module variables, then the value stack
-    uint8_t *mem, *data, *bss, *sp;
+    uint8_t *mem, *data, *bss, *stack, *sp;
     size_t mem_len;
     void *frames;
     uint32_t frames_cap;

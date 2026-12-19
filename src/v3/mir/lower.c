@@ -154,6 +154,9 @@ typedef struct
     Fn f;
     uint32_t insts;
     uint32_t init_any;
+    // the compiler's own run (lower_comptime): the program is one expression and what it reaches
+    int ct;
+    const Mod *ct_home;
 } Lw;
 
 // ---- stopping at what is not covered ------------------------------------------------------------
@@ -863,6 +866,7 @@ typedef enum
     CALL_WRITE,
     CALL_CONVERT,
     CALL_SYSPUT,
+    CALL_ASSERT, // the compiler's own run: std's assert, as a stop
     CALL_OTHER
 } CallKind;
 
@@ -941,6 +945,12 @@ static Callee callee_of(Lw *w, const Node *call)
             return r;
         }
         Sym *target = typed_target(w->t, s);
+        if (w->ct && target && target->kind == SYM_METHOD && target->len == 6 &&
+            !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
+        {
+            r.kind = CALL_ASSERT;
+            return r;
+        }
         if (target && target->kind == SYM_METHOD)
         {
             r.fn = pick_overload(w, call, target, argc);
@@ -1052,6 +1062,15 @@ static void propagate(Lw *w, uint32_t e)
     {
         assign(w, 0, e);
     }
+    else if (w->ct) // nowhere to go: the run stops, as an unhandled error does
+    {
+        uint32_t msg = w->msgs.len;
+        VEC_PUSH(PROG, &w->msgs,
+                 "gets an error from a call, and nothing here handles it (at module level there "
+                 "is no `, e`)");
+        VEC_PUSH(PROG, &w->kinds, (uint8_t)5);
+        emit(w, MIR_trap, 0, 0, 0, msg);
+    }
     else
     {
         unsupported(w, "an error that goes up from a function that cannot fail");
@@ -1107,12 +1126,16 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
     return 0;
 }
 
-static void reach(Lw *w, Sym *main_fn)
+// Every function the ones from `first` on call, and those they call.
+static void reach_from(Lw *w, uint32_t first)
 {
-    fn_add(w, main_fn);
-    for (uint32_t i = 0; i < w->fns.len; i++)
+    for (uint32_t i = first; i < w->fns.len; i++)
     {
         Sym *s = w->fns.data[i].sym;
+        if (w->ct && typed_mod(w->t, s->unit)->in_std)
+        {
+            unsupported(w, "a function of std (its body is not checked here)");
+        }
         const Node *f = typed_fn_node(s);
         if (!f->kid[1])
         {
@@ -1139,6 +1162,12 @@ static void reach(Lw *w, Sym *main_fn)
     }
 }
 
+static void reach(Lw *w, Sym *main_fn)
+{
+    fn_add(w, main_fn);
+    reach_from(w, 0);
+}
+
 // ---- expressions --------------------------------------------------------------------------------
 
 static Val lower_expr(Lw *w, const Node *n, TypeId want);
@@ -1160,10 +1189,6 @@ static Global *global_of(Lw *w, Sym *s)
             return &w->globals.data[i];
         }
     }
-    if (typed_mod(w->t, s->unit)->provided)
-    {
-        unsupported(w, "a fact of the target (a compile-time value)");
-    }
     TypeId t = typed_value_type(w->t, s);
     if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_INT_LIT || t == T_MODULE)
     {
@@ -1177,8 +1202,50 @@ static Global *global_of(Lw *w, Sym *s)
 }
 
 // A module-level name read or written: where it lives.
+// What the program writes where the declaration says the value is: a number, a string or a name
+// that is a plain literal (the compiler computes the rest).
+static const Node *global_init(const Sym *s)
+{
+    return s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
+           : s->decl->kind == AST_Define  ? s->decl->Define.value
+                                          : NULL;
+}
+
+static int is_literal_init(Lw *w, const Node *init)
+{
+    if (!init)
+    {
+        return 1; // zero
+    }
+    if (init->kind == AST_NumberLit || init->kind == AST_StringLit)
+    {
+        return 1;
+    }
+    return init->kind == AST_Ident && (typed_tok_is(w->t, w->f.m, init->tok, "true") ||
+                                       typed_tok_is(w->t, w->f.m, init->tok, "false"));
+}
+
+// The kind of the stop that says a run of the compiler read or wrote a module variable it has no
+// value of (the compiler has only a variable's first value).
+#define CT_STOP_VARIABLE LOWER_CT_STOP_VARIABLE
+
 static Place global_place(Lw *w, Sym *s)
 {
+    TypedConst k;
+    if (w->ct && ((s->flags & SYM_F_MUT) || (!typed_const(w->t, s, &k) &&
+                                              !is_literal_init(w, global_init(s)))))
+    {
+        TypeId t = typed_value_type(w->t, s);
+        if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_INT_LIT || t == T_MODULE)
+        {
+            unsupported(w, "a module-level value that is not a variable");
+        }
+        uint32_t msg = w->msgs.len;
+        VEC_PUSH(PROG, &w->msgs, "uses a module variable (in the compiler it has only its first value)");
+        VEC_PUSH(PROG, &w->kinds, (uint8_t)CT_STOP_VARIABLE);
+        emit(w, MIR_trap, 0, 0, 0, msg);
+        return place_mem(konst(w, 0), 0, t);
+    }
     Global *g = global_of(w, s);
     return place_mem(bss_addr(w, g->off), 0, g->type);
 }
@@ -1194,6 +1261,24 @@ static int global_literal(Lw *w, Sym *s, Val *out)
         return 0;
     }
     TypeId t = typed_value_type(w->t, s);
+    TypedConst k;
+    if (is_scalar(w, t) && type_kind(w->ts, t) != T_PTR && typed_const(w->t, s, &k) && !k.bytes)
+    {
+        *out = konst_val(w, k.number, t); // the compiler computed it
+        return 1;
+    }
+    if (t == T_INT_LIT) // unsized: its exact value, as a literal's
+    {
+        const Mod *home = typed_mod(w->t, s->unit);
+        int64_t v;
+        int above;
+        if (typed_exact(w->t, home, init, &v, &above))
+        {
+            *out = konst_val(w, v, above ? T_U64 : T_I64);
+            return 1;
+        }
+        return 0;
+    }
     if (!is_scalar(w, t) || type_kind(w->ts, t) == T_PTR)
     {
         return 0;
@@ -1875,6 +1960,16 @@ static Val lower_selector(Lw *w, const Node *n)
     {
         return konst_val(w, (int64_t)typed_error_id(w->t, ref), T_ERROR); // `util.bad`
     }
+    if (ref && (ref->kind == SYM_CONST || ref->kind == SYM_FIELD) && !ref->owner)
+    {
+        Sym *target = typed_target(w->t, ref); // a constant of another module, as written there
+        Val lit;
+        if (target && (target->kind == SYM_CONST || target->kind == SYM_FIELD) && !target->owner &&
+            global_literal(w, target, &lit))
+        {
+            return lit;
+        }
+    }
     TypeId tt = typed_type(w->t, n->Selector.target);
     TypeId base = type_kind(w->ts, tt) == T_PTR ? (TypeId)type_ref(w->ts, tt) : tt;
     Place bp;
@@ -2186,6 +2281,36 @@ static Val lower_convert(Lw *w, const Node *call, Callee c)
     return (Val){c.to, fit_to(w, v.reg, c.to), 0};
 }
 
+// `assert(cond)` run by the compiler: a false condition is a stop that says where and which call
+// (std's assert is `true: {}, false: trap(site, " is false\n")`; its body is not checked here).
+static Val lower_assert(Lw *w, const Node *call)
+{
+    const Node *cond = call->Call.args;
+    if (!cond || cond->next)
+    {
+        unsupported(w, "assert with more or fewer than one argument");
+    }
+    Val v = lower_expr(w, cond, T_BOOL);
+    const Mod *m = w->f.m;
+    const Token *t = &m->unit.toks[call->Call.callee->tok];
+    const char *src = m->unit.src + t->start;
+    uint32_t len = 0;
+    for (int depth = 0; src[len] && src[len] != '\n'; len++)
+    {
+        depth += src[len] == '(';
+        depth -= src[len] == ')';
+        if (src[len] == ')' && depth == 0)
+        {
+            len++;
+            break;
+        }
+    }
+    char *what = REGION_NEW(PROG, char, len + 16);
+    snprintf(what, len + 16, "%.*s is false", (int)len, src);
+    branch(w, MIR_br_ifz, v.reg, 0, trap_label(w, 3, site_text(w, call->Call.callee->tok, what)));
+    return void_val();
+}
+
 static Val lower_call(Lw *w, const Node *n, TypeId want)
 {
     Callee c = callee_of(w, n);
@@ -2201,6 +2326,8 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         return lower_convert(w, n, c);
     case CALL_SYSPUT:
         return lower_sysput(w, n);
+    case CALL_ASSERT:
+        return lower_assert(w, n);
     case CALL_FN:
         return lower_call_fn(w, n, c, want);
     default:
@@ -4060,6 +4187,27 @@ static unsigned init_deps_visit(const Node *n, unsigned depth, void *ctx)
 
 // The initial value of one module variable, after those its own initial value reads (a constant
 // struct named in another one's literal).
+// A module value the compiler computed: its bytes go in, where the program keeps the variable.
+static void init_from_value(Lw *w, const Global *g, const TypedConst *k)
+{
+    uint32_t base = bss_addr(w, g->off);
+    if (!k->bytes)
+    {
+        place_store(w, place_mem(base, 0, g->type), konst_val(w, k->number, g->type));
+        return;
+    }
+    if (k->size)
+    {
+        copy_mem(w, base, data_addr(w, data_intern(w, k->bytes, k->size)), k->size);
+    }
+    for (uint32_t t = 0; t < k->ntexts; t++)
+    {
+        const TypedText *x = &k->texts[t];
+        emit(w, MIR_store, 0, base, data_addr(w, data_intern(w, x->text, x->len)), x->off);
+        emit(w, MIR_store, 0, base, konst(w, x->len), x->off + 8);
+    }
+}
+
 static void init_global(Lw *w, uint32_t i)
 {
     if (w->globals.data[i].inited)
@@ -4071,6 +4219,17 @@ static void init_global(Lw *w, uint32_t i)
     const Node *init = s->decl->kind == AST_FieldDecl ? s->decl->FieldDecl.init
                        : s->decl->kind == AST_Define  ? s->decl->Define.value
                                                       : NULL;
+    TypedConst value;
+    if (typed_const(w->t, s, &value))
+    {
+        init_from_value(w, &w->globals.data[i], &value);
+        w->init_any = 1;
+        return;
+    }
+    if (w->ct && !is_literal_init(w, init))
+    {
+        return; // no value to give: a read of it stops the run (global_place)
+    }
     if (!init || (init->kind == AST_StructLit && init->aux == 3))
     {
         return; // zero: m_bss starts so
@@ -4106,6 +4265,72 @@ static uint32_t lower_init(Lw *w, const Mod *entry)
     FnEntry e = {NULL, entry, mf, 1};
     VEC_PUSH(PROG, &w->fns, e);
     return w->fns.len - 1;
+}
+
+int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId type, LowerCt *out,
+                   const char **why)
+{
+    Lw *w = REGION_ZNEW(LOWER, Lw, 1);
+    w->t = t;
+    w->ts = typed_types(t);
+    w->ms = typed_set(t);
+    w->fold = 3;
+    w->ct = 1;
+    w->ct_home = home;
+    if (setjmp(w->bail))
+    {
+        *why = w->why;
+        return 1;
+    }
+    w->f.m = home;
+    VEC_PUSH(PROG, &w->fns, ((FnEntry){NULL, home, {0}, 1})); // function 0: the expression
+    ReachCtx rc = {w, NULL};
+    ast_walk(expr, reach_visit, &rc);
+    reach_from(w, 1);
+    uint32_t reached = w->fns.len;
+    uint32_t result_off = 0;
+    {
+        RegionMark mark = region_mark(LOWER);
+        begin(w, home, NULL, 0);
+        int mem = type != T_VOID && is_mem(w, type);
+        w->f.ret = type;
+        w->f.sh = (Shape){.ret = type};
+        if (mem) // the value is written where the compiler reads it after the run
+        {
+            w->bss_len = (w->bss_len + 15) & ~15u;
+            result_off = w->bss_len;
+            w->bss_len += size_of(w, type);
+            w->f.sret = bss_addr(w, result_off);
+        }
+        if (type == T_VOID)
+        {
+            lower_expr(w, expr, T_NONE);
+        }
+        else
+        {
+            lower_result(w, expr);
+        }
+        w->fns.data[0].mf = finish(w);
+        region_release(LOWER, mark);
+    }
+    for (uint32_t i = 1; i < reached; i++)
+    {
+        lower_function(w, i);
+    }
+    uint32_t init = lower_init(w, home);
+    MirFunc *funcs = REGION_NEW(PROG, MirFunc, w->fns.len);
+    Sym **syms = REGION_NEW(PROG, Sym *, w->fns.len);
+    for (uint32_t i = 0; i < w->fns.len; i++)
+    {
+        funcs[i] = w->fns.data[i].mf;
+        syms[i] = w->fns.data[i].sym;
+    }
+    out->prog = (MirProgram){funcs,        w->fns.len,   init,        0,
+                             w->data.data, w->data.len,  w->data.len, w->bss_len,
+                             w->msgs.data, w->kinds.data, w->msgs.len};
+    out->syms = syms;
+    out->result_off = result_off;
+    return 0;
 }
 
 int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why)

@@ -849,8 +849,9 @@ static uint32_t struct_nfields(Sym *st)
 }
 
 // `sizeof(u32)`, `alignof(header)`, `fieldsof(p)`: what is asked about is a type, or a value (its
-// type). The result is an unsized constant: nothing is left for run time. A struct's size depends
-// on which fields the program reads (a fact of the whole program), so it is not known here.
+// type). The result is an unsized constant: nothing is left for run time. (v2 lays a struct out
+// without the fields nobody reads, but a query keeps all of them: it is the whole struct's.)
+static Sym *field_named(Sym *st, const Mod *m, uint32_t tok);
 static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
 {
     Node *arg = call->Call.args;
@@ -864,10 +865,37 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         }
         return T_NONE;
     }
-    if (is_offset)
+    if (is_offset) // `offsetof(header.len)`: where a field of a struct lies
     {
-        ck_note_out(c, OUT_COMPTIME_CALL); // a field's offset: the struct's layout is the program's
-        check_expr(c, arg->kind == AST_Selector ? arg->Selector.target : arg);
+        Sym *st = arg->kind == AST_Selector ? struct_of(c, check_expr(c, arg->Selector.target))
+                                            : NULL;
+        Sym *field = st ? field_named(st, c->m, arg->tok) : NULL;
+        if (!field)
+        {
+            ck_error(c, DIAG_QUERY_OFFSETOF, arg->tok, NULL, NULL, NULL, NULL);
+            return T_NONE;
+        }
+        if (st->flags & SYM_F_REGISTERS)
+        {
+            ck_note_out(c, OUT_PLACEMENT); // a register block's fields say where they are
+            return T_INT_LIT;
+        }
+        uint32_t index = 0;
+        for (const Node *m = st->decl->StructDecl.members; m && m != field->decl; m = m->next)
+        {
+            index += m->kind == AST_FieldDecl;
+        }
+        uint32_t at = layout_offset(&c->lay, st, index);
+        if (at == UINT32_MAX)
+        {
+            ck_error(c, DIAG_TYPE_ARGUMENT_FIELD, arg->tok, ck_type(c, type_sym(&c->ts, T_STRUCT, st)),
+                     NULL, NULL, NULL);
+            return T_NONE;
+        }
+        ck_info(c, arg, 1)->ref = field;
+        NodeInfo *info = ck_info(c, call, 1);
+        info->value = at;
+        info->known = 1;
         return T_INT_LIT;
     }
     TypeId t = arg->kind == AST_Ident ? prim_type(c->m, arg->tok) : T_NONE;
@@ -907,12 +935,11 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         info->known = 1;
         return T_INT_LIT;
     }
-    if (type_kind(&c->ts, t) == T_STRUCT)
-    {
-        ck_note_out(c, OUT_COMPTIME_CALL);
-        return T_INT_LIT;
-    }
     Layout l = t == T_EXTERN || t == T_INT_LIT ? (Layout){0, 1} : layout_of(&c->lay, t);
+    if (!l.size && type_kind(&c->ts, t) == T_STRUCT && !struct_nfields(type_symbol(&c->ts, t)))
+    {
+        l = (Layout){1, 1}; // an empty struct still has one byte: two values never share an address
+    }
     if (!l.size)
     {
         ck_error(c, t == T_INT_LIT ? DIAG_QUERY_UNSIZED : DIAG_TYPE_ARGUMENT_FIELD, arg->tok,
@@ -3326,6 +3353,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     *checked = c;
     uint32_t n = ms->mods.len;
     // every file's declarations first (load order), then the bodies: callees' files first
+    uint8_t *clean = REGION_ZNEW(CHECK, uint8_t, n + 1); // no error in the declarations of the unit
     for (uint32_t i = 0; i < n; i++)
     {
         Mod *m = mod_at(ms, i);
@@ -3334,10 +3362,12 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             continue;
         }
         begin_unit(c, m);
+        int before = c->errors;
         for (Node *d = m->unit.root->Module.decls; d; d = d->next)
         {
             check_decl_pass(c, d, NULL);
         }
+        clean[i] = c->errors == before && !m->errors;
     }
     uint8_t *state = REGION_ZNEW(CHECK, uint8_t, n + 1);
     uint32_t *order = REGION_NEW(CHECK, uint32_t, n + 1), norder = 0;
@@ -3370,6 +3400,16 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
     // that follow it.
+    // The compiler runs the module level of each unit that has no error in its declarations (v2
+    // does it before the bodies; here they are checked, so what a call reaches has its facts).
+    for (uint32_t k = 0; k < norder; k++)
+    {
+        Mod *m = mod_at(ms, order[k]);
+        if (clean[order[k]] && !m->broken && !m->in_std && m->unit.root)
+        {
+            ct_unit(c, m);
+        }
+    }
     if (!getenv(
             "MODAL3_STOP_BEFORE_SETTLE")) // (check_diff.sh: the oracle without --settle stops here)
     {

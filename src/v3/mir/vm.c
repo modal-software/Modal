@@ -452,7 +452,8 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
         memcpy(vm->data, p->data, p->data_init);
     }
     vm->bss = vm->mem + data;
-    vm->sp = vm->mem + data + bss;
+    vm->stack = vm->mem + data + bss;
+    vm->sp = vm->stack;
     vm->frames_cap = max_depth < (1u << 20) ? max_depth + 2 : (1u << 20);
     vm->frames = region_alloc(r, sizeof(Frame) * (size_t)vm->frames_cap, 8);
 }

@@ -4,6 +4,7 @@
 
 #include "v3/sema/check.h"
 #include "v3/sema/layout.h"
+#include "v3/sema/typed.h"
 #include "v3/sema/types.h"
 
 #define CHECK (&regions[REGION_CHECK])
@@ -176,6 +177,8 @@ struct Ck
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
     uint32_t made_head;   // the ones before it have their fields checked
     uint32_t spec_id, spec_head;
+    // the values the compiler computed (comptime.c)
+    struct CtStore *ct;
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -386,6 +389,10 @@ Sym *typefn_of(Ck *c, TypeId t, const TypeId **types, uint32_t *n); // the funct
 TypeId typefn_call(Ck *c, Sym *fn, const Node *call); // `pair(u8)` as a value: the type it makes
 TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argument names
 void typefn_drain(Ck *c); // the fields of the structs made, checked once
+
+// ---- the compiler's own run of module-level values and statements (comptime.c)
+void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
+int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

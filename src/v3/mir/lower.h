@@ -23,4 +23,23 @@ typedef struct
 // holds a construct the lowering does not cover yet, with *why naming it (nothing is written).
 int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why);
 
+// The compiler's own run (docs/comptime.md §1): `expr`, a module-level initializer or statement of
+// unit `home`, as a program of its own that the interpreter (vm.c) runs: function 0 gives its value
+// (a number as register 0; a struct or a string in m_bss at result_off), the init function (when
+// there is one) runs first. `type` is the value's type (T_VOID: only what the run does). Only what
+// the expression reaches is lowered, and the bodies it reaches must be checked. Returns 0, or 1 with
+// *why naming what the lowering does not cover. Everything lives in the regions: the caller marks
+// REGION_EMIT and REGION_LOWER before and releases them after it is done with the program.
+typedef struct
+{
+    MirProgram prog;
+    uint32_t result_off;
+    Sym *const *syms; // the function of each index of prog.funcs (NULL: the expression, the init)
+} LowerCt;
+int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId type, LowerCt *out,
+                   const char **why);
+
+// The kind of the stop (MirProgram.kinds) of a run that read a module variable it has no value of.
+#define LOWER_CT_STOP_VARIABLE 100
+
 #endif
