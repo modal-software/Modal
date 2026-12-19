@@ -3297,12 +3297,15 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     }
     Label end;
     label_init(&end);
+    int catch_all = 0; // an arm of a lone `_`, with no guard: nothing is left to pass on
     for (const Node *arm = n->Match.arms; arm; arm = arm->next)
     {
         Label next;
         label_init(&next);
         const Node *pat = arm->Arm.patterns;
         const Node *arm_pat = pat;
+        int lone_any = pat && !pat->next && (pat->aux & PAT_ANY) && !arm->aux;
+        catch_all |= lone_any;
         if (!(pat && !pat->next && (pat->aux & PAT_ANY)) || arm->aux) // not a lone `_`
         {
             int k = 0;
@@ -3388,13 +3391,20 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         // the arms take every side, and the value is not a union: nothing passes on
     }
-    else if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms) // what no arm takes passes on
+    else if ((n->aux & MATCH_PARTIAL) && !statement && !by_arms && !catch_all) // what no arm takes passes on
     {
-        if (ns != 1 || to_mem)
+        if (ns != 1 || (to_mem && subs[0].type != rt))
         {
             unsupported(w, "a stage that passes this value on");
         }
-        assign(w, out, subs[0].reg);
+        if (to_mem) // a view or a struct passed on as it is
+        {
+            copy_mem(w, out, subs[0].reg, size_of(w, rt));
+        }
+        else
+        {
+            assign(w, out, subs[0].reg);
+        }
     }
     if ((n->aux & MATCH_PARTIAL) && by_arms && !on_params && ns == 1 && returned &&
         subs[0].type == w->f.sh.ret) // a union passed on as it is
