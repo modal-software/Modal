@@ -477,6 +477,8 @@ TypeId check_error_match(Ck *c, Node *m)
     int errors_taken = 0, values_taken = 0, value_arms = 1;
     int gives_nil = fn && fn_nil(fn); // `find(k).(u64: ..., nil: 0)`: the other side is nil
     TypeId result = T_NONE;
+    MvFork fork;
+    mv_fork(c, &fork);
     for (Node *arm = m->Match.arms; arm; arm = arm->next)
     {
         Node *pat = arm->Arm.patterns;
@@ -502,6 +504,7 @@ TypeId check_error_match(Ck *c, Node *m)
             if (union_type(c, vt) && (prim_type(c->m, e->tok) != T_NONE || type_name))
             {
                 ck_error(c, DIAG_ERRARM_UNION_VALUE, pat->tok, ck_type(c, vt), NULL, NULL, NULL);
+                mv_join(c, &fork, 0);
                 return T_NONE;
             }
             if (!type_name && !ck_tok_is(c->m, e->tok, "error") &&
@@ -553,6 +556,7 @@ TypeId check_error_match(Ck *c, Node *m)
         Node *r = arm->Arm.result;
         c->expect = arm_want;
         TypeId t = check_expr(c, r);
+        mv_arm(c, &fork, r);
         if (type_kind(&c->ts, t) == T_FUNC && r->kind == AST_Ident) // `u64: double`
         {
             Sym *f = type_symbol(&c->ts, t);
@@ -579,6 +583,7 @@ TypeId check_error_match(Ck *c, Node *m)
                      NULL);
         }
     }
+    mv_join(c, &fork, 0);
     ck_info(c, m, 1)->ref = fn; // `n, e := f().(...)`: the call whose error the stage takes
     if (gives_nil && !errors_taken && c->handled != m)
     {
@@ -652,10 +657,14 @@ TypeId check_match(Ck *c, Node *m)
     int on_params = m->Match.subject == NULL;
     if (!ns)
     {
+        MvFork fork;
+        mv_fork(c, &fork);
         for (Node *arm = m->Match.arms; arm; arm = arm->next)
         {
             check_expr(c, arm->Arm.result);
+            mv_arm(c, &fork, arm->Arm.result);
         }
+        mv_join(c, &fork, 0);
         return T_NONE;
     }
     // One cover per subject; an arm adds to the subject it tests when the others are names
@@ -688,6 +697,8 @@ TypeId check_match(Ck *c, Node *m)
         0; // the arm with `_` in each place (or `else:`): an arm after it never runs
     const Node *takes_all_arm = NULL;
     Node *last_arm = NULL;
+    MvFork fork;
+    mv_fork(c, &fork);
     for (Node *arm = m->Match.arms; arm; arm = arm->next)
     {
         last_arm = arm;
@@ -865,6 +876,7 @@ TypeId check_match(Ck *c, Node *m)
                 value_arms = 0;
             }
         }
+        mv_arm(c, &fork, on_params ? NULL : r);
         if (value_arms && !on_params)
         {
             if (result == T_NONE || result == T_INT_LIT)
@@ -957,6 +969,7 @@ TypeId check_match(Ck *c, Node *m)
         }
     }
     (void)last_arm;
+    mv_join(c, &fork, 0);
     if (on_params)
     {
         return T_VOID;

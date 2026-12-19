@@ -1,0 +1,48 @@
+-- Moves (R54) with a struct of the program's own: it holds a `*[..]T`, so it owns that memory.
+holder: struct { *[..]u8 b }
+box: struct { holder items }
+u64 take(xs: holder) {
+    return xs.b.len
+}
+u64 read_after() {
+    holder xs = {}
+    ys := xs
+    return xs.b.len
+}
+u64 passed() {
+    holder xs = {}
+    k := take(xs)
+    return xs.b.len
+}
+u64 into_field() {
+    holder xs = {}
+    b := box{ items: xs }
+    return xs.b.len
+}
+u64 in_loop() {
+    holder xs = {}
+    for i: 0..3 {
+        ys := xs
+    }
+    return 0
+}
+u64 from_place(b: *box) {
+    ys := b.items
+    return 0
+}
+u64 revived() {
+    holder xs = {}
+    ys := xs
+    xs = {}
+    return xs.b.len
+}
+u64 arms(k: u64) {
+    holder xs = {}
+    if k { 0: ys := xs }
+    return xs.b.len
+}
+u64 by_reference() {
+    holder xs = {}
+    p := &xs
+    return xs.b.len
+}

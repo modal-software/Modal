@@ -193,7 +193,6 @@ TypeId read_open(Ck *c, Node *n, TypeId t, int side)
     if (type_kind(ts, t) == T_PTR && type_kind(ts, ft) != T_PTR && !type_is_slice(ts, ft) &&
         ft != T_STR)
     {
-        ck_note_out(c, OUT_VIEWS); // `&` of the side, in place
         return type_make(&c->ts, T_PTR, ft);
     }
     return ft;

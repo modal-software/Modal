@@ -84,22 +84,7 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         }
         else if (n->TypeArray.length->kind != AST_NumberLit)
         {
-            c->mask |= OUT_VIEWS; // `[n]T buf`: a length known when it runs may be memory it owns
-        }
-        break;
-    case AST_TypePtr:
-        c->mask |= OUT_VIEWS;
-        break;
-    case AST_Index:
-        if (n->aux & (INDEX_FROM | INDEX_TO))
-        {
-            c->mask |= OUT_VIEWS;
-        }
-        break;
-    case AST_UnaryOp:
-        if (u->toks[n->tok].kind == TOK_AMP || u->toks[n->tok].kind == TOK_STAR)
-        {
-            c->mask |= OUT_VIEWS;
+            c->mask |= OUT_VIEWS; // `[n]T buf`: std/local.modal is loaded when one is declared (R58)
         }
         break;
     case AST_TypefnDecl:

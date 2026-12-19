@@ -145,7 +145,17 @@ void push_local(Ck *c, uint32_t tok, TypeId type, int mut)
             return;
         }
     }
-    VEC_PUSH(CHECK, &c->locals, ((Local){.tok = tok, .type = type, .mut = (uint8_t)mut}));
+    VEC_PUSH(CHECK, &c->locals,
+             ((Local){.tok = tok,
+                      .type = type,
+                      .mut = (uint8_t)mut,
+                      // (the body's own block ends with the function, as its parameters do)
+                      .block = c->block_base == c->body_base ? c->fn_base : c->block_base}));
+    if (!c->mv_on && type >= T__PRIM_COUNT &&
+        (type_kind(&c->ts, type) == T_STRUCT || type_kind(&c->ts, type) == T_ARRAY))
+    {
+        c->mv_on = type_owns(c, type); // an owner: its moves are followed from here on
+    }
 }
 
 // ---- names ----------------------------------------------------------------------------------
@@ -182,9 +192,10 @@ static int wildcard_provides(Ck *c, uint32_t tok)
         const Node *w = d->kind == AST_ImportAll ? d
                         : d->kind == AST_Define  ? d->Define.value
                                                  : NULL;
-        if (w && w->kind == AST_ImportAll && module_member(c->ms, c->m, w, tok))
+        if (w && w->kind == AST_ImportAll &&
+            (!module_chain_known(c->ms, c->m, w) || module_member(c->ms, c->m, w, tok)))
         {
-            return 1;
+            return 1; // (an external module's names cannot be listed: it may provide this one)
         }
     }
     return 0;
@@ -488,7 +499,7 @@ static Sym *select_overload(Ck *c, uint32_t at, Sym *first, int argc)
 
 // How a value is written, for a report: a name, a path of names (`p.x`), a literal as it is in the
 // source; NULL for anything longer.
-static const char *value_text(Ck *c, const Node *n)
+const char *value_text(Ck *c, const Node *n)
 {
     const Token *t = ck_tok(c->m, n->tok);
     if (n->kind == AST_Ident || n->kind == AST_NumberLit || n->kind == AST_StringLit)
@@ -527,13 +538,17 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     return b;
 }
 
-static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
+static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int skip_contexts)
 {
     Mod *home = fn ? mod_at(c->ms, fn->unit) : c->m;
     const Node *param = fn ? fn_params(c, fn) : NULL;
     int index = 1;
     for (Node *a = args; a; a = a->next, index++)
     {
+        while (skip_contexts && param && (param->flags & AST_F_CONTEXT))
+        {
+            param = param->next; // the call leaves it out: it is the caller's own
+        }
         TypeId pt = param ? param_type(c, home, param, fn->owner, 0) : T_NONE;
         if (param && a->kind == AST_StructLit &&
             a->aux == 3) // `sum({})`: the parameter's zero value
@@ -560,6 +575,11 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
         if (!param)
         {
             continue;
+        }
+        if (fn && fits(c, at, pt) &&
+            (type_kind(&c->ts, pt) == T_STRUCT || type_kind(&c->ts, pt) == T_ARRAY))
+        {
+            mv_take(c, a, 0, MV_ARG, fn); // by value: an owner moves to the parameter
         }
         if (fits(c, at, pt) && !check_bounds(c, a, pt))
         {
@@ -596,6 +616,40 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
         }
         param = param->next;
     }
+}
+
+// A call that leaves its context arguments out gets them from the caller: each is its own value of
+// that name (a local or a parameter; `site` is where the call is). 0 after saying which is missing.
+static int fill_contexts(Ck *c, Sym *fn, uint32_t at)
+{
+    Mod *home = mod_at(c->ms, fn->unit);
+    for (const Node *p = fn_params(c, fn); p; p = p->next)
+    {
+        if (!(p->flags & AST_F_CONTEXT))
+        {
+            continue;
+        }
+        const Token *name = ck_tok(home, p->tok);
+        int found = 0;
+        for (int i = (int)c->locals.len - 1; i >= 0 && !found; i--)
+        {
+            const Token *l = ck_tok(c->m, c->locals.data[i].tok);
+            found = l->len == name->len &&
+                    !memcmp(c->m->unit.src + l->start, home->unit.src + name->start, name->len);
+        }
+        if (!found && name->len == 4 && !memcmp(home->unit.src + name->start, "site", 4) &&
+            resolve_type(c, home, p->Param.type, fn->owner, 0) == T_STR)
+        {
+            continue; // the compiler knows where this call is
+        }
+        if (!found)
+        {
+            const char *w = ck_text(home, p->tok);
+            ck_error(c, DIAG_CONTEXT_MISSING, at, fn_name(fn), w, NULL, NULL);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
@@ -670,14 +724,14 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
             ck_error(c, DIAG_NO_OVERLOAD, at, fn_name(first), got, takes, NULL);
             return T_NONE;
         }
-        check_args(c, args, fn, types);
+        check_args(c, args, fn, types, 0);
     }
     else
     {
         fn = select_overload(c, at, first, argc);
         if (!fn)
         {
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_NONE;
         }
     }
@@ -689,19 +743,19 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     if (fn && fn_is_generic(c, fn)) // made once per type at its calls (3d)
     {
         ck_note_out(c, OUT_TYPEFNS);
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_EXTERN;
     }
-    if (fn && count_contexts(c, fn))
+    int fills = fn && count_contexts(c, fn) && argc < arity_of(c, fn);
+    if (fills && !fill_contexts(c, fn, at))
     {
-        ck_note_out(c, OUT_VIEWS); // context arguments are filled in by name (3c)
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         ck_info(c, call, 1)->ref = fn;
         return fn_ret_type(c, fn);
     }
     if (!(typed_overloads(c, first, argc)))
     {
-        check_args(c, args, fn, NULL);
+        check_args(c, args, fn, NULL, fills);
     }
     ck_info(c, call, 1)->ref = fn; // the function the call calls
     if (fn_fails(fn) && c->handled != call)
@@ -871,7 +925,7 @@ static TypeId check_sys_put(Ck *c, Node *call, uint32_t at)
     if (!args || args->next)
     {
         ck_error(c, DIAG_SYS_PUT_ONE, at, NULL, NULL, NULL, NULL);
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_VOID;
     }
     TypeId t = check_expr(c, args);
@@ -899,13 +953,13 @@ static TypeId check_call(Ck *c, Node *n)
         if (kind == NAME_SYMBOL && target && target->kind == SYM_TYPEFN)
         {
             ck_note_out(c, OUT_TYPEFNS);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         if (kind == NAME_MISSING)
         {
             report_missing(c, tok, 1);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_NONE;
         }
         if (kind == NAME_SYMBOL || kind == NAME_MEMBER)
@@ -924,7 +978,6 @@ static TypeId check_call(Ck *c, Node *n)
                 TypeId at = check_expr(c, args);
                 if (is_any_ref(c, at)) // `point(a)`: what a points to, as a point
                 {
-                    ck_note_out(c, OUT_VIEWS);
                     return type_make(&c->ts, T_PTR, type_sym(&c->ts, T_STRUCT, st));
                 }
                 ck_error(c, DIAG_TYPE_NOT_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
@@ -937,19 +990,19 @@ static TypeId check_call(Ck *c, Node *n)
             if (st)
             {
                 ck_error(c, DIAG_TYPE_NOT_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             if (sym->kind != SYM_IMPORT && value_type(c, sym) != T_EXTERN)
             {
                 ck_error(c, DIAG_NOT_A_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             if (ck_tok_is(c->m, tok, "panic") && sym->kind == SYM_IMPORT && !target)
             {
                 ck_note_out(c, OUT_COMPTIME_CALL); // `panic := import("std").panic`
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_VOID;
             }
             if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) &&
@@ -961,7 +1014,7 @@ static TypeId check_call(Ck *c, Node *n)
         else if (kind == NAME_LOCAL && type_kind(&c->ts, type) == T_FUNC)
         {
             ck_note_out(c, OUT_FNLITS); // a function held in a local
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         else if (kind == NAME_LOCAL && type != T_EXTERN && type != T_NONE)
@@ -982,7 +1035,7 @@ static TypeId check_call(Ck *c, Node *n)
                 ck_tok_is(c->m, tok, "trap") || ck_tok_is(c->m, tok, "panic"))
             {
                 ck_note_out(c, OUT_COMPTIME_CALL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_EXTERN;
             }
             TypeId to = prim_type(c->m, tok);
@@ -997,18 +1050,19 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_SYMBOL && is_std_path(c, sym, "call", "sys"))
         {
+            fork_sys_call(c, tok);
             ck_note_out(c, OUT_COMPTIME_CALL);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_I64;
         }
         if (kind == NAME_BUILTIN ||
             (kind == NAME_SYMBOL && is_std_print(c, sym))) // write(...), print
         {
             route_output(c, tok);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_VOID;
         }
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_EXTERN;
     }
 
@@ -1030,7 +1084,7 @@ static TypeId check_call(Ck *c, Node *n)
             }
             if (!member)
             {
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             ck_info(c, callee, 1)->ref = member;
@@ -1069,7 +1123,7 @@ static TypeId check_call(Ck *c, Node *n)
                    type_kind(&c->ts, type_ref(&c->ts, base)) == T_ARRAY)))
         {
             ck_note_out(c, OUT_ARRAY_METHODS); // `xs.f(...)` is std's `f(xs, ...)` (3d)
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         else if (base != T_NONE)
@@ -1077,11 +1131,11 @@ static TypeId check_call(Ck *c, Node *n)
             ck_error(c, DIAG_VALUE_NO_METHOD, name, ck_type(c, base), ck_text(c->m, name), NULL,
                      NULL);
         }
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return base == T_NONE ? T_NONE : T_EXTERN;
     }
     check_expr(c, callee);
-    check_args(c, args, NULL, NULL);
+    check_args(c, args, NULL, NULL, 0);
     return T_EXTERN;
 }
 
@@ -1094,6 +1148,15 @@ static TypeId check_selector(Ck *c, Node *n)
     TypeId base = self_target ? self_type(c) : check_expr(c, target);
     Sym *s = struct_of(c, base);
     const Types *ts = &c->ts;
+    if ((ck_tok_is(c->m, name, "len") || ck_tok_is(c->m, name, "at")) && s && body_field(c, base))
+    {
+        const Token *t = ck_tok(c->m, name);
+        if (!scope_find(s->members, c->m->unit.src + t->start, t->len))
+        {
+            base = to_body(c, n, base); // `xs.len` of a vec: its body's
+            s = struct_of(c, base);
+        }
+    }
     if (ck_tok_is(c->m, name, "len") &&
         (base == T_STR || type_kind(ts, base) == T_ARRAY || type_is_slice(ts, base) ||
          (type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY)))
@@ -1218,7 +1281,11 @@ static TypeId check_ident(Ck *c, Node *n, int types_too)
     NameKind kind = find_name(c, n->tok, &sym, &type);
     if (kind == NAME_LOCAL)
     {
-        const Local *l = &c->locals.data[local_find(c, n->tok)];
+        Local *l = &c->locals.data[local_find(c, n->tok)];
+        if (l->moved && !c->mv_target)
+        {
+            mv_used(c, n, l);
+        }
         if (l->side) // in an arm that opened it: the side's value
         {
             return read_open(c, n, type, l->side - 1);
@@ -1274,12 +1341,21 @@ static TypeId check_unary(Ck *c, Node *n)
     }
     if (op == TOK_AMP && type_is_slice(&c->ts, operand))
     {
-        ck_note_out(c, OUT_VIEWS); // `&x[1..]`: a slice that writes
-        return T_NONE;
+        // `&x[1..]`: a slice that writes
+        return writable_slice(c, n->UnaryOp.operand)
+                   ? type_make(&c->ts, T_DYN_MUT, type_ref(&c->ts, operand))
+                   : T_NONE;
     }
     if (op == TOK_AMP)
     {
-        ck_note_out(c, OUT_VIEWS);
+        if (n->UnaryOp.operand->kind == AST_StructLit &&
+            !(c->returning_ref && c->has_self && c->owner &&
+              operand == type_sym(&c->ts, T_STRUCT, c->owner)) &&
+            !c->local_ref)
+        {
+            ck_error(c, DIAG_REFERENCE_TO_LITERAL, n->tok,
+                     ck_text(c->m, n->UnaryOp.operand->tok), NULL, NULL, NULL);
+        }
         return type_make(&c->ts, T_PTR, operand);
     }
     if (op == TOK_STAR)
@@ -1347,7 +1423,19 @@ static TypeId check_binary(Ck *c, Node *n)
     }
     if (compare && type_kind(ts, l) == T_STRUCT && type_kind(ts, r) == T_STRUCT)
     {
-        ck_note_out(c, OUT_VIEWS); // `==` of two structs: field by field (3c)
+        // `==` of two structs: field by field, when every field is a number, a bool, a struct of
+        // those or an array of them (a view or an owner has no one meaning of equal)
+        char path[200] = "";
+        int owner = 0;
+        TypeId bad = struct_eq_refusal(c, l, path, sizeof(path), &owner);
+        if (bad != T_NONE)
+        {
+            const Token *t = ck_tok(c->m, n->tok);
+            ck_error(c, owner ? DIAG_EQ_STRUCT_OWNER : DIAG_EQ_STRUCT_FIELD, n->tok,
+                     ck_text_n(c->m->unit.src + t->start, t->len), ck_type(c, l),
+                     ck_text_n(path, (uint32_t)strlen(path)), ck_type(c, bad));
+            return T_BOOL;
+        }
     }
     Exact divisor;
     if (op == TOK_SLASH && exact_value(c, c->m, n->BinOp.right, &divisor) && divisor == 0)
@@ -1374,6 +1462,7 @@ static TypeId check_binary(Ck *c, Node *n)
 static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
 {
     TypeId base = check_expr(c, n->Index.target);
+    base = to_body(c, n, base); // `xs[i]` of a vec: its body's element
     TypeId index = check_expr(c, n->Index.index);
     const Types *ts = &c->ts;
     *base_out = base;
@@ -1389,8 +1478,7 @@ static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
     }
     if (n->aux & (INDEX_FROM | INDEX_TO))
     {
-        ck_note_out(c, OUT_VIEWS); // `xs[a..]`: a view (3c)
-        return T_EXTERN;
+        return check_slice(c, n, base);
     }
     if (base == T_STR)
     {
@@ -1434,11 +1522,39 @@ static Sym *field_named(Sym *st, const Mod *m, uint32_t tok)
     return NULL;
 }
 
+// `bytes.{ grow: grow }` is `grow(bytes)` as the parser reads it; when `grow` names no function in
+// scope but a method of bytes' struct, it is `bytes.grow()`.
+static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
+{
+    Node *fn = value->kind == AST_Call ? value->Call.callee : NULL, *recv = value->Call.args;
+    if (!fn || !recv || recv->next || fn->kind != AST_Ident || recv->kind != AST_Ident ||
+        recv->tok >= lit_tok)
+    {
+        return;
+    }
+    Sym *sym;
+    TypeId type;
+    if (find_name(c, fn->tok, &sym, &type) != NAME_MISSING)
+    {
+        return;
+    }
+    Local *l = local_named(c, recv);
+    Sym *st = l ? struct_of(c, l->type) : NULL;
+    const Token *t = ck_tok(c->m, fn->tok);
+    Sym *m = st ? scope_find(st->members, c->m->unit.src + t->start, t->len) : NULL;
+    if (m && m->kind == SYM_METHOD)
+    {
+        Node *sel = node_make(AST_Selector, fn->tok, recv, NULL);
+        value->Call.callee = sel; // `grow(bytes)` becomes `bytes.grow()`
+        value->Call.args = NULL;
+    }
+}
+
 static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
 {
-    if (n->aux == 1 || n->aux == 2 || n->StructLit.type) // a fork, or a type function's struct
+    if (n->StructLit.type) // a type function's struct
     {
-        ck_note_out(c, n->StructLit.type ? OUT_TYPEFNS : OUT_VIEWS);
+        ck_note_out(c, OUT_TYPEFNS);
         for (Node *f = n->StructLit.inits; f; f = f->next)
         {
             check_expr(c, f->FieldInit.value);
@@ -1446,26 +1562,46 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         return T_EXTERN;
     }
     Sym *s;
-    TypeId found;
-    NameKind kind = find_name(c, n->tok, &s, &found);
-    if (kind == NAME_MISSING)
+    if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
     {
-        report_missing(c, n->tok, 0);
-        return T_NONE;
+        s = type_kind(&c->ts, want) == T_STRUCT ? type_symbol(&c->ts, want) : NULL;
+        if (!s)
+        {
+            if (want == T_NONE)
+            {
+                ck_error(c, DIAG_FORK_NO_TYPE, n->tok, NULL, NULL, NULL, NULL);
+            }
+            else
+            {
+                ck_error(c, DIAG_FORK_NOT_STRUCT, n->tok, ck_type(c, want), NULL, NULL, NULL);
+            }
+            return T_NONE;
+        }
     }
-    if (s && type_kind(&c->ts, alias_type(c, s)) == T_STRUCT) // `pair: point`
+    else
     {
-        s = type_symbol(&c->ts, alias_type(c, s));
+        TypeId found;
+        NameKind kind = find_name(c, n->tok, &s, &found);
+        if (kind == NAME_MISSING)
+        {
+            report_missing(c, n->tok, 0);
+            return T_NONE;
+        }
+        if (s && type_kind(&c->ts, alias_type(c, s)) == T_STRUCT) // `pair: point`
+        {
+            s = type_symbol(&c->ts, alias_type(c, s));
+        }
+        if (s && s->kind == SYM_IMPORT)
+        {
+            s = resolve_target(c, s);
+        }
+        if (!s || s->kind != SYM_STRUCT)
+        {
+            ck_error(c, DIAG_LITERAL_NOT_STRUCT, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
+            return T_NONE;
+        }
     }
-    if (s && s->kind == SYM_IMPORT)
-    {
-        s = resolve_target(c, s);
-    }
-    if (!s || s->kind != SYM_STRUCT)
-    {
-        ck_error(c, DIAG_LITERAL_NOT_STRUCT, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
-        return T_NONE;
-    }
+    int fork = n->aux != 0; // `bytes.summary{ crc: crc32 }`, `bytes.{ crc: crc32 }` (parse_fork)
     if (union_sym(s))
     {
         char *sides = REGION_NEW(CHECK, char, 256);
@@ -1473,20 +1609,26 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         ck_error(c, DIAG_UNION_LITERAL, n->tok, ck_text_n(s->name, s->len), sides, NULL, NULL);
         return T_NONE;
     }
-    (void)want;
     const char *sname = fn_name(s);
     Mod *home = mod_at(c->ms, s->unit);
     for (Node *f = n->StructLit.inits; f; f = f->next)
     {
-        Sym *field = f->aux == 2 ? NULL : field_named(s, c->m, f->tok);
-        if (f->aux == 2)
+        Sym *body = f->aux == 2 ? body_field(c, type_sym(&c->ts, T_STRUCT, s)) : NULL;
+        Sym *field = f->aux == 2 ? body : field_named(s, c->m, f->tok);
+        if (f->aux == 2 && !field)
         {
-            ck_note_out(c, OUT_VIEWS); // a struct's nameless field
+            ck_error(c, DIAG_NAMELESS_NONE, f->tok, sname, NULL, NULL, NULL);
             check_expr(c, f->FieldInit.value);
             continue;
         }
+        if (fork)
+        {
+            fork_method(c, f->FieldInit.value, n->tok);
+        }
+        c->pw_fork += fork; // a branch: it only reads what it shares
         c->expect = field ? symbol_type(c, field) : T_NONE; // `outer{ inner: v.{ ... } }`
         TypeId vt = check_expr(c, f->FieldInit.value);
+        c->pw_fork -= fork;
         if (!field)
         {
             ck_error(c, DIAG_LITERAL_NO_FIELD, f->tok, sname, ck_text(c->m, f->tok), NULL, NULL);
@@ -1494,13 +1636,17 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         }
         for (Node *g = n->StructLit.inits; g != f; g = g->next)
         {
-            if (g->aux != 2 && same_text(c->m, g->tok, f->tok))
+            const NodeInfo *gi = ck_info(c, g, 0);
+            if (gi && gi->ref == field)
             {
                 ck_error(c, DIAG_LITERAL_FIELD_TWICE, f->tok, ck_text(c->m, f->tok), NULL, NULL,
                          NULL);
                 break;
             }
         }
+        ck_info(c, f, 1)->ref = field;
+        no_kept_write_ref(c, f->FieldInit.value); // `h{ p: &w }`
+        mv_take(c, f->FieldInit.value, f->tok, MV_FIELD, NULL);
         ck_note_use(c, field);
         TypeId ft = symbol_type(c, field);
         if (vt != T_NONE && vt != T_EXTERN && !fits(c, vt, ft))
@@ -1562,7 +1708,7 @@ static int called_bare_later(Ck *c, uint32_t name_tok)
     return 0;
 }
 
-static int always_returns(const Node *n)
+int always_returns(const Node *n)
 {
     if (n->kind == AST_Return)
     {
@@ -1608,9 +1754,19 @@ void check_return(Ck *c, const Node *at, Node *value)
         c->handled =
             value; // `return find(k)` in a function that says `, nil`: its nil passes through
     }
+    const Node *vv = value;
+    c->returning_ref = vv && vv->kind == AST_UnaryOp && ck_tok(c->m, vv->tok)->kind == TOK_AMP &&
+                       vv->UnaryOp.operand->kind == AST_StructLit;
     c->expect = value ? c->ret : T_NONE;
     TypeId got = value ? check_expr(c, value) : T_VOID;
     c->handled = saved_handled;
+    c->returning_ref = 0;
+    if (value)
+    {
+        no_kept_write_ref(c, value); // `return &w`
+        mv_take(c, value, 0, MV_RETURN, NULL); // (out of a place: an error)
+        heap_kept(c, value, c->ret, the_result);
+    }
     if (c->gives_nil && got == T_NIL)
     {
         return; // `return nil`: the nil side
@@ -1631,6 +1787,19 @@ void check_return(Ck *c, const Node *at, Node *value)
     if (c->fails && got == T_ERROR && c->ret != T_ERROR)
     {
         return; // `return bad_input` in `parse(...): u64, error` (guards.md §5)
+    }
+    if (value && is_any_ref(c, c->ret) && type_kind(&c->ts, got) == T_PTR && !is_any_ref(c, got))
+    {
+        ck_error(c, DIAG_RETURN_ANY_MADE, value->tok, NULL, NULL, NULL, NULL);
+    }
+    Local *made = value ? local_named(c, value) : NULL;
+    if (made && made->frame && is_any_ref(c, made->type))
+    {
+        ck_error(c, DIAG_ANY_MADE_HERE, value->tok, ck_text(c->m, value->tok), NULL, NULL, NULL);
+    }
+    else if (value && frame_reference(c, value) == 2)
+    {
+        ck_error(c, DIAG_RETURN_LITERAL_REF, value->tok, ck_text(c->m, value->tok), NULL, NULL, NULL);
     }
     if (c->ret == T_NONE || !c->in_body)
     {
@@ -1714,6 +1883,10 @@ static void check_for(Ck *c, Node *n)
     {
         const Types *ts = &c->ts;
         TypeId xt = check_expr(c, what);
+        if (body_field(c, xt))
+        {
+            xt = to_body(c, head, xt); // `for x: xs` of a vec: its body
+        }
         TypeId at = type_kind(ts, xt) == T_PTR ? type_ref(ts, xt) : xt;
         TypeId elem =
             at == T_STR ? T_U8
@@ -1744,23 +1917,80 @@ static void check_for(Ck *c, Node *n)
     {
         c->locals.data[k].bound = 2; // the loop's names: the loop moves them on
     }
+    uint32_t saved_loop = c->loop_base;
+    c->loop_base = saved; // a local from before the loop moved in its body: an error
     check_expr(c, n->For.body);
+    c->loop_base = saved_loop;
     c->locals.len = saved;
     c->block_base = saved_base;
 }
 
 // ---- assignment
 
+static TypeId sel_target_type(Ck *c, const Node *sel)
+{
+    const NodeInfo *i = ck_info(c, sel->Selector.target, 0);
+    return i ? i->type : T_NONE;
+}
+
+// What an assignment does to the moves and the views: an owner copied moves (R54); a view of
+// memory that ends is not kept in a place that outlives it (R69).
+static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, TypeId target)
+{
+    if (t->kind == AST_Index)
+    {
+        mv_take(c, value, t->tok, MV_ELEM, NULL); // `vs[i] = xs`
+    }
+    if (t->kind == AST_Ident || t->kind == AST_Selector)
+    {
+        mv_take(c, value, t->tok, t->kind == AST_Ident ? MV_LOCAL : MV_FIELD, NULL);
+        Local *revived = local_named(c, t);
+        if (revived && revived->mut)
+        {
+            revived->moved = 0;
+        }
+        if (t->kind == AST_Ident && !revived)
+        {
+            heap_kept(c, value, target, "a module's variable");
+        }
+        else if (t->kind == AST_Ident)
+        {
+            dies_bind(c, revived, target, value, 1); // `t = a[..1]`: t views a now
+        }
+    }
+    if (t->kind == AST_Selector || t->kind == AST_Index)
+    {
+        Local *whole = place_local(c, t); // `h.b = v` of a local h: h holds the view now
+        if (whole)
+        {
+            dies_bind(c, whole, target, value, 1);
+        }
+        else
+        {
+            heap_kept(c, value, target,
+                      t->kind == AST_Selector ? "a field" : "an element that outlives the function");
+        }
+    }
+    if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR)
+    {
+        heap_kept(c, value, target, "what a reference points to");
+        mv_take(c, value, t->tok, MV_FIELD, NULL); // `*h = holder{ b: s }`
+    }
+}
+
 static void check_assign(Ck *c, Node *n)
 {
     Node *t = n->Assign.target, *value = n->Assign.value;
     const Types *ts = &c->ts;
+    c->mv_target = t->kind == AST_Ident; // `xs = ys` revives a moved xs
     TypeId base = T_NONE,
            target = t->kind == AST_Index ? check_index(c, t, &base) : check_expr(c, t);
+    c->mv_target = 0;
     c->expect = target;
     TypeId vt = check_expr(c, value);
-    char tmp[1];
-    (void)tmp;
+    no_kept_write_ref(c, value);
+    assign_moves_and_views(c, t, value, target);
+    fork_assign(c, t, n->tok);
     int li = -1;
     const Node *named = t->kind == AST_Index ? t->Index.target : t;
     if (named->kind == AST_Ident)
@@ -1780,7 +2010,11 @@ static void check_assign(Ck *c, Node *n)
         ((type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY) ||
          type_kind(ts, base) == T_DYN_MUT);
     const char *name = ck_text(c->m, t->kind == AST_Index ? named->tok : t->tok);
-    if (afield)
+    if (check_immutable_target(c, n, t))
+    {
+        // `v.k = 7`, `c[0].k = 7`: said
+    }
+    else if (afield)
     {
         if (!(afield->flags & SYM_F_MUT))
         {
@@ -1793,6 +2027,29 @@ static void check_assign(Ck *c, Node *n)
         else
         {
             check_bounds(c, value, target);
+        }
+    }
+    else if (t->kind == AST_Selector && type_is_slice(ts, sel_target_type(c, t)) &&
+             (ck_tok_is(c->m, t->tok, "len") || ck_tok_is(c->m, t->tok, "at")))
+    {
+        // `xs.len = n`, `xs.at = a` (R50): the words of a slice a field holds, as std's vec grows
+        // and shrinks its body. Nothing checks them: the struct keeps its own bounds.
+        const Node *sl = t->Selector.target;
+        const NodeInfo *si = ck_info(c, sl, 0);
+        Sym *sf = sl->kind == AST_Selector && si ? si->ref : NULL;
+        if (!sf || sf->kind != SYM_FIELD)
+        {
+            ck_error(c, DIAG_ASSIGN_WORDS_NOT_FIELD, n->tok, NULL, NULL, NULL, NULL);
+        }
+        else if (!(sf->flags & SYM_F_MUT))
+        {
+            ck_error(c, DIAG_ASSIGN_WORDS_IMMUTABLE, n->tok, ck_text_n(sf->name, sf->len), NULL, NULL,
+                     NULL);
+        }
+        else if (!fits(c, vt, T_U64))
+        {
+            ck_error(c, DIAG_ASSIGN_WORDS_FIT, n->tok, ck_type(c, vt), ck_text(c->m, t->tok), NULL,
+                     NULL);
         }
     }
     else if (by_pointer)
@@ -1865,6 +2122,10 @@ static void check_assign(Ck *c, Node *n)
     {
         ck_error(c, DIAG_IMMUTABLE_BOUND, n->tok, name, NULL, NULL, NULL);
     }
+    else if (local && local->heap)
+    {
+        ck_error(c, DIAG_ASSIGN_HEAP, n->tok, name, NULL, NULL, NULL);
+    }
     else if (local && !local->mut)
     {
         ck_error(c, DIAG_IMMUTABLE_DECLARED, n->tok, local->param ? "parameter " : "local ", name,
@@ -1895,7 +2156,11 @@ static TypeId check_define(Ck *c, Node *n)
     {
         c->handled = value; // `n, e := f()`: f's error is e's (also through a stage on f)
     }
+    int frame = frame_reference(c, value);
+    c->local_ref = frame == 1;
     TypeId type = check_expr(c, value);
+    no_kept_write_ref(c, value);
+    c->local_ref = 0;
     c->handled = saved_handled;
     if (n->Define.second) // `n, e := f()`: the value, then the error (guards.md §5)
     {
@@ -1915,8 +2180,30 @@ static TypeId check_define(Ck *c, Node *n)
         type = T_INT; // an integer literal on its own is an int
     }
     check_bounds(c, value, type); // `x := 3000000000` does not fit the int it becomes
-    push_local(c, name, type, 0);
-    c->locals.data[c->locals.len - 1].bound = 1;
+    mv_take(c, value, name, MV_LOCAL, NULL);
+    // the local that holds the value: a copy of an array is this function's memory, and a view of
+    // memory that ends makes it hold one too
+    const Node *viewed_at;
+    Local *viewed = kept_view_of(c, value, type, &viewed_at);
+    push_local(c, name, type, 0); // immutable, as at module level; visible after its value
+    Local *l = &c->locals.data[c->locals.len - 1];
+    l->bound = 1;
+    l->frame = frame != 0;
+    l->heap = (uint8_t)(viewed && viewed->dies == DIES_GIVEN ? 2 : 0);
+    l = &c->locals.data[c->locals.len - 1]; // (the table may have moved)
+    if (type_kind(&c->ts, type) == T_ARRAY)
+    {
+        dies_mark(c, l, DIES_LOCAL);
+        dies_bind(c, l, type, value, 0);
+    }
+    else
+    {
+        dies_bind(c, l, type, value, 0);
+        if (!l->dies && holds_array(c, type)) // `s := box{ ... }`: s.arr is its own
+        {
+            dies_mark(c, l, DIES_STRUCT);
+        }
+    }
     return type;
 }
 
@@ -1924,6 +2211,14 @@ static TypeId check_define(Ck *c, Node *n)
 static TypeId check_local_decl(Ck *c, Node *n)
 {
     const Node *tn = n->FieldDecl.type;
+    if (tn->kind == AST_TypeArray && tn->TypeArray.length)
+    {
+        Exact known;
+        if (!length_value(c, c->m, tn->TypeArray.length, &known) && !c->resolving_signature)
+        {
+            return check_runtime_array(c, n); // `[n]T buf`, n known when it runs (R58)
+        }
+    }
     TypeId declared = resolve_type(c, c->m, tn, c->owner, 1);
     if (dyn_only(c, declared) && (n->flags & AST_F_MUT))
     {
@@ -1940,10 +2235,15 @@ static TypeId check_local_decl(Ck *c, Node *n)
         ck_error(c, DIAG_LOCAL_TYPE_NO_VALUE, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
         declared = T_NONE;
     }
+    int frame = init ? frame_reference(c, init) : 0;
+    TypeId got = T_NONE;
     if (init)
     {
+        c->local_ref = frame == 1;
         c->expect = declared;
-        TypeId got = check_expr(c, init);
+        got = check_expr(c, init);
+        no_kept_write_ref(c, init);
+        c->local_ref = 0;
         if (!fits(c, got, declared))
         {
             const char *text = value_text(c, init);
@@ -1955,8 +2255,32 @@ static TypeId check_local_decl(Ck *c, Node *n)
         {
             check_bounds(c, init, declared);
         }
+        mv_take(c, init, n->tok, MV_LOCAL, NULL);
     }
     push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
+    if (c->locals.len && c->locals.data[c->locals.len - 1].tok == n->tok && c->fn)
+    {
+        Local *l = &c->locals.data[c->locals.len - 1];
+        if (type_kind(&c->ts, declared) == T_ARRAY) // `[3]u8 a = {}`: this function's memory
+        {
+            dies_mark(c, l, DIES_LOCAL);
+            dies_bind(c, l, declared, init, 0); // (what its elements view)
+        }
+        else
+        {
+            dies_bind(c, l, declared, init, 0); // `[]u8 v = a`
+            if (!l->dies && holds_array(c, declared)) // `box s`: s.arr is its own
+            {
+                dies_mark(c, l, DIES_STRUCT);
+            }
+        }
+    }
+    // an *any made here (`a: *any = &p`) is a pair in this frame, as a literal's reference is
+    int made_any = init && is_any_ref(c, declared) && !is_any_ref(c, got);
+    if (c->locals.len)
+    {
+        c->locals.data[c->locals.len - 1].frame = frame != 0 || made_any;
+    }
     return declared;
 }
 
@@ -2042,11 +2366,16 @@ TypeId check_expr(Ck *c, Node *n)
             ck_error(c, DIAG_IF_CONDITION, n->If.cond->tok, ck_type(c, cond), NULL, NULL, NULL);
         }
         const Node *br = n->If.branches;
+        MvFork fork;
+        mv_fork(c, &fork);
         check_expr(c, br->Branch.then);
+        mv_arm(c, &fork, br->Branch.then);
         if (br->Branch.other)
         {
             check_expr(c, br->Branch.other);
+            mv_arm(c, &fork, br->Branch.other);
         }
+        mv_join(c, &fork, br->Branch.other != NULL);
         break;
     }
     case AST_Index:
@@ -2117,11 +2446,23 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     TypeId saved_ret = c->ret;
     int saved_fails = c->fails, saved_nil = c->gives_nil;
     uint32_t saved_locals = c->locals.len, saved_base = c->block_base;
+    int saved_mv_on = c->mv_on, saved_heap_on = c->heap_on;
+    uint32_t saved_loop = c->loop_base, saved_body = c->body_base, saved_fn_base = c->fn_base;
+    int saved_fork = c->pw_fork;
+    c->pw_fork = 0;
+    c->mv_on = c->heap_on = 0;
+    c->loop_base = 0;
+    c->body_base = UINT32_MAX; // (the parameters' block is the function's: see push_local)
+    c->fn_base = c->locals.len;
     c->owner = owner;
     c->fn = sym;
     c->has_self = (f->flags & AST_F_SELF) != 0;
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
+    if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
+    {
+        c->ret = T_NONE; // `(a, b: u8): expr`: typed by its body
+    }
     if (dyn_only(c, c->ret))
     {
         ck_error(c, DIAG_DYN_ONLY, sig->Sig.ret->tok, NULL, NULL, NULL, NULL);
@@ -2153,7 +2494,16 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         Local *l = &c->locals.data[c->locals.len - 1];
         l->param = 1;
         l->context = (p->flags & AST_F_CONTEXT) != 0;
+        if ((p->flags & AST_F_MUT) && type_kind(&c->ts, pt) == T_ARRAY) // `[3]u8 a`: its own copy
+        {
+            dies_mark(c, l, DIES_COPY);
+        }
+        else if (holds_array(c, pt)) // a struct given by value: its arrays are the function's copy
+        {
+            dies_mark(c, l, DIES_STRUCT);
+        }
     }
+    c->body_base = c->locals.len;
     Node *body = sig ? sig->Sig.body : NULL;
     if (body && (f->flags & AST_F_ONELINE))
     {
@@ -2170,6 +2520,12 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     }
     c->locals.len = saved_locals;
     c->block_base = saved_base;
+    c->pw_fork = saved_fork;
+    c->mv_on = saved_mv_on;
+    c->heap_on = saved_heap_on;
+    c->loop_base = saved_loop;
+    c->body_base = saved_body;
+    c->fn_base = saved_fn_base;
     c->owner = saved_owner;
     c->fn = saved_fn;
     c->has_self = saved_self;
@@ -2186,8 +2542,7 @@ void check_field_decl(Ck *c, Node *decl, Sym *owner)
     Node *init = decl->FieldDecl.init;
     if (decl->aux == FIELD_BODY && owner)
     {
-        ck_note_out(c, OUT_VIEWS); // a struct's nameless field: its body (3d)
-        return;
+        check_body_decl_field(c, decl, owner, declared); // the nameless field: the struct's body
     }
     if (init && !(decl->flags & AST_F_PLACED) && is_zero_literal(init)) // `u64 total = {}`
     {
@@ -2708,6 +3063,12 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    // Here every body is checked and the facts a body decides on its own are settled (moves, memory
+    // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
+    // (sema_forks_finish: what a function writes through its parameters; sema_views_finish: what a
+    // result views, R69, and what a call keeps, R71) belongs at this point, once, after the last
+    // body: it needs the facts of every callee, and its errors are not part of check_diff's oracle,
+    // which stops just before them. Not ported yet (docs/v3.md, 3c).
     if (out)
     {
         *out = c->out;
