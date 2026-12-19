@@ -129,13 +129,34 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         }
         if (i->op == MIR_call)
         {
-            if ((uint32_t)i->k == self)
+            // A tail call: the result goes straight to r0 and the function ends. Modal's loops
+            // are recursion, so it must not grow the stack (M_TAIL is musttail). Only with the
+            // same prototype, and no frame of this function for an argument to point into.
+            uint32_t j = pc + 1;
+            int tail = 0;
+            if (!by_pointer && !f->nframe && npend == f->nargs && j < f->len &&
+                f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d &&
+                !is_target[j])
             {
-                fprintf(out, "    r%d = %s(", i->d, callee_self);
+                j++;
+                tail =
+                    j == f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len &&
+                                    j + 1 == f->len && !is_target[j]);
+            }
+            const char *callee = (uint32_t)i->k == self ? callee_self : NULL;
+            char nm[24];
+            if (!callee)
+            {
+                snprintf(nm, sizeof(nm), "f%u", (unsigned)i->k);
+                callee = nm;
+            }
+            if (tail)
+            {
+                fprintf(out, "    M_TAIL %s(", callee);
             }
             else
             {
-                fprintf(out, "    r%d = f%u(", i->d, (unsigned)i->k);
+                fprintf(out, "    r%d = %s(", i->d, callee);
             }
             for (uint32_t n = 0; n < npend; n++)
             {
@@ -143,6 +164,10 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             fprintf(out, ");\n");
             npend = 0;
+            if (tail)
+            {
+                pc = j < f->len ? j : j - 1; // (what follows is only the end)
+            }
             continue;
         }
         char a[24] = "0", b[24] = "0", k[40] = "0";
@@ -184,6 +209,9 @@ void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
 // What a program needs around its functions: the output (buffered, as v2's runtime does it,
 // flushed before a stop), and the stop.
 static const char runtime_text[] =
+    "#if defined(__has_attribute)\n#if __has_attribute(musttail)\n"
+    "#define M_TAIL __attribute__((musttail)) return\n#endif\n#endif\n"
+    "#ifndef M_TAIL\n#define M_TAIL return\n#endif\n"
     "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n#include <unistd.h>\n\n"
     "static uint8_t mrt_buf[4096];\nstatic size_t mrt_len;\n"
     "static void mrt_out(int fd, const uint8_t *p, size_t n)\n{\n"

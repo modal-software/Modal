@@ -907,6 +907,11 @@ static void reach(Lw *w, Sym *main_fn)
         {
             continue;
         }
+        Sym *nx = typed_next_clause(w->t, s); // (the clause a miss goes to)
+        if (nx)
+        {
+            fn_add(w, nx);
+        }
         w->f.m = w->fns.data[i].m;
         ReachCtx rc = {w, 0};
         ast_walk(f->kid[1], reach_visit, &rc);
@@ -1515,9 +1520,9 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     const Node *a = call->Call.args;
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
         {
-            unsupported(w, "a parameter that is a pattern or a context");
+            unsupported(w, "a parameter that is a context");
         }
         TypeId pt = typed_param_type(w->t, fn, p);
         if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
@@ -2017,6 +2022,39 @@ static MirFunc finish(Lw *w)
     return mf;
 }
 
+// A clause's patterns: a parameter that does not match jumps to `miss`.
+static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
+{
+    uint32_t reg = 1 + (is_mem(w, w->f.ret) ? 1 : 0) +
+                   (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
+    for (const Node *p = params; p; p = p->next, reg++)
+    {
+        if (!(p->flags & AST_F_PATTERN))
+        {
+            continue;
+        }
+        TypeId pt = typed_param_type(w->t, sym, p);
+        TypedPattern pat;
+        if (!typed_pattern(w->t, w->f.m, p, pt, &pat) || pat.kind == TP_TEXT)
+        {
+            unsupported(w, "a clause pattern this stage does not cover");
+        }
+        int sg = is_signed(pt);
+        if (pat.kind == TP_VALUE)
+        {
+            uint32_t same = op_val(w, MIR_eq, reg, konst(w, (int64_t)pat.lo), 0);
+            branch(w, MIR_br_ifz, same, 0, miss);
+            continue;
+        }
+        // a range, both ends included: below the low end or above the high one is a miss
+        MirOp lt = sg ? MIR_lts : MIR_ltu;
+        uint32_t below = op_val(w, lt, reg, konst(w, (int64_t)pat.lo), 0);
+        branch(w, MIR_br_if, below, 0, miss);
+        uint32_t above = op_val(w, lt, konst(w, (int64_t)pat.hi), reg, 0);
+        branch(w, MIR_br_if, above, 0, miss);
+    }
+}
+
 static void lower_function(Lw *w, uint32_t id)
 {
     Sym *sym = w->fns.data[id].sym;
@@ -2041,6 +2079,7 @@ static void lower_function(Lw *w, uint32_t id)
     begin(w, m, sym, nargs);
     w->f.ret = ret;
     uint32_t next = 1;
+    int patterned = 0;
     if (is_sret)
     {
         w->f.sret = next++;
@@ -2051,16 +2090,26 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
         {
-            unsupported(w, "a parameter that is a pattern or a context");
+            unsupported(w, "a parameter that is a context");
         }
         TypeId pt = typed_param_type(w->t, sym, p);
         if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
         {
             unsupported(w, "a parameter type this stage does not cover");
         }
+        if (p->flags & AST_F_PATTERN) // a clause: the test comes after the parameters are known
+        {
+            patterned = 1;
+        }
         var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
+    }
+    Label miss;
+    label_init(&miss);
+    if (patterned)
+    {
+        pattern_tests(w, sym, params, &miss);
     }
     const Node *body = sig ? sig->Sig.body : NULL;
     if (body && (f->flags & AST_F_ONELINE))
@@ -2085,6 +2134,33 @@ static void lower_function(Lw *w, uint32_t id)
     else if (body)
     {
         lower_stmt(w, body);
+    }
+    if (patterned) // what no pattern of this clause takes goes to the next with the same arguments
+    {
+        Sym *nx = typed_next_clause(w->t, sym);
+        if (!nx) // the last clause: a miss ends the function with nothing returned
+        {
+            place(w, &miss);
+        }
+        else
+        {
+            jump(w, &w->f.end);
+            place(w, &miss);
+        }
+        if (nx && !w->f.dead)
+        {
+            for (uint32_t i = 0; i < nargs; i++)
+            {
+                emit(w, MIR_arg, 0, i + 1, 0, i);
+            }
+            uint32_t d = reg_new(w);
+            emit(w, MIR_call, d, 0, 0, fn_index(w, nx));
+            if (ret != T_VOID)
+            {
+                emit(w, MIR_move, 0, d, 0, 0);
+                fact(w, 0, 0, 0);
+            }
+        }
     }
     w->fns.data[id].mf = finish(w);
     region_release(LOWER, mark);

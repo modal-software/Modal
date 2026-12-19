@@ -214,3 +214,43 @@ int typed_tok_is(const Typed *t, const Mod *m, uint32_t tok, const char *word)
     (void)t;
     return ck_tok_is(m, tok, word);
 }
+
+int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type, TypedPattern *out)
+{
+    Ck *c = t->c;
+    Mod *saved = c->m;
+    c->m = (Mod *)home;
+    CkPattern p;
+    int ok = arm_pattern(c, pat, type, &p);
+    c->m = saved;
+    if (ok)
+    {
+        out->kind = p.kind == PATTERN_VALUE ? TP_VALUE : p.kind == PATTERN_RANGE ? TP_RANGE : TP_TEXT;
+        out->lo = p.lo;
+        out->hi = p.hi;
+    }
+    return ok;
+}
+
+Sym *typed_next_clause(const Typed *t, Sym *fn)
+{
+    Ck *c = t->c;
+    Mod *home = mod_at(c->ms, fn->unit);
+    for (Sym *s = fn->next_overload; s; s = s->next_overload)
+    {
+        const Node *pa = fn_params(c, fn), *pb = fn_params(c, s);
+        Mod *hb = mod_at(c->ms, s->unit);
+        for (; pa && pb; pa = pa->next, pb = pb->next)
+        {
+            if (param_type(c, home, pa, fn->owner, 0) != param_type(c, hb, pb, s->owner, 0))
+            {
+                break;
+            }
+        }
+        if (s->kind == SYM_METHOD && !pa && !pb)
+        {
+            return s;
+        }
+    }
+    return NULL;
+}

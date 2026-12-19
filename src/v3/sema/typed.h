@@ -21,6 +21,24 @@ TypeId typed_type(const Typed *t, const Node *n); // T_NONE: not recorded
 Sym *typed_ref(const Typed *t, const Node *n);    // the declaration a name or a member names
 int typed_known(const Typed *t, const Node *n, int64_t *value); // a size query that was answered
 
+// ---- clauses and patterns
+typedef struct
+{
+    enum
+    {
+        TP_VALUE = 1,
+        TP_RANGE,
+        TP_TEXT,
+    } kind;
+    uint64_t lo, hi; // a value as a register holds it (negative: two's complement); a range, both included
+} TypedPattern;
+// What a literal pattern (a clause's parameter, an arm's pattern) takes, for a subject of `type`
+// read in the unit `home`. 0: not a pattern known while compiling.
+int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type, TypedPattern *out);
+// The clause tried after `fn` when its patterns do not match (the next definition of the same
+// name with the same parameter types); NULL: the last.
+Sym *typed_next_clause(const Typed *t, Sym *fn);
+
 // ---- declarations
 const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
 Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
