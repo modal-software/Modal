@@ -356,6 +356,12 @@ static int call_with(Ck *c, const Node *call, int (*is)(Sym *))
         return 0;
     }
     NameKind k = find_name(c, cn->tok, &sym, &type);
+    const NodeInfo *made = k == NAME_MISSING ? ck_info(c, cn, 0) : NULL;
+    if (made && made->ref) // the callee of a stage made into a call (`xs.(find(f))`)
+    {
+        sym = made->ref;
+        k = NAME_SYMBOL;
+    }
     if (k == NAME_SYMBOL && sym->kind == SYM_IMPORT)
     {
         Sym *t = resolve_target(c, sym);
@@ -1159,39 +1165,54 @@ static int std_array_name(Ck *c, uint32_t tok)
 }
 
 // `xs.(each(f))`: a stage that is a call, its function no free one but an array's method, is that
-// method on the stage's value, `each(xs, f)` (3d). Returns 1 when it is one: its type is *type.
-static int stage_method(Ck *c, Node *m, TypeId *type)
+// method on the stage's value, `each(xs, f)` (3d). The call is made beside the tree (the match's
+// NodeInfo holds it, `made`) with the value first and the arguments written after it, and its
+// callee is a name of that call alone, with the function as its ref. Not checked here. NULL when
+// the stage is not one.
+static Node *stage_method_made(Ck *c, Node *m)
 {
     Node *arm = m->Match.arms;
     if (m->aux || !m->Match.subject || m->Match.subject->next || !arm || arm->next)
     {
-        return 0;
+        return NULL;
     }
     Node *call = arm->Arm.result;
     if (arm->Arm.patterns->aux != PAT_ANY || arm->Arm.patterns->next || call->kind != AST_Call ||
         call->Call.callee->kind != AST_Ident || call->tok != m->tok)
     {
-        return 0;
+        return NULL;
     }
     Sym *sym;
     TypeId ft;
-    if (find_name(c, call->Call.callee->tok, &sym, &ft) != NAME_MISSING ||
-        !std_array_name(c, call->Call.callee->tok))
+    if (find_name(c, call->Call.callee->tok, &sym, &ft) != NAME_MISSING)
     {
-        return 0;
+        return NULL;
     }
-    Node *value = m->Match.subject;
+    Node *value = m->Match.subject; // (its type tells which file: array.modal's or bytes.modal's)
     TypeId vt = check_expr(c, value);
-    if (!array_like(c, vt))
+    Sym *fn = array_like(c, vt) ? std_stage_function(c, vt, call->Call.callee->tok) : NULL;
+    if (!fn)
+    {
+        return NULL;
+    }
+    Node *first = copy_node(value);
+    first->next = call->Call.args; // (the arguments written are shared, not changed)
+    Node *callee = node_make(AST_Ident, call->Call.callee->tok, NULL, NULL);
+    Node *made = new_Call(call->tok, callee, first);
+    ck_info(c, callee, 1)->ref = fn;
+    ck_info(c, m, 1)->made = made;
+    return made;
+}
+
+static int stage_method(Ck *c, Node *m, TypeId *type)
+{
+    Node *made = stage_method_made(c, m);
+    if (!made)
     {
         return 0;
     }
-    ck_note_out(c, OUT_ARRAY_METHODS);
-    for (Node *a = call->Call.args; a; a = a->next)
-    {
-        check_expr(c, a);
-    }
-    *type = T_EXTERN;
+    Sym *fn = ck_info(c, made->Call.callee, 0)->ref;
+    *type = call_function(c, made, made->Call.callee->tok, fn);
     return 1;
 }
 
@@ -1199,7 +1220,7 @@ static int stage_method(Ck *c, Node *m, TypeId *type)
 // match's NodeInfo holds it (`made`), and the lowering reads it there. `tf`: the function of the
 // file of a type function, which the name written does not reach from this file. Same returns as
 // stage_call_arm.
-static int stage_call(Ck *c, Node *m, Sym *tf, TypeId *type, Node **rest)
+static Node *stage_call_build(Ck *c, Node *m, Sym *tf)
 {
     Node *arm = m->Match.arms;
     Node *pn = arm->Arm.patterns;
@@ -1212,6 +1233,21 @@ static int stage_call(Ck *c, Node *m, Sym *tf, TypeId *type, Node **rest)
     if (tf)
     {
         ck_info(c, callee, 1)->ref = tf;
+    }
+    return call;
+}
+
+static int stage_call(Ck *c, Node *m, Sym *tf, TypeId *type, Node **rest)
+{
+    Node *arm = m->Match.arms;
+    Node *pn = arm->Arm.patterns;
+    Node *call = stage_call_build(c, m, tf);
+    if (arm->next) // `xs.(find: f).(nil: 0)`: the arms after it take its value and its nil, so
+    {              // the call is checked as their subject
+        *type = T_NONE;
+    }
+    else if (tf)
+    {
         *type = call_function(c, call, pn->Pattern.lo->tok, tf);
     }
     else
@@ -1229,6 +1265,30 @@ static int stage_call(Ck *c, Node *m, Sym *tf, TypeId *type, Node **rest)
     }
     info->made = call;
     return 1;
+}
+
+// `xs.(find: f)` where `find` is no name in scope but a function of std's array.modal or
+// bytes.modal for the value's type: that function, or NULL. A single arm, as the chain's inner stage.
+static Sym *stage_arm_std(Ck *c, Node *m)
+{
+    Node *arm = m->Match.arms;
+    if (!(m->aux & MATCH_STAGE) || !m->Match.subject || m->Match.subject->next || !arm ||
+        arm->next || !arm->Arm.patterns || arm->Arm.patterns->next || !arm->Arm.result)
+    {
+        return NULL;
+    }
+    Node *pn = arm->Arm.patterns;
+    Sym *sym;
+    TypeId ft;
+    if (pn->aux != PAT_NAME || !pn->Pattern.lo || pn->Pattern.lo->kind != AST_Ident ||
+        find_name(c, pn->Pattern.lo->tok, &sym, &ft) != NAME_MISSING ||
+        ck_tok_is(c->m, pn->Pattern.lo->tok, "error") ||
+        ck_tok_is(c->m, pn->Pattern.lo->tok, "nil") || !std_array_name(c, pn->Pattern.lo->tok))
+    {
+        return NULL;
+    }
+    TypeId vt = check_expr(c, m->Match.subject);
+    return array_like(c, vt) ? std_stage_function(c, vt, pn->Pattern.lo->tok) : NULL;
 }
 
 // `xs.(push: v)`: a stage of one arm whose pattern names a function, not a value, is that function
@@ -1283,6 +1343,12 @@ static int stage_call_arm(Ck *c, Node *m, TypeId *type, Node **rest)
         {
             return 0;
         }
+        Sym *sf = std_fn && array_like(c, vt) ? std_stage_function(c, vt, pn->Pattern.lo->tok)
+                                              : NULL;
+        if (sf) // `xs.(find: f)`: array.modal's or bytes.modal's function, given the value then f
+        {
+            return stage_call(c, m, sf, type, rest);
+        }
         ck_note_out(c, std_fn ? OUT_ARRAY_METHODS : OUT_TYPEFNS);
         check_expr(c, arm->Arm.result);
         *type = T_EXTERN;
@@ -1298,6 +1364,26 @@ TypeId check_arms(Ck *c, Node *n, TypeId want)
     if (stage_method(c, n, &type))
     {
         return type;
+    }
+    Node *inner = NULL;
+    if ((n->aux & MATCH_STAGE) && n->Match.subject && !n->Match.subject->next &&
+        n->Match.subject->kind == AST_Match)
+    {
+        Node *sub = n->Match.subject;
+        inner = stage_method_made(c, sub);
+        Sym *sf = inner ? NULL : stage_arm_std(c, sub);
+        if (sf)
+        {
+            inner = stage_call_build(c, sub, sf);
+            ck_info(c, sub, 1)->made = inner;
+        }
+    }
+    if (inner) // `xs.(find(f)).(nil: 0)`: the arms take the call's value, and its nil
+    {
+        Node *outer = new_Match(n->tok, inner, n->Match.arms);
+        outer->aux = n->aux;
+        ck_info(c, n, 1)->made = outer;
+        return check_expr(c, outer);
     }
     Node *rest = NULL;
     int made = stage_call_arm(c, n, &type, &rest);

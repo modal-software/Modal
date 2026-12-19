@@ -200,7 +200,8 @@ static int exact1(Ck *c, Mod *home, const Node *n, Exact *out, int depth, int to
     case AST_Selector:
     {
         uint64_t bound;
-        if (top && n->kind == AST_Selector && c->in_body && ck_tok_is(home, n->tok, "len") &&
+        if (top && n->kind == AST_Selector && (c->in_body || (c->resolving_signature && c->binding)) &&
+            ck_tok_is(home, n->tok, "len") &&
             spec_bound_len(c, home, n->Selector.target, &bound))
         {
             *out = (Exact)bound; // `xs.len` of `xs: []T`: the length this one was made for

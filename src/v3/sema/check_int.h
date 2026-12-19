@@ -387,7 +387,9 @@ int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out);
 uint32_t spec_clause(const Ck *c, uint32_t i);
 Sym *spec_sym(const Ck *c, uint32_t i); // the i-th specialization made, in the order they were
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
+int fn_takes_captures(Ck *c, const Sym *fn); // it, or a function it was made for, reads locals around it
 int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave
+Sym *spec_function_param(const Spec *sp, const Mod *home, const Node *param); // `f: function(T)`: the one given
 int spec_length_param(const Spec *sp, const Mod *home, const Node *param); // `xs: []T`: an array of its length
 TypeId length_param_type(Ck *c, const Spec *sp, Mod *home, const Node *param, Sym *owner,
                          int loud);

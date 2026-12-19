@@ -98,6 +98,7 @@ TypeId fnlit_expr(Ck *c, Node *n)
         return type_sym(&c->ts, T_FUNC, known->ref); // checked already (an argument checked again)
     }
     Sym *lit = literal_new(c, n, name_tok);
+    lit->home_spec = c->spec_id;
     ck_info(c, n, 1)->ref = lit;
     int bare = 0; // a pattern alone as a parameter: typed by the first call, checked then
     for (const Node *p = n->kid[0]; p && !bare; p = p->next)

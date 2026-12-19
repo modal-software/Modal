@@ -369,7 +369,8 @@ int fx_tail_jumps(Ck *c, const Node *call, Sym *fn)
     const Types *ts = &c->ts;
     if (!fn || !c->fn || !is_tail(c, call) || call->kind != AST_Call ||
         call->Call.callee->kind != AST_Ident || fn->owner || c->fn->owner || fn_fails(fn) ||
-        fn_nil(fn) || fn_fails(c->fn) || fn_nil(c->fn))
+        fn_nil(fn) || fn_fails(c->fn) || fn_nil(c->fn) || fn_takes_captures(c, fn) ||
+        fn_takes_captures(c, c->fn))
     {
         return 0;
     }

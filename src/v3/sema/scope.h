@@ -57,6 +57,7 @@ struct Sym
     uint32_t gen;  // generic.c: 0 not asked, 1 not generic, else 2 + its index in Ck.generics
     uint32_t made; // typefn.c: 1 + the index in Ck.made of the type function's struct this is (0: none)
     uint32_t spec; // generic.c: 1 + the index in Ck.specs of the specialization this is (0: none)
+    uint32_t home_spec; // a literal's: the spec_id of the body that holds it (what it knows is kept there)
 };
 
 struct Scope

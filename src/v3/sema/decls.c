@@ -332,7 +332,15 @@ TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
     }
     else if (type->kind == AST_TypeFunc)
     {
-        ck_note_out(c, OUT_FNLITS);
+        Sym *given = c->binding ? spec_function_param(c->binding, home, param) : NULL;
+        if (given) // `f: function(T): U` in a specialization: the function it was made for
+        {
+            return type_sym(&c->ts, T_FUNC, given);
+        }
+        if (!home->in_std) // (std's are made once per function given, at their calls: generic.c)
+        {
+            ck_note_out(c, OUT_FNLITS);
+        }
         return type_make(&c->ts, T_FUNC, 0);
     }
     else
@@ -372,8 +380,18 @@ int fn_is_generic(Ck *c, Sym *fn)
         {
             continue;
         }
+        if (t->kind == AST_TypeFunc) // a function given: made once per function (std's here)
+        {
+            if (!home->in_std)
+            {
+                ck_note_out(c, OUT_FNLITS);
+            }
+            generic = 1;
+            break;
+        }
         TypeId pt = param_type(c, home, p, fn->owner, 0);
-        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE ||
+        if (pt == T_NONE || type_kind(&c->ts, pt) == T_SLICE ||
+            (type_kind(&c->ts, pt) == T_PTR && type_kind(&c->ts, type_ref(&c->ts, pt)) == T_SLICE) ||
             (!home->in_std &&
              (type_has_variable(c, home, t) ||
               (type_kind(&c->ts, pt) == T_STRUCT && type_symbol(&c->ts, pt)->len == 4 &&
@@ -401,6 +419,10 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     if (!fn_is_literal(fn))
     {
         c->binding = spec_of(c, fn);
+    }
+    else if (fn->home_spec != c->spec_id) // (a literal's result is read where it is written)
+    {
+        c->binding = fn->home_spec ? c->specs.data[fn->home_spec - 1] : NULL;
     }
     c->resolving_signature++;
     Sym *saved_result = c->result_of;
