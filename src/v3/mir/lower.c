@@ -760,15 +760,20 @@ static uint32_t bss_addr(Lw *w, uint32_t off)
 }
 
 // A string literal as a slice in a new slot of the frame.
-static Val string_val(Lw *w, const Node *n)
+static Val bytes_val(Lw *w, const uint8_t *bytes, uint32_t len)
 {
-    uint32_t len;
-    uint8_t *bytes = string_bytes(w, n, &len);
     uint32_t off = data_intern(w, bytes, len);
     uint32_t slot = slot_addr(w, T_STR);
     emit(w, MIR_store, 0, slot, data_addr(w, off), 0);
     emit(w, MIR_store, 0, slot, konst(w, len), 8);
     return (Val){T_STR, slot, 1};
+}
+
+static Val string_val(Lw *w, const Node *n)
+{
+    uint32_t len;
+    uint8_t *bytes = string_bytes(w, n, &len);
+    return bytes_val(w, bytes, len);
 }
 
 // ---- the functions the program holds ------------------------------------------------------------
@@ -3034,6 +3039,83 @@ typedef struct
     uint32_t out; // the register of the `out` it is called on
 } Sink;
 
+// Fixed text to where print's bytes go.
+static void write_text(Lw *w, const char *text, Sink sk)
+{
+    uint32_t len = (uint32_t)strlen(text);
+    if (sk.put == UINT32_MAX)
+    {
+        emit(w, MIR_wr_str, 0, data_addr(w, data_intern(w, (const uint8_t *)text, len)),
+             konst(w, len), 0);
+    }
+    else
+    {
+        Val s = bytes_val(w, (const uint8_t *)text, len);
+        emit(w, MIR_sk_str, 0, sk.out, s.reg, sk.put);
+    }
+}
+
+// print(e): an error's name (`nil`, `panic.index`, `bad_input`), or `error N` for one no
+// declaration names. A test per error the program declares (std's panics included), in order.
+static void write_error(Lw *w, Val v, Sink sk)
+{
+    int sunk = sk.put != UINT32_MAX;
+    Label end, nil;
+    label_init(&end);
+    label_init(&nil);
+    branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, 0), 0), 0, &nil);
+    write_text(w, "nil", sk);
+    jump(w, &end);
+    place(w, &nil);
+    static const char *const panics[] = {"panic.division", "panic.index",     "panic.assert",
+                                         "panic.anytype",  "panic.unhandled", "panic.raised",
+                                         "panic.stack"}; // std/panic.modal, whether imported or not
+    for (uint32_t k = 0; k < 7; k++)
+    {
+        Label next;
+        label_init(&next);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, k + 1), 0), 0, &next);
+        write_text(w, panics[k], sk);
+        jump(w, &end);
+        place(w, &next);
+    }
+    const ModuleSet *ms = typed_set(w->t);
+    for (uint32_t u = 0; u < ms->mods.len; u++)
+    {
+        const Scope *sc = ms->mods.data[u]->r.scope;
+        for (uint32_t b = 0; sc && sc->buckets && b <= sc->mask; b++)
+        {
+            for (Sym *s = sc->buckets[b]; s; s = s->next)
+            {
+                for (Sym *o = s; o; o = o->next_overload)
+                {
+                    if (o->kind != SYM_CONST || o->owner || typed_value_type(w->t, o) != T_ERROR)
+                    {
+                        continue;
+                    }
+                    uint64_t id = typed_error_id(w->t, o);
+                    if (id <= 7) // a panic: above
+                    {
+                        continue;
+                    }
+                    char name[96];
+                    snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
+                    Label next;
+                    label_init(&next);
+                    branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0,
+                           &next);
+                    write_text(w, name, sk);
+                    jump(w, &end);
+                    place(w, &next);
+                }
+            }
+        }
+    }
+    write_text(w, "error ", sk);
+    emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
+    place(w, &end);
+}
+
 static void write_value(Lw *w, const Node *a, Sink sk)
 {
     int sunk = sk.put != UINT32_MAX;
@@ -3069,6 +3151,10 @@ static void write_value(Lw *w, const Node *a, Sink sk)
         emit(w, MIR_load, ptr, v.reg, 0, 0);
         emit(w, MIR_load, len, v.reg, 0, 8);
         emit(w, MIR_wr_str, 0, ptr, len, 0);
+    }
+    else if (t == T_ERROR)
+    {
+        write_error(w, v, sk);
     }
     else if (t == T_BOOL)
     {
