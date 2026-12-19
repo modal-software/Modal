@@ -1119,6 +1119,7 @@ static void reach(Lw *w, Sym *main_fn)
             fn_add(w, nx);
         }
         w->f.m = w->fns.data[i].m;
+        TypedMark mark = typed_enter(w->t, s);
         ReachCtx rc = {w, NULL};
         for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
         {
@@ -1129,6 +1130,7 @@ static void reach(Lw *w, Sym *main_fn)
             }
         }
         ast_walk(f->kid[1], reach_visit, &rc);
+        typed_leave(w->t, mark);
     }
 }
 
@@ -2026,6 +2028,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
     for (const Node *p = params; p; p = p->next)
     {
+        if (typed_param_is_type(w->t, fn, p)) // `T: type` of a specialization: known, not passed
+        {
+            a = a ? a->next : a;
+            continue;
+        }
         if (!p->Param.type && !(fn->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
@@ -3675,7 +3682,15 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
     }
 }
 
+static void lower_function_in(Lw *w, uint32_t id);
 static void lower_function(Lw *w, uint32_t id)
+{
+    TypedMark mark = typed_enter(w->t, w->fns.data[id].sym); // (a specialization's facts)
+    lower_function_in(w, id);
+    typed_leave(w->t, mark);
+}
+
+static void lower_function_in(Lw *w, uint32_t id)
 {
     Sym *sym = w->fns.data[id].sym;
     const Mod *m = w->fns.data[id].m;
@@ -3699,7 +3714,12 @@ static void lower_function(Lw *w, uint32_t id)
             ncaps++;
         }
     }
-    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) + ncaps);
+    int ntypes = 0;
+    for (const Node *p = params; p; p = p->next)
+    {
+        ntypes += typed_param_is_type(w->t, sym, p);
+    }
+    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) - ntypes + ncaps);
     if (nargs > 60)
     {
         unsupported(w, "a function with more than 60 parameters");
@@ -3731,6 +3751,10 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
+        if (typed_param_is_type(w->t, sym, p))
+        {
+            continue;
+        }
         if (!p->Param.type && !(sym->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");

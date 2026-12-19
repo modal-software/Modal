@@ -83,7 +83,28 @@ int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok,
 
 int typed_fn_is_generic(const Typed *t, Sym *fn)
 {
-    return spec_of(t->c, fn) || fn_is_generic(t->c, fn); // (a specialization: the lowering has none yet)
+    return !spec_of(t->c, fn) && fn_is_generic(t->c, fn);
+}
+
+TypedMark typed_enter(const Typed *t, const Sym *fn)
+{
+    TypedMark m = {t->c->spec_id, t->c->binding};
+    const Spec *sp = spec_of(t->c, fn);
+    t->c->spec_id = sp ? fn->spec : 0;
+    t->c->binding = sp;
+    return m;
+}
+
+void typed_leave(const Typed *t, TypedMark mark)
+{
+    t->c->spec_id = mark.spec_id;
+    t->c->binding = mark.binding;
+}
+
+int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param)
+{
+    const Spec *sp = spec_of(t->c, fn);
+    return sp && spec_type_param(sp, param);
 }
 
 TypeId typed_ret_type(const Typed *t, Sym *fn)
