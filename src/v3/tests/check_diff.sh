@@ -81,7 +81,7 @@ all_lines() {
 # the contract's lines up to the marker, effects and errors lines out, kinds cut off (and the lines
 # that say why a kind is what it is, indented deeper than a signature)
 sig_lines() {
-    sed -e '/^== end sig$/,$d' "$1" | grep -a -v '^ *\(effects\|errors\):' | grep -a -v '^    ' |
+    sed -n -e '/^== /,$p' "$1" | sed -e '/^== end sig$/,$d' | grep -a -v '^ *\(effects\|errors\):' | grep -a -v '^    ' |
         sed -e 's/\([^ ]\)  .*$/\1/'
 }
 
