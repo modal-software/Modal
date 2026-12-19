@@ -311,7 +311,7 @@ int main(int argc, char **argv)
         Ck *checked = NULL;
         if (mode != RESOLVE && !ms.errors)
         {
-            check_set(&ms, &out, mode == SIG && !diag_count(), &checked);
+            check_set(&ms, &out, mode == SIG && !diag_count() ? 1 : mode == AUDIT ? 2 : 0, &checked);
         }
         if (classify)
         {

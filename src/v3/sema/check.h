@@ -43,7 +43,8 @@ void classify_print(uint32_t mask);
 
 // Checks the declarations and then the bodies of every unit of the set. Returns the errors
 // reported; *out_mask gets the categories met while checking that the stage does not cover.
-// With --sig, the contract is printed after. *checked is the checker: what typed_open reads.
+// With --sig (sig 1), the contract is printed after; with --audit (sig 2), std's bodies are checked (in
+// silence) for the effects they bring in, and nothing is printed. *checked is the checker: what typed_open reads.
 typedef struct Ck Ck;
 int check_set(ModuleSet *ms, uint32_t *out_mask, int sig, Ck **checked);
 

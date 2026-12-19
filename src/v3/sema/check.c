@@ -354,7 +354,7 @@ void ck_note_use(Ck *c, Sym *member)
     if (mod_at(c->ms, member->unit)->domain != c->m->domain)
     {
         member->flags |= SYM_F_PUBLIC;
-        if (c->ms->audit)
+        if (c->ms->audit && !mod_at(c->ms, member->unit)->provided)
         {
             VEC_PUSH(CHECK, &c->ms->uses, ((DomainUse){member, c->m->domain}));
         }
@@ -3520,7 +3520,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         *out = c->out;
     }
     ct_release(c); // (v2 prints what the compile ran before the contract)
-    if (sig)
+    if (sig == 1)
     {
         sig_print(c);
         if (getenv("MODAL3_SIG_MARK")) // (check_diff.sh: where the contract ends and the build's output begins)
