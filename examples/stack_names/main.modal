@@ -1,0 +1,21 @@
+-- The stack ends in a function that never checked it (leaf, a frame of some size): the message
+-- names the function of the recursion that called it, as the check at its entry did.
+print := import("std").io.print
+u64 count = 100000000
+u64 slot = 3
+
+leaf(n: u64): u64 {
+    [60]u64 a = {}
+    a[slot] = n
+    return a[slot] + a[slot + 1]
+}
+
+down(n: u64): u64 {
+    0: return 0
+    _: return leaf(n) + down(n - 1)
+}
+
+main(): u8 {
+    print(down(count))
+    return 0
+}

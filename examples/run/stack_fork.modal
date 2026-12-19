@@ -1,0 +1,41 @@
+-- The end of the stack inside the branch of a fork is a panic.stack of that branch (guards.md §5,
+-- study X1: the stack ends in a guard, and what runs after has the whole stack again).
+print := import("std").io.print
+panic := import("std").panic
+
+u64 count = 100000000 -- a variable: known only when the program runs
+two: struct { u64 a, u64 b }
+
+sum(n: u64): u64 {
+    0: return 0
+    _: return 1 + sum(n - 1)
+}
+
+small(n: u64): u64 { return n + 1 }
+
+-- a frame of some size: the end of the stack comes in a few calls
+mid(n: u64): u64 {
+    [2000]u64 a = {}
+    a[n - n] = n
+    if n { 0: return 0, _: return 1 + mid(n - 1) + a[0] }
+}
+
+both(v: u64): two { return v.two{ a: sum, b: small } }
+both_mid(v: u64): two { return v.two{ a: small, b: mid } }
+
+said(name: []u8, e: error) {
+    e.(nil: print(name, "ok"), panic.stack: print(name, "panic.stack"), _: print(name, "another"))
+}
+
+main(): u8 {
+    r1, e1 := both(count)
+    said("branch", e1)
+    r2, e2 := both_mid(count)
+    said("mid branch", e2)
+    r3, e3 := both(10)
+    said("small", e3)
+    x, e4 := sum(1000)
+    said("again", e4)
+    print(x, r1.a, r2.b, r3.a)
+    return 0
+}

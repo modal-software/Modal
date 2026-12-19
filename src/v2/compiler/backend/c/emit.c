@@ -927,6 +927,15 @@ static void late_structs(Emit *e)
 // and structs; an overestimate only stops a recursion a little earlier.
 static const char *const stack_support =
     "#include <sys/resource.h>\n"
+    // the program's functions in a section of their own, where the linker names its ends: a code
+    // position outside it (the runtime's) is not a function of the program
+    "#if defined(__linux__) && defined(__GNUC__) && !defined(__TINYC__)\n"
+    "#define M_FN __attribute__((section(\"m_fn\")))\n"
+    "#define M_FN_ENDS 1\n"
+    "extern char __start_m_fn[], __stop_m_fn[];\n"
+    "#else\n"
+    "#define M_FN\n"
+    "#endif\n"
     "#define M_NEAR 131072u\n" // what most functions need: for them, the pointer as it is
     "extern char **environ;\n"
     "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
@@ -1029,6 +1038,7 @@ typedef struct
     uint64_t *need;  // what each needs to go on (0: it does not check)
     uint8_t *joined; // `inline`
     uint8_t *twin;
+    uint8_t *named; // the message of the stack's end names it
     int hardware; // some function has none: the end of the stack is a guard (stack_handler)
 } Guarded;
 
@@ -1078,9 +1088,9 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
     uint32_t *order = malloc(n * sizeof(uint32_t));
     uint32_t *group = malloc(n * sizeof(uint32_t));
     uint8_t *guard = malloc(n);
-    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1), 0};
+    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1), calloc(n, 1), 0};
     uint64_t *frame = malloc(n * sizeof(uint64_t)), *need = malloc(n * sizeof(uint64_t));
-    if (!first || !edges || !order || !group || !guard || !out->joined || !out->twin || !frame || !need)
+    if (!first || !edges || !order || !group || !guard || !out->joined || !out->twin || !out->named || !frame || !need)
     {
         fprintf(stderr, "fatal: out of memory\n");
         exit(2);
@@ -1140,6 +1150,7 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
         {
             need[k] = 0;
             out->joined[k] = out->twin[k] = 0;
+            out->named[k] = 1;
             out->hardware = 1;
             continue;
         }
@@ -1159,6 +1170,7 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
 static const char *const stack_handler_head =
     "\n#include <signal.h>\n"
     "#include <ucontext.h>\n"
+    "#include <sys/mman.h>\n"
     "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n";
 static const char *const stack_handler_tail =
     "};\n"
@@ -1189,13 +1201,26 @@ static const char *const stack_handler_tail =
     "        signal(sig, SIG_DFL); return;\n"
     "    }\n"
     "    M_CTX((ucontext_t *)uc, pc, sp);\n"
+    "#ifdef M_FN_ENDS\n"
+    "    uintptr_t lo = (uintptr_t)__start_m_fn, hi = (uintptr_t)__stop_m_fn;\n"
+    "#else\n"
     "    uintptr_t lo = UINTPTR_MAX, hi = 0;\n"
     "    for (size_t i = 0; i < M_NFNS; i++) { lo = m_fns[i].at < lo ? m_fns[i].at : lo; hi = m_fns[i].at > hi ? m_fns[i].at : hi; }\n"
     "    hi += 65536;\n"
+    "#endif\n"
+    // The function that checked the stack before is the one the message names (the native code's,
+    // and what it said): if the code position is in one that never did, or in the runtime's, the
+    // nearest of them that called it, looking up the stack for a return address.
     "    long f = m_fn_at(pc, lo, hi);\n"
-    "    for (uintptr_t w = sp; f < 0 && sp && w < sp + ((uintptr_t)1 << 17); w += sizeof(uintptr_t)) /* in the system's code: the caller */\n"
-    "        f = m_fn_at(*(uintptr_t *)w, lo, hi);\n"
-    "    m_trap_k(7, f < 0 ? \"the stack is full\\n\" : m_fns[f].text);\n"
+    "    for (uintptr_t w = sp, page = 0; (f < 0 || !m_fns[f].text) && sp && w < sp + ((uintptr_t)1 << 20); w += sizeof(uintptr_t)) {\n"
+    "        if ((w & ~(uintptr_t)4095) != page) { /* the stack below the end is not there to read */\n"
+    "            unsigned char v; page = w & ~(uintptr_t)4095;\n"
+    "            if (mincore((void *)page, 1, &v) != 0) { w = page + 4096 - sizeof(uintptr_t); page = 0; continue; }\n"
+    "        }\n"
+    "        long g = m_fn_at(*(uintptr_t *)w, lo, hi);\n"
+    "        f = g >= 0 && m_fns[g].text ? g : f;\n"
+    "    }\n"
+    "    m_trap_k(7, f < 0 || !m_fns[f].text ? \"the stack is full\\n\" : m_fns[f].text);\n"
     "}\n"
     "#ifdef __GNUC__\n"
     "__attribute__((constructor)) static void m_stack_guard(void) {\n"
@@ -1241,7 +1266,7 @@ static void write_check(const Emit *e, const char *text, size_t n, uint64_t need
 // the handler (a signal on its own stack) says which function ran out of it: the table is of the
 // functions' addresses, the signal's code position is looked up in it. What it writes, and the
 // status, are what the check wrote.
-static void write_stack_handler(const Emit *e)
+static void write_stack_handler(const Emit *e, const Guarded *g)
 {
     fputs(stack_handler_head, e->out);
     for (size_t k = 0; k < npieces; k++)
@@ -1250,10 +1275,17 @@ static void write_stack_handler(const Emit *e)
         {
             continue;
         }
-        char text[700];
-        size_t n = stack_panic_text(pieces[k].fn, text, sizeof(text));
         fprintf(e->out, "    {(uintptr_t)&%s, ", piece_names + pieces[k].name);
-        put_c_string(e, text, n);
+        if (g->named[k])
+        {
+            char text[700];
+            size_t n = stack_panic_text(pieces[k].fn, text, sizeof(text));
+            put_c_string(e, text, n);
+        }
+        else
+        {
+            fputs("0", e->out);
+        }
         fputs("},\n", e->out);
     }
     fputs(stack_handler_tail, e->out);
@@ -1488,6 +1520,10 @@ static void keep_reached(Emit *e)
     for (size_t k = 0; k < npieces; k++)
     {
         fwrite(e->mem + at, 1, pieces[k].from - at, e->out);
+        if (pieces[k].kept && guarded && g.hardware && pieces[k].fn)
+        {
+            fputs("M_FN ", e->out);
+        }
         if (pieces[k].kept && guarded && (g.need[k] || g.joined[k]))
         {
             write_guarded(e, k, &g);
@@ -1501,8 +1537,9 @@ static void keep_reached(Emit *e)
     fwrite(e->mem + at, 1, e->mem_len - at, e->out);
     if (guarded && g.hardware)
     {
-        write_stack_handler(e);
+        write_stack_handler(e, &g);
     }
+    free(g.named);
     free(g.need);
     free(g.joined);
     free(g.twin);
