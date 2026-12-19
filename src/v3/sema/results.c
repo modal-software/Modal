@@ -37,8 +37,11 @@ void error_goes_up(Ck *c, uint32_t at, Sym *fn)
 // them; a program's own errors start at 16, so they never meet these.
 uint64_t error_id(Ck *c, const Sym *s)
 {
-    static const char *const panics[] = {"division",  "index",  "assert", "anytype",
-                                         "unhandled", "raised", "stack"};
+    static const char *const panics[] = {
+#define PANIC(name) #name,
+#include "v3/defs/panic.def"
+#undef PANIC
+    };
     const Mod *m = mod_at(c->ms, s->unit);
     if (m->in_std && !s->owner)
     {

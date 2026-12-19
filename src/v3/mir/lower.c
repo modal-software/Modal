@@ -3067,10 +3067,12 @@ static void write_error(Lw *w, Val v, Sink sk)
     write_text(w, "nil", sk);
     jump(w, &end);
     place(w, &nil);
-    static const char *const panics[] = {"panic.division", "panic.index",     "panic.assert",
-                                         "panic.anytype",  "panic.unhandled", "panic.raised",
-                                         "panic.stack"}; // std/panic.modal, whether imported or not
-    for (uint32_t k = 0; k < 7; k++)
+    static const char *const panics[] = { // std/panic.modal, whether imported or not
+#define PANIC(name) "panic." #name,
+#include "v3/defs/panic.def"
+#undef PANIC
+    };
+    for (uint32_t k = 0; k < sizeof(panics) / sizeof(panics[0]); k++)
     {
         Label next;
         label_init(&next);

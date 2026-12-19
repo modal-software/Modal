@@ -1,0 +1,10 @@
+// std's panics (std/panic.modal: `division: error`, ...), in the order the file names them: their
+// error numbers are 1 to 7 (sema/results.c error_id), and print writes them as `panic.<name>`
+// (mir/lower.c write_error). One line each: PANIC(name)
+PANIC(division)
+PANIC(index)
+PANIC(assert)
+PANIC(anytype)
+PANIC(unhandled)
+PANIC(raised)
+PANIC(stack)
