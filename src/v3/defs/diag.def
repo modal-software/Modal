@@ -353,6 +353,8 @@ DIAG(VIEW_CALL_REF, 1, "{0}: it ends when the function returns, so the reference
 DIAG(VIEW_CALL_REF_PLACE, 1, "{0}: '{1}' ends with its block, before '{2}' does, so the reference is not kept in '{2}'. Declare '{1}' before '{2}', or keep the value")
 DIAG(FORK_PARAM_WRITTEN, 1, "the branches of a fork only read what they share, and '{0}' writes through '{1}' (its parameter '{2}', {3}): give this branch a copy of its own, or write after the fork")
 DIAG(FORK_GLOBAL_WRITTEN, 1, "the branches of a fork only read what they share, and '{0}' writes a module variable ({1}): write it after the fork")
+DIAG(FORK_DEVICE_CALL, 1, "a device register is touched in an order, and '{0}' touches one in a branch of a fork ({1}): touch it before or after the fork")
+DIAG(FORK_SYSTEM_CALL, 1, "a system call is made in an order, and '{0}' makes one in a branch of a fork ({1}): make it before or after the fork")
 DIAG(IMM_ASKED, 1, "{0}, and {1}: {2}, or the parameter name-first, `{3}: *T`")
 DIAG(IMM_WRITTEN, 1, "{0}, and {1}: {2}")
 DIAG(IMM_RELAY, 1, "'{0}' is immutable ({1}), and '{2}' may give back the reference it is given: it could be kept or written through. Declare it type-first, `T {0}`")

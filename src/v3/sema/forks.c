@@ -1016,6 +1016,16 @@ static void forks_report(Ck *c)
             ck_error(c, DIAG_FORK_GLOBAL_WRITTEN, f->at, name,
                      pw_source(c, f->callee, PW_GLOBAL, 0), NULL, NULL);
         }
+        else if (!f->param && fx_kinds(c, fx_sym(c, f->callee)) > 0 &&
+                 (fx_kinds(c, fx_sym(c, f->callee)) & (FX_DEVICE | FX_SYSTEM)))
+        {
+            Sym *callee = fx_sym(c, f->callee);
+            int device = (fx_kinds(c, callee) & FX_DEVICE) != 0;
+            const char *why = fx_reason(c, callee, device ? FX_DEVICE : FX_SYSTEM);
+            const char *said = device ? "a device register, " : "a system call, "; // (its start)
+            ck_error(c, device ? DIAG_FORK_DEVICE_CALL : DIAG_FORK_SYSTEM_CALL, f->at, name,
+                     !strncmp(why, said, strlen(said)) ? why + strlen(said) : why, NULL, NULL);
+        }
     }
     c->m = saved;
 }
