@@ -47,6 +47,26 @@ static Mod *home_of_fn(const Ck *c, const Sym *fn)
 
 static const Node *length_slice(const Mod *home, const Node *param);
 
+Sym *spec_sym(const Ck *c, uint32_t i)
+{
+    return c->specs.data[i]->fn;
+}
+
+// Which clause of its function the i-th specialization is made of (0: the first written).
+uint32_t spec_clause(const Ck *c, uint32_t i)
+{
+    const Sym *of = c->specs.data[i]->of;
+    const Mod *m = mod_at(c->ms, of->unit);
+    uint32_t rank = 0;
+    for (uint32_t k = 0; k < m->r.syms.len && m->r.syms.data[k] != of; k++)
+    {
+        const Sym *o = m->r.syms.data[k];
+        rank += o->kind == SYM_METHOD && o->owner == of->owner && o->len == of->len &&
+                !memcmp(o->name, of->name, of->len);
+    }
+    return rank;
+}
+
 const Spec *spec_of(const Ck *c, const Sym *fn)
 {
     return fn && fn->spec ? c->specs.data[fn->spec - 1] : NULL;
@@ -84,6 +104,25 @@ int spec_length_param(const Spec *sp, const Mod *home, const Node *param)
     {
         if (sp->g->lparam[i] == param)
         {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// `xs.len` of `xs: []T` in a specialization: the length it was made for (context.md §64).
+int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out)
+{
+    const Spec *sp = c->fn ? spec_of(c, c->fn) : NULL;
+    if (!sp || home != sp->home || target->kind != AST_Ident)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < sp->g->nlen; i++)
+    {
+        if (same_text(home, sp->g->lparam[i]->tok, target->tok))
+        {
+            *out = sp->lens[i];
             return 1;
         }
     }

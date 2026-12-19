@@ -344,6 +344,8 @@ static int is_std_print(Ck *c, Sym *s)
 }
 
 static void compile_time_value(Ck *c, Sym *s, uint32_t tok);
+static void note_global(Ck *c, Sym *s, uint32_t tok);
+static void note_field(Ck *c, const Sym *field, uint32_t tok);
 
 // ---- members and types ----------------------------------------------------------------------
 
@@ -954,6 +956,7 @@ static TypeId check_convert(Ck *c, Node *call, TypeId to)
 // none, to the system's output, unless this file declares an `out` of its own.
 static void route_output(Ck *c, uint32_t at)
 {
+    fx_note(c, FX_PRINTS, at);
     int li = -1;
     for (int i = (int)c->locals.len - 1; i >= 0 && li < 0; i--)
     {
@@ -992,6 +995,7 @@ static void route_output(Ck *c, uint32_t at)
 
 static TypeId check_sys_put(Ck *c, Node *call, uint32_t at)
 {
+    fx_note(c, FX_PRINTS, at);
     Node *args = call->Call.args;
     if (!args || args->next)
     {
@@ -1139,6 +1143,7 @@ static TypeId check_call(Ck *c, Node *n)
         }
         if (kind == NAME_SYMBOL && is_std_path(c, sym, "call", "sys"))
         {
+            fx_note(c, FX_SYSTEM, tok);
             fork_sys_call(c, tok);
             ck_note_out(c, OUT_COMPTIME_CALL);
             check_args(c, args, NULL, NULL, 0);
@@ -1289,6 +1294,7 @@ static TypeId check_selector(Ck *c, Node *n)
             ck_error(c, DIAG_METHOD_NOT_FIELD, name, ck_text(c->m, name), fn_name(s), NULL, NULL);
             return T_NONE;
         }
+        note_field(c, member, name);
         return symbol_type(c, member);
     }
     if (base == T_MODULE)
@@ -1302,6 +1308,7 @@ static TypeId check_selector(Ck *c, Node *n)
             return T_NONE;
         }
         ck_info(c, n, 1)->ref = member;
+        note_global(c, member, name);
         return symbol_type(c, member);
     }
     if (base == T_EXTERN)
@@ -1359,14 +1366,38 @@ static void check_string(Ck *c, const Node *n)
     }
 }
 
+// A name that is a module-level field: a device, or a mutable variable, is an effect.
+static void note_global(Ck *c, Sym *s, uint32_t tok)
+{
+    if ((s->kind != SYM_FIELD && s->kind != SYM_CONST) || s->owner)
+    {
+        return;
+    }
+    if (s->decl && (s->decl->flags & AST_F_PLACED))
+    {
+        fx_note(c, FX_DEVICE, tok);
+    }
+    else if (s->flags & SYM_F_MUT)
+    {
+        fx_note(c, FX_GLOBAL, tok);
+        fx_global(c); // what the function allocates could stay there
+    }
+}
+
+// A field of a struct: a register (placed with `@`) is an effect.
+static void note_field(Ck *c, const Sym *field, uint32_t tok)
+{
+    if (field->kind == SYM_FIELD && field->owner && field->decl && (field->decl->flags & AST_F_PLACED))
+    {
+        fx_note(c, FX_DEVICE, tok);
+    }
+}
+
 // The domain's configuration (`max_ram`) and the target's facts are compile-time values: a
 // module-level position reads them; a body cannot.
 static void compile_time_value(Ck *c, Sym *s, uint32_t tok)
 {
-    if ((s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner && (s->flags & SYM_F_MUT))
-    {
-        fx_global(c); // a mutable module variable: what the function allocates could stay there
-    }
+    note_global(c, s, tok);
     const Mod *home = mod_at(c->ms, s->unit);
     if (!c->fn || s->kind != SYM_CONST || (!home->provided && !home->is_manifest) ||
         mod_at(c->ms, c->fn->unit)->is_manifest)
@@ -1419,6 +1450,7 @@ static TypeId check_ident(Ck *c, Node *n, int types_too)
             ck_error(c, DIAG_NOT_AN_ARRAY_VALUE, n->tok, ck_text(c->m, n->tok), how, NULL, NULL);
         }
         compile_time_value(c, sym, n->tok);
+        note_field(c, sym, n->tok); // a bare member name (implicit_self)
         return type;
     }
     if (ck_tok(c->m, n->tok)->kind == TOK_WRITE)
@@ -2067,6 +2099,10 @@ static void check_for(Ck *c, Node *n)
         }
         if (elem != T_NONE)
         {
+            if (type_kind(ts, at) != T_ARRAY)
+            {
+                fx_panic(c, PANIC_INDEX); // `xs[i]` of a slice or a string: its length is checked
+            }
             push_local(c, names == 2 ? second : first, elem, 0);
         }
     }
@@ -2771,6 +2807,14 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         Local *l = &c->locals.data[c->locals.len - 1];
         l->param = 1;
         l->context = (p->flags & AST_F_CONTEXT) != 0;
+        if (l->context)
+        {
+            Sym *st = struct_of(c, pt);
+            if (st && st->len == 5 && !memcmp(st->name, "arena", 5))
+            {
+                fx_note(c, FX_ALLOCATES, p->tok); // it can allocate
+            }
+        }
         if ((p->flags & AST_F_MUT) && type_kind(&c->ts, pt) == T_ARRAY) // `[3]u8 a`: its own copy
         {
             dies_mark(c, l, DIES_COPY);
@@ -3371,6 +3415,43 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         {
             check_body_decl(c, decls[i], NULL);
         }
+    }
+    if (sig) // --sig lists std's functions with what they do: its bodies, checked without a word
+    {
+        uint32_t out_was = c->out;
+        int errors_was = c->errors;
+        c->quiet++;
+        for (uint32_t i = 0; i < n; i++)
+        {
+            Mod *m = mod_at(ms, i);
+            if (m->broken || !m->in_std || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            for (Node *d = m->unit.root->Module.decls; d; d = d->next)
+            {
+                check_decl_pass(c, d, NULL);
+            }
+        }
+        for (uint32_t k = 0; k < norder; k++)
+        {
+            Mod *m = mod_at(ms, order[k]);
+            if (m->broken || !m->in_std || !m->unit.root)
+            {
+                continue;
+            }
+            begin_unit(c, m);
+            Node **decls;
+            uint32_t nd = body_order(c, &decls);
+            for (uint32_t i = 0; i < nd; i++)
+            {
+                check_body_decl(c, decls[i], NULL);
+            }
+        }
+        c->quiet--;
+        c->out = out_was;
+        c->errors = errors_was;
     }
     for (uint32_t done = ~0u; done != c->specs.len + c->made.len;)
     {

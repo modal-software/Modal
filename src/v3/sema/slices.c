@@ -136,17 +136,21 @@ TypeId check_slice(Ck *c, Node *n, TypeId base)
         return T_NONE;
     }
     Exact k;
+    int known = exact_value(c, c->m, n->Index.index, &k);
     int from = (n->aux & INDEX_FROM) != 0;
     // a start may be the length (an empty slice); an end is an element's index, taken
     Exact past = from ? (Exact)type_len(ts, base) : (Exact)type_len(ts, base) - 1;
-    if (exact_value(c, c->m, n->Index.index, &k) && type_kind(ts, base) == T_ARRAY &&
-        (k < 0 || k > past))
+    if (known && type_kind(ts, base) == T_ARRAY && (k < 0 || k > past))
     {
         char *v = REGION_NEW(CHECK, char, 32), *hi = REGION_NEW(CHECK, char, 32);
         snprintf(v, 32, "%lld", (long long)k);
         snprintf(hi, 32, "%lld", (long long)past);
         ck_error(c, DIAG_SLICE_PAST, n->Index.index->tok,
                  from ? "the slice's start" : "the slice's end", v, ck_type(c, base), hi);
+    }
+    if (!known || type_is_slice(ts, base))
+    {
+        fx_panic(c, PANIC_INDEX); // a bound only the running program knows, or a slice of a slice
     }
     // a writing one's slices write
     return type_make(&c->ts, type_kind(ts, base) == T_DYN_MUT ? T_DYN_MUT : T_DYN,

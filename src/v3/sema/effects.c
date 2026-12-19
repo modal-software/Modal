@@ -32,7 +32,16 @@ typedef struct
 {
     Sym *sym;
     uint8_t flags, panics;
+    uint8_t own; // its own kind effects (FX_* bits)
 } FxFn;
+// Where a function's first effect of each kind is (for --sig's reason).
+typedef struct
+{
+    uint32_t fn;
+    uint8_t fx;
+    const Mod *m;
+    uint32_t off; // a byte offset in the file
+} FxWhere;
 typedef struct
 {
     uint32_t fn;
@@ -73,6 +82,7 @@ struct Fx
     VEC(FxMatch) matches;
     VEC(FxLate) late;
     VEC(FxArena) arenas;
+    VEC(FxWhere) where;
     uint32_t facts;  // noted so far
     uint32_t closed; // the facts the closure was made from
     // the closure
@@ -87,6 +97,7 @@ struct Fx
     FxId *sorted;
     uint8_t *panics; // what comes up to f
     uint8_t *val;    // FXC_*
+    uint8_t *kfx;    // the kind effects of f and of everything it reaches
     uint32_t *comp;  // the strongly connected component of f
 };
 
@@ -105,7 +116,7 @@ static uint32_t fn_number(Ck *c, Sym *fn)
     Fx *x = fx_of(c);
     if (!fn->fx)
     {
-        VEC_PUSH(CHECK, &x->fns, ((FxFn){fn, 0, 0}));
+        VEC_PUSH(CHECK, &x->fns, ((FxFn){fn, 0, 0, 0}));
         fn->fx = x->fns.len;
     }
     return fn->fx - 1;
@@ -184,6 +195,24 @@ void fx_global(Ck *c)
             f->flags |= EF_GLOBALS;
             x->facts++;
         }
+    }
+}
+
+// The function being checked has a kind effect (FX_*), first met at token `tok`.
+void fx_note(Ck *c, int fx, uint32_t tok)
+{
+    if (!c->fn)
+    {
+        return;
+    }
+    Fx *x = fx_of(c);
+    FxFn *f = &x->fns.data[fn_number(c, c->fn)];
+    if (!(f->own & fx))
+    {
+        f->own |= (uint8_t)fx;
+        VEC_PUSH(CHECK, &x->where,
+                 ((FxWhere){fn_number(c, c->fn), (uint8_t)fx, c->m, ck_tok(c->m, tok)->start}));
+        x->facts++;
     }
 }
 
@@ -482,6 +511,12 @@ static void fx_close(Ck *c)
         }
     }
     close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, x->val);
+    x->kfx = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        x->kfx[f] = x->fns.data[f].own;
+    }
+    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, x->kfx);
     components(x);
     for (uint32_t f = 0; f < n; f++) // a recursion with a call that stays a call can fill the stack
     {
@@ -725,4 +760,133 @@ void fx_finish(Ck *c)
     forks_finish(c);
     views_finish(c);
     late_finish(c);
+}
+
+// ---- the effect card: what --sig says of a function ---------------------------------------------
+
+static const char *const fx_names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
+static const int fx_bits[] = {FX_PRINTS, FX_DEVICE, FX_GLOBAL, FX_ERROR, FX_STOPS, FX_ALLOCATES, FX_SYSTEM};
+
+// The kind effects of fn and of what it calls (FX_*), or -1 when its body is not checked here.
+int fx_kinds(Ck *c, Sym *fn)
+{
+    fx_close(c);
+    Fx *x = c->fx;
+    if (!fn || !fn->fx || !(x->fns.data[fn->fx - 1].flags & EF_SEEN))
+    {
+        return -1;
+    }
+    return x->kfx[fn->fx - 1];
+}
+
+// fx_kinds, with what an error or a panic that can come back from it adds.
+int fx_effects(Ck *c, Sym *fn)
+{
+    int fx = fx_kinds(c, fn);
+    if (fx < 0)
+    {
+        return -1;
+    }
+    FxSet set;
+    fx_error_set(c, fn, &set);
+    return fx | (set.n || set.any ? FX_ERROR : 0) | (set.panics ? FX_STOPS : 0);
+}
+
+// `prints, error`, or `none`: the names of the bits of fx, in the order --sig lists them.
+const char *fx_names_of(int fx)
+{
+    char *buf = REGION_NEW(CHECK, char, 80);
+    size_t n = 0;
+    for (int i = 0; i < 7; i++)
+    {
+        if (fx & fx_bits[i])
+        {
+            n += (size_t)snprintf(buf + n, 80 - n, "%s%s", n ? ", " : "", fx_names[i]);
+        }
+    }
+    if (!n)
+    {
+        return "none";
+    }
+    return buf;
+}
+
+// The function nearest fn (breadth first over the calls) that has effect fx itself, and the callee of
+// fn the chain goes through (-1: fn has it itself).
+static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through)
+{
+    *through = -1;
+    if (x->fns.data[fn].own & fx)
+    {
+        return fn;
+    }
+    uint32_t *queue = REGION_NEW(CHECK, uint32_t, x->n + 1), *first = REGION_NEW(CHECK, uint32_t, x->n + 1);
+    uint8_t *seen = REGION_ZNEW(CHECK, uint8_t, x->n + 1);
+    uint32_t head = 0, tail = 0;
+    seen[fn] = 1;
+    queue[tail++] = fn;
+    while (head < tail)
+    {
+        uint32_t g = queue[head++];
+        for (uint32_t e = x->adj[g]; e < x->adj[g + 1]; e++)
+        {
+            uint32_t h = x->to[e];
+            if (seen[h] || !(x->fl[e] & (EE_CALLS | EE_ERRORS | EE_PANICS)))
+            {
+                continue;
+            }
+            seen[h] = 1;
+            first[h] = g == fn ? h : first[g];
+            if (x->fns.data[h].own & fx)
+            {
+                *through = first[h];
+                return h;
+            }
+            queue[tail++] = h;
+        }
+    }
+    return fn;
+}
+
+static const char *base_name(const char *path)
+{
+    const char *b = strrchr(path, '/');
+    return b ? b + 1 : path;
+}
+
+// Why fn has the kind effect fx: "prints, util.modal:8", or "a mutable module variable, through
+// 'count', util.modal:19".
+const char *fx_reason(Ck *c, Sym *fn, int fx)
+{
+    fx_close(c);
+    Fx *x = c->fx;
+    int64_t through;
+    uint32_t at = effect_source(x, fn->fx - 1, fx, &through);
+    const FxWhere *w = NULL;
+    for (uint32_t k = 0; k < x->where.len && !w; k++)
+    {
+        w = x->where.data[k].fn == at && x->where.data[k].fx == fx ? &x->where.data[k] : NULL;
+    }
+    const char *what = fx == FX_PRINTS    ? "prints"
+                       : fx == FX_DEVICE  ? "a device register"
+                       : fx == FX_GLOBAL  ? "a mutable module variable"
+                       : fx == FX_SYSTEM  ? "a system call"
+                                          : "takes the arena";
+    const Sym *src = x->fns.data[at].sym;
+    const Mod *m = w ? w->m : mod_at(c->ms, src->unit);
+    uint32_t off = w ? w->off : ck_tok(m, src->decl->tok)->start;
+    uint32_t line, col;
+    diag_position(m->file, off, &line, &col);
+    char *buf = REGION_NEW(CHECK, char, 400);
+    if (through < 0)
+    {
+        snprintf(buf, 400, "%s, %s:%u", what, base_name(m->unit.path), line);
+    }
+    else
+    {
+        const Sym *t = x->fns.data[through].sym;
+        snprintf(buf, 400, "%s, through '%.*s', %s:%u", what, (int)t->len, t->name,
+                 base_name(m->unit.path), line);
+    }
+    return buf;
 }

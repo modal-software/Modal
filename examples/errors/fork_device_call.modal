@@ -1,0 +1,17 @@
+-- the branches of a fork run in no order, so one that calls a function touching a device register
+-- is an error where it is called: a register is touched in an order
+par: struct { u64 a, u64 b }
+uart: struct { u8 dr @ 0x00 }
+uart0: uart @ 0x100_0000_0000
+send(v: u64): u64 {
+    uart0.dr = u8(v)
+    return v
+}
+read(v: u64): u64 { return v + 1 }
+both(v: u64): u64 {
+    o := v.par{ a: send, b: read }
+    return o.a
+}
+main(): u8 {
+    return 0
+}
