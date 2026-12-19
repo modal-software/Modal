@@ -64,6 +64,31 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
 
 static uint8_t cur_grows; // the function being written grows the stack (see mir_emit_c_program)
 
+// Is the call at `pc` a tail call (written M_TAIL, which does not grow the stack)? A tail call
+// returns the result straight to r0 and ends the function; it needs the same prototype and no
+// argument that may point into this function's frame (the lowering says so: b is 1 on the call).
+// `*end` is where the emitter goes on after it.
+static int call_is_tail(const MirFunc *f, const uint8_t *is_target, uint32_t pc, int by_pointer,
+                        uint32_t *end)
+{
+    const MirInst *i = &f->code[pc];
+    uint32_t nargs = 0;
+    while (nargs < pc && f->code[pc - 1 - nargs].op == MIR_arg)
+    {
+        nargs++;
+    }
+    uint32_t j = pc + 1;
+    if (i->op != MIR_call || by_pointer || i->b != 1 || nargs != f->nargs || j >= f->len ||
+        f->code[j].op != MIR_move || f->code[j].d != 0 || f->code[j].a != i->d || is_target[j])
+    {
+        return 0;
+    }
+    j++;
+    *end = j;
+    return j == f->len ||
+           (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len && !is_target[j]);
+}
+
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer)
 {
@@ -114,8 +139,11 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     }
     if (check_at != UINT32_MAX && !late)
     {
-        uint32_t call = check_at + 1;
-        while (call < f->len && f->code[call].op != MIR_call && f->code[call].op != MIR_callg)
+        // (a tail call does not grow the stack: the check goes to the first call that does)
+        uint32_t call = check_at + 1, ignored = 0;
+        while (call < f->len &&
+               ((f->code[call].op != MIR_call && f->code[call].op != MIR_callg) ||
+                call_is_tail(f, is_target, call, by_pointer, &ignored)))
         {
             call++;
         }
@@ -233,16 +261,8 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             // are recursion, so it must not grow the stack (M_TAIL is musttail). Only with the
             // same prototype, and no argument that may point into this function's frame (the
             // lowering says so: b is 1 on the call).
-            uint32_t j = pc + 1;
-            int tail = 0;
-            if (!by_pointer && i->b == 1 && npend == f->nargs && j < f->len &&
-                f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d &&
-                !is_target[j])
-            {
-                j++;
-                tail = j == f->len || (f->code[j].op == MIR_jump &&
-                                       (uint32_t)f->code[j].k == f->len && !is_target[j]);
-            }
+            uint32_t j = 0;
+            int tail = call_is_tail(f, is_target, pc, by_pointer, &j);
             const char *callee = (uint32_t)i->k == self ? callee_self : NULL;
             char nm[24];
             if (!callee)
@@ -623,6 +643,13 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         }
         // (a function the C compiler may inline; the entry and the init stay out of line)
         const char *storage = i == p->entry || i == p->init ? "static " : "static inline ";
+        if (recursive && storage[7] == 'i')
+        {
+            // A recursion is entered at the same place again and again: its entry sits on a
+            // 32-byte boundary, so how fast it runs does not depend on where the linker put it
+            // (a 3-4% swing on perf_fib_loop at -O1, where gcc does not align functions).
+            storage = "static inline __attribute__((aligned(32))) ";
+        }
         if (recursive)
         {
             fprintf(out, "%suint64_t %s(", storage, twin);
