@@ -114,6 +114,22 @@ Local *vw_referred(Ck *c, const Local *p);
 
 int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out); // the calls of a chain, innermost first
 
+// the bodies' facts of what is written through parameters (forks.c, G1)
+int pw_may_carry(Ck *c, TypeId t);
+uint32_t pw_new_key(Ck *c);
+void *pw_body_begin(Ck *c);
+void pw_body_end(Ck *c, void *body, Sym *fn);
+void pw_param(Ck *c, const Local *l, int param_at);
+void pw_bind(Ck *c, uint32_t tok, const Node *value);
+void pw_assign(Ck *c, const Node *target, const Node *value, uint32_t tok);
+void pw_call(Ck *c, const Node *call, Sym *fn);
+void pw_pass_expr(Ck *c, const Node *expr, Sym *fn, uint32_t param, uint32_t call_tok);
+void pw_sys_args(Ck *c, const Node *args, uint32_t at);
+void relay_note(Ck *c, const Node *expr, Sym *outer, uint32_t outerp);
+uint32_t pw_relay_mark(Ck *c);
+void pw_relay_field(Ck *c, uint32_t first, const Node *target);
+const FxEdge *fx_edges(Ck *c, uint32_t *n); // every call noted, in order
+
 // the end (views_finish.c, forks.c)
 void views_finish(Ck *c);
 void forks_finish(Ck *c);

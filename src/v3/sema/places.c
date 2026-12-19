@@ -3,7 +3,7 @@
 // immutable (bound, type-last, or a parameter) is as immutable as the variable (R73). `&w` of an
 // immutable is legal only as a direct argument of a call (R73: what the callee writes is settled
 // after the bodies).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -173,6 +173,11 @@ void no_kept_write_ref(Ck *c, const Node *v)
                 no_kept_write_ref(c, arm->Arm.result);
             }
         }
+        return;
+    }
+    if (v->kind == AST_Call) // `p := pick(0, &w)`: the result may be the reference
+    {
+        relay_note(c, v, NULL, 0);
         return;
     }
     if (v->kind != AST_UnaryOp || ck_tok(c->m, v->tok)->kind != TOK_AMP ||

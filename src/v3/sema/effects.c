@@ -116,6 +116,12 @@ uint32_t fx_count(Ck *c)
     return fx_of(c)->fns.len;
 }
 
+const FxEdge *fx_edges(Ck *c, uint32_t *n)
+{
+    *n = fx_of(c)->edges.len;
+    return fx_of(c)->edges.data;
+}
+
 int fx_checked(Ck *c, uint32_t n)
 {
     return (fx_of(c)->fns.data[n].flags & EF_SEEN) != 0;

@@ -4,7 +4,7 @@
 // run, arms that overlap, values no arm takes, arms that give other types; and, for a union, that
 // its sides are named (unions.c). A stage on a call that can fail (`f(x).(error: 0, u64: v)`) takes
 // its value or its error, each arm on one side (check_error_match).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -567,6 +567,7 @@ TypeId check_error_match(Ck *c, Node *m)
                 ck_error(c, DIAG_ERRARM_FN_PARAM, r->tok, ck_type(c, vt), NULL, NULL, NULL);
             }
             fx_edge(c, f, EE_CALLS | EE_PANICS);
+            pw_pass_expr(c, subject, f, pw_bit(0), r->tok); // given the call's value
             t = fn_ret_type(c, f);
         }
         if (is_statement(r) || t == T_VOID)
