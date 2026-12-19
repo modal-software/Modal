@@ -322,16 +322,31 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             {
                 vm->trap_msg = (uint32_t)K;
                 vm->trap_dyn = 0;
-                if (i->op == MIR_trap_str) // the text has a part only this run knows
+                if (i->op == MIR_trap_str) // the text has parts only this run knows (pairs in pend)
                 {
-                    uint64_t len = (uint64_t)B < 400 ? (uint64_t)B : 400;
-                    if (!MEM_OK((uint64_t)A, len))
+                    size_t at = 0, cap = sizeof(vm->trap_text) - 1;
+                    uint32_t nd = npend / 2;
+                    for (uint32_t j = 0; j <= nd; j++)
                     {
-                        vm->depth = depth;
-                        return stop_with(vm, MVM_MEMORY, fn);
+                        const char *m = p->msgs[K + j];
+                        size_t ml = strlen(m);
+                        ml = ml < cap - at ? ml : cap - at;
+                        memcpy(vm->trap_text + at, m, ml);
+                        at += ml;
+                        if (j < nd)
+                        {
+                            uint64_t len = (uint64_t)pend[2 * j + 1];
+                            len = len < cap - at ? len : cap - at;
+                            if (!MEM_OK((uint64_t)pend[2 * j], len))
+                            {
+                                vm->depth = depth;
+                                return stop_with(vm, MVM_MEMORY, fn);
+                            }
+                            memcpy(vm->trap_text + at, (const void *)(uintptr_t)pend[2 * j], len);
+                            at += len;
+                        }
                     }
-                    snprintf(vm->trap_text, sizeof(vm->trap_text), "%s%.*s%s", p->msgs[K], (int)len,
-                             (const char *)(uintptr_t)A, p->msgs[K + 1]);
+                    vm->trap_text[at] = 0;
                     vm->trap_dyn = 1;
                 }
                 vm->depth = depth;

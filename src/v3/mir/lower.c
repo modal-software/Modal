@@ -1194,10 +1194,6 @@ static void reach_from(Lw *w, uint32_t first)
     for (uint32_t i = first; i < w->fns.len; i++)
     {
         Sym *s = w->fns.data[i].sym;
-        if (w->ct && typed_mod(w->t, s->unit)->in_std)
-        {
-            unsupported(w, "a function of std (its body is not checked here)");
-        }
         const Node *f = typed_fn_node(s);
         if (!f->kid[1])
         {
@@ -2762,69 +2758,77 @@ static Val lower_assert(Lw *w, const Node *call)
 }
 
 // `trap(a, b)`, `panic(a, b)`: the texts as they are, to the error output, then the stop (a `panic`
-// the caller can catch: panic.raised). Literals are joined at compile time; one text that is not a
-// literal (a `site`) is written by the stop itself, between the literals before it and after it.
+// the caller can catch: panic.raised). Literals are joined at compile time; a text that is not a
+// literal (a `site`, a string the caller gave) is written by the stop itself, between the literals
+// before it and after it.
 static Val lower_trap(Lw *w, const Node *call)
 {
-    const Node *dyn = NULL;
-    size_t pre = 0, post = 0;
+    enum { PARTS = 8 };
+    char *seg[PARTS + 1];
+    Val dyn[PARTS];
+    uint32_t nd = 0;
+    size_t cap = 1;
     for (const Node *a = call->Call.args; a; a = a->next)
     {
-        if (a->kind != AST_StringLit)
+        uint32_t len = 0;
+        if (a->kind == AST_StringLit)
         {
-            if (dyn)
-            {
-                unsupported(w, "trap or panic with two texts the compiler does not know");
-            }
-            dyn = a;
-            continue;
+            string_bytes(w, a, &len);
         }
-        uint32_t len;
-        string_bytes(w, a, &len);
-        if (dyn)
-        {
-            post += len;
-        }
-        else
-        {
-            pre += len;
-        }
+        cap += len;
     }
-    char *texts[2] = {REGION_NEW(PROG, char, pre + 1), REGION_NEW(PROG, char, post + 1)};
-    size_t at[2] = {0, 0};
-    int side = 0;
+    seg[0] = REGION_NEW(PROG, char, cap);
+    size_t at = 0;
+    seg[0][0] = 0;
     for (const Node *a = call->Call.args; a; a = a->next)
     {
-        if (a == dyn)
+        if (a->kind == AST_StringLit)
         {
-            side = 1;
+            uint32_t len;
+            uint8_t *bytes = string_bytes(w, a, &len);
+            memcpy(seg[nd] + at, bytes, len);
+            at += len;
+            seg[nd][at] = 0;
             continue;
         }
-        uint32_t len;
-        uint8_t *bytes = string_bytes(w, a, &len);
-        memcpy(texts[side] + at[side], bytes, len);
-        at[side] += len;
+        if (nd >= PARTS)
+        {
+            unsupported(w, "trap or panic with more than eight texts the compiler does not know");
+        }
+        dyn[nd] = lower_expr(w, a, T_STR);
+        if (dyn[nd].type != T_STR)
+        {
+            unsupported(w, "trap or panic with a text that is not a string");
+        }
+        nd++;
+        seg[nd] = REGION_NEW(PROG, char, cap);
+        seg[nd][0] = 0;
+        at = 0;
     }
-    texts[0][at[0]] = texts[1][at[1]] = 0;
-    if (!dyn)
+    if (!nd)
     {
-        jump(w, trap_label(w, 6, texts[0]));
+        jump(w, trap_label(w, 6, seg[0]));
         return void_val();
     }
-    Val v = lower_expr(w, dyn, T_STR);
-    if (v.type != T_STR)
+    uint32_t regs[2 * PARTS];
+    for (uint32_t i = 0; i < nd; i++)
     {
-        unsupported(w, "trap or panic with a text that is not a string");
+        regs[2 * i] = reg_new(w);
+        regs[2 * i + 1] = reg_new(w);
+        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
+        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
     }
-    uint32_t ptr = reg_new(w), len = reg_new(w);
-    emit(w, MIR_load, ptr, v.reg, 0, 0);
-    emit(w, MIR_load, len, v.reg, 0, 8);
+    for (uint32_t i = 0; i < 2 * nd; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
     uint32_t msg = w->msgs.len;
-    VEC_PUSH(PROG, &w->msgs, texts[0]);
-    VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
-    VEC_PUSH(PROG, &w->msgs, texts[1]);
-    VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
-    emit(w, MIR_trap_str, 0, ptr, len, msg);
+    for (uint32_t i = 0; i <= nd; i++)
+    {
+        VEC_PUSH(PROG, &w->msgs, seg[i]);
+        VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
+    }
+    emit(w, MIR_trap_str, 0, 0, 0, msg);
     w->f.dead = 1;
     return void_val();
 }

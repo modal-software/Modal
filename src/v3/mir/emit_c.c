@@ -266,6 +266,24 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             npend = 0;
             continue;
         }
+        if (i->op == MIR_trap_str) // the pairs before it are the parts only the run knows
+        {
+            uint32_t nd = npend / 2;
+            fprintf(out, "    { const uint8_t *tp[] = {");
+            for (uint32_t n = 0; n < nd; n++)
+            {
+                fprintf(out, "(const uint8_t *)(uintptr_t)r%d,", pend[2 * n]->a);
+            }
+            fprintf(out, "0}; uint64_t tn[] = {");
+            for (uint32_t n = 0; n < nd; n++)
+            {
+                fprintf(out, "r%d,", pend[2 * n + 1]->a);
+            }
+            fprintf(out, "0}; m_trap_str(m_kinds[%lld], &m_msgs[%lld], tp, tn, %u); }\n",
+                    (long long)i->k, (long long)i->k, nd);
+            npend = 0;
+            continue;
+        }
         if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
         {
             fprintf(out,
@@ -453,10 +471,12 @@ static const char trap_text[] =
     "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
     "static void m_trap(uint64_t k, const char *m)\n{\n    (void)k;\n    mrt_flush();\n"
     "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n"
-    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *a, const uint8_t *s,\n"
-    "                                                         uint64_t n, const char *b)\n{\n"
-    "    (void)k;\n    mrt_flush();\n    mrt_out(2, (const uint8_t *)a, strlen(a));\n"
-    "    mrt_out(2, s, n);\n    mrt_out(2, (const uint8_t *)b, strlen(b));\n    exit(1);\n}\n\n";
+    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *const *m,\n"
+    "                                                         const uint8_t *const *p, const uint64_t *n, int nd)\n{\n"
+    "    (void)k;\n    mrt_flush();\n"
+    "    for (int i = 0; i <= nd; i++)\n    {\n"
+    "        mrt_out(2, (const uint8_t *)m[i], strlen(m[i]));\n"
+    "        if (i < nd) mrt_out(2, p[i], n[i]);\n    }\n    exit(1);\n}\n\n";
 static const char trap_guard_text[] =
     "#include <setjmp.h>\n"
     "static jmp_buf *m_jb;\nstatic uint64_t m_panic;\n"
@@ -464,12 +484,13 @@ static const char trap_guard_text[] =
     "static void m_trap(uint64_t k, const char *m)\n{\n"
     "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n    mrt_flush();\n"
     "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n"
-    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *a, const uint8_t *s,\n"
-    "                                                         uint64_t n, const char *b)\n{\n"
+    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *const *m,\n"
+    "                                                         const uint8_t *const *p, const uint64_t *n, int nd)\n{\n"
     "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n"
-    "    mrt_flush();\n    mrt_out(2, (const uint8_t *)a, strlen(a));\n"
-    "    mrt_out(2, s, n);\n    mrt_out(2, (const uint8_t *)b, strlen(b));\n    exit(1);\n}\n\n";
-
+    "    mrt_flush();\n"
+    "    for (int i = 0; i <= nd; i++)\n    {\n"
+    "        mrt_out(2, (const uint8_t *)m[i], strlen(m[i]));\n"
+    "        if (i < nd) mrt_out(2, p[i], n[i]);\n    }\n    exit(1);\n}\n\n";
 // The guard of a recursion that grows the stack (as v2's: the end of the stack is found at the
 // first check; a frame needs its size and a margin).
 static const char stack_text[] =
@@ -587,7 +608,7 @@ static uint8_t *stack_growers(const MirProgram *p)
                 npend++;
                 continue;
             }
-            if (i->op == MIR_sys)
+            if (i->op == MIR_sys || i->op == MIR_trap_str)
             {
                 npend = 0;
                 continue;

@@ -360,6 +360,18 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
     RegionMark me = region_mark(&regions[REGION_EMIT]), ml = region_mark(&regions[REGION_LOWER]);
     LowerCt lc;
     const char *why = NULL;
+    // a limit of build.modal (`net := build.domain("net").allow("prints")`) is held by the domain it
+    // names: that is not ported yet, and a program with one is left out as one the evaluation could not
+    // run (the lowering runs it: std's bodies are lowered in this mode)
+    Sym *lst = typed_struct_of(r->t, type);
+    if (lst && lst->name && lst->len == 5 && !memcmp(lst->name, "limit", 5) &&
+        typed_mod(r->t, lst->unit)->in_std)
+    {
+        ck_note_out(c, OUT_COMPTIME_CALL);
+        region_release(&regions[REGION_LOWER], ml);
+        region_release(&regions[REGION_EMIT], me);
+        return;
+    }
     if (lower_comptime(r->t, r->m, expr, type, &lc, &why))
     {
         // a construct the lowering does not cover yet (a function of std, say): not an error of the
