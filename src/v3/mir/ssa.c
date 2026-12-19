@@ -197,8 +197,45 @@ static uint32_t result_into_r0(MirFunc *f)
     return n;
 }
 
+// What the exit leaves: a jump or a branch to the instruction after it is not needed (the
+// lowering makes each way in from above a jump), and the result move goes into r0.
+static uint32_t tidy(MirFunc *f)
+{
+    uint8_t *dead = calloc((size_t)f->len + 1, 1);
+    for (uint32_t pc = f->len; pc-- > 0;)
+    {
+        if (mir_info[f->code[pc].op].kind == MIR_KIND_CTL && (uint32_t)f->code[pc].k > pc)
+        {
+            uint32_t x = pc + 1;
+            while (x < (uint32_t)f->code[pc].k && dead[x])
+            {
+                x++;
+            }
+            dead[pc] = x == (uint32_t)f->code[pc].k;
+        }
+    }
+    mir_compact(f, dead);
+    free(dead);
+    return result_into_r0(f);
+}
+
 uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
 {
+    uint32_t nphis = 0;
+    for (uint32_t pc = 0; pc < f->len && !nphis; pc++)
+    {
+        nphis += f->code[pc].op == MIR_phi;
+    }
+    if (!nphis) // nothing to copy: the code is as it is, but in the caller's memory
+    {
+        MirInst *code = alloc(ctx, sizeof(MirInst) * ((size_t)f->len + 1));
+        memcpy(code, f->code, sizeof(MirInst) * f->len);
+        f->code = code;
+        f->phi_ops = NULL;
+        f->nphi_ops = 0;
+        f->ssa = 0;
+        return tidy(f);
+    }
     uint32_t len = f->len, nops = 0, nphi = 0;
     for (uint32_t pc = 0; pc < len; pc++)
     {
@@ -400,23 +437,7 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     f->phi_ops = NULL;
     f->nphi_ops = 0;
     f->ssa = 0; // (a register is written more than once now)
-    // a jump, or a branch, to the instruction after it is not needed
-    uint8_t *dead = calloc((size_t)o.len + 1, 1);
-    for (uint32_t pc = o.len; pc-- > 0;)
-    {
-        if (mir_info[o.code[pc].op].kind == MIR_KIND_CTL && (uint32_t)o.code[pc].k > pc)
-        {
-            uint32_t x = pc + 1;
-            while (x < (uint32_t)o.code[pc].k && dead[x])
-            {
-                x++;
-            }
-            dead[pc] = x == (uint32_t)o.code[pc].k;
-        }
-    }
-    uint32_t n = mir_compact(f, dead);
-    free(dead);
-    n = result_into_r0(f);
+    uint32_t n = tidy(f);
     free(c.defpc);
     free(c.uses);
     free(c.is_target);

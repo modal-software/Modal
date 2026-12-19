@@ -157,19 +157,18 @@ static int resolve_to(const int32_t *repl, int32_t r)
 
 static uint32_t fold_ssa(MirFunc *f)
 {
-    uint32_t total = f->len;
+    uint32_t total = f->len, nregs = f->nregs;
+    // one set of tables for every round (the code only shrinks)
+    uint8_t *known = malloc(nregs + 1), *is_target = malloc((size_t)f->len + 1);
+    uint8_t *dead = malloc((size_t)f->len + 1);
+    int64_t *val = malloc(sizeof(int64_t) * (nregs + 1));
+    int32_t *repl = malloc(sizeof(int32_t) * (nregs + 1));
     for (int round = 0; round < 8; round++)
     {
-        uint32_t nregs = f->nregs;
-        uint8_t *known = calloc(nregs + 1, 1);
-        int64_t *val = calloc(nregs + 1, sizeof(int64_t));
-        int32_t *repl = malloc(sizeof(int32_t) * (nregs + 1));
-        uint8_t *is_target = calloc((size_t)f->len + 1, 1);
-        uint8_t *dead = calloc((size_t)f->len + 1, 1);
-        for (uint32_t r = 0; r <= nregs; r++)
-        {
-            repl[r] = -1;
-        }
+        memset(known, 0, nregs + 1);
+        memset(is_target, 0, (size_t)f->len + 1);
+        memset(dead, 0, (size_t)f->len + 1);
+        memset(repl, 0xff, sizeof(int32_t) * (nregs + 1)); // -1: none
         for (uint32_t pc = 0; pc < f->len; pc++)
         {
             if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T)
@@ -177,7 +176,10 @@ static uint32_t fold_ssa(MirFunc *f)
                 is_target[f->code[pc].k] = 1;
             }
         }
-        int changed = 0, unreachable = 0;
+        // another round is only worth it when something may have changed what an earlier
+        // instruction saw: a deleted edge (a phi may have lost an operand), or a fact that came
+        // after a phi that reads it by a back edge
+        int again = 0, learned = 0, back = 0, unreachable = 0;
         for (uint32_t pc = 0; pc < f->len; pc++)
         {
             MirInst *i = &f->code[pc];
@@ -189,7 +191,7 @@ static uint32_t fold_ssa(MirFunc *f)
             if (unreachable)
             {
                 dead[pc] = 1;
-                changed = 1;
+                again = 1;
                 continue;
             }
             if (i->op == MIR_phi)
@@ -199,9 +201,11 @@ static uint32_t fold_ssa(MirFunc *f)
                 int64_t v = 0;
                 for (int32_t j = 0; j < ops[0]; j++)
                 {
-                    ops[2 + 2 * j] = resolve_to(repl, ops[2 + 2 * j]);
+                    int32_t r = resolve_to(repl, ops[2 + 2 * j]);
+                    learned |= r != ops[2 + 2 * j]; // (code that changed: the later rounds may see more)
+                    ops[2 + 2 * j] = r;
                     uint32_t e = (uint32_t)ops[1 + 2 * j];
-                    int32_t r = ops[2 + 2 * j];
+                    back |= e >= pc;
                     if ((e < pc && dead[e]) || r == i->d)
                     {
                         continue; // the edge is gone, or it brings the phi itself
@@ -218,7 +222,6 @@ static uint32_t fold_ssa(MirFunc *f)
                 if (nalive > 0 && !differ && i->d != 0)
                 {
                     repl[i->d] = same; // one value: the phi is that register
-                    changed = 1;
                 }
                 else if (nalive > 0 && allknown && i->d != 0)
                 {
@@ -234,7 +237,7 @@ static uint32_t fold_ssa(MirFunc *f)
                 if (info->role[sl] == MIR_ROLE_R)
                 {
                     int32_t r = resolve_to(repl, *slot[sl]);
-                    changed |= r != *slot[sl];
+                    learned |= r != *slot[sl];
                     *slot[sl] = r;
                     all &= known[r];
                 }
@@ -254,42 +257,43 @@ static uint32_t fold_ssa(MirFunc *f)
                     *i = (MirInst){MIR_const, i->d, 0, 0, v};
                     known[i->d] = 1;
                     val[i->d] = v;
-                    changed = 1;
+                    learned = 1;
                 }
                 else if (i->op == MIR_move && i->a != 0)
                 {
                     repl[i->d] = i->a; // a copy: its readers read the source
-                    changed = 1;
                 }
             }
             else if (info->kind == MIR_KIND_CTL && all && info->fold)
             {
-                changed = 1;
                 if (!fold_taken((MirOp)i->op, a, b, i->k))
                 {
                     dead[pc] = 1; // never taken: a fall through
+                    again = 1;
                 }
                 else
                 {
+                    again |= i->op != MIR_jump;
                     *i = (MirInst){MIR_jump, 0, 0, 0, i->k}; // always taken: what follows is dead
                     unreachable = 1;
                 }
             }
         }
-        if (changed)
+        again |= back && learned;
+        if (again)
         {
             total = mir_compact(f, dead);
         }
-        free(known);
-        free(val);
-        free(repl);
-        free(is_target);
-        free(dead);
-        if (!changed)
+        if (!again)
         {
             break;
         }
     }
+    free(known);
+    free(val);
+    free(repl);
+    free(is_target);
+    free(dead);
     return total;
 }
 

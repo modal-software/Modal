@@ -3,9 +3,15 @@
 // What a value is in MIR: a number, a bool or a pointer is a register that holds it widened to
 // 64 bits (a u8 is zero-extended, an i32 sign-extended, so a result goes back into its type with
 // one sext/zext); a struct, an array or a slice is memory, and its register holds its address (a
-// slice is two words, the address and the length). Locals that are numbers live in registers;
-// the others, and the arguments being passed, in the function's frame. Everything a call needs
-// is in the argument area (`arg`) and the result register.
+// slice is two words, the address and the length). Locals that are numbers live in registers, the
+// others, and the arguments being passed, in the function's frame. Everything a call needs is in
+// the argument area (`arg`) and the result register.
+//
+// The registers are in SSA form (docs/v3.md 4j), built here with Braun et al.'s algorithm: a variable
+// that is written again is a new register, a read finds the one that reaches it through the blocks,
+// and a phi joins the values where paths meet. The phis are taken out (ssa.c) when the function is
+// done, so nothing past the lowering sees one. r0, the result, is the exception: it is written where
+// the function returns, once for each return.
 //
 // The reach pass decides which functions are made before any is: a walk of the bodies from
 // `main` that finds the calls. Nothing else is lowered, and so nothing is emitted for it.

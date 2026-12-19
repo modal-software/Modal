@@ -75,7 +75,7 @@ typedef struct
     // for each jump or branch (its pc) that takes an edge into the block the phi starts.
     int32_t *phi_ops;
     uint32_t nphi_ops;
-    uint8_t ssa; // 1: the code is in SSA form (a register written once; its facts hold everywhere)
+    uint8_t ssa; // 1: SSA form: every register but r0 (the result) is written once, before it is read
 } MirFunc;
 
 // Interpreter: `regs` is the frame (nregs values) with the arguments in place.
