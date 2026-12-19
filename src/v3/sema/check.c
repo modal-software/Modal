@@ -11,7 +11,7 @@
 //   - a local takes the type of its initializer; a return must fit the declared type
 // What this stage does not cover (arms, unions, views, literals of functions...) is not an error:
 // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,14 +19,23 @@
 
 // ---- diagnostics ----------------------------------------------------------------------------
 
+#define CK_MAX_REPORTED 20
+
 void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1, const char *a2,
               const char *a3)
 {
     const Token *t = ck_tok(c->m, tok);
     if (!diag_is_warning(code))
     {
+        // after 20 the rest are counted but not printed (v2's MAX_REPORTED): a mistake repeated
+        // across a large file should not bury the first reports
+        int enough = c->errors >= CK_MAX_REPORTED;
         c->errors++;
         c->m->errors++;
+        if (enough)
+        {
+            return;
+        }
     }
     diag_report(&(Diag){.code = code,
                         .at = {c->m->file, t->start, t->start + (t->len ? t->len : 1)},
@@ -150,6 +159,7 @@ void push_local(Ck *c, uint32_t tok, TypeId type, int mut)
                       .type = type,
                       .mut = (uint8_t)mut,
                       // (the body's own block ends with the function, as its parameters do)
+                      .key = c->in_body && pw_may_carry(c, type) ? pw_new_key(c) : 0,
                       .block = c->block_base == c->body_base ? c->fn_base : c->block_base}));
     if (!c->mv_on && type >= T__PRIM_COUNT &&
         (type_kind(&c->ts, type) == T_STRUCT || type_kind(&c->ts, type) == T_ARRAY))
@@ -560,116 +570,6 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     return b;
 }
 
-// Can a call of fn give back what it is given, or keep it? Its result carries a view or a
-// reference, or its body stores something that could be one outside its own locals (an assignment
-// whose value is not a number or a text, to a place that is not a local), or passes something on
-// to another function (itself apart; a function without a body, std's, may). This reads the body
-// as written: the facts of the call graph that decide it (R69, R71) are not settled here.
-typedef struct
-{
-    const Mod *home;
-    const Sym *fn;
-    uint32_t names[96]; // what the body declares: its parameters and its locals
-    uint32_t nnames;
-    int flows;
-} Flows;
-
-static int flows_local(const Flows *f, const Node *id)
-{
-    for (uint32_t k = 0; k < f->nnames; k++)
-    {
-        if (same_text(f->home, f->names[k], id->tok))
-        {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static unsigned flows_declared(const Node *n, unsigned depth, void *ctx)
-{
-    (void)depth;
-    Flows *f = ctx;
-    if ((n->kind == AST_Define || n->kind == AST_FieldDecl) && f->nnames < 96)
-    {
-        f->names[f->nnames++] = n->tok;
-    }
-    else if (n->kind == AST_ForHead && f->nnames < 94)
-    {
-        for (const Node *x = n->ForHead.item; x; x = NULL)
-        {
-            f->names[f->nnames++] = x->tok;
-        }
-    }
-    return 0;
-}
-
-static int plain_value(const Node *v) // a number, a text, arithmetic: nothing that views memory
-{
-    while (v->kind == AST_ParenGroup)
-    {
-        v = v->ParenGroup.expr;
-    }
-    return v->kind == AST_NumberLit || v->kind == AST_StringLit || v->kind == AST_BinOp;
-}
-
-static unsigned flows_visit(const Node *n, unsigned depth, void *ctx)
-{
-    (void)depth;
-    Flows *f = ctx;
-    if (n->kind == AST_FnLit)
-    {
-        f->flows = 1;
-    }
-    else if (n->kind == AST_Assign)
-    {
-        const Node *t = n->Assign.target;
-        if (!(t->kind == AST_Ident && flows_local(f, t)) && !plain_value(n->Assign.value))
-        {
-            f->flows = 1;
-        }
-    }
-    else if (n->kind == AST_Call && n->Call.args)
-    {
-        const Node *callee = n->Call.callee;
-        int self = callee->kind == AST_Ident && callee->tok < UINT32_MAX &&
-                   ck_tok(f->home, callee->tok)->len == f->fn->len &&
-                   !memcmp(f->home->unit.src + ck_tok(f->home, callee->tok)->start, f->fn->name,
-                           f->fn->len);
-        int convert = callee->kind == AST_Ident && prim_type(f->home, callee->tok) != T_NONE;
-        if (!self && !convert) // (`u64(x)` makes a number)
-        {
-            f->flows = 1;
-        }
-    }
-    return 0;
-}
-
-int view_flows(Ck *c, Sym *fn)
-{
-    const Node *f = fn->kind == SYM_METHOD && fn->decl ? fn_node(fn) : NULL;
-    if (!f)
-    {
-        return 1;
-    }
-    if (vw_carries_type(c, fn_ret_type(c, fn)))
-    {
-        return 1;
-    }
-    const Node *sig = f->kid[1];
-    Flows fl = {.home = mod_at(c->ms, fn->unit), .fn = fn};
-    for (const Node *p = f->kid[0]; p && fl.nnames < 96; p = p->next)
-    {
-        fl.names[fl.nnames++] = p->tok;
-    }
-    if (sig && sig->Sig.body)
-    {
-        ast_walk(sig->Sig.body, flows_declared, &fl);
-        ast_walk(sig->Sig.body, flows_visit, &fl);
-    }
-    return fl.flows;
-}
-
 static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int skip_contexts)
 {
     Mod *home = fn ? mod_at(c->ms, fn->unit) : c->m;
@@ -711,18 +611,6 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         if (!param)
         {
             continue;
-        }
-        const Node *viewed_at, *ident;
-        if (fn &&
-            (kept_view_of(c, a, pt, &viewed_at) ||
-             (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
-              immutable_root(c, a->UnaryOp.operand, &ident))) &&
-            view_flows(c, fn))
-        {
-            // A view of memory that ends with this function, or a reference to an immutable
-            // variable, given to a call that may give it back or keep it: that is a fact of the
-            // call graph (R69, R71, R73), which this stage does not settle (docs/v3.md, 3f).
-            ck_note_out(c, OUT_VIEWS);
         }
         if (fn && fits(c, at, pt) &&
             (type_kind(&c->ts, pt) == T_STRUCT || type_kind(&c->ts, pt) == T_ARRAY))
@@ -906,6 +794,8 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
         check_args(c, args, fn, NULL, fills);
     }
     ck_info(c, call, 1)->ref = fn; // the function the call calls
+    pw_call(c, call, fn);          // what it is given, as its parameters (G1)
+    vw_stores(c, call, fn);        // a view given to a call that keeps it (R71)
     if (fn_fails(fn) && c->handled != call)
     {
         error_goes_up(c, at, fn); // `n := parse(s)`: an error of parse goes up
@@ -913,12 +803,6 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     if (fn_nil(fn) && c->handled != call)
     {
         ck_error(c, DIAG_NIL_NOT_TAKEN, at, ck_text_n(fn->name, fn->len), NULL, NULL, NULL);
-    }
-    if (c->pw_fork && fn && fn->kind == SYM_METHOD && fn->decl)
-    {
-        // a call in a branch of a fork is held to what the callee writes through its parameters,
-        // the module's variables and a device (G1): facts of the call graph, not settled here
-        ck_note_out(c, OUT_FORK_CALLS);
     }
     fx_edge(c, fn,
             (uint8_t)((fn_fails(fn) && c->handled != call ? EE_ERRORS : 0) |
@@ -1231,6 +1115,7 @@ static TypeId check_call(Ck *c, Node *n)
             fork_sys_call(c, tok);
             ck_note_out(c, OUT_COMPTIME_CALL);
             check_args(c, args, NULL, NULL, 0);
+            pw_sys_args(c, args, tok);
             return T_I64;
         }
         if (kind == NAME_BUILTIN ||
@@ -1989,6 +1874,7 @@ void check_return(Ck *c, const Node *at, Node *value)
         no_kept_write_ref(c, value);           // `return &w`
         mv_take(c, value, 0, MV_RETURN, NULL); // (out of a place: an error)
         heap_kept(c, value, c->ret, the_result);
+        vw_result(c, value);
     }
     if (c->gives_nil && got == T_NIL)
     {
@@ -2180,6 +2066,7 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
         if (t->kind == AST_Ident && !revived)
         {
             heap_kept(c, value, target, "a module's variable");
+            vw_store(c, t, value, target); // (and what it views of the parameters)
         }
         else if (t->kind == AST_Ident)
         {
@@ -2198,11 +2085,13 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
             heap_kept(c, value, target,
                       t->kind == AST_Selector ? "a field"
                                               : "an element that outlives the function");
+            vw_store(c, t, value, target);
         }
     }
     if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR)
     {
         heap_kept(c, value, target, "what a reference points to");
+        vw_store(c, t, value, target);             // `*h = holder{ b: s }`
         mv_take(c, value, t->tok, MV_FIELD, NULL); // `*h = holder{ b: s }`
     }
 }
@@ -2218,8 +2107,26 @@ static void check_assign(Ck *c, Node *n)
     c->expect = target;
     TypeId vt = check_expr(c, value);
     no_kept_write_ref(c, value);
+    pw_assign(c, t, value, n->tok);
     assign_moves_and_views(c, t, value, target);
     fork_assign(c, t, n->tok);
+    {
+        const Node *base = t; // `pick(0, &w).k = 9`: written through what a call gives back
+        while (base->kind == AST_Selector || base->kind == AST_Index ||
+               base->kind == AST_ParenGroup || base->kind == AST_UnaryOp)
+        {
+            base = base->kind == AST_Selector  ? base->Selector.target
+                   : base->kind == AST_Index   ? base->Index.target
+                   : base->kind == AST_UnaryOp ? base->UnaryOp.operand
+                                               : base->ParenGroup.expr;
+        }
+        if (base->kind == AST_Call)
+        {
+            uint32_t first = pw_relay_mark(c);
+            relay_note(c, base, NULL, 0);
+            pw_relay_field(c, first, t);
+        }
+    }
     int li = -1;
     const Node *named = t->kind == AST_Index ? t->Index.target : t;
     if (named->kind == AST_Ident)
@@ -2463,6 +2370,7 @@ static TypeId check_define(Ck *c, Node *n)
     Local *viewed = kept_view_of(c, value, type, &viewed_at);
     fx_frame(c, type);
     push_local(c, name, type, 0); // immutable, as at module level; visible after its value
+    pw_bind(c, name, value);
     Local *l = &c->locals.data[c->locals.len - 1];
     l->bound = 1;
     l->call = (uint8_t)bound_call;
@@ -2537,6 +2445,7 @@ static TypeId check_local_decl(Ck *c, Node *n)
     }
     fx_frame(c, declared);
     push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
+    pw_bind(c, n->tok, init);
     if (c->locals.len && c->locals.data[c->locals.len - 1].tok == n->tok && c->fn)
     {
         Local *l = &c->locals.data[c->locals.len - 1];
@@ -2740,9 +2649,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     uint32_t saved_locals = c->locals.len, saved_base = c->block_base;
     int saved_mv_on = c->mv_on, saved_heap_on = c->heap_on;
     uint32_t saved_loop = c->loop_base, saved_body = c->body_base, saved_fn_base = c->fn_base;
-    int saved_fork = c->pw_fork;
+    int saved_fork = c->pw_fork, saved_vw_on = c->vw_on;
     Sym *saved_literal = c->literal;
     int literal = f->kind == AST_FnLit && fn_is_literal(sym);
+    uint32_t vw_mark;
     c->pw_fork = 0;
     if (!literal) // (a literal moves none of the locals around it, but follows its own owners)
     {
@@ -2767,9 +2677,12 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             // a pattern that does not match goes on to the next clause: what it does, raises and
             // lets fail, the call does
             fx_edge(c, next_clause(c, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
+            vw_next_clause(c, sym, next_clause(c, sym)); // and what its result views
         }
     }
     c->has_self = (f->flags & AST_F_SELF) != 0 || (literal && saved_self);
+    vw_body_begin(c, &vw_mark);
+    void *pw_body = pw_body_begin(c);
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
@@ -2784,6 +2697,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->fails = sig && (sig->aux & SIG_FAILS);
     c->gives_nil = sig && (sig->aux & SIG_NIL);
     c->block_base = c->locals.len;
+    int param_at = 0; // its place among the parameters, `self` apart
     for (Node *p = f->kid[0]; p; p = p->next)
     {
         if (p->flags & AST_F_PATTERN)
@@ -2791,6 +2705,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             // a pattern binds no name: only its fit is checked
             pattern_check_param(
                 c, p, p->Param.type ? resolve_type(c, c->m, p->Param.type, owner, 0) : T_NONE);
+            param_at++;
             continue;
         }
         if (ck_tok_is(c->m, p->tok, "self"))
@@ -2819,6 +2734,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         {
             dies_mark(c, l, DIES_STRUCT);
         }
+        pw_param(c, l, param_at);
+        vw_param(c, l, pt, param_at++);
     }
     c->body_base = c->locals.len;
     Node *body = sig ? sig->Sig.body : NULL;
@@ -2857,6 +2774,9 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->tail_base = saved_tail_base;
     c->locals.len = saved_locals;
     c->block_base = saved_base;
+    vw_body_end(c, vw_mark);
+    pw_body_end(c, pw_body, sym);
+    c->vw_on = saved_vw_on;
     c->pw_fork = saved_fork;
     c->mv_on = saved_mv_on;
     c->heap_on = saved_heap_on;

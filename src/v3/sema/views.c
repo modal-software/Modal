@@ -3,7 +3,7 @@
 // A view of such memory kept in the result, a field, a module's variable or a local declared before
 // it is an error here. What a view a *call* gives back or keeps may be (R69, R71) is a fact of the
 // call graph and is settled after the bodies (see check_set).
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -24,14 +24,6 @@ Local *local_named(Ck *c, const Node *id)
     }
     int at = local_find(c, id->tok);
     return at >= 0 ? &c->locals.data[at] : NULL;
-}
-
-// A view (`[..]T`, `*[..]T`, a []u8), or a reference to an array: what keeps an array's address.
-static int view_type(Ck *c, TypeId t)
-{
-    const Types *ts = &c->ts;
-    return type_is_slice(ts, t) ||
-           (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
 }
 
 // Can a value of type t view memory: a view, a reference, a struct that holds one, an array of
@@ -261,11 +253,7 @@ static void view_error(Ck *c, Local *l, const Node *at, const char *where, const
     if (place)
     {
         ck_error(c, DIAG_VIEW_PLACE, at->tok, head, ck_text(c->m, place->tok), it, r);
-        if (l->dies ==
-            DIES_LOCAL) // (v2 says it twice: the slice views the array, and refers to it)
-        {
-            ck_error_late(c, DIAG_VIEW_PLACE_REF, at->tok, r, ck_text(c->m, place->tok));
-        }
+        // (the reference the slice makes is said once the calls are settled: vw_bind)
     }
     else if (l->dies == DIES_LOCAL)
     {
@@ -331,6 +319,7 @@ void dies_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned)
 {
     if (e)
     {
+        vw_bind(c, l, want, e, assigned); // what it may view through a call (resolved at the end)
         const Node *a = through_parens(e);
         if (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP)
         {
@@ -375,6 +364,10 @@ void heap_kept(Ck *c, const Node *e, TypeId want, const char *where)
     if (l)
     {
         view_error(c, l, at, where, NULL);
+    }
+    else
+    {
+        vw_kept(c, e, want, where); // a view a call gives back: held to the same, at the end
     }
 }
 

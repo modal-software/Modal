@@ -35,6 +35,8 @@ typedef struct
     uint32_t refers;    // 1 + the local it refers to, bound once with `p := &b` (0: not known)
     Sym *moved_fn;      // MV_ARG: the function it was passed to
     uint8_t call;       // `a := f(x)`, called later as `a()`: holds that call, its arguments bound
+    uint32_t key;       // G1: what it reaches among the parameters (forks.c)
+    uint32_t vt, nvt; // what it may view through calls, or of the parameters (Vw.t[vt .. vt + nvt))
 } Local;
 
 // Memory that ends when the function returns, or its block ends (Local.dies): a view of it is not
@@ -137,6 +139,11 @@ struct Ck
     uint32_t body_base; // where the locals of the function's body start (after its parameters)
     uint32_t fn_base;   // its first local
     int pw_fork;        // checking a branch of a fork: it only reads what it shares (G1)
+    int vw_on;          // a parameter, or self, may be viewed by the result (vw_result looks)
+    int relays_pending; // a reference to an immutable was given to a call that may give it back
+    uint32_t pw_self, pw_global, pw_any, pw_all; // G1: the keys of self, the module, any place
+    struct Pw *pw;                               // what bodies write through parameters (forks.c)
+    struct Vw *vw;                               // what results view and calls keep (flow.h)
     // the facts over the call graph (effects.c): noted as the bodies are checked, closed after them
     struct Fx *fx;
     const Node *guard;       // the call `n, e := f()` binds: f's panics are `e`'s
@@ -262,7 +269,6 @@ extern const char the_result[]; // the place a returned value goes
 Local *local_named(Ck *c, const Node *id);
 int holds_array(Ck *c, TypeId t);
 int vw_carries_type(Ck *c, TypeId t); // a view, a reference, or a struct that holds one
-int view_flows(Ck *c, Sym *fn);       // a call of fn may give back or keep what it is given
 void dies_mark(Ck *c, Local *l, int kind);
 void dies_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
 void heap_kept(Ck *c, const Node *e, TypeId want, const char *where);
