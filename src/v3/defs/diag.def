@@ -382,3 +382,5 @@ DIAG(TYPE_FUNCTION_BARE, 1, "'{0}' is a type function: give it its types, `{0}(u
 DIAG(TYPE_FUNCTION_COUNT, 1, "'{0}' takes {1}, and {2} given")
 DIAG(TYPE_FUNCTION_PARAMS, 1, "a type function's parameters are types, `T: type` (up to 8)")
 DIAG(TYPE_FUNCTION_GIVEN, 1, "a type function is given types: `{0}(u8)`")
+DIAG(GENERIC_VARIABLE_DIFFERS, 1, "'{0}': {1} is {2} here, but {3} from an argument before")
+DIAG(GENERIC_VARIABLE_UNGIVEN, 1, "'{0}': no argument gives {1} (an untyped number takes the type the others give): say it, `u64(1)`")

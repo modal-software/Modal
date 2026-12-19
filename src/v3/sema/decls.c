@@ -369,7 +369,8 @@ int fn_is_generic(Ck *c, Sym *fn)
             continue;
         }
         TypeId pt = param_type(c, home, p, fn->owner, 0);
-        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE)
+        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE ||
+            (!home->in_std && type_has_variable(c, home, t)))
         {
             generic = 1; // `xs: []T` is an array of the length each call has
             break;

@@ -25,6 +25,10 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
               const char *a3)
 {
     const Token *t = ck_tok(c->m, tok);
+    if (c->quiet)
+    {
+        return;
+    }
     if (!diag_is_warning(code))
     {
         // after 20 the rest are counted but not printed (v2's MAX_REPORTED): a mistake repeated

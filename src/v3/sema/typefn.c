@@ -127,7 +127,10 @@ TypeId typefn_apply(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         }
         if (at == T_EXTERN) // a type variable, or a type of another module: not known here
         {
-            ck_note_out(c, OUT_TYPEFNS);
+            if (!type_variable(c, home, a)) // (a variable: a generic function reads its own)
+            {
+                ck_note_out(c, OUT_TYPEFNS);
+            }
             return T_NONE;
         }
         given[n++] = at;

@@ -120,6 +120,7 @@ struct Ck
     TypeId expect;       // the type of the place the next expression goes (for this one only)
     uint32_t out;        // OUT_*: what was met that this stage does not cover
     int errors;
+    int quiet; // an expression checked only for its type: what it reports is reported again later
     int resolving_signature;
     // the node table
     NodeInfo *info;
@@ -374,6 +375,8 @@ TypeId bound_type(Ck *c, const Mod *home, uint32_t tok); // T of the specializat
 int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // a number a call gave
 TypeId sym_param_type(Ck *c, Sym *fn, const Node *param); // a parameter, under fn's bindings
 void begin_unit(Ck *c, Mod *m);
+int type_variable(Ck *c, const Mod *home, const Node *tn); // a name of std's `T: type`
+int type_has_variable(Ck *c, const Mod *home, const Node *t); // a type that names one
 
 // ---- types made by type functions (typefn.c)
 TypeId typefn_apply(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud); // `pair(u8)`

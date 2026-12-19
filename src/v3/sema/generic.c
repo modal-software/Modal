@@ -25,6 +25,8 @@ struct GenericInfo
     const Node *lparam[GEN_PARAMS];
     uint32_t lindex[GEN_PARAMS];
     uint32_t nparams; // how many parameters in all
+    uint32_t nvar;    // the type variables the parameters name (types[n .. n + nvar) of a Spec)
+    const Node *var[GEN_PARAMS]; // the first place that names each
 };
 
 struct Spec
@@ -32,7 +34,7 @@ struct Spec
     Sym *of, *fn;            // the generic function and the specialization
     Mod *home;               // where the generic is written: its names are read there
     const GenericInfo *g;    // what is bound
-    TypeId types[GEN_PARAMS];
+    TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS]; // the length each `[]T` parameter was made for
     uint32_t depth;          // specializations made inside one another down to this one
     uint8_t queued;
@@ -150,6 +152,82 @@ static int type_names(const Mod *home, const Node *type, const Node *param)
     return x.hit;
 }
 
+// A type variable (context.md §67): a module-level `T: type` with no value (std/type.modal has `T`),
+// seen through an import too. A parameter typed by one makes its function generic, and a call reads
+// the type from the argument in that place: `map(xs: []T, ...)` with `[3]u16` is u16.
+int type_variable(Ck *c, const Mod *home, const Node *tn)
+{
+    if (!tn || tn->kind != AST_TypeName || tn->aux || prim_type(home, tn->tok) != T_NONE)
+    {
+        return 0;
+    }
+    const Token *t = ck_tok(home, tn->tok);
+    Sym *s = resolve_target(c, scope_find(home->r.scope, home->unit.src + t->start, t->len));
+    if (!s || (s->kind != SYM_CONST && s->kind != SYM_FIELD) || s->owner || (s->flags & SYM_F_MUT) ||
+        !s->decl || s->decl->kind != AST_FieldDecl || s->decl->FieldDecl.init ||
+        !s->decl->FieldDecl.type)
+    {
+        return 0;
+    }
+    const Node *ty = s->decl->FieldDecl.type;
+    return ty->kind == AST_TypeName && !ty->aux && ck_tok_is(mod_at(c->ms, s->unit), ty->tok, "type");
+}
+
+// The type variables a type node names, added to g->var once each. 0: a function type is in it
+// (a function given while compiling: not made here yet), or there are too many.
+static int vars_in(Ck *c, const Mod *home, const Node *t, GenericInfo *g, int depth)
+{
+    if (!t || depth > 32)
+    {
+        return 1;
+    }
+    switch (t->kind)
+    {
+    case AST_TypeFunc:
+        return 0;
+    case AST_TypeApply:
+        for (const Node *a = t->TypeApply.args; a; a = a->next)
+        {
+            if (!vars_in(c, home, a, g, depth + 1))
+            {
+                return 0;
+            }
+        }
+        return 1;
+    case AST_TypePtr:
+        return vars_in(c, home, t->TypePtr.pointee, g, depth + 1);
+    case AST_TypeSlice:
+        return vars_in(c, home, t->TypeSlice.elem, g, depth + 1);
+    case AST_TypeArray:
+        return vars_in(c, home, t->TypeArray.elem, g, depth + 1);
+    case AST_TypeName:
+        if (type_variable(c, home, t))
+        {
+            for (uint32_t i = 0; i < g->nvar; i++)
+            {
+                if (same_text(home, g->var[i]->tok, t->tok))
+                {
+                    return 1;
+                }
+            }
+            if (g->nvar == GEN_PARAMS)
+            {
+                return 0;
+            }
+            g->var[g->nvar++] = t;
+        }
+        return 1;
+    default:
+        return 1;
+    }
+}
+
+int type_has_variable(Ck *c, const Mod *home, const Node *t)
+{
+    GenericInfo g = {0};
+    return t && vars_in(c, home, t, &g, 0) && g.nvar > 0;
+}
+
 static int is_std_type(Ck *c, TypeId t)
 {
     if (type_kind(&c->ts, t) != T_STRUCT)
@@ -226,6 +304,17 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             }
         }
     }
+    for (const Node *p = fn_params(c, fn); p && !home->in_std; p = p->next) // (std's: as before)
+    {
+        if (!(p->flags & AST_F_PATTERN) && p->Param.type && !vars_in(c, home, p->Param.type, g, 0))
+        {
+            return NULL;
+        }
+    }
+    if (g->n + g->nvar > GEN_PARAMS)
+    {
+        return NULL;
+    }
     uint32_t at = 0;
     for (const Node *p = fn_params(c, fn); p; p = p->next, at++)
     {
@@ -239,7 +328,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             g->lindex[g->nlen++] = at;
         }
     }
-    if (!g->n && !g->nlen)
+    if (!g->n && !g->nlen && !g->nvar)
     {
         return NULL;
     }
@@ -268,6 +357,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         {
             names_one |= type_names(home, shape, g->param[i]);
         }
+        names_one |= type_has_variable(c, home, shape);
         if (t->kind == AST_TypeFunc || (!slice && type_kind(&c->ts, pt) == T_SLICE) ||
             (pt == T_NONE && !names_one))
         {
@@ -293,6 +383,13 @@ TypeId bound_type(Ck *c, const Mod *home, uint32_t tok)
         if (same_text(home, tok, sp->g->param[i]->tok))
         {
             return sp->types[i];
+        }
+    }
+    for (uint32_t i = 0; i < sp->g->nvar; i++)
+    {
+        if (same_text(home, tok, sp->g->var[i]->tok))
+        {
+            return sp->types[sp->g->n + i];
         }
     }
     return T_NONE;
@@ -355,7 +452,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     for (uint32_t i = 0; i < c->specs.len; i++)
     {
         Spec *s = c->specs.data[i];
-        if (s->of == fn && !memcmp(s->types, types, g->n * sizeof(TypeId)) &&
+        if (s->of == fn && !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
             !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)))
         {
             return s->fn;
@@ -376,7 +473,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->home = home_of_fn(c, fn);
     sp->g = g;
     sp->depth = depth;
-    memcpy(sp->types, types, g->n * sizeof(TypeId));
+    memcpy(sp->types, types, (g->n + g->nvar) * sizeof(TypeId));
     memcpy(sp->lens, lens, g->nlen * sizeof(uint32_t));
     Sym *made = REGION_ZNEW(CHECK, Sym, 1);
     *made = *fn;
@@ -391,9 +488,131 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     return made;
 }
 
+// The type a type variable has in `at`, read where the parameter's type node `t` names it
+// (`[]T` against `[3]u16`: u16; `vec(T)` against a `vec(u8)`: u8), or T_NONE.
+static TypeId infer_var(Ck *c, const Mod *home, const Node *t, TypeId at, const Node *name)
+{
+    const Types *ts = &c->ts;
+    for (int depth = 0; t && at != T_NONE && depth < 32; depth++)
+    {
+        if (t->kind == AST_TypeName)
+        {
+            return !t->aux && same_text(home, t->tok, name->tok) ? at : T_NONE;
+        }
+        if (t->kind == AST_TypeApply) // `vec(T)` given a `vec(u8)`: what that struct was made with
+        {
+            const TypeId *made;
+            uint32_t nm = 0;
+            Sym *fn = typefn_of(c, at, &made, &nm);
+            if (!fn || fn->len != ck_tok(home, t->tok)->len ||
+                memcmp(fn->name, home->unit.src + ck_tok(home, t->tok)->start, fn->len) != 0)
+            {
+                return T_NONE;
+            }
+            uint32_t i = 0;
+            for (const Node *q = t->TypeApply.args; q && i < nm; q = q->next, i++)
+            {
+                TypeId r = infer_var(c, home, q, made[i], name);
+                if (r != T_NONE)
+                {
+                    return r;
+                }
+            }
+            return T_NONE;
+        }
+        const Node *inner = t->kind == AST_TypePtr ? t->TypePtr.pointee : NULL;
+        if (t->kind == AST_TypePtr && type_kind(ts, at) == T_PTR)
+        {
+            at = type_ref(ts, at);
+            t = inner;
+        }
+        else if ((t->kind == AST_TypeSlice || t->kind == AST_TypeArray) &&
+                 type_kind(ts, at) == T_ARRAY)
+        {
+            at = type_ref(ts, at);
+            t = t->kind == AST_TypeSlice ? t->TypeSlice.elem : t->TypeArray.elem;
+        }
+        else if (t->kind == AST_TypeSlice && t->aux == 1 && type_is_slice(ts, at))
+        {
+            at = type_ref(ts, at); // `[..]T` given a `[..]u32`
+            t = t->TypeSlice.elem;
+        }
+        else if (t->kind == AST_TypeSlice && t->aux == 1 && type_kind(ts, at) == T_PTR &&
+                 type_kind(ts, type_ref(ts, at)) == T_ARRAY)
+        {
+            at = type_ref(ts, type_ref(ts, at)); // `[..]T` given `&xs`
+            t = t->TypeSlice.elem;
+        }
+        else if (t->kind == AST_TypePtr && inner->kind == AST_TypeSlice &&
+                 type_kind(ts, at) == T_ARRAY)
+        {
+            at = type_ref(ts, at); // `out: *[]U` given `out`: (a reference to) the array
+            t = inner->TypeSlice.elem;
+        }
+        else
+        {
+            return T_NONE;
+        }
+    }
+    return T_NONE;
+}
+
+// The types the type variables have at this call, read from the arguments, in order.
+static int infer_variables(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at, TypeId *types)
+{
+    Mod *home = home_of_fn(c, fn);
+    for (uint32_t j = 0; j < g->nvar; j++)
+    {
+        TypeId *slot = &types[g->n + j];
+        *slot = T_NONE;
+        int unknown = 0;
+        Node *a = args;
+        for (const Node *p = fn_params(c, fn); p && a; p = p->next, a = a->next)
+        {
+            if (!p->Param.type || (p->flags & AST_F_PATTERN) || p->Param.type->kind == AST_TypeFunc)
+            {
+                continue;
+            }
+            c->quiet++; // (the call's own check of its arguments reports what is wrong with them)
+            TypeId got = check_expr(c, a);
+            c->quiet--;
+            TypeId t = got == T_INT_LIT ? T_NONE : infer_var(c, home, p->Param.type, got, g->var[j]);
+            unknown |= got == T_NONE || got == T_EXTERN; // (a type this stage does not know)
+            if (t == T_NONE || t == T_EXTERN)
+            {
+                continue; // (an untyped number takes the type the others give)
+            }
+            if (*slot != T_NONE && union_type(c, *slot) &&
+                side_for(c, type_symbol(&c->ts, *slot), t) >= 0)
+            {
+                continue; // `vs.push("x")` on a vec of a union: the union's side
+            }
+            if (*slot != T_NONE && *slot != t)
+            {
+                ck_error(c, DIAG_GENERIC_VARIABLE_DIFFERS, a->tok, fn_name(fn),
+                         ck_text(home, g->var[j]->tok), ck_type(c, t), ck_type(c, *slot));
+                return 0;
+            }
+            *slot = t;
+        }
+        if (*slot == T_NONE && unknown)
+        {
+            ck_note_out(c, OUT_TYPEFNS); // an argument of a type not known here may give it
+            return 0;
+        }
+        if (*slot == T_NONE)
+        {
+            ck_error(c, DIAG_GENERIC_VARIABLE_UNGIVEN, at, fn_name(fn),
+                     ck_text(home, g->var[j]->tok), NULL, NULL);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
 {
-    TypeId types[GEN_PARAMS];
+    TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS];
     int ok = 1;
     for (uint32_t j = 0; j < g->n; j++)
@@ -435,6 +654,7 @@ Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
         }
         lens[j] = type_len(&c->ts, got);
     }
+    ok = ok && infer_variables(c, fn, g, args, at, types);
     return ok ? spec_made(c, fn, g, types, lens, at) : NULL;
 }
 
