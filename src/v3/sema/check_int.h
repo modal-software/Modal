@@ -72,6 +72,7 @@ typedef struct
     uint32_t spec; // 1 + the specialization whose body it is in (0: none): each has its own
     int8_t open;   // a name read where a side is open: 1 + that side (its field is `ref`)
     Sym *body;     // the node's target is read through its struct's nameless field, this one
+    uint8_t rollback; // `n, e := f()`: the arena the call takes goes back on an error (DEFINE_ROLLBACK)
 } NodeInfo;
 
 // Functions made once per type (generic.c, docs/comptime.md §3.2)
@@ -438,6 +439,10 @@ typedef struct
     int std_unseen; // ... and one of those that has not is std's: its facts are not here
 } FxSet;
 void fx_error_set(Ck *c, Sym *fn, FxSet *out);
+// the arena given back on an error (results.c notes the call, effects.c decides once the graph is
+// closed: does the callee, or one it calls, use a mutable module variable?)
+void fx_global(Ck *c); // the function being checked reads or writes a mutable module variable
+void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked);
 // `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
 void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
 void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);

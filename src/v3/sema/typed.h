@@ -18,6 +18,7 @@ const Mod *typed_mod(const Typed *t, uint32_t unit);
 
 // ---- nodes
 TypeId typed_type(const Typed *t, const Node *n); // T_NONE: not recorded
+int typed_rollback(const Typed *t, const Node *define); // `n, e := f()` gives its arena back on an error
 Sym *typed_ref(const Typed *t, const Node *n);    // the declaration a name or a member names
 int typed_known(const Typed *t, const Node *n, int64_t *value); // a size query that was answered
 
