@@ -953,7 +953,7 @@ static Callee callee_of(Lw *w, const Node *call)
             return r;
         }
         Sym *target = typed_target(w->t, s);
-        if (w->ct && target && target->kind == SYM_METHOD && target->len == 6 &&
+        if (target && target->kind == SYM_METHOD && target->len == 6 &&
             !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
         {
             r.kind = CALL_ASSERT;

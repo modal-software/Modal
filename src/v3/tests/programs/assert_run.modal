@@ -1,0 +1,17 @@
+-- assert in a function body runs in the program (v3-4g): true passes, false stops with the place
+-- and the call as written.
+print := import("std").io.print
+assert := import("std").assert
+
+slot(n: u32): u32 {
+    assert(n < 4)
+    return n * 2
+}
+
+main(): u8 {
+    print(slot(1), slot(3))
+    assert(slot(2) == 4)
+    print(slot(4))
+    print("never")
+    return 0
+}
