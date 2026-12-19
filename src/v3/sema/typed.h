@@ -46,7 +46,7 @@ int typed_side(const Typed *t, const Node *n);
 // ---- results that can fail
 int typed_fn_fails(Sym *fn);           // the result says `, error`
 int typed_fn_nil(Sym *fn);             // the result says `, nil`
-uint64_t typed_error_id(const Sym *s); // the number of an error's name: unique, never 0
+uint64_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name: unique, never 0
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
 // A name read where a side of a union is open (an arm of a match on it): 1 + the side; its field

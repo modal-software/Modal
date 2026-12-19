@@ -85,9 +85,9 @@ int typed_fn_nil(Sym *fn)
     return fn_nil(fn);
 }
 
-uint64_t typed_error_id(const Sym *s)
+uint64_t typed_error_id(const Typed *t, const Sym *s)
 {
-    return error_id(s);
+    return error_id(t->c, s);
 }
 
 // A name that stands for a type in an arm's pattern (`u64`, `text`, a struct); its type, or 0.

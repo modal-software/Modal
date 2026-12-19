@@ -1296,7 +1296,7 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
     Sym *target = typed_target(w->t, s);
     if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
     {
-        return konst_val(w, (int64_t)typed_error_id(target), T_ERROR); // an error's name
+        return konst_val(w, (int64_t)typed_error_id(w->t, target), T_ERROR); // an error's name
     }
     if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD))
     {
@@ -1839,7 +1839,7 @@ static Val lower_selector(Lw *w, const Node *n)
     Sym *ref = typed_ref(w->t, n);
     if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
     {
-        return konst_val(w, (int64_t)typed_error_id(ref), T_ERROR); // `util.bad`
+        return konst_val(w, (int64_t)typed_error_id(w->t, ref), T_ERROR); // `util.bad`
     }
     TypeId tt = typed_type(w->t, n->Selector.target);
     TypeId base = type_kind(w->ts, tt) == T_PTR ? (TypeId)type_ref(w->ts, tt) : tt;
@@ -2505,7 +2505,7 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
         Sym *r = typed_ref(w->t, e);
         if (r && r->kind == SYM_CONST && typed_value_type(w->t, r) == T_ERROR)
         {
-            *id = typed_error_id(r);
+            *id = typed_error_id(w->t, r);
             return EARM_NAME;
         }
         return EARM_VALUE;
@@ -2531,7 +2531,7 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
     Sym *target = r ? typed_target(w->t, r) : NULL;
     if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
     {
-        *id = typed_error_id(target);
+        *id = typed_error_id(w->t, target);
         return EARM_NAME;
     }
     return EARM_VALUE;
