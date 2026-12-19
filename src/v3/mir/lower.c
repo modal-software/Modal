@@ -888,6 +888,7 @@ typedef enum
     CALL_SYSPUT,
     CALL_ASSERT, // the compiler's own run: std's assert, as a stop
     CALL_SYSCALL, // std.sys.call
+    CALL_ANYCAST, // `point(a)` of an *any
     CALL_TYPEOF, // `typeof(x)`: x's descriptor
     CALL_TRAP,   // `trap(...)` and `panic(...)`: strings to the error output, then a stop
     CALL_OTHER
@@ -926,6 +927,8 @@ static TokenKind tok_kind(const Lw *w, uint32_t tok)
 {
     return (TokenKind)tok_at(w->f.m->unit.toks, tok)->kind;
 }
+
+static int is_any_ptr(Lw *w, TypeId t);
 
 // What a call is: one place decides it, for the reach pass and for the lowering alike.
 static Callee callee_of(Lw *w, const Node *call)
@@ -994,6 +997,12 @@ static Callee callee_of(Lw *w, const Node *call)
             return r;
         }
         Sym *target = typed_target(w->t, s);
+        if (((s->kind == SYM_STRUCT) || (target && target->kind == SYM_STRUCT)) && argc == 1 &&
+            is_any_ptr(w, typed_type(w->t, call->Call.args)))
+        {
+            r.kind = CALL_ANYCAST;
+            return r;
+        }
         if (target && target->kind == SYM_METHOD && target->len == 6 &&
             !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
         {
@@ -2171,6 +2180,17 @@ static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type)
 
 // ---- type descriptors: `typeof(x)` (std.type) ---------------------------------------------------
 
+// Is `t` std's `*any`: a reference that carries the descriptor of what it points to?
+static int is_any_ptr(Lw *w, TypeId t)
+{
+    if (type_kind(w->ts, t) != T_PTR)
+    {
+        return 0;
+    }
+    Sym *st = typed_struct_of(w->t, t);
+    return st && st->name && st->len == 3 && !memcmp(st->name, "any", 3) && typed_mod(w->t, st->unit)->in_std;
+}
+
 // Is `n` (parens skipped) a `typeof(x)` of a type known while compiling? Then `*t` is that type: x's
 // type, or the type x names. (An *any's is read at run time: not here.)
 static int typeof_static(Lw *w, const Node *n, TypeId *t)
@@ -2195,12 +2215,9 @@ static int typeof_static(Lw *w, const Node *n, TypeId *t)
     {
         at = type_find(w->ts, T_STRUCT, type_ref(w->ts, at)); // (the check made it)
     }
-    if (at == T_NONE || at == T_EXTERN || at == T_INT_LIT ||
-        (type_kind(w->ts, at) == T_PTR && typed_struct_of(w->t, at) &&
-         typed_struct_of(w->t, at)->name && typed_struct_of(w->t, at)->len == 3 &&
-         !memcmp(typed_struct_of(w->t, at)->name, "any", 3)))
+    if (at == T_NONE || at == T_EXTERN || at == T_INT_LIT || is_any_ptr(w, at))
     {
-        return 0;
+        return 0; // an *any's descriptor is read at run time
     }
     *t = at;
     return 1;
@@ -2877,9 +2894,32 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         TypeId t;
         if (!typeof_static(w, n, &t))
         {
-            unsupported(w, "typeof of an *any (read at run time)");
+            const Node *arg = n->Call.args;
+            if (!arg || arg->next || !is_any_ptr(w, typed_type(w->t, arg)))
+            {
+                unsupported(w, "typeof of a value this stage does not describe");
+            }
+            // an *any's: the address of its descriptor is its second word
+            Val a = lower_expr(w, arg, T_NONE);
+            uint32_t desc = reg_new(w);
+            emit(w, MIR_load, desc, a.reg, 0, 8);
+            return (Val){typed_type(w->t, n), desc, 0};
         }
         return lower_typeof_value(w, t, typed_type(w->t, n));
+    case CALL_ANYCAST:
+    {
+        // `point(a)`: the *point an *any holds; the program stops if it holds another type
+        const Node *arg = n->Call.args;
+        Val a = lower_expr(w, arg, T_NONE);
+        uint32_t desc = reg_new(w), id = reg_new(w), at = reg_new(w);
+        emit(w, MIR_load, desc, a.reg, 0, 8);
+        emit(w, MIR_load, id, desc, 0, 0);
+        TypeId to = typed_type(w->t, n);
+        uint32_t want = konst(w, (int64_t)type_ref(w->ts, to));
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, id, want, 0), 0, trap_label(w, 4, site_text(w, n->tok, "the *any holds another type")));
+        emit(w, MIR_load, at, a.reg, 0, 0);
+        return (Val){to, at, 0};
+    }
     }
     case CALL_SYSCALL:
         return lower_syscall(w, n);
@@ -2893,6 +2933,16 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
 static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
     TypeId nt = typed_type(w->t, n);
+    if (want != T_NONE && is_any_ptr(w, want) && type_kind(w->ts, nt) == T_PTR && !is_any_ptr(w, nt))
+    {
+        // a reference where an *any goes: the pair (address, descriptor of its type) in this frame
+        Val at = lower_expr(w, n, T_NONE);
+        Val desc = lower_typeof_value(w, (TypeId)type_ref(w->ts, nt), T_NONE);
+        uint32_t pair = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, 16, 8));
+        emit(w, MIR_store, 0, pair, at.reg, 0);
+        emit(w, MIR_store, 0, pair, desc.reg, 8);
+        return (Val){want, pair, 0};
+    }
     int side = typed_side(w->t, n);
     if (side && w->f.sided != n && want != T_NONE && !typed_is_union(w->t, nt) &&
         typed_is_union(w->t, want))

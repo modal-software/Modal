@@ -1,0 +1,40 @@
+-- *any: a reference with the descriptor of its type; typeof(a), T(a), a panic caught at a boundary
+print := import("std").io.print
+panic := import("std").panic
+any := import("std").any
+type := import("std").type
+
+pair: struct {
+    u64 a,
+    u64 b,
+}
+trio: struct {
+    u8 x,
+    pair p,
+    u32 z,
+}
+pid := typeof(pair).id
+tid := typeof(trio).id
+
+u64 weigh(a: *any) {
+    if typeof(a).id {
+        pid: return pair(a).a + pair(a).b
+        tid: return u64(trio(a).z)
+        _: return typeof(a).size
+    }
+}
+u64 force(a: *any): pair(a).b
+
+main(): u8 {
+    pair p = pair{ a: 1, b: 20 }
+    trio t = trio{ x: 1, p: p, z: 300 }
+    u32 n = 5
+    print(weigh(&p), weigh(&t), weigh(&n))
+    d := typeof(t.p)
+    print(d.size, d.fields, typeof(n).fields)
+    v, e := force(&t)
+    print(e.(panic.anytype: "wrong type", nil: "fine", _: "other"))
+    print(force(&p))
+    print(force(&n))
+    return 0
+}
