@@ -320,6 +320,17 @@ int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type,
 Sym *typed_next_clause(const Typed *t, Sym *fn)
 {
     Ck *c = t->c;
+    if (spec_of(c, fn)) // the check makes none for the next clause: it is the generic, which the
+    {                   // lowering refuses
+        for (Sym *s = fn->next_overload; s; s = s->next_overload)
+        {
+            if (s->kind == SYM_METHOD && !fn_is_literal(s))
+            {
+                return s;
+            }
+        }
+        return NULL;
+    }
     for (Sym *s = fn->next_overload; s; s = s->next_overload)
     {
         const Node *pa = fn_params(c, fn), *pb = fn_params(c, s);

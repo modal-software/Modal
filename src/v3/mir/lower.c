@@ -3693,6 +3693,10 @@ static void lower_function(Lw *w, uint32_t id)
 static void lower_function_in(Lw *w, uint32_t id)
 {
     Sym *sym = w->fns.data[id].sym;
+    if (typed_fn_is_generic(w->t, sym))
+    {
+        unsupported(w, "a generic function the check made no specialization of");
+    }
     const Mod *m = w->fns.data[id].m;
     const Node *f = typed_fn_node(sym);
     const Node *sig = f->kid[1];
