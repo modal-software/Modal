@@ -207,7 +207,8 @@ int typed_field_index(const Typed *t, Sym *st, const Sym *field)
 
 uint32_t typed_field_offset(const Typed *t, Sym *st, uint32_t index)
 {
-    if (st->flags & SYM_F_REGISTERS) // a register block: each field says where it is (`u8 dr @ 0x18`)
+    if (st->flags &
+        SYM_F_REGISTERS) // a register block: each field says where it is (`u8 dr @ 0x18`)
     {
         uint32_t i = 0;
         for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
@@ -336,4 +337,15 @@ int typed_union_index(const Typed *t, Sym *st, int side)
         idx++;
     }
     return -1;
+}
+
+Sym *typed_body(const Typed *t, const Node *n)
+{
+    const NodeInfo *i = ck_info(t->c, n, 0);
+    return i ? i->body : NULL;
+}
+
+Sym *typed_body_field(const Typed *t, TypeId type)
+{
+    return body_field(t->c, type);
 }

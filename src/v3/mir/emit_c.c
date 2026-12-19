@@ -26,7 +26,7 @@ static void emit_ops(FILE *out, int rt)
 #define MIR_EMIT_TYPE_EFF "void"
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
     if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt && strcmp(#name, "arg") != 0 &&                     \
-        strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0)                                                                \
+        strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0)                                 \
     {                                                                                              \
         fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(int64_t A, int64_t B, int64_t K)\n{\n    (void)A; (void)B; "    \
@@ -60,6 +60,8 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     }
     fprintf(out, "%s)", f->nargs ? "" : "void");
 }
+
+static uint8_t cur_grows; // the function being written grows the stack (see mir_emit_c_program)
 
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer)
@@ -127,16 +129,27 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
+        if (i->op == MIR_stack)
+        {
+            if (cur_grows && !by_pointer)
+            {
+                fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)i->k);
+            }
+            continue;
+        }
         if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
         {
-            fprintf(out, "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n      if (!setjmp(jb)) r%d = f%u(", i->d,
-                    (unsigned)i->k);
+            fprintf(out,
+                    "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n      if (!setjmp(jb)) "
+                    "r%d = f%u(",
+                    i->d, (unsigned)i->k);
             for (uint32_t n = 0; n < npend; n++)
             {
                 fprintf(out, "%sr%d", n ? ", " : "", pend[n]->a);
             }
-            fprintf(out, ");\n      else { r%d = 0; *(int64_t *)(uintptr_t)r%d = (int64_t)m_panic; }\n"
-                         "      m_jb = outer; }\n",
+            fprintf(out,
+                    ");\n      else { r%d = 0; *(int64_t *)(uintptr_t)r%d = (int64_t)m_panic; }\n"
+                    "      m_jb = outer; }\n",
                     i->d, i->a);
             npend = 0;
             continue;
@@ -145,8 +158,8 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         {
             // A tail call: the result goes straight to r0 and the function ends. Modal's loops
             // are recursion, so it must not grow the stack (M_TAIL is musttail). Only with the
-            // same prototype, and no argument that may point into this function's frame (the lowering says
-            // so: b is 1 on the call).
+            // same prototype, and no argument that may point into this function's frame (the
+            // lowering says so: b is 1 on the call).
             uint32_t j = pc + 1;
             int tail = 0;
             if (!by_pointer && i->b == 1 && npend == f->nargs && j < f->len &&
@@ -273,6 +286,24 @@ static const char trap_guard_text[] =
     "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n    mrt_flush();\n"
     "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
 
+// The guard of a recursion that grows the stack (as v2's: the end of the stack is found at the
+// first check; a frame needs its size and a margin).
+static const char stack_text[] =
+    "#include <sys/resource.h>\n"
+    "extern char **environ;\n"
+    "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
+    "__attribute__((cold, noinline)) static void m_stack_low(uintptr_t at, uint64_t k)\n{\n"
+    "    if (m_stack_end == UINTPTR_MAX)\n    {\n"
+    "        struct rlimit r; uintptr_t top = at, size = (uintptr_t)1 << 30;\n"
+    "        if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur < size) size = "
+    "(uintptr_t)r.rlim_cur;\n"
+    "        for (char **p = environ; p && *p; p++) if ((uintptr_t)*p > top) top = (uintptr_t)*p;\n"
+    "        m_stack_end = top - size + 65536 + 131072u;\n    }\n"
+    "    if (at < m_stack_end) m_trap(m_kinds[k], m_msgs[k]);\n}\n"
+    "#define M_STACK(need, k) do { uintptr_t sp = (uintptr_t)__builtin_frame_address(0); \\\n"
+    "    if (__builtin_expect(sp - (need) < m_stack_end, 0)) m_stack_low(sp - (need), (k)); } "
+    "while (0)\n";
+
 static void emit_c_string(FILE *out, const char *s)
 {
     fputc('"', out);
@@ -291,6 +322,101 @@ static void emit_c_string(FILE *out, const char *s)
         }
     }
     fputc('"', out);
+}
+
+// ---- which functions grow the stack: those with a call that is not a tail call into their own
+// cycle of the call graph (Tarjan's components).
+typedef struct
+{
+    const MirProgram *p;
+    uint32_t *index, *low, *comp, *stack, next, nstack, ncomp;
+    uint8_t *on;
+} Scc;
+
+static void scc_visit(Scc *s, uint32_t v)
+{
+    s->index[v] = s->low[v] = ++s->next;
+    s->stack[s->nstack++] = v;
+    s->on[v] = 1;
+    const MirFunc *f = &s->p->funcs[v];
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        uint16_t op = f->code[pc].op;
+        if (op != MIR_call && op != MIR_callg)
+        {
+            continue;
+        }
+        uint32_t t = (uint32_t)f->code[pc].k;
+        if (!s->index[t])
+        {
+            scc_visit(s, t);
+            s->low[v] = s->low[t] < s->low[v] ? s->low[t] : s->low[v];
+        }
+        else if (s->on[t])
+        {
+            s->low[v] = s->index[t] < s->low[v] ? s->index[t] : s->low[v];
+        }
+    }
+    if (s->low[v] == s->index[v])
+    {
+        uint32_t t;
+        do
+        {
+            t = s->stack[--s->nstack];
+            s->on[t] = 0;
+            s->comp[t] = s->ncomp;
+        } while (t != v);
+        s->ncomp++;
+    }
+}
+
+static uint8_t *stack_growers(const MirProgram *p)
+{
+    uint32_t n = p->nfuncs ? p->nfuncs : 1;
+    Scc s = {p, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
+    uint8_t *grows = calloc(n, 1);
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        if (!s.index[v])
+        {
+            scc_visit(&s, v);
+        }
+    }
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        const MirFunc *f = &p->funcs[v];
+        uint32_t npend = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *i = &f->code[pc];
+            if (i->op == MIR_arg)
+            {
+                npend++;
+                continue;
+            }
+            if (i->op != MIR_call && i->op != MIR_callg)
+            {
+                continue;
+            }
+            int tail = 0; // (as emit_fn decides it)
+            uint32_t j = pc + 1;
+            if (i->op == MIR_call && i->b == 1 && npend == f->nargs && j < f->len &&
+                f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d)
+            {
+                j++;
+                tail =
+                    j == f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len);
+            }
+            npend = 0;
+            grows[v] |= !tail && s.comp[v] == s.comp[(uint32_t)i->k];
+        }
+    }
+    free(s.index);
+    free(s.low);
+    free(s.comp);
+    free(s.stack);
+    free(s.on);
+    return grows;
 }
 
 void mir_emit_c_program(FILE *out, const MirProgram *p)
@@ -325,6 +451,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         fprintf(out, "%u,", p->kinds ? p->kinds[i] : 0);
     }
     fputs("0};\n", out);
+    fputs(stack_text, out);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
         fprintf(out, "static int64_t f%u(", i);
@@ -341,8 +468,8 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
             {
                 uint16_t op = p->funcs[i].code[pc].op;
-                if (op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int ||
-                    op == MIR_sk_bool || op == MIR_sk_str)
+                if (op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int || op == MIR_sk_bool ||
+                    op == MIR_sk_str)
                 {
                     sunk[p->funcs[i].code[pc].k] = 1;
                     any = 1;
@@ -369,9 +496,11 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     }
     emit_ops(out, 0);
     emit_ops(out, 1);
+    uint8_t *grows = stack_growers(p);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
         const MirFunc *f = &p->funcs[i];
+        cur_grows = grows[i];
         char name[24], twin[28];
         snprintf(name, sizeof(name), "f%u", i);
         snprintf(twin, sizeof(twin), "m2_f%u", i);
@@ -389,6 +518,8 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             fputs(";\n", out);
             emit_fn(out, f, name, storage, i, twin, 0);
             fputc('\n', out);
+            cur_grows =
+                grows[i] && f->nframe > 4096; // (the twin is entered from f: one check serves both)
             emit_fn(out, f, twin, storage, i, name, 0);
         }
         else
@@ -397,6 +528,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         }
         fputc('\n', out);
     }
+    free(grows);
     fputs("\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {

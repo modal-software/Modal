@@ -77,7 +77,7 @@ typedef struct
 {
     Sym *sym;
     TypeId type;
-    uint32_t off; // in m_bss
+    uint32_t off;   // in m_bss
     uint8_t inited; // its initial value is in the init function (lower_init)
 } Global;
 
@@ -93,8 +93,8 @@ struct Trap
 // `T, nil`: 0 or 1) in a block the caller owns: the value, then the word at `eoff`.
 typedef struct
 {
-    TypeId ret;       // the value's type (T_VOID: none; T_ERROR: the function gives just an error)
-    uint8_t two;      // value and word
+    TypeId ret;  // the value's type (T_VOID: none; T_ERROR: the function gives just an error)
+    uint8_t two; // value and word
     uint8_t fails, nil;
     uint32_t eoff, size; // of the block
 } Shape;
@@ -115,16 +115,18 @@ typedef struct
     int64_t placed_at; // where the last label was placed (+1; 0: none): the code before it stays
     Label end;
     Trap *traps;
-    Shape sh;                  // what this function gives back
-    const Node *handled;       // the call whose error the construct around it takes (no going up)
-    const Node *guard;         // the call that is a boundary: a stop below comes back as its error
-    const Node *def_stage;     // the stage that is the value of `n, e := ...`
+    Shape sh;              // what this function gives back
+    const Node *handled;   // the call whose error the construct around it takes (no going up)
+    const Node *guard;     // the call that is a boundary: a stop below comes back as its error
+    const Node *def_stage; // the stage that is the value of `n, e := ...`
     uint32_t last_block, last_e; // of the call just lowered: its block, its word
-    uint32_t stage_e;          // the error of the stage just lowered
-    const Node *sided;         // the node being given as a side of a union (not wrapped twice)
-    uint32_t result_into;      // the call being lowered is a tail: its result goes to this sret (0: none)
-    uint32_t last_d;           // the register the last call's value came in
-    VEC(uint32_t) boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
+    uint32_t stage_e;            // the error of the stage just lowered
+    const Node *sided;           // the node being given as a side of a union (not wrapped twice)
+    uint32_t
+        result_into; // the call being lowered is a tail: its result goes to this sret (0: none)
+    uint32_t last_d; // the register the last call's value came in
+    VEC(uint32_t)
+    boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
 } Fn;
 
 typedef struct
@@ -221,7 +223,7 @@ static int bits_of(TypeId t)
 static uint32_t size_of(Lw *w, TypeId t)
 {
     uint32_t n = typed_size(w->t, t);
-    if (!n)
+    if (!n && type_kind(w->ts, t) != T_STRUCT) // (an empty struct is a type of no bytes)
     {
         unsupported(w, "a type with no size");
     }
@@ -417,7 +419,8 @@ static void place(Lw *w, Label *l)
 }
 
 // A stop: the check jumps to a stub at the end of the function that says why.
-static Label *trap_label(Lw *w, int kind, const char *text) // kind: 1 division, 2 index, 5 unhandled
+static Label *trap_label(Lw *w, int kind,
+                         const char *text) // kind: 1 division, 2 index, 5 unhandled
 {
     Trap *t = REGION_NEW(LOWER, Trap, 1);
     label_init(&t->l);
@@ -687,7 +690,8 @@ static int is_word(Lw *w, uint32_t tok, const char *word)
 
 static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
 {
-    VEC_PUSH(LOWER, &w->f.vars, ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0}));
+    VEC_PUSH(LOWER, &w->f.vars,
+             ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0}));
     if (mut)
     {
         reg_mut(w, reg);
@@ -972,6 +976,16 @@ static Sym *out_put_method(Lw *w, TypeId t)
 static Shape shape_of(Lw *w, Sym *fn)
 {
     Shape sh = {typed_ret_type(w->t, fn), 0, typed_fn_fails(fn) != 0, typed_fn_nil(fn) != 0, 0, 0};
+    if (sh.ret == T_NONE) // `(a, b: u8): a + b`: the type of its body (3d)
+    {
+        const Node *f = typed_fn_node(fn);
+        const Node *body = f->kid[1] ? f->kid[1]->Sig.body : NULL;
+        if (body && f->kind == AST_FnLit && (f->flags & AST_F_ONELINE))
+        {
+            TypeId bt = typed_type(w->t, body);
+            sh.ret = bt == T_INT_LIT ? T_NONE : bt;
+        }
+    }
     if (sh.ret == T_NIL)
     {
         sh.ret = T_VOID; // `nil f()`: nothing is given
@@ -1351,6 +1365,32 @@ static Place field_place(Lw *w, const Node *n)
     return place_mem(b.r, b.off + off, ft);
 }
 
+// `parent` reads its target (a struct) through the nameless field: where that field is, and the
+// type of what it holds (the slice or the array, not a reference to it).
+static int body_of(Lw *w, const Node *parent, const Node *target, Place *out, TypeId *base)
+{
+    Sym *b = typed_body(w->t, parent);
+    if (!b)
+    {
+        return 0;
+    }
+    int idx = typed_field_index(w->t, b->owner, b);
+    uint32_t off = idx < 0 ? UINT32_MAX : typed_field_offset(w->t, b->owner, (uint32_t)idx);
+    TypeId ft = idx < 0 ? T_NONE : typed_field_type(w->t, b->owner, (uint32_t)idx);
+    Place s = struct_base(w, target);
+    if (off == UINT32_MAX || ft == T_NONE || s.reg)
+    {
+        unsupported(w, "a struct's body with no layout");
+    }
+    *out = place_mem(s.r, s.off + off, ft);
+    *base = ft;
+    if (type_kind(w->ts, ft) == T_PTR && is_slice(w, (TypeId)type_ref(w->ts, ft)))
+    {
+        *base = (TypeId)type_ref(w->ts, ft); // (a reference to a slice is the slice's two words)
+    }
+    return 1;
+}
+
 // The length of an array, a slice or a string, and the address its elements start at.
 typedef struct
 {
@@ -1361,7 +1401,7 @@ typedef struct
     const char *what; // for the message of a stop
 } Elems;
 
-static Elems elems_of(Lw *w, const Node *target)
+static Elems elems_of(Lw *w, const Node *parent, const Node *target)
 {
     TypeId tt = typed_type(w->t, target);
     Elems e = {0, 0, 0, 0, T_NONE, NULL};
@@ -1370,11 +1410,17 @@ static Elems elems_of(Lw *w, const Node *target)
     {
         base = (TypeId)type_ref(w->ts, tt);
     }
+    Place bp;
+    int in_body = body_of(w, parent, target, &bp, &base);
     e.elem = elem_type(w, base);
     if (type_kind(w->ts, base) == T_ARRAY)
     {
         Place p;
-        if (base == tt)
+        if (in_body)
+        {
+            p = bp;
+        }
+        else if (base == tt)
         {
             p = lower_place(w, target);
         }
@@ -1393,7 +1439,11 @@ static Elems elems_of(Lw *w, const Node *target)
     if (is_slice(w, base))
     {
         Place p;
-        if (base == tt)
+        if (in_body)
+        {
+            p = bp;
+        }
+        else if (base == tt)
         {
             p = lower_place(w, target);
         }
@@ -1423,12 +1473,13 @@ static Val slice_val(Lw *w, const Node *n)
     {
         unsupported(w, "a slice of this type");
     }
-    Elems e = elems_of(w, n->Index.target);
+    Elems e = elems_of(w, n, n->Index.target);
     Val k = lower_expr(w, n->Index.index, T_U64);
     int from = (n->aux & INDEX_FROM) != 0;
-    Label *stop = trap_label(w, 2, site_text(w, n->tok,
-                                          from ? "slice out of range (its start is past the end)"
-                                               : "slice out of range (its end is past the end)"));
+    Label *stop = trap_label(w, 2,
+                             site_text(w, n->tok,
+                                       from ? "slice out of range (its start is past the end)"
+                                            : "slice out of range (its end is past the end)"));
     uint32_t ptr = e.ptr, len;
     if (from)
     {
@@ -1451,7 +1502,7 @@ static Val slice_val(Lw *w, const Node *n)
 
 static Place index_place(Lw *w, const Node *n)
 {
-    Elems e = elems_of(w, n->Index.target);
+    Elems e = elems_of(w, n, n->Index.target);
     Val i = lower_expr(w, n->Index.index, T_U64);
     char what[96];
     const char *text = e.what;
@@ -1559,15 +1610,15 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
     emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
     for (const Node *f = n->StructLit.inits; f; f = f->next)
     {
-        if (f->aux == 2)
-        {
-            unsupported(w, "a nameless field");
-        }
-        // the field named by the token, among the struct's own
+        // the field named by the token, among the struct's own; a nameless value is the body's
         uint32_t tl;
         const char *name = typed_text(w->t, w->f.m, f->tok, &tl);
         Sym *field = NULL;
-        for (Sym *x = scope_find(st->members, name, tl); x; x = x->next)
+        if (f->aux == 2)
+        {
+            field = typed_body_field(w->t, t);
+        }
+        for (Sym *x = f->aux == 2 ? NULL : scope_find(st->members, name, tl); x; x = x->next)
         {
             if (x->kind == SYM_FIELD && x->owner == st && x->len == tl &&
                 !memcmp(x->name, name, tl))
@@ -1792,6 +1843,8 @@ static Val lower_selector(Lw *w, const Node *n)
     }
     TypeId tt = typed_type(w->t, n->Selector.target);
     TypeId base = type_kind(w->ts, tt) == T_PTR ? (TypeId)type_ref(w->ts, tt) : tt;
+    Place bp;
+    int in_body = !ref && body_of(w, n, n->Selector.target, &bp, &base);
     if (!ref && (is_slice(w, base) || type_kind(w->ts, base) == T_ARRAY))
     {
         if (is_word(w, n->tok, "len") && type_kind(w->ts, base) == T_ARRAY)
@@ -1799,7 +1852,11 @@ static Val lower_selector(Lw *w, const Node *n)
             return konst_val(w, type_len(w->ts, base), T_U64);
         }
         Place p;
-        if (base == tt)
+        if (in_body)
+        {
+            p = bp;
+        }
+        else if (base == tt)
         {
             p = lower_place(w, n->Selector.target);
         }
@@ -1840,7 +1897,8 @@ static uint32_t owned_copy(Lw *w, Val v)
 // The register that carries `v` as the parameter of type `pt`.
 static uint32_t as_argument(Lw *w, Val v, TypeId pt, int context)
 {
-    if (!is_mem(w, pt) || context) // (a context is a reference: the callee's writes reach the caller's)
+    if (!is_mem(w, pt) ||
+        context) // (a context is a reference: the callee's writes reach the caller's)
     {
         return v.reg;
     }
@@ -1963,7 +2021,8 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
             unsupported(w, "a parameter type this stage does not cover");
         }
         Val v;
-        int shared = 0; // an immutable value that this function owns, given to a parameter nobody writes
+        int shared =
+            0; // an immutable value that this function owns, given to a parameter nobody writes
         if (a && !(p->flags & (AST_F_CONTEXT | AST_F_MUT)) && is_mem(w, pt) && !is_slice(w, pt))
         {
             const Node *x = a;
@@ -2166,7 +2225,8 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
         {
             return zero_value(w, nt != T_NONE ? nt : want);
         }
-        return lower_struct_lit(w, n, w->f.sided == n && want != T_NONE ? want : typed_type(w->t, n));
+        return lower_struct_lit(w, n,
+                                w->f.sided == n && want != T_NONE ? want : typed_type(w->t, n));
     case AST_NumberLit:
         unsupported(w, "a number that is not an integer");
     default:
@@ -2374,8 +2434,8 @@ static void lower_result(Lw *w, const Node *expr)
         return;
     }
     if (x->kind == AST_Match && !is_error_stage(w, x) && x->Match.subject &&
-        (!(x->aux & MATCH_PARTIAL) || (!x->Match.subject->next &&
-                                       typed_is_union(w->t, typed_type(w->t, x->Match.subject)))))
+        (!(x->aux & MATCH_PARTIAL) ||
+         (!x->Match.subject->next && typed_is_union(w->t, typed_type(w->t, x->Match.subject)))))
     {
         lower_match_in(w, x, f->sh.ret, 0, 1);
         return;
@@ -2517,7 +2577,8 @@ static Val call_with_value(Lw *w, Sym *fn, Val v)
         w->f.nouts = n;
     }
     uint32_t d = reg_new(w);
-    emit(w, MIR_call, d, 0, !is_mem(w, sh.ret) && !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR, id);
+    emit(w, MIR_call, d, 0, !is_mem(w, sh.ret) && !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR,
+         id);
     if (is_mem(w, sh.ret))
     {
         return result;
@@ -2951,11 +3012,13 @@ static void write_value(Lw *w, const Node *a, Sink sk)
     }
     else if (t == T_BOOL)
     {
-        emit(w, sunk ? MIR_sk_bool : MIR_wr_bool, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
+        emit(w, sunk ? MIR_sk_bool : MIR_wr_bool, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0,
+             sk.put);
     }
     else if (t == T_U64)
     {
-        emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
+        emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0,
+             sk.put);
     }
     else if (type_is_int(t))
     {
@@ -3156,8 +3219,8 @@ static void lower_define_two(Lw *w, const Node *n)
         uint32_t tl;
         const char *name = typed_text(w->t, w->f.m, second->tok, &tl);
         char what[160];
-        snprintf(what, sizeof(what), "panic.unhandled: the error in '%.*s' is not handled",
-                 (int)tl, name);
+        snprintf(what, sizeof(what), "panic.unhandled: the error in '%.*s' is not handled", (int)tl,
+                 name);
         branch(w, MIR_br_if, e, 0, trap_label(w, 5, site_text(w, second->tok, what)));
     }
 }
@@ -3273,7 +3336,8 @@ static unsigned assign_scan_visit(const Node *n, unsigned depth, void *ctx)
 }
 
 // Does the body give the slice it walks another value? Then each element is read from the slice
-// as it is then, and checked against its length (v2: R96 leaves the check out only when nobody does).
+// as it is then, and checked against its length (v2: R96 leaves the check out only when nobody
+// does).
 static int body_reassigns(Lw *w, const Node *what, const Node *body)
 {
     while (what->kind == AST_ParenGroup)
@@ -3336,7 +3400,7 @@ static void lower_for(Lw *w, const Node *n)
     }
     else
     {
-        Elems e = elems_of(w, what);
+        Elems e = elems_of(w, n->For.head, what);
         int again = e.what && body_reassigns(w, what, n->For.body);
         uint32_t idx = reg_new(w), len = reg_new(w);
         reg_mut(w, idx);
@@ -3385,7 +3449,8 @@ static void lower_return(Lw *w, const Node *n)
     if (lit && lit->kind == AST_UnaryOp && w->f.m->unit.toks[lit->tok].kind == TOK_AMP &&
         lit->UnaryOp.operand->kind == AST_StructLit && lit->UnaryOp.operand->aux != 3)
     {
-        // `return &point{ ... }`: built in `self`, which is the result (v2's C backend does the same)
+        // `return &point{ ... }`: built in `self`, which is the result (v2's C backend does the
+        // same)
         Var *self = NULL;
         for (int i = (int)w->f.vars.len - 1; i >= 0 && !self; i--)
         {
@@ -3576,6 +3641,15 @@ static void lower_function(Lw *w, uint32_t id)
     begin(w, m, sym, nargs);
     w->f.ret = ret;
     w->f.sh = sh;
+    {
+        // a call cycle checks its stack at the entry (the emitter decides where it is needed)
+        w->f.m = m;
+        const char *text = site_text(w, f->tok, "the stack is full");
+        uint32_t msg = w->msgs.len;
+        VEC_PUSH(PROG, &w->msgs, text);
+        VEC_PUSH(PROG, &w->kinds, (uint8_t)7);
+        emit(w, MIR_stack, 0, 0, 0, msg);
+    }
     uint32_t next = 1;
     int patterned = 0;
     if (is_sret)
@@ -3622,7 +3696,8 @@ static void lower_function(Lw *w, uint32_t id)
     if (body)
     {
         ast_walk(body, boxed_visit, w);
-        // a parameter whose address is taken moves to memory (after the clause's tests, which read it)
+        // a parameter whose address is taken moves to memory (after the clause's tests, which read
+        // it)
         for (uint32_t i = 0; i < w->f.vars.len; i++)
         {
             Var *v = &w->f.vars.data[i];
@@ -3670,11 +3745,13 @@ static void lower_function(Lw *w, uint32_t id)
                 emit(w, MIR_arg, 0, i + 1, 0, i);
             }
             uint32_t d = reg_new(w);
-            int free_params = 1; // (the arguments are the parameters as they came, unless one is written)
+            int free_params =
+                1; // (the arguments are the parameters as they came, unless one is written)
             for (const Node *q = params; q; q = q->next)
             {
                 TypeId qt = typed_param_type(w->t, sym, q);
-                free_params &= !((q->flags & AST_F_MUT) && (is_mem(w, qt) || type_kind(w->ts, qt) == T_PTR));
+                free_params &=
+                    !((q->flags & AST_F_MUT) && (is_mem(w, qt) || type_kind(w->ts, qt) == T_PTR));
             }
             emit(w, MIR_call, d, 0, free_params, fn_index(w, nx));
             if (ret != T_VOID)
@@ -3803,8 +3880,9 @@ int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, 
     {
         funcs[i] = w.fns.data[i].mf;
     }
-    *out = (MirProgram){funcs,      w.fns.len,  init,      0,           w.data.data,
-                        w.data.len, w.data.len, w.bss_len, w.msgs.data, w.kinds.data, w.msgs.len};
+    *out = (MirProgram){funcs,       w.fns.len,    init,       0,
+                        w.data.data, w.data.len,   w.data.len, w.bss_len,
+                        w.msgs.data, w.kinds.data, w.msgs.len};
     if (stats)
     {
         *stats = (LowerStats){w.fns.len, w.insts, reached};

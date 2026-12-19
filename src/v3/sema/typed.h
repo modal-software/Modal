@@ -44,14 +44,18 @@ Sym *typed_next_clause(const Typed *t, Sym *fn);
 int typed_side(const Typed *t, const Node *n);
 
 // ---- results that can fail
-int typed_fn_fails(Sym *fn); // the result says `, error`
-int typed_fn_nil(Sym *fn);   // the result says `, nil`
+int typed_fn_fails(Sym *fn);           // the result says `, error`
+int typed_fn_nil(Sym *fn);             // the result says `, nil`
 uint64_t typed_error_id(const Sym *s); // the number of an error's name: unique, never 0
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
 // A name read where a side of a union is open (an arm of a match on it): 1 + the side; its field
 // is typed_ref. 0: none.
 int typed_opened(const Typed *t, const Node *n);
+// The target of this node is read through its struct's nameless field: that field. NULL: it is not.
+Sym *typed_body(const Typed *t, const Node *n);
+// The nameless field of a struct type (a literal's nameless value goes there), or NULL.
+Sym *typed_body_field(const Typed *t, TypeId type);
 // A union is a struct with a field per side (nil has none) and, last, the side word.
 int typed_is_union(const Typed *t, TypeId type);
 int typed_union_index(const Typed *t, Sym *st, int side); // side -1: the word; -1: nil's (none)

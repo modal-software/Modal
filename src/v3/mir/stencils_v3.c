@@ -381,3 +381,13 @@ void st_st32(char *f)
 #undef K
 }
 
+void st_stack(char *f)
+{
+#define K ((int64_t)(uintptr_t)H_K)
+    (void)0;
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+

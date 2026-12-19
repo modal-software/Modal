@@ -365,6 +365,9 @@ static const MirReloc relocs_st32[] = {
 };
 #define STENCIL_st32 {code_st32, 19, 3, relocs_st32}
 
+static const uint8_t code_stack[] = {};
+#define STENCIL_stack {code_stack, 0, 0, NULL}
+
 static const MirStencil mir_stencil_ret = STENCIL_ret;
 
 static const MirStencil mir_stencils[MIR__COUNT] = {
@@ -400,4 +403,5 @@ static const MirStencil mir_stencils[MIR__COUNT] = {
     [MIR_st8] = STENCIL_st8,
     [MIR_st16] = STENCIL_st16,
     [MIR_st32] = STENCIL_st32,
+    [MIR_stack] = STENCIL_stack,
 };

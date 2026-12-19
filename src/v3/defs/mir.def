@@ -73,6 +73,10 @@ MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, 0) // a direct C call f<k>(the args
 MIR_INST(callg, VAL, W, R, N, I, CTRL_RT, NO, 0) // the same, a boundary: a stop below comes back here, as 0 in d and its kind (m_panic) at the address A
 MIR_INST(copy, EFF, N, R, R, I, MEMW_RT, NO, __builtin_memcpy((void *)(uintptr_t)A, (const void *)(uintptr_t)B, (size_t)K))
 MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t)A, 0, (size_t)K))
+// The stack: a function that is in a call cycle checks, at its entry, that its frame fits (K: the
+// message "the stack is full" at its site; the C emitter writes the check where it is needed, the
+// others do nothing).
+MIR_INST(stack, EFF, N, N, N, I, NONE, NO, (void)0)
 MIR_INST(trap, EFF, N, N, N, I, CTRL_RT, NO, m_trap(m_kinds[K], m_msgs[K]))
 MIR_INST(wr_uint, EFF, N, R, N, N, MEMW_RT, NO, m_write_uint((uint64_t)A))
 MIR_INST(wr_int, EFF, N, R, N, N, MEMW_RT, NO, m_write_int(A))
