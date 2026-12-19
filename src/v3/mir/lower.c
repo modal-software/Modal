@@ -762,9 +762,15 @@ static int takes_count(Lw *w, Sym *fn, int argc)
     return argc == arity || (argc < arity && argc >= least_args(params));
 }
 
-// The definition a call names: the first of its overloads that takes that many arguments.
-static Sym *pick_overload(Lw *w, Sym *first, int argc)
+// The definition a call names: the one the check chose (it told them apart by their types), or
+// the only one of its overloads that takes that many arguments.
+static Sym *pick_overload(Lw *w, const Node *call, Sym *first, int argc)
 {
+    Sym *chosen = typed_ref(w->t, call);
+    if (chosen && chosen->kind == SYM_METHOD)
+    {
+        return chosen;
+    }
     Sym *found = NULL;
     for (Sym *s = first; s; s = s->next_overload)
     {
@@ -846,7 +852,7 @@ static Callee callee_of(Lw *w, const Node *call)
         Sym *target = typed_target(w->t, s);
         if (target && target->kind == SYM_METHOD)
         {
-            r.fn = pick_overload(w, target, argc);
+            r.fn = pick_overload(w, call, target, argc);
             r.kind = r.fn ? CALL_FN : CALL_OTHER;
         }
         return r;
@@ -856,7 +862,7 @@ static Callee callee_of(Lw *w, const Node *call)
         Sym *s = typed_ref(w->t, c);
         if (s && s->kind == SYM_METHOD)
         {
-            r.fn = pick_overload(w, s, argc);
+            r.fn = pick_overload(w, call, s, argc);
             r.kind = r.fn ? CALL_FN : CALL_OTHER;
             if (r.fn && r.fn->owner && (typed_fn_node(r.fn)->flags & AST_F_SELF))
             {
