@@ -400,6 +400,7 @@ Node *copy_node(const Node *n); // arms.c: a node with the same children, in no 
 void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
+int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)

@@ -1176,6 +1176,12 @@ static TypeId check_call(Ck *c, Node *n)
             if (ck_tok_is(c->m, tok, "load") || ck_tok_is(c->m, tok, "trap") ||
                 ck_tok_is(c->m, tok, "panic"))
             {
+                if (ck_tok_is(c->m, tok, "trap") && c->fn) // (v2: std's assert stops as `assert`, any other as `raised`)
+                {
+                    fx_panic(c, c->m->in_std && c->fn->len == 6 && memcmp(c->fn->name, "assert", 6) == 0
+                                    ? PANIC_ASSERT
+                                    : PANIC_RAISED);
+                }
                 ck_note_out(c, OUT_COMPTIME_CALL);
                 check_args(c, args, NULL, NULL, 0);
                 return T_EXTERN;
@@ -3505,6 +3511,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
     {
         *out = c->out;
     }
+    ct_release(c); // (v2 prints what the compile ran before the contract)
     if (sig)
     {
         sig_print(c);
@@ -3513,6 +3520,5 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
             printf("== end sig\n");
         }
     }
-    ct_release(c);
     return c->errors;
 }

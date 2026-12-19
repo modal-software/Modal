@@ -31,6 +31,7 @@ struct CtStore
 {
     CtEntry *tab; // open addressing by the symbol's address; a power of two
     uint32_t cap, used;
+    VEC(const Sym *) ran; // the functions a run for a value reached (--sig says so under each)
     VEC(uint8_t) held; // what the programs wrote while the compiler ran them: the build's output
 };
 
@@ -50,6 +51,31 @@ static struct CtStore *store(Ck *c)
 
 // The build's output is held until the compilation ends (v2 holds it too): the errors reach the
 // error output as they are found, this reaches the output after them.
+int ct_ran(const Ck *c, const Sym *fn)
+{
+    const struct CtStore *st = c->ct;
+    for (size_t i = 0; st && i < st->ran.len; i++)
+    {
+        if (st->ran.data[i] == fn)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void note_ran(Ck *c, const LowerCt *lc)
+{
+    struct CtStore *st = store(c);
+    for (uint32_t i = 0; i < lc->prog.nfuncs; i++)
+    {
+        if (lc->syms[i] && !ct_ran(c, lc->syms[i]))
+        {
+            VEC_PUSH(CHECK, &st->ran, lc->syms[i]);
+        }
+    }
+}
+
 void ct_release(Ck *c)
 {
     struct CtStore *st = c->ct;
@@ -331,6 +357,7 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
         region_release(&regions[REGION_EMIT], me);
         return;
     }
+    note_ran(c, &lc);
     MirVm vm;
     Journal j = {{0}};
     mir_vm_init(&vm, &lc.prog, r->steps, r->depth, (size_t)512 << 10);

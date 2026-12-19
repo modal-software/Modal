@@ -195,6 +195,8 @@ static const char *fn_kind(Ck *c, Sym *fn)
     return buf;
 }
 
+static void sig_effects_card(Ck *c, Sym *fn, const char *indent, int fx);
+
 // The effect card and the errors under a function's line.
 static void sig_effects(Ck *c, Sym *fn, const char *indent)
 {
@@ -203,6 +205,15 @@ static void sig_effects(Ck *c, Sym *fn, const char *indent)
     {
         return;
     }
+    sig_effects_card(c, fn, indent, fx);
+    if (ct_ran(c, fn))
+    {
+        printf("      ran while compiling, for a value the program uses (a module-level binding, a type, ...)\n");
+    }
+}
+
+static void sig_effects_card(Ck *c, Sym *fn, const char *indent, int fx)
+{
     printf("%seffects: %s\n", indent, fx_names_of(fx));
     FxSet set;
     fx_error_set(c, fn, &set);
