@@ -1,0 +1,36 @@
+-- The functions of the file that declares a type function are the methods of what it makes:
+-- `xs.set(v)` and `xs.(set: v)` are `set(&xs, v)`, given the place when the function asks for a
+-- reference first, as a method call would. A std struct made so (`vec`) is the same.
+
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+
+pair(T: type): struct {
+    T a
+    T b
+}
+
+nil set(p: *pair(T), v: T) {
+    p.a = v
+    p.b = v
+}
+T first(p: *pair(T)): p.a
+T sum(p: pair(T)): p.a + p.b
+
+holder: struct { pair(u16) at }
+
+main(): u8 {
+    pair(u8) x = {}
+    x.set(3)
+    x.(set: 4)
+    pair(u16) y = {}
+    y.set(500)
+    print(x.a, x.b, y.a, y.first(), x.sum(), y.(first))
+    h := holder{ at: y }
+    h.at.set(7)
+    arr: [2]pair(u8) = {}
+    arr[1].set(9)
+    print(h.at.b, arr[1].a, arr[0].a)
+    return 0
+}

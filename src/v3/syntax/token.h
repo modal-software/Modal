@@ -58,6 +58,17 @@ typedef struct
     uint32_t nl : 1; // first token on its line: how statements end without ';'
 } Token;
 
+// The `&` the checker makes for `xs.push(v)` (the call as it reads: push(&xs, v)) is a node of no
+// file's text: its token index is this one, and every read of a node's token goes through tok_at.
+#define TOK_SYNTH_AMP UINT32_MAX
+
+static inline const Token *tok_at(const Token *toks, uint32_t i)
+{
+    static const Token amp = {.start = 0, .len = 1, .kind = TOK_AMP, .match = 0, .nl = 0};
+    return i == TOK_SYNTH_AMP ? &amp : &toks[i];
+}
+
+
 _Static_assert(sizeof(Token) == 12, "Token must stay 12 bytes");
 
 typedef struct

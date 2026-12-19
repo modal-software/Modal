@@ -704,8 +704,12 @@ static int fill_contexts(Ck *c, Sym *fn, uint32_t at)
     return 1;
 }
 
-static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
+TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
 {
+    if (call->flags & AST_F_STAGED)
+    {
+        stage_by_address(c, call, first, T_NONE); // `xs.(push: v)` is push(&xs, v)
+    }
     Node *args = call->Call.args;
     int argc = count_list(args);
     Sym *fn;
@@ -1162,6 +1166,14 @@ static TypeId check_call(Ck *c, Node *n)
         Sym *s = struct_of(c, base);
         if (s)
         {
+            const Token *nt = ck_tok(c->m, name);
+            Sym *tf = scope_find(s->members, c->m->unit.src + nt->start, nt->len)
+                          ? NULL
+                          : typefn_function(c, base, name);
+            if (tf) // `xs.push(v)` of a pair(u8): push(&xs, v) of the file of the type function
+            {
+                return typefn_method_call(c, n, tf, base);
+            }
             Sym *member = find_member(c, s, name, 1);
             if (member && member->kind != SYM_METHOD)
             {
