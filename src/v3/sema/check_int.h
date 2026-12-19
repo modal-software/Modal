@@ -71,7 +71,6 @@ typedef struct
 #define CK_COVER_LEVELS 32
 typedef struct ResultUnion ResultUnion;
 typedef struct Ck Ck;
-extern Ck *ck_result; // the checker of the last check_set, for typed.c
 struct Ck
 {
     ModuleSet *ms;

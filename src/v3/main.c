@@ -65,12 +65,12 @@ static void unit_name(const char *path, Unit *u)
 
 // --emit-c and --run: the program lowered to MIR and written as C. A construct the lowering does
 // not cover yet is said on the error output, as `modal3: unsupported: <it>`, with status 78.
-static int emit_and_run(const char *c_path, int run, int fold, int stats)
+static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int stats)
 {
     MirProgram prog;
     LowerStats ls = {0};
     const char *why = NULL;
-    Typed *typed = typed_open(NULL);
+    Typed *typed = typed_open(checked);
     if (!typed || lower_program(typed, fold, &prog, &ls, &why))
     {
         fprintf(stderr, "modal3: unsupported: %s\n",
@@ -244,9 +244,10 @@ int main(int argc, char **argv)
         }
         modules_link(&ms);
         uint32_t out = 0;
+        Ck *checked = NULL;
         if (mode != RESOLVE && !ms.errors)
         {
-            check_set(&ms, &out, mode == SIG && !diag_count());
+            check_set(&ms, &out, mode == SIG && !diag_count(), &checked);
         }
         if (classify)
         {
@@ -254,7 +255,7 @@ int main(int argc, char **argv)
         }
         if ((mode == EMITC || mode == RUN) && !diag_status())
         {
-            return emit_and_run(path, mode == RUN, fold, stats);
+            return emit_and_run(checked, path, mode == RUN, fold, stats);
         }
         return diag_status();
     }

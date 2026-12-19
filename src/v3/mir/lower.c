@@ -98,10 +98,16 @@ typedef struct
     VEC(Var) vars;
     uint32_t scope_base;
     uint32_t nframe, fp, nargs, nouts, sret;
-    int dead; // what follows cannot run: nothing is emitted
+    int dead;          // what follows cannot run: nothing is emitted
+    int64_t placed_at; // where the last label was placed (+1; 0: none): the code before it stays
     Label end;
     Trap *traps;
 } Fn;
+
+typedef struct
+{
+    uint32_t off, len; // len 0: the slot is free
+} DataSlot;
 
 typedef struct
 {
@@ -115,6 +121,8 @@ typedef struct
     VEC(Global) globals;
     uint32_t bss_len;
     VEC(uint8_t) data;
+    DataSlot *data_tab; // the texts in `data`, by hash (open addressing, a power of two)
+    uint32_t data_cap, data_used;
     VEC(const char *) msgs;
     Fn f;
     uint32_t insts;
@@ -126,6 +134,14 @@ static _Noreturn void unsupported(Lw *w, const char *what)
 {
     w->why = what;
     longjmp(w->bail, 1);
+}
+
+// The same, naming the kind of the node that is not covered ("a statement: Match").
+static _Noreturn void unsupported_node(Lw *w, const char *what, const Node *n)
+{
+    static char text[96];
+    snprintf(text, sizeof(text), "%s: %s", what, ast_kinds[n->kind].name);
+    unsupported(w, text);
 }
 
 // ---- types --------------------------------------------------------------------------------------
@@ -342,7 +358,7 @@ static void place_as(Lw *w, Label *l, int loop)
     Fn *f = &w->f;
     int fall = !f->dead;
     if (f->code.len && f->code.data[f->code.len - 1].op == MIR_jump &&
-        l->chain == (int64_t)f->code.len - 1)
+        l->chain == (int64_t)f->code.len - 1 && f->placed_at != (int64_t)f->code.len + 1)
     {
         l->chain = f->code.data[f->code.len - 1].k; // a jump to the next instruction: not needed
         l->nrefs--;
@@ -350,6 +366,7 @@ static void place_as(Lw *w, Label *l, int loop)
         fall = 1;
     }
     l->pos = f->code.len;
+    f->placed_at = (int64_t)l->pos + 1;
     for (int64_t c = l->chain; c >= 0;)
     {
         int64_t next = f->code.data[c].k;
@@ -423,17 +440,50 @@ static uint32_t slot_addr(Lw *w, TypeId type)
 
 // ---- data ---------------------------------------------------------------------------------------
 
+static uint32_t data_hash(const uint8_t *p, uint32_t n)
+{
+    uint64_t h = 1469598103934665603ULL; // FNV-1a
+    for (uint32_t i = 0; i < n; i++)
+    {
+        h = (h ^ p[i]) * 1099511628211ULL;
+    }
+    return (uint32_t)(h ^ (h >> 32));
+}
+
+// The offset in m_data of a text; the same text twice is kept once.
 static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
 {
     if (len == 0)
     {
         return 0; // an empty text has no bytes to keep: any offset serves
     }
-    for (uint32_t at = 0; at + len <= w->data.len; at++) // an earlier string, or a part of one
+    if (w->data_used * 2 >= w->data_cap) // grow, and place the texts again
     {
-        if (!memcmp(w->data.data + at, bytes, len))
+        uint32_t cap = w->data_cap ? w->data_cap * 2 : 64;
+        DataSlot *tab = REGION_NEW(PROG, DataSlot, cap);
+        memset(tab, 0, sizeof(DataSlot) * cap);
+        for (uint32_t i = 0; i < w->data_cap; i++)
         {
-            return at;
+            DataSlot s = w->data_tab[i];
+            if (s.len)
+            {
+                uint32_t k = data_hash(w->data.data + s.off, s.len) & (cap - 1);
+                while (tab[k].len)
+                {
+                    k = (k + 1) & (cap - 1);
+                }
+                tab[k] = s;
+            }
+        }
+        w->data_tab = tab;
+        w->data_cap = cap;
+    }
+    uint32_t k = data_hash(bytes, len) & (w->data_cap - 1);
+    for (; w->data_tab[k].len; k = (k + 1) & (w->data_cap - 1))
+    {
+        if (w->data_tab[k].len == len && !memcmp(w->data.data + w->data_tab[k].off, bytes, len))
+        {
+            return w->data_tab[k].off;
         }
     }
     uint32_t at = w->data.len;
@@ -441,6 +491,8 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
     {
         VEC_PUSH(PROG, &w->data, bytes[i]);
     }
+    w->data_tab[k] = (DataSlot){at, len};
+    w->data_used++;
     return at;
 }
 
@@ -720,9 +772,15 @@ static int takes_count(Lw *w, Sym *fn, int argc)
     return argc == arity || (argc < arity && argc >= least_args(params));
 }
 
-// The definition a call names: the first of its overloads that takes that many arguments.
-static Sym *pick_overload(Lw *w, Sym *first, int argc)
+// The definition a call names: the one the check chose (it told them apart by their types), or
+// the only one of its overloads that takes that many arguments.
+static Sym *pick_overload(Lw *w, const Node *call, Sym *first, int argc)
 {
+    Sym *chosen = typed_ref(w->t, call);
+    if (chosen && chosen->kind == SYM_METHOD)
+    {
+        return chosen;
+    }
     Sym *found = NULL;
     for (Sym *s = first; s; s = s->next_overload)
     {
@@ -753,6 +811,7 @@ typedef struct
     Sym *fn;
     const Node *recv; // the value a method is called on (NULL: a function)
     TypeId to;        // a conversion: the type
+    int on_type;      // `rec.fill(x)`: called on a struct's name, its `self` is the zero value
 } Callee;
 
 static TypeId int_type_named(Lw *w, uint32_t tok)
@@ -778,7 +837,7 @@ static Callee callee_of(Lw *w, const Node *call)
 {
     const Node *c = call->Call.callee;
     int argc = count_nodes(call->Call.args);
-    Callee r = {CALL_OTHER, NULL, NULL, T_NONE};
+    Callee r = {CALL_OTHER, NULL, NULL, T_NONE, 0};
     if (c->kind == AST_Ident)
     {
         if (w->f.m->unit.toks[c->tok].kind == TOK_WRITE)
@@ -804,7 +863,7 @@ static Callee callee_of(Lw *w, const Node *call)
         Sym *target = typed_target(w->t, s);
         if (target && target->kind == SYM_METHOD)
         {
-            r.fn = pick_overload(w, target, argc);
+            r.fn = pick_overload(w, call, target, argc);
             r.kind = r.fn ? CALL_FN : CALL_OTHER;
         }
         return r;
@@ -814,11 +873,15 @@ static Callee callee_of(Lw *w, const Node *call)
         Sym *s = typed_ref(w->t, c);
         if (s && s->kind == SYM_METHOD)
         {
-            r.fn = pick_overload(w, s, argc);
+            r.fn = pick_overload(w, call, s, argc);
             r.kind = r.fn ? CALL_FN : CALL_OTHER;
             if (r.fn && r.fn->owner && (typed_fn_node(r.fn)->flags & AST_F_SELF))
             {
                 r.recv = c->Selector.target;
+                const Node *tg = c->Selector.target;
+                Sym *ts = tg->kind == AST_Ident ? typed_ref(w->t, tg) : NULL;
+                Sym *tt = ts ? typed_target(w->t, ts) : NULL;
+                r.on_type = tt && tt->kind == SYM_STRUCT && !var_find(w, tg->tok);
             }
         }
     }
@@ -859,6 +922,11 @@ static void reach(Lw *w, Sym *main_fn)
         {
             continue;
         }
+        Sym *nx = typed_next_clause(w->t, s); // (the clause a miss goes to)
+        if (nx)
+        {
+            fn_add(w, nx);
+        }
         w->f.m = w->fns.data[i].m;
         ReachCtx rc = {w, 0};
         ast_walk(f->kid[1], reach_visit, &rc);
@@ -868,6 +936,7 @@ static void reach(Lw *w, Sym *main_fn)
 // ---- expressions --------------------------------------------------------------------------------
 
 static Val lower_expr(Lw *w, const Node *n, TypeId want);
+static Val lower_match(Lw *w, const Node *n, TypeId want, int statement);
 static Place lower_place(Lw *w, const Node *n);
 static void lower_jump(Lw *w, const Node *cond, int when, Label *l);
 
@@ -884,6 +953,10 @@ static Global *global_of(Lw *w, Sym *s)
         {
             return &w->globals.data[i];
         }
+    }
+    if (typed_mod(w->t, s->unit)->provided)
+    {
+        unsupported(w, "a fact of the target (a compile-time value)");
     }
     TypeId t = typed_value_type(w->t, s);
     if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_INT_LIT || t == T_MODULE)
@@ -1256,6 +1329,31 @@ static Val bool_value(Lw *w, const Node *n)
     return (Val){T_BOOL, r, 0};
 }
 
+// A u64 against a signed number, by value: a negative number is below every u64.
+static uint32_t compare_u64_signed(Lw *w, TokenKind op, Val l, Val r)
+{
+    int swap = op == TOK_GT || op == TOK_GE; // `a > b` is `b < a`
+    Val x = swap ? r : l, y = swap ? l : r;
+    int x_u64 = x.type == T_U64;
+    int equal = op == TOK_LE || op == TOK_GE;
+    uint32_t sreg = x_u64 ? y.reg : x.reg;
+    uint32_t neg = op_val(w, MIR_lts, sreg, konst(w, 0), 0);
+    uint32_t base;
+    if (op == TOK_CMP || op == TOK_NEQ)
+    {
+        base = op_val(w, MIR_eq, x.reg, y.reg, 0);
+        uint32_t same = op_val(w, MIR_mul, op_val(w, MIR_not, neg, 0, 0), base, 0);
+        return op == TOK_CMP ? same : op_val(w, MIR_not, same, 0, 0);
+    }
+    base = op_val(w, equal ? MIR_leu : MIR_ltu, x.reg, y.reg, 0);
+    if (x_u64) // u64 < signed: false when the signed one is negative
+    {
+        return op_val(w, MIR_mul, op_val(w, MIR_not, neg, 0, 0), base, 0);
+    }
+    // signed < u64: true when the signed one is negative
+    return op_val(w, MIR_ne, op_val(w, MIR_add, neg, base, 0), konst(w, 0), 0);
+}
+
 static Val lower_binary(Lw *w, const Node *n, TypeId want)
 {
     TokenKind op = (TokenKind)w->f.m->unit.toks[n->tok].kind;
@@ -1303,7 +1401,7 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
         int uns = !is_signed(l.type) && !is_signed(r.type);
         if ((l.type == T_U64 || r.type == T_U64) && !uns)
         {
-            unsupported(w, "comparing a u64 with a signed number");
+            return (Val){T_BOOL, compare_u64_signed(w, op, l, r), 0};
         }
         if (type_kind(w->ts, l.type) == T_PTR || l.type == T_NIL)
         {
@@ -1451,7 +1549,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
         result = (Val){ret, slot_addr(w, ret), 1};
         args[n++] = result.reg;
     }
-    if (c.recv) // the method's `self`: the address of the struct it is called on
+    if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
+    {
+        args[n++] = zero_value(w, typed_struct_type(w->t, fn->owner)).reg;
+    }
+    else if (c.recv) // the method's `self`: the address of the struct it is called on
     {
         TypeId rt = typed_type(w->t, c.recv);
         if (type_kind(w->ts, rt) == T_PTR)
@@ -1467,9 +1569,9 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     const Node *a = call->Call.args;
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
         {
-            unsupported(w, "a parameter that is a pattern or a context");
+            unsupported(w, "a parameter that is a context");
         }
         TypeId pt = typed_param_type(w->t, fn, p);
         if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
@@ -1550,6 +1652,10 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
 static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
     TypeId nt = typed_type(w->t, n);
+    if (n->kind == AST_Match)
+    {
+        return lower_match(w, n, want, 0);
+    }
     if (nt == T_INT_LIT || (nt == T_NONE && n->kind == AST_NumberLit)) // (a default is not typed)
     {
         return coerce_literal(w, n, want);
@@ -1581,7 +1687,7 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
     case AST_NumberLit:
         unsupported(w, "a number that is not an integer");
     default:
-        unsupported(w, "this kind of expression");
+        unsupported_node(w, "an expression", n);
     }
 }
 
@@ -1619,6 +1725,248 @@ static void lower_jump(Lw *w, const Node *cond, int when, Label *l)
     }
     Val v = lower_expr(w, cond, T_BOOL);
     branch(w, when ? MIR_br_if : MIR_br_ifz, v.reg, 0, l);
+}
+
+// ---- matches ------------------------------------------------------------------------------------
+
+static void lower_stmt(Lw *w, const Node *n);
+static void lower_stmt_or_expr(Lw *w, const Node *r);
+
+typedef struct
+{
+    uint32_t reg;
+    TypeId type;
+} Subject;
+
+static int is_statement_node(const Node *r)
+{
+    int k = r->kind;
+    return k == AST_Block || k == AST_Return || k == AST_Assign || k == AST_FieldDecl ||
+           k == AST_If || k == AST_For;
+}
+
+// A text pattern: jumps to `miss` unless the string at `slice` (pointer, length) is that text.
+static void text_miss(Lw *w, uint32_t slice, const Node *pat, Label *miss)
+{
+    uint32_t len;
+    uint8_t *bytes = string_bytes(w, pat, &len);
+    if (len > 256)
+    {
+        unsupported(w, "a text pattern over 256 bytes");
+    }
+    uint32_t have = reg_new(w);
+    emit(w, MIR_load, have, slice, 0, 8);
+    branch(w, MIR_br_ifz, op_val(w, MIR_eq, have, konst(w, len), 0), 0, miss);
+    if (!len)
+    {
+        return;
+    }
+    uint32_t ptr = reg_new(w);
+    emit(w, MIR_load, ptr, slice, 0, 0);
+    for (uint32_t i = 0; i < len; i++)
+    {
+        uint32_t b = reg_new(w);
+        emit(w, MIR_ld8u, b, ptr, 0, i);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, b, konst(w, bytes[i]), 0), 0, miss);
+    }
+}
+
+// One column of an arm: jumps to `next` when the subject does not match the pattern.
+static void pattern_miss(Lw *w, const Node *pat, Subject sub, Label *next)
+{
+    if (pat->aux & PAT_ANY)
+    {
+        return;
+    }
+    if (pat->aux & PAT_COND)
+    {
+        lower_jump(w, pat->Pattern.lo, 0, next);
+        return;
+    }
+    if (pat->aux & PAT_NAME) // equal to the value of a name, compared by value
+    {
+        Val v = lower_expr(w, pat->Pattern.lo, sub.type);
+        Val s = {sub.type, sub.reg, 0};
+        uint32_t same;
+        if ((v.type == T_U64) != (sub.type == T_U64) && (is_signed(v.type) || is_signed(sub.type)))
+        {
+            same = compare_u64_signed(w, TOK_CMP, s, v);
+        }
+        else
+        {
+            same = op_val(w, MIR_eq, sub.reg, v.reg, 0);
+        }
+        branch(w, MIR_br_ifz, same, 0, next);
+        return;
+    }
+    TypedPattern tp;
+    if (sub.type == T_STR && (pat->aux & PAT_TEXT))
+    {
+        text_miss(w, sub.reg, pat, next);
+        return;
+    }
+    if (typed_pattern(w->t, w->f.m, pat, sub.type, &tp) && tp.kind != TP_TEXT &&
+        !(typed_side(w->t, pat)))
+    {
+        if (tp.kind == TP_VALUE)
+        {
+            branch(w, MIR_br_ifz, op_val(w, MIR_eq, sub.reg, konst(w, (int64_t)tp.lo), 0), 0, next);
+            return;
+        }
+        MirOp lt = is_signed(sub.type) ? MIR_lts : MIR_ltu;
+        branch(w, MIR_br_if, op_val(w, lt, sub.reg, konst(w, (int64_t)tp.lo), 0), 0, next);
+        branch(w, MIR_br_if, op_val(w, lt, konst(w, (int64_t)tp.hi), sub.reg, 0), 0, next);
+        return;
+    }
+    unsupported(w, typed_side(w->t, pat) ? "an arm on a side of a union"
+                                         : "an arm pattern this stage does not cover");
+}
+
+// A match as a statement (`want` T_VOID) or as a value of the type `want` (an unsized result
+// takes it). A match that is a function's whole body (no value written) tests the parameters and
+// returns what its arms give.
+static Val lower_match(Lw *w, const Node *n, TypeId want, int statement)
+{
+    TypeId rt = typed_type(w->t, n);
+    int on_params = n->Match.subject == NULL;
+    if (!statement && !on_params)
+    {
+        if (rt == T_INT_LIT || rt == T_NONE)
+        {
+            rt = type_is_int(want) && want != T_INT_LIT ? want : T_I64;
+        }
+        if (rt == T_VOID)
+        {
+            statement = 1;
+        }
+    }
+    Subject subs[16];
+    int ns = 0;
+    if (on_params)
+    {
+        for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
+        {
+            Var *v = (p->flags & AST_F_CONTEXT) ? NULL : var_find(w, p->tok);
+            if (v)
+            {
+                subs[ns++] = (Subject){v->reg, v->type};
+            }
+        }
+    }
+    else
+    {
+        for (const Node *v = n->Match.subject; v && ns < 16; v = v->next)
+        {
+            TypeId st = typed_type(w->t, v);
+            if (v->kind == AST_Match || st == T_VOID)
+            {
+                unsupported(w, "a stage on a stage");
+            }
+            Val sv = lower_expr(w, v, st == T_INT_LIT ? T_I64 : T_NONE);
+            if (sv.type == T_STR) // (the address of the slice: nothing writes it before the arms)
+            {
+                subs[ns++] = (Subject){sv.reg, sv.type};
+                continue;
+            }
+            if (is_mem(w, sv.type) || !(type_is_int(sv.type) || sv.type == T_BOOL))
+            {
+                unsupported(w, "a match on a value of this type");
+            }
+            // (a copy: an arm's body may assign the variable the subject came from)
+            uint32_t r = reg_new(w);
+            assign(w, r, sv.reg);
+            subs[ns++] = (Subject){r, sv.type};
+        }
+    }
+    uint32_t out = 0;
+    int to_mem = 0;
+    if (!statement && !on_params)
+    {
+        to_mem = is_mem(w, rt);
+        if (to_mem)
+        {
+            out = slot_addr(w, rt);
+        }
+        else
+        {
+            out = reg_new(w);
+            reg_mut(w, out);
+        }
+    }
+    Label end;
+    label_init(&end);
+    for (const Node *arm = n->Match.arms; arm; arm = arm->next)
+    {
+        Label next;
+        label_init(&next);
+        const Node *pat = arm->Arm.patterns;
+        if (!(pat && !pat->next && (pat->aux & PAT_ANY)) || arm->aux) // not a lone `_`
+        {
+            int k = 0;
+            for (; pat; pat = pat->next, k++)
+            {
+                if (k >= ns)
+                {
+                    unsupported(w, "an arm with more patterns than values");
+                }
+                pattern_miss(w, pat, subs[k], &next);
+            }
+        }
+        uint32_t saved = w->f.vars.len;
+        const Node *r = arm->Arm.result;
+        if (on_params)
+        {
+            if (is_statement_node(r) || w->f.ret == T_VOID)
+            {
+                lower_stmt_or_expr(w, r);
+            }
+            else
+            {
+                Val v = lower_expr(w, r, w->f.ret);
+                if (is_mem(w, w->f.ret))
+                {
+                    copy_mem(w, w->f.sret, v.reg, size_of(w, w->f.ret));
+                }
+                else
+                {
+                    assign(w, 0, v.reg);
+                }
+                jump(w, &w->f.end);
+            }
+        }
+        else if (statement || is_statement_node(r))
+        {
+            lower_stmt_or_expr(w, r);
+        }
+        else
+        {
+            Val v = lower_expr(w, r, rt);
+            if (to_mem)
+            {
+                copy_mem(w, out, v.reg, size_of(w, rt));
+            }
+            else
+            {
+                assign(w, out, v.reg);
+            }
+        }
+        w->f.vars.len = saved;
+        if (arm->next || (n->aux & MATCH_PARTIAL))
+        {
+            jump(w, &end);
+        }
+        place(w, &next);
+    }
+    if ((n->aux & MATCH_PARTIAL) && !statement && !on_params) // what no arm takes passes on
+    {
+        if (ns != 1 || to_mem)
+        {
+            unsupported(w, "a stage that passes this value on");
+        }
+        assign(w, out, subs[0].reg);
+    }
+    place(w, &end);
+    return to_mem ? (Val){rt, out, 1} : statement || on_params ? void_val() : (Val){rt, out, 0};
 }
 
 // ---- print --------------------------------------------------------------------------------------
@@ -1694,6 +2042,19 @@ static void lower_print(Lw *w, const Node *call, int newline)
 // ---- statements ---------------------------------------------------------------------------------
 
 static void lower_stmt(Lw *w, const Node *n);
+
+// An arm's result that is a statement, or an expression whose value nobody takes.
+static void lower_stmt_or_expr(Lw *w, const Node *r)
+{
+    if (is_statement_node(r) || r->kind == AST_Match)
+    {
+        lower_stmt(w, r);
+    }
+    else
+    {
+        lower_expr(w, r, T_NONE);
+    }
+}
 
 static void lower_block(Lw *w, const Node *block)
 {
@@ -1906,8 +2267,11 @@ static void lower_stmt(Lw *w, const Node *n)
     case AST_Call:
         lower_expr(w, n, T_NONE);
         break;
+    case AST_Match:
+        lower_match(w, n, T_VOID, 1);
+        break;
     default:
-        unsupported(w, "this kind of statement");
+        unsupported_node(w, "a statement", n);
     }
 }
 
@@ -1969,6 +2333,44 @@ static MirFunc finish(Lw *w)
     return mf;
 }
 
+// A clause's patterns: a parameter that does not match jumps to `miss`.
+static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
+{
+    uint32_t reg = 1 + (is_mem(w, w->f.ret) ? 1 : 0) +
+                   (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
+    for (const Node *p = params; p; p = p->next, reg++)
+    {
+        if (!(p->flags & AST_F_PATTERN))
+        {
+            continue;
+        }
+        TypeId pt = typed_param_type(w->t, sym, p);
+        TypedPattern pat;
+        if (pt == T_STR && (p->aux & PAT_TEXT))
+        {
+            text_miss(w, reg, p, miss);
+            continue;
+        }
+        if (!typed_pattern(w->t, w->f.m, p, pt, &pat) || pat.kind == TP_TEXT)
+        {
+            unsupported(w, "a clause pattern this stage does not cover");
+        }
+        int sg = is_signed(pt);
+        if (pat.kind == TP_VALUE)
+        {
+            uint32_t same = op_val(w, MIR_eq, reg, konst(w, (int64_t)pat.lo), 0);
+            branch(w, MIR_br_ifz, same, 0, miss);
+            continue;
+        }
+        // a range, both ends included: below the low end or above the high one is a miss
+        MirOp lt = sg ? MIR_lts : MIR_ltu;
+        uint32_t below = op_val(w, lt, reg, konst(w, (int64_t)pat.lo), 0);
+        branch(w, MIR_br_if, below, 0, miss);
+        uint32_t above = op_val(w, lt, konst(w, (int64_t)pat.hi), reg, 0);
+        branch(w, MIR_br_if, above, 0, miss);
+    }
+}
+
 static void lower_function(Lw *w, uint32_t id)
 {
     Sym *sym = w->fns.data[id].sym;
@@ -1993,6 +2395,7 @@ static void lower_function(Lw *w, uint32_t id)
     begin(w, m, sym, nargs);
     w->f.ret = ret;
     uint32_t next = 1;
+    int patterned = 0;
     if (is_sret)
     {
         w->f.sret = next++;
@@ -2003,16 +2406,26 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
-        if ((p->flags & (AST_F_PATTERN | AST_F_CONTEXT)) || !p->Param.type)
+        if ((p->flags & AST_F_CONTEXT) || !p->Param.type)
         {
-            unsupported(w, "a parameter that is a pattern or a context");
+            unsupported(w, "a parameter that is a context");
         }
         TypeId pt = typed_param_type(w->t, sym, p);
         if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
         {
             unsupported(w, "a parameter type this stage does not cover");
         }
+        if (p->flags & AST_F_PATTERN) // a clause: the test comes after the parameters are known
+        {
+            patterned = 1;
+        }
         var_push(w, p->tok, pt, next++, is_mem(w, pt), (p->flags & AST_F_MUT) != 0);
+    }
+    Label miss;
+    label_init(&miss);
+    if (patterned)
+    {
+        pattern_tests(w, sym, params, &miss);
     }
     const Node *body = sig ? sig->Sig.body : NULL;
     if (body && (f->flags & AST_F_ONELINE))
@@ -2037,6 +2450,33 @@ static void lower_function(Lw *w, uint32_t id)
     else if (body)
     {
         lower_stmt(w, body);
+    }
+    if (patterned) // what no pattern of this clause takes goes to the next with the same arguments
+    {
+        Sym *nx = typed_next_clause(w->t, sym);
+        if (!nx) // the last clause: a miss ends the function with nothing returned
+        {
+            place(w, &miss);
+        }
+        else
+        {
+            jump(w, &w->f.end);
+            place(w, &miss);
+        }
+        if (nx && !w->f.dead)
+        {
+            for (uint32_t i = 0; i < nargs; i++)
+            {
+                emit(w, MIR_arg, 0, i + 1, 0, i);
+            }
+            uint32_t d = reg_new(w);
+            emit(w, MIR_call, d, 0, 0, fn_index(w, nx));
+            if (ret != T_VOID)
+            {
+                emit(w, MIR_move, 0, d, 0, 0);
+                fact(w, 0, 0, 0);
+            }
+        }
     }
     w->fns.data[id].mf = finish(w);
     region_release(LOWER, mark);
