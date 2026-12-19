@@ -82,8 +82,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
                 OUT_VIEWS; // `[n]T buf`: std/local.modal is loaded when one is declared (R58)
         }
         break;
-    case AST_TypefnDecl:
-    case AST_TypeApply:
     case AST_TypeExpr:
         c->mask |= OUT_TYPEFNS;
         break;

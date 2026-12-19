@@ -68,6 +68,9 @@ static inline int is_self_name(const Resolver *r, uint32_t tok)
     return t->len == 4 && memcmp(r->u->src + t->start, "self", 4) == 0;
 }
 
+// The struct a type function gives (typefn.c); the symbol is returned, its members declared.
+Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl);
+
 // The parameters of a callable declaration (a method, or `name := (params) T { }`).
 Node *callable_params(const Node *decl);
 // The result type of a callable declaration; NULL when it has none.

@@ -185,8 +185,9 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         return type_make(ts, T_FUNC, 0);
     case AST_Side:
         return T_U64;
+    case AST_TypeApply: // `pair(u8)`
+        return typefn_apply(c, home, tn, owner, loud);
     case AST_TypeExpr:
-    case AST_TypeApply:
         ck_note_out(c, OUT_TYPEFNS);
         return T_NONE;
     case AST_TypeUnion: // `: A, B, nil`
@@ -237,6 +238,11 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         {
             return T_EXTERN;
         }
+        TypeId given = typefn_bound(c, home, owner, tok);
+        if (given != T_NONE)
+        {
+            return given; // `T` in a struct a type function made: the type given
+        }
         TypeId prim = prim_type(home, tok);
         if (prim != T_NONE)
         {
@@ -268,7 +274,13 @@ TypeId resolve_type(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud)
         }
         if (s && s->kind == SYM_TYPEFN)
         {
-            ck_note_out(c, OUT_TYPEFNS);
+            if (loud)
+            {
+                Mod *saved = c->m;
+                c->m = home;
+                ck_error(c, DIAG_TYPE_FUNCTION_BARE, tok, ck_text(home, tok), NULL, NULL, NULL);
+                c->m = saved;
+            }
             return T_NONE;
         }
         if (s && s->kind == SYM_IMPORT) // `gpoint := import("./geo").shapes.point`: a struct
@@ -357,7 +369,12 @@ int fn_is_generic(Ck *c, Sym *fn)
             continue;
         }
         TypeId pt = param_type(c, home, p, fn->owner, 0);
-        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE)
+        if (pt == T_NONE || t->kind == AST_TypeFunc || type_kind(&c->ts, pt) == T_SLICE ||
+            (!home->in_std &&
+             (type_has_variable(c, home, t) ||
+              (type_kind(&c->ts, pt) == T_STRUCT && type_symbol(&c->ts, pt)->len == 4 &&
+               !memcmp(type_symbol(&c->ts, pt)->name, "type", 4) &&
+               home_of(c, type_symbol(&c->ts, pt))->in_std)))) // a `T: type` parameter
         {
             generic = 1; // `xs: []T` is an array of the length each call has
             break;
