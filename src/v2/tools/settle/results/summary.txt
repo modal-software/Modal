@@ -1,0 +1,41 @@
+# EXP-13 (19/12/2026). Host: AMD Ryzen 3 3200G, 4 cores, shared (load 5 to 17), Linux 7.3; native backend of this tree. Times: CPU time of the product (CLOCK_PROCESS_CPUTIME_ID), per n the best of the runs; one sweep of 14 sizes.
+# sweep, 1 call per n, 8 runs (settle.sh 8):
+    n      ijk      ikj   oracle   sel:pow2   sel:n/64      sel:n
+  256       28       21       21       29a      30a      29a
+  384       68       70       68       71b      63a      63a
+  448      102      112      102      111b      99a      99a
+  496      141      154      141      149b     153b     141a
+  500      165      157      157      157b     161a     146a
+  504      158      160      158      163b     158a     151a
+  508      177      164      164      164b     167a     177a
+  512      398      170      170      413a     392a     408a
+  516      158      173      158      173b     172b     152a
+  520      153      178      153      176b     178b     154a
+  528      160      184      160      183b     187b     165a
+  576      213      247      213      241b     241a     238a
+  640      427      336      336      337b     469a     459a
+  768     1380      583      583      583b    1370a    1357a
+total ijk 3728  ikj 2709  oracle 2584
+selector pow2: 2950 ms = +14.1% over the oracle, +8.9% over the best fixed order
+selector n/64: 3838 ms = +48.5% over the oracle, +41.7% over the best fixed order
+selector n: 3739 ms = +44.7% over the oracle, +38.0% over the best fixed order
+
+# 10 calls per n, 3 runs (REPS=10 VARS='1_0 2_0 0_0 0_2' settle.sh 3):
+    n      ijk      ikj   oracle   sel:pow2      sel:n
+  256      290      210      210      218a     221a
+  384      707      706      706      714b     727a
+  448     1050     1139     1050     1128b    1002a
+  496     1428     1533     1428     1525b    1363a
+  500     1657     1571     1571     1573b    1417a
+  504     1639     1621     1621     1608b    1421a
+  508     1836     1670     1670     1655b    1669a
+  512     4143     1705     1705     1920a    1918a
+  516     1756     1751     1751     1773b    1789a
+  520     1579     1782     1579     1812b    1616a
+  528     1755     1870     1755     1867b    1675a
+  576     2398     2423     2398     2471b    2509a
+  640     4306     3337     3337     3372b    3591a
+  768    13875     5842     5842     5850b    6675a
+total ijk 38421  ikj 27161  oracle 26625
+selector pow2: 27486 ms = +3.2% over the oracle, +1.2% over the best fixed order
+selector n: 27591 ms = +3.6% over the oracle, +1.6% over the best fixed order
