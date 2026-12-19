@@ -230,8 +230,8 @@ void sig_print(Ck *c)
                            (s->flags & SYM_F_MUT) ? "  (writable)" : "");
                     c->m = saved;
                 }
-                else // a method, or an error a module names (`division: error`)
-                {
+                else if (s->kind == SYM_METHOD || s->decl->kind == AST_FieldDecl)
+                { // a function, or an error a module names (`division: error`)
                     sig_line_of(c, u, s->owner ? "    " : "  ", s->decl);
                 }
             }

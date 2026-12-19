@@ -235,7 +235,7 @@ extern const char the_result[]; // the place a returned value goes
 Local *local_named(Ck *c, const Node *id);
 int holds_array(Ck *c, TypeId t);
 int vw_carries_type(Ck *c, TypeId t); // a view, a reference, or a struct that holds one
-int view_flows(Ck *c, Sym *fn);      // a call of fn may give back or keep what it is given
+int view_flows(Ck *c, Sym *fn);       // a call of fn may give back or keep what it is given
 void dies_mark(Ck *c, Local *l, int kind);
 void dies_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
 void heap_kept(Ck *c, const Node *e, TypeId want, const char *where);

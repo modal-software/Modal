@@ -632,7 +632,8 @@ static unsigned flows_visit(const Node *n, unsigned depth, void *ctx)
                    ck_tok(f->home, callee->tok)->len == f->fn->len &&
                    !memcmp(f->home->unit.src + ck_tok(f->home, callee->tok)->start, f->fn->name,
                            f->fn->len);
-        if (!self)
+        int convert = callee->kind == AST_Ident && prim_type(f->home, callee->tok) != T_NONE;
+        if (!self && !convert) // (`u64(x)` makes a number)
         {
             f->flows = 1;
         }
@@ -708,9 +709,10 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
             continue;
         }
         const Node *viewed_at, *ident;
-        if (fn && (kept_view_of(c, a, pt, &viewed_at) ||
-                   (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
-                    immutable_root(c, a->UnaryOp.operand, &ident))) &&
+        if (fn &&
+            (kept_view_of(c, a, pt, &viewed_at) ||
+             (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
+              immutable_root(c, a->UnaryOp.operand, &ident))) &&
             view_flows(c, fn))
         {
             // A view of memory that ends with this function, or a reference to an immutable

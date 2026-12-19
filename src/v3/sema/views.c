@@ -261,7 +261,8 @@ static void view_error(Ck *c, Local *l, const Node *at, const char *where, const
     if (place)
     {
         ck_error(c, DIAG_VIEW_PLACE, at->tok, head, ck_text(c->m, place->tok), it, r);
-        if (l->dies == DIES_LOCAL) // (v2 says it twice: the slice views the array, and refers to it)
+        if (l->dies ==
+            DIES_LOCAL) // (v2 says it twice: the slice views the array, and refers to it)
         {
             ck_error_late(c, DIAG_VIEW_PLACE_REF, at->tok, r, ck_text(c->m, place->tok));
         }
