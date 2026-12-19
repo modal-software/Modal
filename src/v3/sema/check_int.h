@@ -367,6 +367,7 @@ int fn_is_literal(const Sym *fn);
 // ---- functions made once per type (generic.c)
 GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not (yet) one made once per type at its calls
 const Spec *spec_of(const Ck *c, const Sym *fn); // the specialization a symbol is, or NULL
+Sym *spec_sym(const Ck *c, uint32_t i); // the i-th specialization made, in the order they were
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
 int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave
 int spec_length_param(const Spec *sp, const Mod *home, const Node *param); // `xs: []T`: an array of its length
@@ -449,6 +450,24 @@ void fx_error_set(Ck *c, Sym *fn, FxSet *out);
 // closed: does the callee, or one it calls, use a mutable module variable?)
 void fx_global(Ck *c); // the function being checked reads or writes a mutable module variable
 void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked);
+// the kind effects (docs/comptime.md §2): what a function does that its callers do too
+enum
+{
+    FX_PRINTS = 1,    // print, write, std.sys.put, an `out`
+    FX_DEVICE = 2,    // a device register
+    FX_GLOBAL = 4,    // a mutable module-level variable, read or written
+    FX_ALLOCATES = 8, // it takes the `arena` context
+    FX_ERROR = 16,    // an error can come back from it
+    FX_STOPS = 32,    // a panic can end the program from it
+    FX_SYSTEM = 64,   // a system call (std.sys.call)
+    FX_KIND = FX_PRINTS | FX_DEVICE | FX_GLOBAL | FX_SYSTEM,
+};
+void fx_note(Ck *c, int fx, uint32_t tok);   // the function being checked has it, first met here
+int fx_kinds(Ck *c, Sym *fn);                // its kind effects and its callees', -1: not checked here
+int fx_effects(Ck *c, Sym *fn);              // ... and the errors and panics that come back
+const char *fx_names_of(int fx);             // "prints, error" or "none"
+const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
+
 // `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
 void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
 void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);

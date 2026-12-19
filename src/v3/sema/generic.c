@@ -47,6 +47,11 @@ static Mod *home_of_fn(const Ck *c, const Sym *fn)
 
 static const Node *length_slice(const Mod *home, const Node *param);
 
+Sym *spec_sym(const Ck *c, uint32_t i)
+{
+    return c->specs.data[i]->fn;
+}
+
 const Spec *spec_of(const Ck *c, const Sym *fn)
 {
     return fn && fn->spec ? c->specs.data[fn->spec - 1] : NULL;

@@ -160,14 +160,120 @@ static int is_config(const Node *d)
            !ast_import_root(d->Define.value);
 }
 
-static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl)
+// One line of a contract: the signature, then its kind in a column (two spaces at least).
+static void sig_line(const char *indent, const char *sig, const char *kind)
+{
+    int w = printf("%s%s", indent, sig);
+    if (*kind)
+    {
+        printf("%*s%s", w <= 38 ? 40 - w : 2, "", kind);
+    }
+    putchar('\n');
+}
+
+static const char *const panic_names[] = {"division",  "index",  "assert", "anytype",
+                                          "unhandled", "raised", "stack"};
+
+// A function's kind as `--sig` prints it: "both", "run time  (prints, at util.modal:8)", "" when its
+// body was not checked here.
+static const char *fn_kind(Ck *c, Sym *fn)
+{
+    int k = fx_kinds(c, fn);
+    if (k < 0)
+    {
+        return "";
+    }
+    k &= FX_KIND;
+    if (!k)
+    {
+        return "both";
+    }
+    // the reason given: output first, then a device, then a system call, then a variable
+    int fx = k & FX_PRINTS ? FX_PRINTS : k & FX_DEVICE ? FX_DEVICE : k & FX_SYSTEM ? FX_SYSTEM : FX_GLOBAL;
+    char *buf = REGION_NEW(CHECK, char, 420);
+    snprintf(buf, 420, "run time  (%s)", fx_reason(c, fn, fx));
+    return buf;
+}
+
+// The effect card and the errors under a function's line.
+static void sig_effects(Ck *c, Sym *fn, const char *indent)
+{
+    int fx = fx_effects(c, fn);
+    if (fx < 0)
+    {
+        return;
+    }
+    printf("%seffects: %s\n", indent, fx_names_of(fx));
+    FxSet set;
+    fx_error_set(c, fn, &set);
+    if (set.panics || set.n || set.any)
+    {
+        printf("      errors: "); // (v2 puts it under a specialization's line at the function's depth)
+        const char *sep = "";
+        for (uint32_t i = 0; i < set.n; i++)
+        {
+            if (set.names[i])
+            {
+                printf("%s%.*s", sep, (int)set.names[i]->len, set.names[i]->name);
+            }
+            else
+            {
+                printf("%spanic.%s", sep, panic_names[set.ids[i] - 1]);
+            }
+            sep = ", ";
+        }
+        for (int k = 0; k < 7; k++)
+        {
+            if (set.panics & (1u << k))
+            {
+                printf("%spanic.%s", sep, panic_names[k]);
+                sep = ", ";
+            }
+        }
+        if (set.any)
+        {
+            printf("%san error it holds", sep);
+        }
+        putchar('\n');
+    }
+}
+
+// A specialization as it was made: `first(type, u32, u32): u32`.
+static void spec_text(Ck *c, Sym *fn, char *buf, size_t cap)
+{
+    size_t n = 0;
+    if (fn->owner)
+    {
+        n += (size_t)snprintf(buf + n, cap - n, "%.*s.", (int)fn->owner->len, fn->owner->name);
+    }
+    n += (size_t)snprintf(buf + n, cap - n, "%.*s(", (int)fn->len, fn->name);
+    const char *sep = "";
+    for (const Node *p = fn_params(c, fn); p && n < cap; p = p->next, sep = ", ")
+    {
+        n += (size_t)snprintf(buf + n, cap - n, "%s%s", sep, ck_type(c, sym_param_type(c, fn, p)));
+    }
+    TypeId ret = fn_ret_type(c, fn);
+    snprintf(buf + n, cap - n, ")%s%s", ret != T_VOID ? ": " : "", ret != T_VOID ? ck_type(c, ret) : "");
+}
+
+static void sig_line_of(Ck *c, Mod *m, const char *indent, const Node *decl, Sym *fn, const char *kind)
 {
     char sig[256];
     Mod *saved = c->m;
     c->m = m;
     sig_type_of(c, decl, sig, sizeof(sig));
+    if (!kind && fn && fn->kind == SYM_METHOD && generic_of(c, fn))
+    {
+        sig_line(indent, sig, "generic: made once per type, below");
+        c->m = saved;
+        return;
+    }
+    sig_line(indent, sig, kind ? kind : fn && fn->kind == SYM_METHOD ? fn_kind(c, fn) : "");
+    if (fn && fn->kind == SYM_METHOD)
+    {
+        sig_effects(c, fn, *indent && indent[1] && indent[2] && indent[3] ? "        " : "      ");
+    }
     c->m = saved;
-    printf("%s%s\n", indent, sig);
 }
 
 void sig_print(Ck *c)
@@ -193,7 +299,8 @@ void sig_print(Ck *c)
             else if (d->kind == AST_MethodDecl ||
                      (d->kind == AST_Define && !ast_import_root(d->Define.value)))
             {
-                sig_line_of(c, m, "", d);
+                sig_line_of(c, m, "", d, NULL,
+                            d->kind == AST_MethodDecl ? "compile time  (declared in mod.modal)" : "");
             }
         }
         for (uint32_t j = 0; j < ms->mods.len; j++)
@@ -232,7 +339,7 @@ void sig_print(Ck *c)
                 }
                 else if (s->kind == SYM_METHOD || s->decl->kind == AST_FieldDecl)
                 { // a function, or an error a module names (`division: error`)
-                    sig_line_of(c, u, s->owner ? "    " : "  ", s->decl);
+                    sig_line_of(c, u, s->owner ? "    " : "  ", s->decl, (Sym *)s, NULL);
                 }
             }
         }
@@ -259,7 +366,19 @@ void sig_print(Ck *c)
                 printf("== functions: %s\n", u->unit.path);
                 header = 1;
             }
-            sig_line_of(c, u, "  ", s->decl);
+            sig_line_of(c, u, "  ", s->decl, (Sym *)s, NULL);
+        }
+        for (uint32_t k = 0; k < c->specs.len; k++) // the made ones, under their generics
+        {
+            Sym *sp = spec_sym(c, k);
+            if (sp->unit != u->id)
+            {
+                continue;
+            }
+            char text[300];
+            spec_text(c, sp, text, sizeof text);
+            sig_line("    ", text, fn_kind(c, sp));
+            sig_effects(c, sp, "        ");
         }
         if (header)
         {
