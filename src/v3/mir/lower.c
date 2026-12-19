@@ -1119,6 +1119,7 @@ static void reach(Lw *w, Sym *main_fn)
             fn_add(w, nx);
         }
         w->f.m = w->fns.data[i].m;
+        TypedMark mark = typed_enter(w->t, s);
         ReachCtx rc = {w, NULL};
         for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
         {
@@ -1129,6 +1130,7 @@ static void reach(Lw *w, Sym *main_fn)
             }
         }
         ast_walk(f->kid[1], reach_visit, &rc);
+        typed_leave(w->t, mark);
     }
 }
 
@@ -1849,8 +1851,20 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
     return (Val){t, fit_to(w, d, t), 0};
 }
 
+// A name that stands for a type given to the specialization being lowered (its `T`).
+static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type)
+{
+    return w->f.sym && w->f.sym->spec && (*type = typed_bound(w->t, w->f.m, id->tok)) != T_NONE;
+}
+
 static Val lower_selector(Lw *w, const Node *n)
 {
+    TypeId given;
+    if (n->Selector.target->kind == AST_Ident && !var_find(w, n->Selector.target->tok) &&
+        is_word(w, n->tok, "size") && typed_param_name_is_type(w, n->Selector.target, &given))
+    {
+        return konst_val(w, size_of(w, given), T_U64); // `T.size`: T is the type the call gave
+    }
     Sym *ref = typed_ref(w->t, n);
     if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
     {
@@ -2026,6 +2040,11 @@ static Val lower_call_fn(Lw *w, const Node *call, Callee c, TypeId want)
     int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
     for (const Node *p = params; p; p = p->next)
     {
+        if (typed_param_is_type(w->t, fn, p)) // `T: type` of a specialization: known, not passed
+        {
+            a = a ? a->next : a;
+            continue;
+        }
         if (!p->Param.type && !(fn->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
@@ -2833,6 +2852,11 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
         {
+            if (typed_param_is_type(w->t, w->f.sym, p)) // `T: type`: only `_` matches it
+            {
+                subs[ns++] = (Subject){0, T_NONE};
+                continue;
+            }
             Var *v = (p->flags & AST_F_CONTEXT) ? NULL : var_find(w, p->tok);
             if (v && v->mem && !is_mem(w, v->type)) // (a number moved to memory)
             {
@@ -2907,6 +2931,14 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
                 if (k >= ns)
                 {
                     unsupported(w, "an arm with more patterns than values");
+                }
+                if (subs[k].type == T_NONE) // (a type given while compiling)
+                {
+                    if (!(pat->aux & PAT_ANY))
+                    {
+                        unsupported(w, "a pattern on a type");
+                    }
+                    continue;
                 }
                 pattern_miss(w, pat, subs[k], &next);
             }
@@ -3644,6 +3676,11 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
                    (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
     for (const Node *p = params; p; p = p->next, reg++)
     {
+        if (typed_param_is_type(w->t, sym, p))
+        {
+            reg--; // (not passed)
+            continue;
+        }
         if (!(p->flags & AST_F_PATTERN))
         {
             continue;
@@ -3675,9 +3712,21 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
     }
 }
 
+static void lower_function_in(Lw *w, uint32_t id);
 static void lower_function(Lw *w, uint32_t id)
 {
+    TypedMark mark = typed_enter(w->t, w->fns.data[id].sym); // (a specialization's facts)
+    lower_function_in(w, id);
+    typed_leave(w->t, mark);
+}
+
+static void lower_function_in(Lw *w, uint32_t id)
+{
     Sym *sym = w->fns.data[id].sym;
+    if (typed_fn_is_generic(w->t, sym))
+    {
+        unsupported(w, "a generic function the check made no specialization of");
+    }
     const Mod *m = w->fns.data[id].m;
     const Node *f = typed_fn_node(sym);
     const Node *sig = f->kid[1];
@@ -3699,7 +3748,12 @@ static void lower_function(Lw *w, uint32_t id)
             ncaps++;
         }
     }
-    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) + ncaps);
+    int ntypes = 0;
+    for (const Node *p = params; p; p = p->next)
+    {
+        ntypes += typed_param_is_type(w->t, sym, p);
+    }
+    uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) - ntypes + ncaps);
     if (nargs > 60)
     {
         unsupported(w, "a function with more than 60 parameters");
@@ -3731,6 +3785,10 @@ static void lower_function(Lw *w, uint32_t id)
     }
     for (const Node *p = params; p; p = p->next)
     {
+        if (typed_param_is_type(w->t, sym, p))
+        {
+            continue;
+        }
         if (!p->Param.type && !(sym->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");

@@ -66,7 +66,22 @@ Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
 // The index-th local of the function around that the literal `lit` reads (a parameter of its own,
 // after the declared ones): its name's token and type. 0: no more.
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type);
-int typed_fn_is_generic(const Typed *t, Sym *fn);
+int typed_fn_is_generic(const Typed *t, Sym *fn); // a generic as written (not its specializations)
+// Reading the body of a specialization: the facts of its nodes are kept under it. typed_enter
+// makes `fn` the one read (a function that is not a specialization: the nodes as written) and
+// gives back what to restore; typed_leave restores it. Calls nest.
+typedef struct
+{
+    uint32_t spec_id;
+    const void *binding;
+} TypedMark;
+TypedMark typed_enter(const Typed *t, const Sym *fn);
+void typed_leave(const Typed *t, TypedMark mark);
+// A parameter of a specialization that its call gave as a type (`T: type`): known while
+// compiling, so it is not passed.
+// The type that a name stands for in the specialization entered (its `T`); T_NONE: it is no such name.
+TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok);
+int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param);
 TypeId typed_ret_type(const Typed *t, Sym *fn);
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);
 TypeId typed_value_type(const Typed *t, Sym *s); // a field or a module-level value

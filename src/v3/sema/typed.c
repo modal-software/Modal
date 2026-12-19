@@ -83,7 +83,33 @@ int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok,
 
 int typed_fn_is_generic(const Typed *t, Sym *fn)
 {
-    return spec_of(t->c, fn) || fn_is_generic(t->c, fn); // (a specialization: the lowering has none yet)
+    return !spec_of(t->c, fn) && fn_is_generic(t->c, fn);
+}
+
+TypedMark typed_enter(const Typed *t, const Sym *fn)
+{
+    TypedMark m = {t->c->spec_id, t->c->binding};
+    const Spec *sp = spec_of(t->c, fn);
+    t->c->spec_id = sp ? fn->spec : 0;
+    t->c->binding = sp;
+    return m;
+}
+
+void typed_leave(const Typed *t, TypedMark mark)
+{
+    t->c->spec_id = mark.spec_id;
+    t->c->binding = mark.binding;
+}
+
+TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok)
+{
+    return bound_type(t->c, home, tok);
+}
+
+int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param)
+{
+    const Spec *sp = spec_of(t->c, fn);
+    return sp && spec_type_param(sp, param);
 }
 
 TypeId typed_ret_type(const Typed *t, Sym *fn)
@@ -299,6 +325,17 @@ int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type,
 Sym *typed_next_clause(const Typed *t, Sym *fn)
 {
     Ck *c = t->c;
+    if (spec_of(c, fn)) // the check makes none for the next clause: it is the generic, which the
+    {                   // lowering refuses
+        for (Sym *s = fn->next_overload; s; s = s->next_overload)
+        {
+            if (s->kind == SYM_METHOD && !fn_is_literal(s))
+            {
+                return s;
+            }
+        }
+        return NULL;
+    }
     for (Sym *s = fn->next_overload; s; s = s->next_overload)
     {
         const Node *pa = fn_params(c, fn), *pb = fn_params(c, s);
