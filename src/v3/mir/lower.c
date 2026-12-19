@@ -1851,8 +1851,20 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
     return (Val){t, fit_to(w, d, t), 0};
 }
 
+// A name that stands for a type given to the specialization being lowered (its `T`).
+static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type)
+{
+    return w->f.sym && w->f.sym->spec && (*type = typed_bound(w->t, w->f.m, id->tok)) != T_NONE;
+}
+
 static Val lower_selector(Lw *w, const Node *n)
 {
+    TypeId given;
+    if (n->Selector.target->kind == AST_Ident && !var_find(w, n->Selector.target->tok) &&
+        is_word(w, n->tok, "size") && typed_param_name_is_type(w, n->Selector.target, &given))
+    {
+        return konst_val(w, size_of(w, given), T_U64); // `T.size`: T is the type the call gave
+    }
     Sym *ref = typed_ref(w->t, n);
     if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
     {
@@ -2840,6 +2852,11 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
         {
+            if (typed_param_is_type(w->t, w->f.sym, p)) // `T: type`: only `_` matches it
+            {
+                subs[ns++] = (Subject){0, T_NONE};
+                continue;
+            }
             Var *v = (p->flags & AST_F_CONTEXT) ? NULL : var_find(w, p->tok);
             if (v && v->mem && !is_mem(w, v->type)) // (a number moved to memory)
             {
@@ -2914,6 +2931,14 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
                 if (k >= ns)
                 {
                     unsupported(w, "an arm with more patterns than values");
+                }
+                if (subs[k].type == T_NONE) // (a type given while compiling)
+                {
+                    if (!(pat->aux & PAT_ANY))
+                    {
+                        unsupported(w, "a pattern on a type");
+                    }
+                    continue;
                 }
                 pattern_miss(w, pat, subs[k], &next);
             }
@@ -3651,6 +3676,11 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
                    (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
     for (const Node *p = params; p; p = p->next, reg++)
     {
+        if (typed_param_is_type(w->t, sym, p))
+        {
+            reg--; // (not passed)
+            continue;
+        }
         if (!(p->flags & AST_F_PATTERN))
         {
             continue;

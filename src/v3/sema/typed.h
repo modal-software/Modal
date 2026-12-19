@@ -79,6 +79,8 @@ TypedMark typed_enter(const Typed *t, const Sym *fn);
 void typed_leave(const Typed *t, TypedMark mark);
 // A parameter of a specialization that its call gave as a type (`T: type`): known while
 // compiling, so it is not passed.
+// The type that a name stands for in the specialization entered (its `T`); T_NONE: it is no such name.
+TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok);
 int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param);
 TypeId typed_ret_type(const Typed *t, Sym *fn);
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);

@@ -101,6 +101,11 @@ void typed_leave(const Typed *t, TypedMark mark)
     t->c->binding = mark.binding;
 }
 
+TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok)
+{
+    return bound_type(t->c, home, tok);
+}
+
 int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param)
 {
     const Spec *sp = spec_of(t->c, fn);
