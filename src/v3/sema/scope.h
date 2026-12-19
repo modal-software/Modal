@@ -32,6 +32,8 @@ struct Sym
 {
     uint8_t kind; // SymKind
     uint8_t flags;
+    uint8_t carries; // the check: 0 not known, 1 no field holds a view or a reference, 2 one does
+    uint8_t owns; // the check: 0 not known, 1 being decided, 2 no owner, 3 owner (R54)
     uint32_t id;      // the order of declaration
     uint32_t unit;    // the unit (ModuleSet index) it is declared in
     uint32_t tok;     // the token that names it

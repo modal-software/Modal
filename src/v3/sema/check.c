@@ -488,7 +488,7 @@ static Sym *select_overload(Ck *c, uint32_t at, Sym *first, int argc)
 
 // How a value is written, for a report: a name, a path of names (`p.x`), a literal as it is in the
 // source; NULL for anything longer.
-static const char *value_text(Ck *c, const Node *n)
+const char *value_text(Ck *c, const Node *n)
 {
     const Token *t = ck_tok(c->m, n->tok);
     if (n->kind == AST_Ident || n->kind == AST_NumberLit || n->kind == AST_StringLit)
@@ -527,13 +527,17 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     return b;
 }
 
-static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
+static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int skip_contexts)
 {
     Mod *home = fn ? mod_at(c->ms, fn->unit) : c->m;
     const Node *param = fn ? fn_params(c, fn) : NULL;
     int index = 1;
     for (Node *a = args; a; a = a->next, index++)
     {
+        while (skip_contexts && param && (param->flags & AST_F_CONTEXT))
+        {
+            param = param->next; // the call leaves it out: it is the caller's own
+        }
         TypeId pt = param ? param_type(c, home, param, fn->owner, 0) : T_NONE;
         if (param && a->kind == AST_StructLit &&
             a->aux == 3) // `sum({})`: the parameter's zero value
@@ -596,6 +600,40 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped)
         }
         param = param->next;
     }
+}
+
+// A call that leaves its context arguments out gets them from the caller: each is its own value of
+// that name (a local or a parameter; `site` is where the call is). 0 after saying which is missing.
+static int fill_contexts(Ck *c, Sym *fn, uint32_t at)
+{
+    Mod *home = mod_at(c->ms, fn->unit);
+    for (const Node *p = fn_params(c, fn); p; p = p->next)
+    {
+        if (!(p->flags & AST_F_CONTEXT))
+        {
+            continue;
+        }
+        const Token *name = ck_tok(home, p->tok);
+        int found = 0;
+        for (int i = (int)c->locals.len - 1; i >= 0 && !found; i--)
+        {
+            const Token *l = ck_tok(c->m, c->locals.data[i].tok);
+            found = l->len == name->len &&
+                    !memcmp(c->m->unit.src + l->start, home->unit.src + name->start, name->len);
+        }
+        if (!found && name->len == 4 && !memcmp(home->unit.src + name->start, "site", 4) &&
+            resolve_type(c, home, p->Param.type, fn->owner, 0) == T_STR)
+        {
+            continue; // the compiler knows where this call is
+        }
+        if (!found)
+        {
+            const char *w = ck_text(home, p->tok);
+            ck_error(c, DIAG_CONTEXT_MISSING, at, fn_name(fn), w, NULL, NULL);
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
@@ -670,14 +708,14 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
             ck_error(c, DIAG_NO_OVERLOAD, at, fn_name(first), got, takes, NULL);
             return T_NONE;
         }
-        check_args(c, args, fn, types);
+        check_args(c, args, fn, types, 0);
     }
     else
     {
         fn = select_overload(c, at, first, argc);
         if (!fn)
         {
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_NONE;
         }
     }
@@ -689,19 +727,19 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     if (fn && fn_is_generic(c, fn)) // made once per type at its calls (3d)
     {
         ck_note_out(c, OUT_TYPEFNS);
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_EXTERN;
     }
-    if (fn && count_contexts(c, fn))
+    int fills = fn && count_contexts(c, fn) && argc < arity_of(c, fn);
+    if (fills && !fill_contexts(c, fn, at))
     {
-        ck_note_out(c, OUT_VIEWS); // context arguments are filled in by name (3c)
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         ck_info(c, call, 1)->ref = fn;
         return fn_ret_type(c, fn);
     }
     if (!(typed_overloads(c, first, argc)))
     {
-        check_args(c, args, fn, NULL);
+        check_args(c, args, fn, NULL, fills);
     }
     ck_info(c, call, 1)->ref = fn; // the function the call calls
     if (fn_fails(fn) && c->handled != call)
@@ -871,7 +909,7 @@ static TypeId check_sys_put(Ck *c, Node *call, uint32_t at)
     if (!args || args->next)
     {
         ck_error(c, DIAG_SYS_PUT_ONE, at, NULL, NULL, NULL, NULL);
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_VOID;
     }
     TypeId t = check_expr(c, args);
@@ -899,13 +937,13 @@ static TypeId check_call(Ck *c, Node *n)
         if (kind == NAME_SYMBOL && target && target->kind == SYM_TYPEFN)
         {
             ck_note_out(c, OUT_TYPEFNS);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         if (kind == NAME_MISSING)
         {
             report_missing(c, tok, 1);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_NONE;
         }
         if (kind == NAME_SYMBOL || kind == NAME_MEMBER)
@@ -924,7 +962,6 @@ static TypeId check_call(Ck *c, Node *n)
                 TypeId at = check_expr(c, args);
                 if (is_any_ref(c, at)) // `point(a)`: what a points to, as a point
                 {
-                    ck_note_out(c, OUT_VIEWS);
                     return type_make(&c->ts, T_PTR, type_sym(&c->ts, T_STRUCT, st));
                 }
                 ck_error(c, DIAG_TYPE_NOT_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
@@ -937,19 +974,19 @@ static TypeId check_call(Ck *c, Node *n)
             if (st)
             {
                 ck_error(c, DIAG_TYPE_NOT_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             if (sym->kind != SYM_IMPORT && value_type(c, sym) != T_EXTERN)
             {
                 ck_error(c, DIAG_NOT_A_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             if (ck_tok_is(c->m, tok, "panic") && sym->kind == SYM_IMPORT && !target)
             {
                 ck_note_out(c, OUT_COMPTIME_CALL); // `panic := import("std").panic`
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_VOID;
             }
             if (sym->kind == SYM_IMPORT && !is_std_print(c, sym) &&
@@ -961,7 +998,7 @@ static TypeId check_call(Ck *c, Node *n)
         else if (kind == NAME_LOCAL && type_kind(&c->ts, type) == T_FUNC)
         {
             ck_note_out(c, OUT_FNLITS); // a function held in a local
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         else if (kind == NAME_LOCAL && type != T_EXTERN && type != T_NONE)
@@ -982,7 +1019,7 @@ static TypeId check_call(Ck *c, Node *n)
                 ck_tok_is(c->m, tok, "trap") || ck_tok_is(c->m, tok, "panic"))
             {
                 ck_note_out(c, OUT_COMPTIME_CALL);
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_EXTERN;
             }
             TypeId to = prim_type(c->m, tok);
@@ -998,17 +1035,17 @@ static TypeId check_call(Ck *c, Node *n)
         if (kind == NAME_SYMBOL && is_std_path(c, sym, "call", "sys"))
         {
             ck_note_out(c, OUT_COMPTIME_CALL);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_I64;
         }
         if (kind == NAME_BUILTIN ||
             (kind == NAME_SYMBOL && is_std_print(c, sym))) // write(...), print
         {
             route_output(c, tok);
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_VOID;
         }
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return T_EXTERN;
     }
 
@@ -1030,7 +1067,7 @@ static TypeId check_call(Ck *c, Node *n)
             }
             if (!member)
             {
-                check_args(c, args, NULL, NULL);
+                check_args(c, args, NULL, NULL, 0);
                 return T_NONE;
             }
             ck_info(c, callee, 1)->ref = member;
@@ -1069,7 +1106,7 @@ static TypeId check_call(Ck *c, Node *n)
                    type_kind(&c->ts, type_ref(&c->ts, base)) == T_ARRAY)))
         {
             ck_note_out(c, OUT_ARRAY_METHODS); // `xs.f(...)` is std's `f(xs, ...)` (3d)
-            check_args(c, args, NULL, NULL);
+            check_args(c, args, NULL, NULL, 0);
             return T_EXTERN;
         }
         else if (base != T_NONE)
@@ -1077,11 +1114,11 @@ static TypeId check_call(Ck *c, Node *n)
             ck_error(c, DIAG_VALUE_NO_METHOD, name, ck_type(c, base), ck_text(c->m, name), NULL,
                      NULL);
         }
-        check_args(c, args, NULL, NULL);
+        check_args(c, args, NULL, NULL, 0);
         return base == T_NONE ? T_NONE : T_EXTERN;
     }
     check_expr(c, callee);
-    check_args(c, args, NULL, NULL);
+    check_args(c, args, NULL, NULL, 0);
     return T_EXTERN;
 }
 
@@ -1094,6 +1131,15 @@ static TypeId check_selector(Ck *c, Node *n)
     TypeId base = self_target ? self_type(c) : check_expr(c, target);
     Sym *s = struct_of(c, base);
     const Types *ts = &c->ts;
+    if ((ck_tok_is(c->m, name, "len") || ck_tok_is(c->m, name, "at")) && s && body_field(c, base))
+    {
+        const Token *t = ck_tok(c->m, name);
+        if (!scope_find(s->members, c->m->unit.src + t->start, t->len))
+        {
+            base = to_body(c, n, base); // `xs.len` of a vec: its body's
+            s = struct_of(c, base);
+        }
+    }
     if (ck_tok_is(c->m, name, "len") &&
         (base == T_STR || type_kind(ts, base) == T_ARRAY || type_is_slice(ts, base) ||
          (type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY)))
@@ -1274,12 +1320,13 @@ static TypeId check_unary(Ck *c, Node *n)
     }
     if (op == TOK_AMP && type_is_slice(&c->ts, operand))
     {
-        ck_note_out(c, OUT_VIEWS); // `&x[1..]`: a slice that writes
-        return T_NONE;
+        // `&x[1..]`: a slice that writes
+        return writable_slice(c, n->UnaryOp.operand)
+                   ? type_make(&c->ts, T_DYN_MUT, type_ref(&c->ts, operand))
+                   : T_NONE;
     }
     if (op == TOK_AMP)
     {
-        ck_note_out(c, OUT_VIEWS);
         return type_make(&c->ts, T_PTR, operand);
     }
     if (op == TOK_STAR)
@@ -1347,7 +1394,19 @@ static TypeId check_binary(Ck *c, Node *n)
     }
     if (compare && type_kind(ts, l) == T_STRUCT && type_kind(ts, r) == T_STRUCT)
     {
-        ck_note_out(c, OUT_VIEWS); // `==` of two structs: field by field (3c)
+        // `==` of two structs: field by field, when every field is a number, a bool, a struct of
+        // those or an array of them (a view or an owner has no one meaning of equal)
+        char path[200] = "";
+        int owner = 0;
+        TypeId bad = struct_eq_refusal(c, l, path, sizeof(path), &owner);
+        if (bad != T_NONE)
+        {
+            const Token *t = ck_tok(c->m, n->tok);
+            ck_error(c, owner ? DIAG_EQ_STRUCT_OWNER : DIAG_EQ_STRUCT_FIELD, n->tok,
+                     ck_text_n(c->m->unit.src + t->start, t->len), ck_type(c, l),
+                     ck_text_n(path, (uint32_t)strlen(path)), ck_type(c, bad));
+            return T_BOOL;
+        }
     }
     Exact divisor;
     if (op == TOK_SLASH && exact_value(c, c->m, n->BinOp.right, &divisor) && divisor == 0)
@@ -1374,6 +1433,7 @@ static TypeId check_binary(Ck *c, Node *n)
 static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
 {
     TypeId base = check_expr(c, n->Index.target);
+    base = to_body(c, n, base); // `xs[i]` of a vec: its body's element
     TypeId index = check_expr(c, n->Index.index);
     const Types *ts = &c->ts;
     *base_out = base;
@@ -1389,8 +1449,7 @@ static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
     }
     if (n->aux & (INDEX_FROM | INDEX_TO))
     {
-        ck_note_out(c, OUT_VIEWS); // `xs[a..]`: a view (3c)
-        return T_EXTERN;
+        return check_slice(c, n, base);
     }
     if (base == T_STR)
     {
@@ -1436,9 +1495,9 @@ static Sym *field_named(Sym *st, const Mod *m, uint32_t tok)
 
 static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
 {
-    if (n->aux == 1 || n->aux == 2 || n->StructLit.type) // a fork, or a type function's struct
+    if (n->StructLit.type) // a type function's struct
     {
-        ck_note_out(c, n->StructLit.type ? OUT_TYPEFNS : OUT_VIEWS);
+        ck_note_out(c, OUT_TYPEFNS);
         for (Node *f = n->StructLit.inits; f; f = f->next)
         {
             check_expr(c, f->FieldInit.value);
@@ -1446,25 +1505,48 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         return T_EXTERN;
     }
     Sym *s;
-    TypeId found;
-    NameKind kind = find_name(c, n->tok, &s, &found);
-    if (kind == NAME_MISSING)
+    if (n->aux == 2) // `bytes.{ crc: crc32 }`: the struct of the place it goes
     {
-        report_missing(c, n->tok, 0);
-        return T_NONE;
+        s = type_kind(&c->ts, want) == T_STRUCT ? type_symbol(&c->ts, want) : NULL;
+        if (!s)
+        {
+            if (want == T_NONE)
+            {
+                ck_error(c, DIAG_FORK_NO_TYPE, n->tok, NULL, NULL, NULL, NULL);
+            }
+            else
+            {
+                ck_error(c, DIAG_FORK_NOT_STRUCT, n->tok, ck_type(c, want), NULL, NULL, NULL);
+            }
+            return T_NONE;
+        }
     }
-    if (s && type_kind(&c->ts, alias_type(c, s)) == T_STRUCT) // `pair: point`
+    else
     {
-        s = type_symbol(&c->ts, alias_type(c, s));
+        TypeId found;
+        NameKind kind = find_name(c, n->tok, &s, &found);
+        if (kind == NAME_MISSING)
+        {
+            report_missing(c, n->tok, 0);
+            return T_NONE;
+        }
+        if (s && type_kind(&c->ts, alias_type(c, s)) == T_STRUCT) // `pair: point`
+        {
+            s = type_symbol(&c->ts, alias_type(c, s));
+        }
+        if (s && s->kind == SYM_IMPORT)
+        {
+            s = resolve_target(c, s);
+        }
+        if (!s || s->kind != SYM_STRUCT)
+        {
+            ck_error(c, DIAG_LITERAL_NOT_STRUCT, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
+            return T_NONE;
+        }
     }
-    if (s && s->kind == SYM_IMPORT)
+    if (n->aux)
     {
-        s = resolve_target(c, s);
-    }
-    if (!s || s->kind != SYM_STRUCT)
-    {
-        ck_error(c, DIAG_LITERAL_NOT_STRUCT, n->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
-        return T_NONE;
+        ck_note_out(c, OUT_VIEWS); // a fork: its branches only read what they share (G1, below)
     }
     if (union_sym(s))
     {
@@ -1473,15 +1555,15 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         ck_error(c, DIAG_UNION_LITERAL, n->tok, ck_text_n(s->name, s->len), sides, NULL, NULL);
         return T_NONE;
     }
-    (void)want;
     const char *sname = fn_name(s);
     Mod *home = mod_at(c->ms, s->unit);
     for (Node *f = n->StructLit.inits; f; f = f->next)
     {
-        Sym *field = f->aux == 2 ? NULL : field_named(s, c->m, f->tok);
-        if (f->aux == 2)
+        Sym *body = f->aux == 2 ? body_field(c, type_sym(&c->ts, T_STRUCT, s)) : NULL;
+        Sym *field = f->aux == 2 ? body : field_named(s, c->m, f->tok);
+        if (f->aux == 2 && !field)
         {
-            ck_note_out(c, OUT_VIEWS); // a struct's nameless field
+            ck_error(c, DIAG_NAMELESS_NONE, f->tok, sname, NULL, NULL, NULL);
             check_expr(c, f->FieldInit.value);
             continue;
         }
@@ -1494,13 +1576,15 @@ static TypeId check_struct_lit(Ck *c, Node *n, TypeId want)
         }
         for (Node *g = n->StructLit.inits; g != f; g = g->next)
         {
-            if (g->aux != 2 && same_text(c->m, g->tok, f->tok))
+            const NodeInfo *gi = ck_info(c, g, 0);
+            if (gi && gi->ref == field)
             {
                 ck_error(c, DIAG_LITERAL_FIELD_TWICE, f->tok, ck_text(c->m, f->tok), NULL, NULL,
                          NULL);
                 break;
             }
         }
+        ck_info(c, f, 1)->ref = field;
         ck_note_use(c, field);
         TypeId ft = symbol_type(c, field);
         if (vt != T_NONE && vt != T_EXTERN && !fits(c, vt, ft))
@@ -1562,7 +1646,7 @@ static int called_bare_later(Ck *c, uint32_t name_tok)
     return 0;
 }
 
-static int always_returns(const Node *n)
+int always_returns(const Node *n)
 {
     if (n->kind == AST_Return)
     {
@@ -1714,6 +1798,10 @@ static void check_for(Ck *c, Node *n)
     {
         const Types *ts = &c->ts;
         TypeId xt = check_expr(c, what);
+        if (body_field(c, xt))
+        {
+            xt = to_body(c, head, xt); // `for x: xs` of a vec: its body
+        }
         TypeId at = type_kind(ts, xt) == T_PTR ? type_ref(ts, xt) : xt;
         TypeId elem =
             at == T_STR ? T_U8
@@ -2122,6 +2210,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->has_self = (f->flags & AST_F_SELF) != 0;
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
+    if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
+    {
+        c->ret = T_NONE; // `(a, b: u8): expr`: typed by its body
+    }
     if (dyn_only(c, c->ret))
     {
         ck_error(c, DIAG_DYN_ONLY, sig->Sig.ret->tok, NULL, NULL, NULL, NULL);
@@ -2186,8 +2278,7 @@ void check_field_decl(Ck *c, Node *decl, Sym *owner)
     Node *init = decl->FieldDecl.init;
     if (decl->aux == FIELD_BODY && owner)
     {
-        ck_note_out(c, OUT_VIEWS); // a struct's nameless field: its body (3d)
-        return;
+        check_body_decl_field(c, decl, owner, declared); // the nameless field: the struct's body
     }
     if (init && !(decl->flags & AST_F_PLACED) && is_zero_literal(init)) // `u64 total = {}`
     {

@@ -21,7 +21,38 @@ typedef struct
     uint64_t below;  // an index in range: a `for` over an array of this many (0: not known)
     uint8_t side;    // inside an arm that opened this union: 1 + the side that is open (0: none)
     Sym *err_of;     // `n, e := f()`: the function whose error `e` holds
+    uint8_t frame;   // holds a reference into this function's frame (`a: *T = &T{ ... }`)
+    uint8_t heap;    // `[n]T buf` (R58): its elements are written, never assigned (2: a view of one)
+    uint8_t moved_how; // MV_*: where its value went (an owner, R54)
+    uint8_t dies;      // DIES_*: its memory is this function's, or it views such memory (0: neither)
+    uint32_t moved;    // 1 + the token of the move (0: not moved): read again, it is an error
+    uint32_t moved_to; // the token it went to (a local, a field), or the function it was passed to
+    uint32_t dies_tok;  // the token of the array it is or views (its own: it is that array)
+    uint32_t dies_base; // where the locals of that array's block start: it ends with that block
+    uint32_t block;     // where the locals of its block start (the parameters' and the body's: the function's)
+    uint32_t refers;    // 1 + the local it refers to, bound once with `p := &b` (0: not known)
+    Sym *moved_fn;      // MV_ARG: the function it was passed to
 } Local;
+
+// Memory that ends when the function returns, or its block ends (Local.dies): a view of it is not
+// kept past them (in the result, a field, a module's variable, a local declared before).
+enum
+{
+    DIES_LOCAL = 1, // an array local (`[3]u8 a = {}`, `c := a`)
+    DIES_COPY,      // a type-first array parameter: the function's own copy of its argument
+    DIES_GIVEN,     // `[n]T buf` (R58): given back at the return
+    DIES_STRUCT,    // a struct local or parameter (a copy) that holds an array by value (`s.arr`)
+};
+
+// Where a moved local's value went (Local.moved_how; moves, R54).
+enum
+{
+    MV_LOCAL = 1, // into a local, by its name's token
+    MV_FIELD,     // into a field, by the field's token
+    MV_ELEM,      // into an element
+    MV_ARG,       // to a parameter: moved_fn is the function
+    MV_RETURN,    // the result: nothing of the body runs after it
+};
 
 // What a checked node is known by (the tables of v2's unit->types and unit->refs, only for the
 // nodes that are read again): kept in a hash from the node's address.
@@ -34,6 +65,7 @@ typedef struct
     uint8_t known;
     int8_t side; // a value given where a union is expected, or an arm's pattern: 1 + its side
     int8_t open; // a name read where a side is open: 1 + that side (its field is `ref`)
+    Sym *body;   // the node's target is read through its struct's nameless field, this one
 } NodeInfo;
 
 #define CK_COVER_LEVELS 32
@@ -74,6 +106,14 @@ struct Ck
     int self_side;                 // in an arm of `if *self { ... }`: 1 + the side open
     int var_side;                  // in an arm that opened a module's variable: 1 + the side open
     Sym *open_var;                 // that variable
+    // moves (R54): an owner's locals, the first local of the innermost for's body (one before it
+    // moved there is used again the next turn), checking an assignment's target (it revives)
+    int mv_on, mv_target, mv_for;
+    uint32_t loop_base;
+    int heap_on;      // the body has memory of its own (Local.dies): where a view of it goes is looked at
+    int returning_ref; // checking `return &point{ ... }`: built in self's storage
+    int local_ref;     // checking a local's `&point{ ... }`: built in this function's frame
+    uint32_t body_base; // where the locals of the function's body start (after its parameters)
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -94,6 +134,7 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
               const char *a3); // (a code whose status is 0 is a warning: it is not counted)
 const char *ck_text(const Mod *m, uint32_t tok); // the token's text, NUL-terminated
 const char *ck_type(Ck *c, TypeId t);
+const char *value_text(Ck *c, const Node *n); // how a value is written, NULL if longer than a path
 const char *ck_text_n(const char *s, uint32_t len); // a type's spelling, NUL-terminated
 static inline const Token *ck_tok(const Mod *m, uint32_t tok)
 {
@@ -151,6 +192,50 @@ uint64_t error_id(const Sym *s); // the number of an error's name: unique, never
 
 #define OPEN_SELF -2 // a match opened `self` (the local's index otherwise; -1: none)
 #define OPEN_VAR -3  // a match opened a module's variable
+
+// ---- slices, a struct's body, `==` of structs, the types that own memory (slices.c)
+int type_owns(Ck *c, TypeId t); // R54: a struct holding a writable slice, or one that does, or an array
+Sym *field_of_decl(Ck *c, Sym *st, const Node *decl);
+Sym *body_field(Ck *c, TypeId t); // the nameless field of a struct (or of what a pointer points to)
+TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the fact kept on parent
+void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared);
+TypeId check_slice(Ck *c, Node *n, TypeId base);
+int writable_slice(Ck *c, Node *n);
+TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner);
+
+// ---- moves, R54 (moves.c)
+typedef struct
+{
+    Local *was; // locals[0..n), as they were: only their moves are read
+    uint32_t *moved, *to;
+    Sym **fn;
+    uint8_t *how;
+    int n;
+} MvFork;
+void mv_take(Ck *c, const Node *e, uint32_t to, int how, Sym *fn);
+void mv_used(Ck *c, const Node *id, Local *l);
+void mv_fork(Ck *c, MvFork *f);
+void mv_arm(Ck *c, MvFork *f, const Node *body);
+void mv_join(Ck *c, MvFork *f, int every);
+int always_returns(const Node *n);
+
+// ---- views of memory that ends, and references into the frame (views.c)
+extern const char the_result[]; // the place a returned value goes
+Local *local_named(Ck *c, const Node *id);
+int holds_array(Ck *c, TypeId t);
+void dies_mark(Ck *c, Local *l, int kind);
+void dies_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
+void heap_kept(Ck *c, const Node *e, TypeId want, const char *where);
+Local *place_local(Ck *c, const Node *target);
+int frame_reference(Ck *c, const Node *e);
+Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at);
+TypeId check_runtime_array(Ck *c, Node *decl);
+
+// ---- places: what may be written (places.c)
+int place_field(Ck *c, const Node *place);
+int immutable_root(Ck *c, const Node *id, const Node **ident);
+void no_kept_write_ref(Ck *c, const Node *value);
+int check_immutable_target(Ck *c, Node *assign, const Node *target);
 
 // ---- unions, U2 (unions.c)
 int union_sym(const Sym *s);
