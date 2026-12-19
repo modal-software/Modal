@@ -234,6 +234,10 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
                 pend[npend++] = A;
             }
             break;
+        case MIR_sys: // the compiler's own run has no system to call
+            npend = 0;
+            vm->depth = depth;
+            return stop_with(vm, MVM_UNKNOWN, fn);
         case MIR_call:
         case MIR_callg:
         {

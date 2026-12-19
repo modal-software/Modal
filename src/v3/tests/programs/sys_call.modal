@@ -1,0 +1,23 @@
+-- std.sys.call: the output so far comes first; a []u8 gives its address; a slice word is assigned
+print := import("std").io.print
+call := import("std").sys.call
+type := import("std").type
+T := import("std").T
+
+vec(T: type): struct {
+    *[..]T
+    u64 cap
+}
+
+main(): u8 {
+    print("before")
+    i64 n = call(1, 1, "written by write(2)\n", 20)
+    print(n)
+    i64 pid = call(39)
+    print(pid > 0)
+    vec(u32) xs = {}
+    xs.len = 3
+    xs.at = 0
+    print(xs.len, xs.at, xs.cap)
+    return 0
+}

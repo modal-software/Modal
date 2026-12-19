@@ -887,6 +887,7 @@ typedef enum
     CALL_CONVERT,
     CALL_SYSPUT,
     CALL_ASSERT, // the compiler's own run: std's assert, as a stop
+    CALL_SYSCALL, // std.sys.call
     CALL_TRAP,   // `trap(...)` and `panic(...)`: strings to the error output, then a stop
     CALL_OTHER
 } CallKind;
@@ -980,6 +981,11 @@ static Callee callee_of(Lw *w, const Node *call)
         if (typed_is_std(w->t, s, "sys", "put"))
         {
             r.kind = CALL_SYSPUT;
+            return r;
+        }
+        if (typed_is_std(w->t, s, "sys", "call"))
+        {
+            r.kind = CALL_SYSCALL;
             return r;
         }
         Sym *target = typed_target(w->t, s);
@@ -1488,9 +1494,19 @@ static Place struct_base(Lw *w, const Node *target)
     return lower_place(w, target);
 }
 
+static int body_of(Lw *w, const Node *parent, const Node *target, Place *out, TypeId *base);
+
 static Place field_place(Lw *w, const Node *n)
 {
     Sym *field = typed_ref(w->t, n);
+    Place bp;
+    TypeId base;
+    if (!field && body_of(w, n, n->Selector.target, &bp, &base) && is_slice(w, base) &&
+        (is_word(w, n->tok, "len") || is_word(w, n->tok, "at")))
+    {
+        // `xs.len = n`, `xs.at = p`: a word of the slice a struct's body holds
+        return place_mem(place_addr(w, bp), is_word(w, n->tok, "len") ? 8 : 0, T_U64);
+    }
     if (!field || field->kind != SYM_FIELD || !field->owner)
     {
         unsupported(w, "a member that is not a field");
@@ -2655,6 +2671,47 @@ static Val lower_trap(Lw *w, const Node *call)
     return void_val();
 }
 
+// `call(n, a, ...)`: a system call of up to seven words. A []u8 gives the address of its bytes.
+static Val lower_syscall(Lw *w, const Node *call)
+{
+    uint32_t regs[7];
+    uint32_t n = 0;
+    for (const Node *a = call->Call.args; a; a = a->next)
+    {
+        if (n >= 7)
+        {
+            unsupported(w, "std.sys.call with more than seven values");
+        }
+        Val v = lower_expr(w, a, T_NONE);
+        if (v.type == T_STR)
+        {
+            uint32_t ptr = reg_new(w);
+            emit(w, MIR_load, ptr, v.reg, 0, 0);
+            regs[n++] = ptr;
+        }
+        else if (type_is_int(v.type) || v.type == T_INT_LIT || v.type == T_BOOL ||
+                 type_kind(w->ts, v.type) == T_PTR)
+        {
+            regs[n++] = v.reg;
+        }
+        else
+        {
+            unsupported(w, "std.sys.call with a value of this type");
+        }
+    }
+    while (n < 7)
+    {
+        regs[n++] = konst(w, 0);
+    }
+    for (uint32_t i = 0; i < 7; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
+    uint32_t d = reg_new(w);
+    emit(w, MIR_sys, d, 0, 0, 0);
+    return (Val){T_I64, d, 0};
+}
+
 static Val lower_call(Lw *w, const Node *n, TypeId want)
 {
     Callee c = callee_of(w, n);
@@ -2674,6 +2731,8 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         return lower_assert(w, n);
     case CALL_TRAP:
         return lower_trap(w, n);
+    case CALL_SYSCALL:
+        return lower_syscall(w, n);
     case CALL_FN:
         return lower_call_fn(w, n, c, want);
     default:

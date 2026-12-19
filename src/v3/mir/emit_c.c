@@ -255,6 +255,17 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
+        if (i->op == MIR_sys) // std.sys.call: the output so far first, then the call
+        {
+            fprintf(out, "    if (mrt_len) mrt_flush();\n    r%d = m_sys(", i->d);
+            for (uint32_t n = 0; n < 7; n++)
+            {
+                fprintf(out, "%sr%d", n ? ", " : "", n < npend ? pend[n]->a : 0);
+            }
+            fputs(");\n", out);
+            npend = 0;
+            continue;
+        }
         if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
         {
             fprintf(out,
@@ -414,6 +425,30 @@ static const char runtime_text[] =
 
 // A stop ends the program with its message, unless a call that is a boundary (`n, e := f()`) is
 // open: then the stop comes back to it, as the kind of the stop (m_panic).
+// std.sys.call: a Linux system call, made here (no C library function is called for it).
+static const char sys_text[] =
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "__attribute__((unused)) static int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c,\n"
+    "                                            uint64_t d, uint64_t e, uint64_t f)\n{\n"
+    "    register uint64_t r10 __asm__(\"r10\") = d, r8 __asm__(\"r8\") = e, r9 __asm__(\"r9\") = f;\n"
+    "    uint64_t r;\n"
+    "    __asm__ volatile(\"syscall\" : \"=a\"(r) : \"a\"(n), \"D\"(a), \"S\"(b), \"d\"(c), \"r\"(r10), "
+    "\"r\"(r8), \"r\"(r9)\n"
+    "                     : \"rcx\", \"r11\", \"memory\");\n"
+    "    return (int64_t)r;\n}\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "__attribute__((unused)) static int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c,\n"
+    "                                            uint64_t d, uint64_t e, uint64_t f)\n{\n"
+    "    register uint64_t x8 __asm__(\"x8\") = n, x0 __asm__(\"x0\") = a, x1 __asm__(\"x1\") = b, "
+    "x2 __asm__(\"x2\") = c;\n"
+    "    register uint64_t x3 __asm__(\"x3\") = d, x4 __asm__(\"x4\") = e, x5 __asm__(\"x5\") = f;\n"
+    "    __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), "
+    "\"r\"(x5) : \"memory\");\n"
+    "    return (int64_t)x0;\n}\n"
+    "#else\n"
+    "#define m_sys(...) m_sys_is_a_linux_system_call_and_this_is_not_linux\n"
+    "#endif\n";
+
 static const char trap_text[] =
     "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
     "static void m_trap(uint64_t k, const char *m)\n{\n    (void)k;\n    mrt_flush();\n"
@@ -552,6 +587,11 @@ static uint8_t *stack_growers(const MirProgram *p)
                 npend++;
                 continue;
             }
+            if (i->op == MIR_sys)
+            {
+                npend = 0;
+                continue;
+            }
             if (i->op != MIR_call && i->op != MIR_callg)
             {
                 continue;
@@ -589,6 +629,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             guarded |= p->funcs[i].code[pc].op == MIR_callg;
         }
     }
+    fputs(sys_text, out);
     fputs(guarded ? trap_guard_text : trap_text, out);
     fprintf(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
     for (uint32_t i = 0; i < p->data_init; i++)

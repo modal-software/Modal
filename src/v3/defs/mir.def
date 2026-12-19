@@ -71,6 +71,7 @@ MIR_INST(bss, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_bss + K))
 MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, (void)0) // emit_c.c writes arg and call itself:
 MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, 0) // a direct C call f<k>(the args since the last call); b = 1 (not a register): no argument points into the frame, so a call that ends the function may be a tail call
 MIR_INST(callg, VAL, W, R, N, I, CTRL_RT, NO, 0) // the same, a boundary: a stop below comes back here, as 0 in d and its kind (m_panic) at the address A
+MIR_INST(sys, VAL, W, N, N, N, CTRL_RT, NO, 0) // std.sys.call: a system call of the 7 values given by the last 7 args (number first); the output so far is written first. The compiler's interpreter has no system to call: it stops
 MIR_INST(copy, EFF, N, R, R, I, MEMW_RT, NO, __builtin_memcpy((void *)(uintptr_t)A, (const void *)(uintptr_t)B, (size_t)K))
 MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t)A, 0, (size_t)K))
 // The stack: a function that is in a call cycle checks, at its entry, that its frame fits (K: the
