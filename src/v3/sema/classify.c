@@ -36,9 +36,6 @@ static unsigned visit(const Node *n, unsigned depth, void *ctx)
         }
         break;
     }
-    case AST_TypeFunc:
-        c->mask |= OUT_FNLITS;
-        break;
     case AST_TypeArray:
         break;
     case AST_TypeExpr:

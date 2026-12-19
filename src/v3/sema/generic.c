@@ -270,10 +270,6 @@ static int vars_in(Ck *c, const Mod *home, const Node *t, GenericInfo *g, int de
     switch (t->kind)
     {
     case AST_TypeFunc: // a function type: the variables its parameters and result name
-        if (!home->in_std) // (a function given while compiling: only std's are made here yet)
-        {
-            return 0;
-        }
         for (const Node *a = t->TypeFunc.params; a; a = a->next)
         {
             if (!vars_in(c, home, a, g, depth + 1))
@@ -406,7 +402,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         }
     }
     uint32_t place = 0;
-    for (const Node *p = fn_params(c, fn); p && home->in_std; p = p->next, place++)
+    for (const Node *p = fn_params(c, fn); p; p = p->next, place++)
     {
         if (!(p->flags & AST_F_PATTERN) && p->Param.type && p->Param.type->kind == AST_TypeFunc)
         {
