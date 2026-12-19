@@ -5100,11 +5100,15 @@ static MirFunc finish(Lw *w)
     }
     place(w, &f->end);
     MirFunc mf = materialize(w);
-    mir_ssa_exit(&mf, prog_alloc, NULL);
-    if (w->fold & 2)
+    if (w->fold & 2) // over the SSA form: what is known holds everywhere, and nothing is cleared at a join
     {
         mir_fold(&mf);
         mir_dce(&mf);
+    }
+    mir_ssa_exit(&mf, prog_alloc, NULL);
+    if (w->fold & 2)
+    {
+        mir_dce(&mf); // (the copies leave the defs they copy from unread, when they were consts)
     }
     mir_regs_compact(&mf);
     w->insts += mf.len;

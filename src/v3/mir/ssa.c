@@ -399,6 +399,7 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     f->nregs = nregs;
     f->phi_ops = NULL;
     f->nphi_ops = 0;
+    f->ssa = 0; // (a register is written more than once now)
     // a jump to the instruction after it is not needed
     uint8_t *dead = calloc((size_t)o.len + 1, 1);
     for (uint32_t pc = o.len; pc-- > 0;)
