@@ -106,6 +106,7 @@ static inline Mod *mod_at(const ModuleSet *ms, uint32_t id)
 
 // The member `name_tok` (a token of module `m`) of what the chain `base` leads to; NULL if none.
 Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok);
+int module_chain_known(ModuleSet *ms, Mod *m, const Node *base); // its members can be listed
 // What a binding names (`point := import("./geo").point`), through re-exports; NULL if it names no
 // declaration.
 Sym *module_binding_target(ModuleSet *ms, Sym *binding);

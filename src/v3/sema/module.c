@@ -931,6 +931,14 @@ Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
     return scope_find(t.scope, tok_chars(m, name_tok), tok_len(m, name_tok));
 }
 
+// Does the chain name a module whose members are known? (An external one cannot be listed: it may
+// provide any name.)
+int module_chain_known(ModuleSet *ms, Mod *m, const Node *base)
+{
+    Target t = chain_eval(ms, m, base, CHAIN_SILENT, 0);
+    return t.known && t.scope;
+}
+
 Sym *module_binding_target(ModuleSet *ms, Sym *binding)
 {
     for (int depth = 0; binding && binding->kind == SYM_IMPORT && depth < FOLLOW_MAX; depth++)

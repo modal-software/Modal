@@ -81,8 +81,8 @@ int immutable_root(Ck *c, const Node *id, const Node **ident)
         {
             break;
         }
-        of = of->kind == AST_Selector ? of->Selector.target
-             : of->kind == AST_Index  ? of->Index.target
+        of = of->kind == AST_Selector     ? of->Selector.target
+             : of->kind == AST_Index      ? of->Index.target
              : of->kind == AST_ParenGroup ? of->ParenGroup.expr
                                           : NULL;
     }
@@ -98,15 +98,18 @@ int immutable_root(Ck *c, const Node *id, const Node **ident)
         {
             next = n->ParenGroup.expr;
         }
-        else if (n->kind == AST_Selector || (n->kind == AST_Index && !(n->aux & (INDEX_FROM | INDEX_TO))))
+        else if (n->kind == AST_Selector ||
+                 (n->kind == AST_Index && !(n->aux & (INDEX_FROM | INDEX_TO))))
         {
             const Node *t = n->kind == AST_Selector ? n->Selector.target : n->Index.target;
             Sym *s = n->kind == AST_Selector ? ref_of(c, n) : NULL;
             const NodeInfo *ni = ck_info(c, n, 0);
-            int is_field = n->kind == AST_Selector && ((ni && ni->body) || (s && s->kind == SYM_FIELD));
+            int is_field =
+                n->kind == AST_Selector && ((ni && ni->body) || (s && s->kind == SYM_FIELD));
             int element = n->kind == AST_Index;
             TypeId tt = target_type(c, n, t);
-            if ((is_field || element) && type_kind(ts, tt) != T_PTR && !type_is_slice(ts, tt) && tt != T_STR)
+            if ((is_field || element) && type_kind(ts, tt) != T_PTR && !type_is_slice(ts, tt) &&
+                tt != T_STR)
             {
                 next = t;
             }
@@ -152,8 +155,8 @@ int immutable_root(Ck *c, const Node *id, const Node **ident)
     return l->bound ? 1 : l->param ? 3 : 2;
 }
 
-// `&w` with w immutable is legal only as a direct argument of a call, where R52 holds it to what the
-// callee writes. Kept in a variable (`p := &w`, `p = &w`), in a literal (`h{ p: &w }`) or in a
+// `&w` with w immutable is legal only as a direct argument of a call, where R52 holds it to what
+// the callee writes. Kept in a variable (`p := &w`, `p = &w`), in a literal (`h{ p: &w }`) or in a
 // result (`return &w`), the reference would be a way to write w (`p.k = 5`): refused (R73).
 void no_kept_write_ref(Ck *c, const Node *v)
 {
@@ -173,7 +176,8 @@ void no_kept_write_ref(Ck *c, const Node *v)
         return;
     }
     if (v->kind != AST_UnaryOp || ck_tok(c->m, v->tok)->kind != TOK_AMP ||
-        v->UnaryOp.operand->kind == AST_StructLit || type_is_slice(&c->ts, type_at(c, v->UnaryOp.operand)))
+        v->UnaryOp.operand->kind == AST_StructLit ||
+        type_is_slice(&c->ts, type_at(c, v->UnaryOp.operand)))
     {
         return;
     }
@@ -183,7 +187,8 @@ void no_kept_write_ref(Ck *c, const Node *v)
     {
         const char *name = ck_text(c->m, ident->tok);
         ck_error(c, DIAG_IMMUTABLE_REF_KEPT, v->tok, name,
-                 how == 1 || how == 4 ? "bound with `:=`" : "declared name-first, `x: T`", NULL, NULL);
+                 how == 1 || how == 4 ? "bound with `:=`" : "declared name-first, `x: T`", NULL,
+                 NULL);
     }
 }
 
@@ -247,7 +252,8 @@ void fork_assign(Ck *c, const Node *target, uint32_t tok)
         else if (t->kind == AST_Ident)
         {
             const Sym *s = ref_of(c, t); // a module variable is everyone's
-            through |= s && (s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner && (s->flags & SYM_F_MUT);
+            through |= s && (s->kind == SYM_FIELD || s->kind == SYM_CONST) && !s->owner &&
+                       (s->flags & SYM_F_MUT);
             break;
         }
         else

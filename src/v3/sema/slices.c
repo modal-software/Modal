@@ -1,7 +1,7 @@
 // slices.c (v3): what a value of a type that holds memory allows without an analysis of the body:
-// slices (`xs[a..]`, `&xs[a..]`), a struct's nameless field (its body), `==` of two structs, and the
-// rule that says which types own memory (R54). The analyses of moves and views are in moves.c and
-// views.c.
+// slices (`xs[a..]`, `&xs[a..]`), a struct's nameless field (its body), `==` of two structs, and
+// the rule that says which types own memory (R54). The analyses of moves and views are in moves.c
+// and views.c.
 #include "v3/sema/check_int.h"
 
 #include <stdio.h>
@@ -145,8 +145,8 @@ TypeId check_slice(Ck *c, Node *n, TypeId base)
         char *v = REGION_NEW(CHECK, char, 32), *hi = REGION_NEW(CHECK, char, 32);
         snprintf(v, 32, "%lld", (long long)k);
         snprintf(hi, 32, "%lld", (long long)past);
-        ck_error(c, DIAG_SLICE_PAST, n->Index.index->tok, from ? "the slice's start" : "the slice's end",
-                 v, ck_type(c, base), hi);
+        ck_error(c, DIAG_SLICE_PAST, n->Index.index->tok,
+                 from ? "the slice's start" : "the slice's end", v, ck_type(c, base), hi);
     }
     // a writing one's slices write
     return type_make(&c->ts, type_kind(ts, base) == T_DYN_MUT ? T_DYN_MUT : T_DYN,

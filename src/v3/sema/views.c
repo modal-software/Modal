@@ -30,10 +30,12 @@ Local *local_named(Ck *c, const Node *id)
 static int view_type(Ck *c, TypeId t)
 {
     const Types *ts = &c->ts;
-    return type_is_slice(ts, t) || (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
+    return type_is_slice(ts, t) ||
+           (type_kind(ts, t) == T_PTR && type_kind(ts, type_ref(ts, t)) == T_ARRAY);
 }
 
-// Can a value of type t view memory: a view, a reference, a struct that holds one, an array of them.
+// Can a value of type t view memory: a view, a reference, a struct that holds one, an array of
+// them.
 static int vw_carries(Ck *c, TypeId t)
 {
     const Types *ts = &c->ts;
@@ -147,15 +149,17 @@ Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at)
     {
         for (const Node *arm = e->Match.arms; arm; arm = arm->next)
         {
-            Local *l = !is_statement(arm->Arm.result) ? kept_view_of(c, arm->Arm.result, want, at) : NULL;
+            Local *l =
+                !is_statement(arm->Arm.result) ? kept_view_of(c, arm->Arm.result, want, at) : NULL;
             if (l)
             {
                 return l;
             }
         }
         // (`s.("": "-")`: s itself, where no arm takes it)
-        return (e->aux & MATCH_PARTIAL) && e->Match.subject ? kept_view_of(c, e->Match.subject, want, at)
-                                                            : NULL;
+        return (e->aux & MATCH_PARTIAL) && e->Match.subject
+                   ? kept_view_of(c, e->Match.subject, want, at)
+                   : NULL;
     }
     TypeId t = type_at(c, e);
     const Node *root = e, *r = e;
@@ -168,8 +172,8 @@ Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at)
         {
             next = r->UnaryOp.operand;
         }
-        else if (r->kind == AST_Index &&
-                 ((r->aux & (INDEX_FROM | INDEX_TO)) || type_kind(ts, type_at(c, r->Index.target)) == T_ARRAY))
+        else if (r->kind == AST_Index && ((r->aux & (INDEX_FROM | INDEX_TO)) ||
+                                          type_kind(ts, type_at(c, r->Index.target)) == T_ARRAY))
         {
             next = r->Index.target;
         }
@@ -177,7 +181,8 @@ Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at)
         {
             next = r->ParenGroup.expr;
         }
-        else if (r->kind == AST_Selector && type_kind(ts, type_at(c, r->Selector.target)) == T_STRUCT)
+        else if (r->kind == AST_Selector &&
+                 type_kind(ts, type_at(c, r->Selector.target)) == T_STRUCT)
         {
             next = r->Selector.target;
         }
@@ -195,7 +200,8 @@ Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at)
     // it views that memory (a view, or a struct or an array holding one: `r[0] = buf[..1]`)
     int holder = l->dies_tok != l->tok;
     if (view_type(c, want) || view_type(c, t) ||
-        (holder && (type_kind(ts, t) == T_STRUCT || type_kind(ts, t) == T_ARRAY) && vw_carries(c, t)))
+        (holder && (type_kind(ts, t) == T_STRUCT || type_kind(ts, t) == T_ARRAY) &&
+         vw_carries(c, t)))
     {
         *at = e;
         return l;
@@ -212,8 +218,8 @@ void dies_mark(Ck *c, Local *l, int kind)
     c->heap_on = 1;
 }
 
-// The error: what `at` views (l's memory), and that it is not kept in `where` (or in the local place,
-// declared before that memory's block).
+// The error: what `at` views (l's memory), and that it is not kept in `where` (or in the local
+// place, declared before that memory's block).
 static void view_error(Ck *c, Local *l, const Node *at, const char *where, const Local *place)
 {
     const char *text = value_text(c, at);
@@ -223,11 +229,13 @@ static void view_error(Ck *c, Local *l, const Node *at, const char *where, const
         ck_error(c, DIAG_VIEW_GIVEN, at->tok, text ? text : "this slice", where, NULL, NULL);
         return;
     }
-    const char *what = l->dies == DIES_LOCAL    ? "an array local to this function"
-                       : l->dies == DIES_COPY   ? "a type-first parameter, the function's own copy of the caller's array"
-                       : l->dies == DIES_STRUCT ? "a struct of this function's (a local, or a parameter given by value) "
-                                                  "that holds the array"
-                                                : "an array whose length is known when it runs";
+    const char *what = l->dies == DIES_LOCAL ? "an array local to this function"
+                       : l->dies == DIES_COPY
+                           ? "a type-first parameter, the function's own copy of the caller's array"
+                       : l->dies == DIES_STRUCT
+                           ? "a struct of this function's (a local, or a parameter given by value) "
+                             "that holds the array"
+                           : "an array whose length is known when it runs";
     char *head = REGION_NEW(CHECK, char, 400);
     // `a` itself (`return a` as a []u8): "'a' is ...; a view of it"; else "'v' views 'a', ..."
     int itself = text && !strcmp(text, r);
@@ -238,11 +246,11 @@ static void view_error(Ck *c, Local *l, const Node *at, const char *where, const
     else
     {
         int amp = at->kind == AST_UnaryOp && ck_tok(c->m, at->tok)->kind == TOK_AMP;
-        const char *unnamed = !amp ? "this slice"
+        const char *unnamed = !amp                                     ? "this slice"
                               : at->UnaryOp.operand->kind == AST_Index ? "this writable slice"
                                                                        : "this reference";
-        snprintf(head, 400, "%s%s%s views '%s', %s", text ? "'" : "", text ? text : unnamed, text ? "'" : "", r,
-                 what);
+        snprintf(head, 400, "%s%s%s views '%s', %s", text ? "'" : "", text ? text : unnamed,
+                 text ? "'" : "", r, what);
     }
     const char *it = itself ? "a view of it" : "it";
     if (place)
@@ -385,12 +393,14 @@ TypeId check_runtime_array(Ck *c, Node *n)
     TypeId lt = check_expr(c, tn->TypeArray.length);
     if (!type_is_int(lt) && lt != T_NONE)
     {
-        ck_error(c, DIAG_RUNTIME_ARRAY_LENGTH, tn->TypeArray.length->tok, ck_type(c, lt), NULL, NULL, NULL);
+        ck_error(c, DIAG_RUNTIME_ARRAY_LENGTH, tn->TypeArray.length->tok, ck_type(c, lt), NULL,
+                 NULL, NULL);
         elem = T_NONE;
     }
     if (n->FieldDecl.init)
     {
-        ck_error(c, DIAG_RUNTIME_ARRAY_VALUE, n->FieldDecl.init->tok, ck_text(c->m, n->tok), NULL, NULL, NULL);
+        ck_error(c, DIAG_RUNTIME_ARRAY_VALUE, n->FieldDecl.init->tok, ck_text(c->m, n->tok), NULL,
+                 NULL, NULL);
     }
     if (!(n->flags & AST_F_MUT))
     {

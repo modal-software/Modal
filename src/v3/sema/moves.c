@@ -63,9 +63,8 @@ void mv_take(Ck *c, const Node *e, uint32_t to, int how, Sym *fn)
 {
     const Types *ts = &c->ts;
     // (the side a union has open is all it holds: taking it takes the union)
-    while (e->kind == AST_ParenGroup ||
-           (e->kind == AST_Selector && type_owns(c, type_at(c, e)) &&
-            union_type(c, type_at(c, e->Selector.target))))
+    while (e->kind == AST_ParenGroup || (e->kind == AST_Selector && type_owns(c, type_at(c, e)) &&
+                                         union_type(c, type_at(c, e->Selector.target))))
     {
         e = e->kind == AST_ParenGroup ? e->ParenGroup.expr : e->Selector.target;
     }
@@ -92,17 +91,18 @@ void mv_take(Ck *c, const Node *e, uint32_t to, int how, Sym *fn)
     }
     int at = e->kind == AST_Ident ? local_find(c, e->tok) : -1;
     const NodeInfo *ei = ck_info(c, e, 0);
-    if (at < 0 && (e->kind == AST_Ident ? !(ei && ei->ref)
-                                        : e->kind != AST_Selector && e->kind != AST_Index &&
-                                              !(e->kind == AST_UnaryOp &&
-                                                ck_tok(c->m, e->tok)->kind == TOK_STAR)))
+    if (at < 0 && (e->kind == AST_Ident
+                       ? !(ei && ei->ref)
+                       : e->kind != AST_Selector && e->kind != AST_Index &&
+                             !(e->kind == AST_UnaryOp && ck_tok(c->m, e->tok)->kind == TOK_STAR)))
     {
         return; // made here: a call's result, a literal
     }
     Local *l = at >= 0 ? &c->locals.data[at] : NULL;
     if (!l && e->kind == AST_Index && c->m->in_std)
     {
-        return; // std's vec takes an element out as it shrinks (pop): its own word (Rust's ptr::read)
+        return; // std's vec takes an element out as it shrinks (pop): its own word (Rust's
+                // ptr::read)
     }
     const char *text = mv_text(c, e);
     if (l && l->bound == 2)

@@ -192,9 +192,10 @@ static int wildcard_provides(Ck *c, uint32_t tok)
         const Node *w = d->kind == AST_ImportAll ? d
                         : d->kind == AST_Define  ? d->Define.value
                                                  : NULL;
-        if (w && w->kind == AST_ImportAll && module_member(c->ms, c->m, w, tok))
+        if (w && w->kind == AST_ImportAll &&
+            (!module_chain_known(c->ms, c->m, w) || module_member(c->ms, c->m, w, tok)))
         {
-            return 1;
+            return 1; // (an external module's names cannot be listed: it may provide this one)
         }
     }
     return 0;
@@ -3062,6 +3063,12 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig)
             check_body_decl(c, decls[i], NULL);
         }
     }
+    // Here every body is checked and the facts a body decides on its own are settled (moves, memory
+    // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
+    // (sema_forks_finish: what a function writes through its parameters; sema_views_finish: what a
+    // result views, R69, and what a call keeps, R71) belongs at this point, once, after the last
+    // body: it needs the facts of every callee, and its errors are not part of check_diff's oracle,
+    // which stops just before them. Not ported yet (docs/v3.md, 3c).
     if (out)
     {
         *out = c->out;
