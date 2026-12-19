@@ -66,10 +66,15 @@ typedef struct
     TypeId type;
     int64_t value; // a size query (sizeof...): the number it is, when known
     uint8_t known;
-    int8_t side; // a value given where a union is expected, or an arm's pattern: 1 + its side
-    int8_t open; // a name read where a side is open: 1 + that side (its field is `ref`)
-    Sym *body;   // the node's target is read through its struct's nameless field, this one
+    int8_t side;   // a value given where a union is expected, or an arm's pattern: 1 + its side
+    uint32_t spec; // 1 + the specialization whose body it is in (0: none): each has its own
+    int8_t open;   // a name read where a side is open: 1 + that side (its field is `ref`)
+    Sym *body;     // the node's target is read through its struct's nameless field, this one
 } NodeInfo;
+
+// Functions made once per type (generic.c, docs/comptime.md §3.2)
+typedef struct GenericInfo GenericInfo;
+typedef struct Spec Spec;
 
 // A local of the function around a literal that the literal reads: it takes it as a parameter of
 // its own after the ones it declares, and every call passes it (lambda lifting: no closure object).
@@ -151,6 +156,12 @@ struct Ck
     VEC(FnCapture) captures;
     VEC(PendingLit) pending;
     uint32_t nliterals;
+    // functions made once per type: what is known of each generic, each specialization made, the
+    // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
+    VEC(GenericInfo *) generics;
+    VEC(Spec *) specs;
+    const Spec *binding;
+    uint32_t spec_id, spec_head;
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -339,8 +350,21 @@ void fnlit_enter(Ck *c, Sym *lit);                    // check_callable of a lit
 void fnlit_leave(Ck *c);                              // ... and ends
 int fn_is_literal(const Sym *fn);
 
+// ---- functions made once per type (generic.c)
+GenericInfo *generic_of(Ck *c, Sym *fn); // NULL: not generic (made once per type at its calls)
+const Spec *spec_of(const Sym *fn);      // the specialization a symbol is, or NULL
+Sym *specialize(Ck *c, Sym *fn, Node *args, uint32_t at); // the function for this call's types
+void specs_drain(Ck *c); // check the specializations made, each once
+TypeId bound_type(Ck *c, const Mod *home, uint32_t tok); // T of the specialization being read
+int bound_number(Ck *c, const Mod *home, const Node *n, uint64_t *out); // `xs.len`, a number given
+TypeId sym_param_type(Ck *c, Sym *fn, const Node *param); // a parameter, under fn's bindings
+TypeId length_param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud);
+const Node *length_slice_node(const Mod *home, const Node *param);
+void begin_unit(Ck *c, Mod *m);
+
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);
+TypeId check_type_arg(Ck *c, Node *n); // an argument taken as a type
 void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym);
 void ck_note_out(Ck *c, uint32_t category);
 

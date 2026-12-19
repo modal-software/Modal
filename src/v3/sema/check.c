@@ -63,7 +63,7 @@ void ck_note_out(Ck *c, uint32_t category)
 
 // ---- the table of what is known of a node ---------------------------------------------------
 
-NodeInfo *ck_info(Ck *c, const Node *n, int add)
+static NodeInfo *info_slot(Ck *c, const Node *n, uint32_t spec, int add)
 {
     if (!c->info_cap)
     {
@@ -75,10 +75,10 @@ NodeInfo *ck_info(Ck *c, const Node *n, int add)
         c->info = REGION_ZNEW(CHECK, NodeInfo, c->info_cap);
     }
     uint32_t mask = c->info_cap - 1;
-    uint32_t i = (uint32_t)(((uintptr_t)n >> 4) * 0x9E3779B1u) & mask;
+    uint32_t i = (uint32_t)(((uintptr_t)n >> 4) * 0x9E3779B1u + spec * 0x85EBCA6Bu) & mask;
     while (c->info[i].node)
     {
-        if (c->info[i].node == n)
+        if (c->info[i].node == n && c->info[i].spec == spec)
         {
             return &c->info[i];
         }
@@ -99,14 +99,21 @@ NodeInfo *ck_info(Ck *c, const Node *n, int add)
         {
             if (old[k].node)
             {
-                *ck_info(c, old[k].node, 1) = old[k];
+                *info_slot(c, old[k].node, old[k].spec, 1) = old[k];
             }
         }
-        return ck_info(c, n, 1);
+        return info_slot(c, n, spec, 1);
     }
     c->info_used++;
     c->info[i].node = n;
+    c->info[i].spec = spec;
     return &c->info[i];
+}
+
+// What is known of a node, in the specialization being checked (none: the node as written).
+NodeInfo *ck_info(Ck *c, const Node *n, int add)
+{
+    return info_slot(c, n, c->spec_id, add);
 }
 
 TypeId set_type(Ck *c, const Node *n, TypeId t)
@@ -3353,7 +3360,7 @@ static Ck *check_new(ModuleSet *ms)
     return c;
 }
 
-static void begin_unit(Ck *c, Mod *m)
+void begin_unit(Ck *c, Mod *m)
 {
     c->m = m;
     c->owner = NULL;

@@ -53,7 +53,9 @@ struct Sym
     uint32_t tref;
     uint32_t vtype;
     uint8_t vstate;
-    uint32_t fx; // 1 + its number among the functions the call graph knows (0: none yet)
+    uint32_t fx;   // 1 + its number among the functions the call graph knows (0: none yet)
+    uint32_t gen;  // generic.c: 0 not asked, 1 not generic, else 2 + its index in Ck.generics
+    uint32_t spec; // generic.c: 1 + the index in Ck.specs of the specialization this is (0: none)
 };
 
 struct Scope
