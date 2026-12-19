@@ -62,6 +62,7 @@ typedef struct
     int32_t *defpc; // the instruction that writes each register (-1: none, a parameter)
     uint32_t *uses; // how many instructions and phi operands read each register
     uint8_t *is_target;
+    uint32_t nregs0; // the registers the function had (the saves of cycles come after)
 } Ctx;
 
 // Can the def of `s` write `d` itself? Yes when it is in the block that ends at `e`, it is not a
@@ -112,7 +113,7 @@ static void sequence(Out *o, const Ctx *c, Copy *cp, uint32_t n, uint32_t *nregs
                 i++;
                 continue;
             }
-            int32_t q = c->defpc[cp[i].s];
+            int32_t q = (uint32_t)cp[i].s < c->nregs0 ? c->defpc[cp[i].s] : -1; // (a save has no def)
             if (q >= 0 && c->f->code[q].op == MIR_const)
             {
                 put(o, (MirInst){MIR_const, cp[i].d, 0, 0, c->f->code[q].k});
@@ -139,6 +140,63 @@ static void sequence(Out *o, const Ctx *c, Copy *cp, uint32_t n, uint32_t *nregs
     }
 }
 
+// The function ends with one `move 0, s` (r0 is the result and only that move writes it): the
+// registers of s's web are r0 then, and the move is not needed. A call's result stays where it is:
+// `call d` then `move 0, d` is the tail call of the C emission.
+static uint32_t result_into_r0(MirFunc *f)
+{
+    int32_t q = -1;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        int32_t reg[3] = {i->d, i->a, i->b};
+        for (int s = 0; s < 3; s++)
+        {
+            if (reg[s] == 0 && (mi->role[s] == MIR_ROLE_W || mi->role[s] == MIR_ROLE_R))
+            {
+                if (q >= 0 || s != 0 || i->op != MIR_move)
+                {
+                    return f->len; // r0 is written or read somewhere else too
+                }
+                q = (int32_t)pc;
+            }
+        }
+    }
+    if (q < 0)
+    {
+        return f->len;
+    }
+    int32_t s = f->code[q].a;
+    if (s <= (int32_t)f->nargs || (uint32_t)s == f->fp)
+    {
+        return f->len;
+    }
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        if (mi->role[0] == MIR_ROLE_W && i->d == s &&
+            (pc > (uint32_t)q || i->op == MIR_call || i->op == MIR_callg || i->op == MIR_sys))
+        {
+            return f->len; // a def after the move, or a call's result
+        }
+    }
+    uint8_t *dead = calloc((size_t)f->len + 1, 1);
+    dead[q] = 1;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        i->d = mi->role[0] != MIR_ROLE_N && i->d == s ? 0 : i->d;
+        i->a = mi->role[1] != MIR_ROLE_N && i->a == s ? 0 : i->a;
+        i->b = mi->role[2] != MIR_ROLE_N && i->b == s ? 0 : i->b;
+    }
+    uint32_t n = mir_compact(f, dead);
+    free(dead);
+    return n;
+}
+
 uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
 {
     uint32_t len = f->len, nops = 0, nphi = 0;
@@ -151,7 +209,7 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
         }
     }
     Ctx c = {f, malloc(sizeof(int32_t) * (f->nregs + 1)), calloc(f->nregs + 1, sizeof(uint32_t)),
-             calloc((size_t)len + 1, 1)};
+             calloc((size_t)len + 1, 1), f->nregs};
     for (uint32_t r = 0; r < f->nregs; r++)
     {
         c.defpc[r] = -1;
@@ -357,6 +415,7 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     }
     uint32_t n = mir_compact(f, dead);
     free(dead);
+    n = result_into_r0(f);
     free(c.defpc);
     free(c.uses);
     free(c.is_target);

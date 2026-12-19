@@ -297,6 +297,16 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
 // length is what the pass promises (the copies a def can be renamed into are not made, a jump to
 // the next instruction is gone).
 
+static void mir_dump(const MirFunc *f)
+{
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        printf("%3u: %-6s d=%d a=%d b=%d k=%lld\n", pc, mir_info[i->op].name, i->d, i->a, i->b,
+               (long long)i->k);
+    }
+}
+
 static void *ssa_alloc(void *ctx, size_t n)
 {
     (void)ctx;
@@ -329,7 +339,8 @@ static int32_t ssa_diamond_ops[] = {2, 2, 3, 4, 4};
 
 // loop: r0 = 0 + 1 + ... + n. The two phis of the head take their entry values from consts that
 // are renamed into them, and their back-edge values from the add and the addi, renamed too; the
-// exit leaves a branch, so its copy has a block of its own, before the end.
+// exit leaves a branch, so its copy has a block of its own; the copy into r0 is not made (the
+// registers of the sum are r0 itself, result_into_r0).
 static MirInst ssa_loop_code[] = {
     I(const, 2, 0, 0, 0),  // 0: i0 = 0
     I(const, 3, 0, 0, 0),  // 1: s0 = 0
@@ -367,11 +378,11 @@ static void ssa_tests(void)
     SsaProg progs_[] = {
         SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {1, 5}, 105),
         SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {0, 5}, 205),
-        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {10}, 55),
-        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {0}, 0),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 3}, 9),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 2}, 7),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 0}, 7),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 7, 1, {10}, 55),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 7, 1, {0}, 0),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 3}, 9),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 2}, 7),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 0}, 7),
     };
     for (size_t n = 0; n < sizeof(progs_) / sizeof(progs_[0]); n++)
     {
@@ -390,6 +401,11 @@ static void ssa_tests(void)
         char what[64], name[64];
         snprintf(what, sizeof(what), "%s#%zu", p->name, n);
         check(what, "ssa exit length", f.len, p->out_len);
+        if (getenv("X1_DUMP"))
+        {
+            printf("%s\n", what);
+            mir_dump(&f);
+        }
         check(what, "ssa exit interp", interp_run(&f, p->argv), p->want);
         snprintf(name, sizeof(name), "%s_%zu", p->name, n);
         check(what, "ssa exit C", compile_c(&f, name)(p->argv), p->want);

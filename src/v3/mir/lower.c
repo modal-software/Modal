@@ -574,6 +574,10 @@ static void reg_mut(Lw *w, uint32_t r)
 static uint32_t def(Lw *w, uint32_t d)
 {
     Fn *f = &w->f;
+    if (d == 0) // the result register is written where the function returns, as many times as it returns
+    {
+        return 0;
+    }
     if (!f->regs.data[d].var && f->regs.data[d].ndefs > 0)
     {
         reg_mut(w, d); // written a second time: from now on it is read through the blocks
@@ -585,7 +589,7 @@ static uint32_t def(Lw *w, uint32_t d)
         return d;
     }
     uint32_t n = d;
-    if (f->regs.data[d].ndefs > 0 || d == 0) // (r0 is the result: only what ends the function writes it)
+    if (f->regs.data[d].ndefs > 0)
     {
         n = reg_new(w);
     }
@@ -655,7 +659,11 @@ static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t
     {
         d = def(w, d);
         w->f.regs.data[d].defop = (uint16_t)op;
-        if (op == MIR_const)
+        if (d == 0)
+        {
+            // (nothing is known of r0)
+        }
+        else if (op == MIR_const)
         {
             w->f.regs.data[d].known = 1;
             w->f.regs.data[d].val = k;
@@ -702,6 +710,18 @@ static void assign(Lw *w, uint32_t dst, uint32_t src)
 {
     if (w->f.dead || dst == src)
     {
+        return;
+    }
+    if (dst == 0) // the result: a write at the return
+    {
+        if (known(w, src))
+        {
+            emit(w, MIR_const, 0, 0, 0, value_of(w, src));
+        }
+        else
+        {
+            emit(w, MIR_move, 0, src, 0, 0);
+        }
         return;
     }
     uint32_t s = use(w, src);
@@ -4922,7 +4942,7 @@ static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
     f->owner = sym ? sym->owner : NULL;
     f->nargs = nargs;
     f->cur = blk_new(w, 1); // the entry: nothing comes into it
-    reg_new(w);             // r0: the result
+    reg_new(w);             // r0: the result (not in SSA form: every return writes it)
     for (uint32_t i = 0; i < nargs; i++)
     {
         uint32_t a = reg_new(w);
@@ -4931,14 +4951,12 @@ static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
     }
     f->fp = reg_new(w);
     label_init(&f->end);
-    reg_mut(w, 0);
 }
 
 // The function as MIR with its phis (the SSA form, docs/v3.md 4j): the code of the blocks, each
 // block's phis at its start. A phi whose operands all hold one constant is that constant. A
-// register that stands for another (a removed phi) is replaced, and `to0` (the value the function
-// returns, when it is a register nothing else needs) becomes r0.
-static MirFunc materialize(Lw *w, uint32_t to0)
+// register that stands for another (a removed phi) is replaced.
+static MirFunc materialize(Lw *w)
 {
     Fn *f = &w->f;
     uint32_t len = f->code.len, nphi = 0, nops = 0;
@@ -4966,7 +4984,7 @@ static MirFunc materialize(Lw *w, uint32_t to0)
     int32_t *ops = REGION_NEW(LOWER, int32_t, nops + 1);
     uint32_t *at = REGION_NEW(LOWER, uint32_t, len + 1), *idx = REGION_NEW(LOWER, uint32_t, len + 1);
     uint32_t n = 0, nop = 0, bi = 0;
-#define MAP(r) (resolve(w, (r)) == to0 ? 0u : resolve(w, (r)))
+#define MAP(r) resolve(w, (r))
     if (f->undef)
     {
         code[n++] = (MirInst){MIR_const, (int32_t)f->undef, 0, 0, 0};
@@ -5081,28 +5099,7 @@ static MirFunc finish(Lw *w)
         }
     }
     place(w, &f->end);
-    // the result: what r0 holds where the function ends. A register nothing else needs becomes r0
-    // itself; a call's result stays, so the call that ends the function is a tail call (emit_c.c).
-    uint32_t to0 = UINT32_MAX;
-    if (!f->dead && f->regs.data[0].ndefs > 0)
-    {
-        uint32_t rv = use(w, 0);
-        const RegInfo *ri = &f->regs.data[rv];
-        if (ri->known && (w->fold & 1))
-        {
-            VEC_PUSH(LOWER, &f->code, ((MirInst){MIR_const, 0, 0, 0, ri->val}));
-        }
-        else if (rv <= f->fp || rv == f->undef || ri->defop == MIR_call || ri->defop == MIR_callg ||
-                 ri->defop == MIR_sys)
-        {
-            VEC_PUSH(LOWER, &f->code, ((MirInst){MIR_move, 0, (int32_t)rv, 0, 0}));
-        }
-        else
-        {
-            to0 = rv;
-        }
-    }
-    MirFunc mf = materialize(w, to0);
+    MirFunc mf = materialize(w);
     mir_ssa_exit(&mf, prog_alloc, NULL);
     if (w->fold & 2)
     {
