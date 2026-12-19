@@ -537,6 +537,7 @@ void cache_forget(const Unit *u);   // u had errors after its record: it is chec
 // Does u's text say `import` more times than its declarations import (one in a body, or in a
 // block comment)? Its bodies may then depend on files its declarations do not name.
 int module_body_imports(const Unit *u);
+int module_global_unwritten(SymId s); // nothing in the program writes this module-level variable (module.c)
 // A function literal's name across runs: the function whose body holds it, and its turn among that one's
 // literals. 0: it has none (made outside a body, or for the compiler to run).
 int sema_literal_place(SymId lit, SymId *owner, uint32_t *turn);

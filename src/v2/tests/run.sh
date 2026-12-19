@@ -1482,7 +1482,7 @@ done
 # A function with a large array keeps its other values in registers (R99): no slot past the array
 # is read or written in the loop, so it is as small as with a small array.
 for n in 16 5000; do
-    printf 'u64 start = 3\nwork(a: u64): u64 {\n  [%d]u64 t = {}\n  u64 s = a\n  for i: 0..9 { t[i] = s * 3\n s = s + t[i] / 7 }\n  return s }\nmain(): u8 { return u8(work(start)) }\n' $n > "$SC/frame$n.modal"
+    printf 'u64 start = 3\nwork(a: u64): u64 {\n  [%d]u64 t = {}\n  u64 s = a\n  for i: 0..9 { t[i] = s * 3\n s = s + t[i] / 7 }\n  return s }\nmain(): u8 { start = start\n return u8(work(start)) }\n' $n > "$SC/frame$n.modal"
     $BIN --backend native --target x86_64-linux -o "$SC/frame$n" "$SC/frame$n.modal" >/dev/null 2>&1 || : > "$SC/frame$n"
 done
 small=$(wc -c < "$SC/frame16") large=$(wc -c < "$SC/frame5000")
@@ -1507,7 +1507,7 @@ for target in x86_64-linux arm64-linux; do
     for n in 500 12000; do
         awk -v n=$n 'BEGIN { print "u64 start = 12\nwork(a: u64): u64 {\n  [64]u64 t = {}\n  u64 s = a\n  for k: 0..3 { if s != 12345 {";
             for (i = 0; i < n; i++) printf "  if s > %d { t[(s + %d) / 8000000] = s + %d }\n", i * 7, i, i;
-            print "  } }\n  return t[0] + s }\nmain(): u8 { return u8(work(start)) }" }' > "$SC/ifs$n.modal"
+            print "  } }\n  return t[0] + s }\nmain(): u8 { start = start\n return u8(work(start)) }" }' > "$SC/ifs$n.modal"
         (ulimit -t 20; $BIN --backend native --target $target -o "$SC/ifs$n" "$SC/ifs$n.modal" >/dev/null 2>&1) || : > "$SC/ifs$n"
     done
     small=$(wc -c < "$SC/ifs500") large=$(wc -c < "$SC/ifs12000")

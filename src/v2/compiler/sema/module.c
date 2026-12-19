@@ -3158,6 +3158,117 @@ int module_body_imports(const Unit *u)
     return text_imports(u->src, u->len) != u->module_imports;
 }
 
+// Does this text, at `at` (the first byte of a word), write the word's variable, or may it? A
+// `=` that is not `==`, an operator with `=` (`+=`, `<<=`), `++` and `--`, `&` in front, and a
+// `.`, `[`, `(` or `:` after it (a method on it, an element, a rebinding) all count. Conservative
+// on purpose: a string, a comment or another thing with the same name only says «written».
+static int word_may_write(const char *src, size_t len, const char *at, size_t wl)
+{
+    const char *p = at;
+    while (p > src && (p[-1] == ' ' || p[-1] == '\t' || p[-1] == '\n' || p[-1] == '\r'))
+    {
+        p--;
+    }
+    if (p > src && p[-1] == '&')
+    {
+        return 1;
+    }
+    const char *end = src + len;
+    p = at + wl;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r'))
+    {
+        p++;
+    }
+    if (p >= end)
+    {
+        return 0;
+    }
+    char c = *p, d = p + 1 < end ? p[1] : 0;
+    if (c == '=')
+    {
+        return d != '=';
+    }
+    if (c == '.' || c == '[' || c == '(' || c == ':')
+    {
+        return 1;
+    }
+    if (strchr("+-*/%&|^", c) && d == '=')
+    {
+        return 1;
+    }
+    if ((c == '+' || c == '-') && d == c)
+    {
+        return 1;
+    }
+    return (c == '<' || c == '>') && d == c && p + 2 < end && p[2] == '=';
+}
+
+static int word_char(char c)
+{
+    return c == '_' || ((unsigned char)c | 32) - 'a' < 26u || (unsigned char)c - '0' < 10u;
+}
+
+// Can nothing in the program write the module-level variable s after its first value? Proven from
+// the text of every file loaded: its own, outside the declaration, must never write its name (see
+// word_may_write), and no other file may say the name at all (it could write through an import or
+// an alias). A file that imports inside a body may bring in a file later, which this cannot see:
+// then no. 1: the variable is a constant for the whole program.
+int module_global_unwritten(SymId s)
+{
+    const Symbol *sym = SYM(s);
+    if (!sym->decl || sym->unit >= cx.nunits)
+    {
+        return 0;
+    }
+    const Unit *home = &cx.units[sym->unit];
+    const AstNode *decl = NODE(home, sym->decl);
+    if (!home->src || decl->kind != AST_FIELD_DECL || home->broken)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < cx.nunits; i++)
+    {
+        const Unit *u = &cx.units[i];
+        if (u->src && module_body_imports(u))
+        {
+            return 0;
+        }
+    }
+    const Token *dt = TOK(home, decl->tok);
+    const char *name = TSTART(dt);
+    size_t wl = dt->len;
+    if (!wl)
+    {
+        return 0;
+    }
+    for (uint32_t i = 0; i < cx.nunits; i++)
+    {
+        const Unit *u = &cx.units[i];
+        if (!u->src)
+        {
+            continue;
+        }
+        const char *p = u->src, *end = u->src + u->len;
+        while (p + wl <= end && (p = memchr(p, name[0], (size_t)(end - p - (wl - 1)))) != NULL)
+        {
+            const char *at = p++;
+            if (memcmp(at, name, wl) != 0 || (at > u->src && word_char(at[-1])) || (at + wl < end && word_char(at[wl])))
+            {
+                continue;
+            }
+            if (u == home && at == name)
+            {
+                continue; // the declaration itself
+            }
+            if (u != home || word_may_write(u->src, u->len, at, wl))
+            {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 static void reach_compute(void)
 {
     reach_state = 2;

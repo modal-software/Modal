@@ -70,6 +70,7 @@ typedef struct
     struct Hold *hold;     // the place being found twice, with the parts computed once (R89)
     int loops;      // in a loop (the function calls itself, or a `for`): larger bodies are inlined
     int for_compiler; // lowered for the compiler to run (comptime.c): descriptors are its own
+    int tainted;      // it holds a variable nobody writes as a constant: not kept for inlining (global_constant)
     TypeId ret;
     uint8_t is_local[MAX_TRACKED];
     // past LOCALS_BY_WALK locals: name -> latest local (local_index). Last, as it is rarely
@@ -227,7 +228,7 @@ static size_t inlinable_cap;
 
 static void keep_if_small(const MirFunc *f)
 {
-    if (f->n > INLINE_LOOP_MAX || L.errors || L.struct_abi)
+    if (f->n > INLINE_LOOP_MAX || L.errors || L.struct_abi || L.tainted)
     {
         return;
     }
@@ -2208,6 +2209,101 @@ static uint64_t literal_value(const Token *t)
     uint64_t v = 0;
     number_value(TSTART(t), t->len, &v, NULL);
     return v;
+}
+
+// A module-level integer variable that nothing in the program writes is a constant (docs/size.md,
+// finding 7): its loads are its first value, and main does not store it. 1: it is, its value in
+// *out (what init_globals would store). The proof is the text's (module_global_unwritten); the
+// answer is kept per symbol. MODAL_FOLD_GLOBALS=0 turns it off (to measure what it gains).
+typedef struct
+{
+    uint64_t value;
+    uint8_t state; // 0 not asked, 1 no, 2 yes
+} GlobalConst;
+static GlobalConst *gconst;
+static size_t gconst_cap;
+static int vm_form; // lowering for the compiler's VM (mir_vm_form)
+void mir_vm_form(int on)
+{
+    vm_form = on;
+}
+#define GCONST_SLOT 0xfffffff0u // a load in the VM's copy of a constant variable: it stops the VM, and is never run
+static int global_constant(SymId s, uint64_t *out)
+{
+    static int enabled = -1;
+    NodeId init;
+    if (enabled < 0)
+    {
+        const char *e = getenv("MODAL_FOLD_GLOBALS");
+        enabled = !(e && e[0] == '0');
+    }
+    if (!enabled || L.for_compiler || opt.cache || !is_global(s, &init))
+    {
+        return 0;
+    }
+    if (gconst_cap < cx.syms.cap)
+    {
+        GlobalConst *grown = (GlobalConst *)arena_alloc(cx.syms.cap * sizeof(GlobalConst));
+        memset(grown, 0, cx.syms.cap * sizeof(GlobalConst));
+        if (gconst_cap)
+        {
+            memcpy(grown, gconst, gconst_cap * sizeof(GlobalConst));
+        }
+        gconst = grown;
+        gconst_cap = cx.syms.cap;
+    }
+    GlobalConst *g = &gconst[s];
+    if (!g->state)
+    {
+        Unit *home = &cx.units[SYM(s)->unit];
+        int v = int_variant(sema_value_type(home, s));
+        uint64_t lit = 0;
+        g->state = 1;
+        if (v >= 0)
+        {
+            const AstNode *n = init ? NODE(home, init) : NULL;
+            const Token *t = n ? TOK(home, n->tok) : NULL;
+            // (a value the compiler computed is not taken here: asking for it is a logged question
+            // of whatever product is being made, and a literal says the same)
+            if (!init)
+            {
+                g->state = 2; // zero
+            }
+            else if (n->kind == AST_NUMBER_LIT && !memchr(TSTART(t), '.', t->len) &&
+                     (number_value(TSTART(t), t->len, &lit, NULL), 1))
+            {
+                g->value = mir_normalize(lit, v);
+                g->state = 2;
+            }
+            if (g->state == 2 && !module_global_unwritten(s))
+            {
+                g->state = 1;
+            }
+        }
+    }
+    if (g->state != 2)
+    {
+        return 0;
+    }
+    *out = g->value;
+    return 1;
+}
+
+// The load of a variable global_constant proved nobody writes: its value, as a constant. In the
+// compiler's own copy (mir_vm_form) a load that stops it, as any load of a variable (comptime.md
+// §2: a mutable variable is run-time only to read, written or not). Either way the body is not
+// kept for inlining: a body with the constant would run in the compiler where the load must stop.
+static MirSlot global_constant_load(uint64_t value)
+{
+    L.tainted = 1;
+    if (!vm_form)
+    {
+        return emit_const(value);
+    }
+    MirInst *i = inst(MIR_GLOAD);
+    i->d = temp();
+    i->imm = GCONST_SLOT;
+    return i->d;
 }
 
 // The C type a value has in the C backend's output. Operations of a sized type are cast to it;
@@ -6564,6 +6660,10 @@ static MirSlot lower_expr(NodeId id)
         if (is_global(s, &ginit))
         {
             uint64_t computed;
+            if (global_constant(s, &computed))
+            {
+                return global_constant_load(computed);
+            }
             if (ginit && NODE(&cx.units[SYM(s)->unit], ginit)->kind != AST_NUMBER_LIT &&
                 !sema_comptime_value(s, &computed) && !sema_comptime_aggregate(s))
             {
@@ -6810,6 +6910,10 @@ static MirSlot lower_expr(NodeId id)
         if (is_global(member, &sinit)) // a module-level variable of another module
         {
             uint64_t computed;
+            if (global_constant(member, &computed))
+            {
+                return global_constant_load(computed);
+            }
             if (sinit && NODE(&cx.units[SYM(member)->unit], sinit)->kind != AST_NUMBER_LIT &&
                 !sema_comptime_value(member, &computed) && !sema_comptime_aggregate(member))
             {
@@ -7772,6 +7876,11 @@ static void init_globals(void)
         if (!is_global(s, &init))
         {
             continue;
+        }
+        uint64_t constant;
+        if (global_constant(s, &constant))
+        {
+            continue; // nothing writes it: its loads are its value, and it has no slot
         }
         const Unit *home = &cx.units[SYM(s)->unit];
         uint64_t value = 0;
@@ -8780,6 +8889,7 @@ static int lower_function(Unit *u, SymId fn, MirFunc *out)
     L.struct_abi = is_multi(L.ret) || is_array(L.ret) || L.two; // (a result with its error: never inlined, for now)
     L.loops = (SYM(fn)->flags & SYM_F_LOOPS) != 0; // it calls itself (the checker saw it)
     L.for_compiler = 0;
+    L.tainted = 0;
     L.handled_call = 0;
     L.guard_call = 0;
     L.fork = NULL;
@@ -9073,6 +9183,8 @@ void mir_reset(void)
     inlinable_cap = 0;
     global_of = NULL;
     global_cap = 0;
+    gconst = NULL;
+    gconst_cap = 0;
     nglobals = 0;
     nsink_helpers = 0;
     nest_base = NULL;

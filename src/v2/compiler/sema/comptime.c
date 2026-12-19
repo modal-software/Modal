@@ -357,7 +357,10 @@ void comptime_capture(Unit *u, SymId fn)
     }
     CtFunc *to = capture_into;
     capture_into = NULL;
-    if (mir_lower(u, fn, &f))
+    mir_vm_form(1); // the compiler's copy keeps its loads of a variable nobody writes: run-time only to read
+    int lowered = mir_lower(u, fn, &f);
+    mir_vm_form(0);
+    if (lowered)
     {
         keep(to, &f);
     }

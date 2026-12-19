@@ -202,6 +202,7 @@ int mir_lower(Unit *u, SymId fn, MirFunc *out);
 
 void audit_function(const MirFunc *f); // --audit: its calls, writes and guards (sema/audit.c)
 SymId mir_entry_routine(void); // the program's entry when it has descriptors (else 0: main)
+void mir_vm_form(int on); // 1: lower for the compiler's VM (comptime.c): a variable nobody writes is not folded
 void mir_reset(void); // a fresh compilation: no kept bodies, globals or output routines
 
 // A module-level initializer as a function returning it (slot 0), for the compiler to run.
