@@ -410,7 +410,7 @@ static ErrorArm error_arm(Ck *c, const Node *pat, uint64_t *id)
         const NodeInfo *i = ck_info(c, e, 0);
         if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
         {
-            *id = error_id(i->ref);
+            *id = error_id(c, i->ref);
             return EARM_NAME;
         }
         return EARM_VALUE;
@@ -436,7 +436,7 @@ static ErrorArm error_arm(Ck *c, const Node *pat, uint64_t *id)
     const NodeInfo *i = ck_info(c, e, 0);
     if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
     {
-        *id = error_id(i->ref);
+        *id = error_id(c, i->ref);
         return EARM_NAME;
     }
     return EARM_VALUE;
@@ -566,6 +566,7 @@ TypeId check_error_match(Ck *c, Node *m)
             {
                 ck_error(c, DIAG_ERRARM_FN_PARAM, r->tok, ck_type(c, vt), NULL, NULL, NULL);
             }
+            fx_edge(c, f, EE_CALLS | EE_PANICS);
             t = fn_ret_type(c, f);
         }
         if (is_statement(r) || t == T_VOID)
@@ -593,6 +594,7 @@ TypeId check_error_match(Ck *c, Node *m)
     else if (!gives_nil && !errors_taken && c->handled != m && fn)
     {
         error_goes_up(c, m->tok, fn);
+        fx_edge(c, fn, EE_ERRORS);
     }
     if (!value_arms || (m->aux & MATCH_STATEMENT))
     {
@@ -643,6 +645,81 @@ static int names_method(Ck *c, const Node *r)
     return (k == NAME_SYMBOL || k == NAME_MEMBER) && sym->kind == SYM_METHOD;
 }
 
+// Does n assign to the local named at tok (a statement it holds, not the names it reads)?
+static int assigns_to(const Node *n, const Mod *m, uint32_t tok)
+{
+    if (!n)
+    {
+        return 0;
+    }
+    switch (n->kind)
+    {
+    case AST_For:
+        return assigns_to(n->For.body, m, tok);
+    case AST_Assign:
+        if (n->Assign.target->kind == AST_Ident && same_text(m, n->Assign.target->tok, tok))
+        {
+            return 1;
+        }
+        return assigns_to(n->Assign.target, m, tok) || assigns_to(n->Assign.value, m, tok);
+    case AST_Block:
+        for (const Node *s = n->Block.stmts; s; s = s->next)
+        {
+            if (assigns_to(s, m, tok))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    case AST_Call:
+        for (const Node *s = n->Call.args; s; s = s->next)
+        {
+            if (assigns_to(s, m, tok))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    case AST_Match:
+        for (const Node *v = n->Match.subject; v; v = v->next)
+        {
+            if (assigns_to(v, m, tok))
+            {
+                return 1;
+            }
+        }
+        for (const Node *a = n->Match.arms; a; a = a->next)
+        {
+            if (assigns_to(a->Arm.result, m, tok))
+            {
+                return 1;
+            }
+        }
+        return 0;
+    case AST_If:
+        return assigns_to(n->If.cond, m, tok) || assigns_to(n->If.branches->Branch.then, m, tok) ||
+               assigns_to(n->If.branches->Branch.other, m, tok);
+    case AST_BinOp:
+        return assigns_to(n->BinOp.left, m, tok) || assigns_to(n->BinOp.right, m, tok);
+    case AST_Index:
+        return assigns_to(n->Index.target, m, tok) || assigns_to(n->Index.index, m, tok);
+    case AST_UnaryOp:
+        return assigns_to(n->UnaryOp.operand, m, tok);
+    case AST_Return:
+        return assigns_to(n->Return.value, m, tok);
+    case AST_Define:
+        return assigns_to(n->Define.value, m, tok);
+    case AST_Selector:
+        return assigns_to(n->Selector.target, m, tok);
+    case AST_ParenGroup:
+        return assigns_to(n->ParenGroup.expr, m, tok);
+    case AST_FieldDecl:
+        return assigns_to(n->FieldDecl.init, m, tok);
+    default:
+        return 0;
+    }
+}
+
 TypeId check_match(Ck *c, Node *m)
 {
     TypeId arm_want = c->arm_want;
@@ -690,6 +767,12 @@ TypeId check_match(Ck *c, Node *m)
         subj_tok[k] = on_params ? (params[k] && c->fn->unit == c->m->id ? params[k]->tok : 0)
                       : value && value->kind == AST_Ident ? value->tok
                                                           : 0;
+    }
+    // The local each subject is (a name matched, or a parameter): its range fact in an arm.
+    int subj_local[16];
+    for (int k = 0; k < ns; k++)
+    {
+        subj_local[k] = subj_tok[k] ? local_find(c, subj_tok[k]) : -1;
     }
     TypeId result = T_NONE;
     int value_arms = 1, all_names_last = 0;
@@ -830,6 +913,39 @@ TypeId check_match(Ck *c, Node *m)
         }
         (void)takes_all_arm;
         Node *r = arm->Arm.result;
+        // Inside the arm, the value keeps its name and is known to be in the arm's values: when
+        // those exclude 0 and the arm does not assign to it, a division by it needs no guard, and
+        // an index below hi + 1 needs no bounds check.
+        int fact = -1, fact_below = -1;
+        if (literals == 1 && literal_col >= 0 && subj_local[literal_col] >= 0 && !runtime &&
+            np == ns)
+        {
+            const Node *pat = arm->Arm.patterns;
+            for (int k = 0; k < literal_col; k++)
+            {
+                pat = pat->next;
+            }
+            CkPattern pt;
+            const Local *lc = &c->locals.data[subj_local[literal_col]];
+            if (!(pat->aux & (PAT_ANY | PAT_COND)) &&
+                arm_pattern(c, pat, types[literal_col], &pt) && pt.kind != PATTERN_TEXT &&
+                types[literal_col] != T_BOOL)
+            {
+                Exact lo = cv_value(types[literal_col], pt.lo),
+                      hi = pt.kind == PATTERN_RANGE ? cv_value(types[literal_col], pt.hi) : lo;
+                int unchanged = !assigns_to(r, c->m, lc->tok);
+                if ((lo > 0 || hi < 0) && !lc->nonzero && unchanged)
+                {
+                    fact = subj_local[literal_col];
+                    c->locals.data[fact].nonzero = 1;
+                }
+                if (lo >= 0 && !lc->below && unchanged)
+                {
+                    fact_below = subj_local[literal_col];
+                    c->locals.data[fact_below].below = (uint64_t)hi + 1;
+                }
+            }
+        }
         TypeId t;
         if (on_params && !is_statement(r) && c->ret != T_VOID)
         {
@@ -893,6 +1009,14 @@ TypeId check_match(Ck *c, Node *m)
                          NULL);
             }
         }
+        if (fact >= 0)
+        {
+            c->locals.data[fact].nonzero = 0;
+        }
+        if (fact_below >= 0)
+        {
+            c->locals.data[fact_below].below = 0;
+        }
         c->locals.len = saved;
         c->block_base = saved_base;
     }
@@ -917,7 +1041,18 @@ TypeId check_match(Ck *c, Node *m)
     }
     if (err_callee)
     {
-        ck_note_out(c, OUT_ERROR_SETS); // what `f` can raise is a fact of the call graph
+        // checked against f's set once every body is checked (fx_finish)
+        uint64_t taken[32];
+        uint32_t ntaken = 0;
+        for (const Node *arm = m->Match.arms; arm && ntaken < 32; arm = arm->next)
+        {
+            uint64_t id;
+            if (error_arm(c, arm->Arm.patterns, &id) == EARM_NAME)
+            {
+                taken[ntaken++] = id;
+            }
+        }
+        fx_match(c, m->tok, err_callee, !(m->aux & MATCH_STATEMENT) && value_arms, taken, ntaken);
     }
     else if (!full &&
              opened) // every side, also in a statement or a stage: a side left out is not seen

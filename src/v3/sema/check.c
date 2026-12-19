@@ -419,6 +419,24 @@ static int same_group(Ck *c, Sym *a, Sym *b)
     return !pa && !pb;
 }
 
+// The clause a pattern that does not match goes on to: the next definition of the same types.
+static Sym *next_clause(Ck *c, Sym *fn)
+{
+    int patterns = 0;
+    for (const Node *p = fn_params(c, fn); p; p = p->next)
+    {
+        patterns |= (p->flags & AST_F_PATTERN) != 0;
+    }
+    for (Sym *s = patterns ? fn->next_overload : NULL; s; s = s->next_overload)
+    {
+        if (s->kind == SYM_METHOD && same_group(c, fn, s))
+        {
+            return s;
+        }
+    }
+    return NULL;
+}
+
 static int typed_overloads(Ck *c, Sym *first, int argc)
 {
     Sym *seen = NULL;
@@ -571,6 +589,10 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
             char *n = REGION_NEW(CHECK, char, 12);
             snprintf(n, 12, "%d", index);
             ck_error(c, DIAG_ARGUMENT_NO_VALUE, a->tok, n, NULL, NULL, NULL);
+        }
+        if (at >= T__PRIM_COUNT && type_kind(&c->ts, at) == T_STRUCT)
+        {
+            fx_frame(c, at); // given by value: a copy
         }
         if (!param)
         {
@@ -766,6 +788,10 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     {
         ck_error(c, DIAG_NIL_NOT_TAKEN, at, ck_text_n(fn->name, fn->len), NULL, NULL, NULL);
     }
+    fx_edge(c, fn,
+            (uint8_t)((fn_fails(fn) && c->handled != call ? EE_ERRORS : 0) |
+                      (c->guard != call ? EE_PANICS : 0) |
+                      (fx_tail_jumps(c, call, fn) ? 0 : EE_GROWS) | EE_CALLS));
     return fn_ret_type(c, fn);
 }
 
@@ -978,6 +1004,7 @@ static TypeId check_call(Ck *c, Node *n)
                 TypeId at = check_expr(c, args);
                 if (is_any_ref(c, at)) // `point(a)`: what a points to, as a point
                 {
+                    fx_panic(c, PANIC_ANYTYPE);
                     return type_make(&c->ts, T_PTR, type_sym(&c->ts, T_STRUCT, st));
                 }
                 ck_error(c, DIAG_TYPE_NOT_FUNCTION, tok, ck_text(c->m, tok), NULL, NULL, NULL);
@@ -1215,6 +1242,7 @@ static TypeId check_selector(Ck *c, Node *n)
         if (member && member->kind == SYM_CONST)
         {
             ck_info(c, n, 1)->ref = member;
+            ck_note_use(c, member); // `panic.division`: another domain's, so part of its face
             compile_time_value(c, member, name);
             return symbol_type(c, member);
         }
@@ -1353,8 +1381,8 @@ static TypeId check_unary(Ck *c, Node *n)
               operand == type_sym(&c->ts, T_STRUCT, c->owner)) &&
             !c->local_ref)
         {
-            ck_error(c, DIAG_REFERENCE_TO_LITERAL, n->tok,
-                     ck_text(c->m, n->UnaryOp.operand->tok), NULL, NULL, NULL);
+            ck_error(c, DIAG_REFERENCE_TO_LITERAL, n->tok, ck_text(c->m, n->UnaryOp.operand->tok),
+                     NULL, NULL, NULL);
         }
         return type_make(&c->ts, T_PTR, operand);
     }
@@ -1443,6 +1471,15 @@ static TypeId check_binary(Ck *c, Node *n)
         ck_error(c, DIAG_DIVISION_BY_ZERO, n->BinOp.right->tok, NULL, NULL, NULL, NULL);
         return T_NONE;
     }
+    if (op == TOK_SLASH)
+    {
+        const Local *dl = n->BinOp.right->kind == AST_Ident ? local_named(c, n->BinOp.right) : NULL;
+        if (!(exact_value(c, c->m, n->BinOp.right, &divisor) && divisor != 0) &&
+            !(dl && dl->nonzero))
+        {
+            fx_panic(c, PANIC_DIVISION); // a divisor the compiler cannot prove not zero
+        }
+    }
     if (l == T_INT_LIT && r != T_INT_LIT)
     {
         check_bounds(c, n->BinOp.left, r);
@@ -1482,10 +1519,12 @@ static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
     }
     if (base == T_STR)
     {
+        fx_panic(c, PANIC_INDEX);
         return T_U8;
     }
     if (type_is_slice(ts, base)) // `xs[i]` of a `[..]T`: its length is checked when it runs
     {
+        fx_panic(c, PANIC_INDEX);
         return type_ref(ts, base);
     }
     if (type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY)
@@ -1504,6 +1543,12 @@ static TypeId check_index(Ck *c, Node *n, TypeId *base_out)
         snprintf(v, 32, "%lld", (long long)k);
         snprintf(hi, 16, "%u", type_len(ts, base) - 1);
         ck_error(c, DIAG_INDEX_OUT_OF_RANGE, n->Index.index->tok, v, ck_type(c, base), hi, NULL);
+    }
+    const Local *il = n->Index.index->kind == AST_Index ? NULL : local_named(c, n->Index.index);
+    if (!(il && il->below && il->below <= type_len(ts, base)) &&
+        !(exact_value(c, c->m, n->Index.index, &k) && k >= 0 && k < (Exact)type_len(ts, base)))
+    {
+        fx_panic(c, PANIC_INDEX); // (a local an arm took in range needs no bounds check)
     }
     return type_ref(ts, base);
 }
@@ -1746,6 +1791,30 @@ int always_returns(const Node *n)
     return 0;
 }
 
+// `return bad_input`: the error is one of the function's set; one it holds (a parameter, a local)
+// is one that is not known here.
+static void note_returned_error(Ck *c, const Node *value)
+{
+    while (value->kind == AST_ParenGroup)
+    {
+        value = value->ParenGroup.expr;
+    }
+    const NodeInfo *i =
+        (value->kind == AST_Ident || value->kind == AST_Selector) ? ck_info(c, value, 0) : NULL;
+    if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
+    {
+        fx_error(c, error_id(c, i->ref), error_id(c, i->ref) <= PANIC_STACK ? NULL : i->ref);
+    }
+    else if (value->kind == AST_Ident && ck_tok_is(c->m, value->tok, "nil") && !(i && i->ref))
+    {
+        return; // `return nil`: no error
+    }
+    else
+    {
+        fx_any(c); // an error it holds: which one is not known here
+    }
+}
+
 void check_return(Ck *c, const Node *at, Node *value)
 {
     const Node *saved_handled = c->handled;
@@ -1758,12 +1827,15 @@ void check_return(Ck *c, const Node *at, Node *value)
     c->returning_ref = vv && vv->kind == AST_UnaryOp && ck_tok(c->m, vv->tok)->kind == TOK_AMP &&
                        vv->UnaryOp.operand->kind == AST_StructLit;
     c->expect = value ? c->ret : T_NONE;
+    uint32_t saved_tails = c->tails.len;
+    fx_tail_mark(c, value);
     TypeId got = value ? check_expr(c, value) : T_VOID;
+    c->tails.len = saved_tails;
     c->handled = saved_handled;
     c->returning_ref = 0;
     if (value)
     {
-        no_kept_write_ref(c, value); // `return &w`
+        no_kept_write_ref(c, value);           // `return &w`
         mv_take(c, value, 0, MV_RETURN, NULL); // (out of a place: an error)
         heap_kept(c, value, c->ret, the_result);
     }
@@ -1784,6 +1856,10 @@ void check_return(Ck *c, const Node *at, Node *value)
             return;
         }
     }
+    if (value && got == T_ERROR && (c->fails || c->ret == T_ERROR))
+    {
+        note_returned_error(c, value);
+    }
     if (c->fails && got == T_ERROR && c->ret != T_ERROR)
     {
         return; // `return bad_input` in `parse(...): u64, error` (guards.md §5)
@@ -1799,7 +1875,8 @@ void check_return(Ck *c, const Node *at, Node *value)
     }
     else if (value && frame_reference(c, value) == 2)
     {
-        ck_error(c, DIAG_RETURN_LITERAL_REF, value->tok, ck_text(c->m, value->tok), NULL, NULL, NULL);
+        ck_error(c, DIAG_RETURN_LITERAL_REF, value->tok, ck_text(c->m, value->tok), NULL, NULL,
+                 NULL);
     }
     if (c->ret == T_NONE || !c->in_body)
     {
@@ -1968,7 +2045,8 @@ static void assign_moves_and_views(Ck *c, const Node *t, const Node *value, Type
         else
         {
             heap_kept(c, value, target,
-                      t->kind == AST_Selector ? "a field" : "an element that outlives the function");
+                      t->kind == AST_Selector ? "a field"
+                                              : "an element that outlives the function");
         }
     }
     if (t->kind == AST_UnaryOp && ck_tok(c->m, t->tok)->kind == TOK_STAR)
@@ -2043,8 +2121,8 @@ static void check_assign(Ck *c, Node *n)
         }
         else if (!(sf->flags & SYM_F_MUT))
         {
-            ck_error(c, DIAG_ASSIGN_WORDS_IMMUTABLE, n->tok, ck_text_n(sf->name, sf->len), NULL, NULL,
-                     NULL);
+            ck_error(c, DIAG_ASSIGN_WORDS_IMMUTABLE, n->tok, ck_text_n(sf->name, sf->len), NULL,
+                     NULL, NULL);
         }
         else if (!fits(c, vt, T_U64))
         {
@@ -2151,10 +2229,11 @@ static TypeId check_define(Ck *c, Node *n)
 {
     uint32_t name = n->tok;
     Node *value = n->Define.value;
-    const Node *saved_handled = c->handled;
+    const Node *saved_handled = c->handled, *saved_guard = c->guard;
     if (n->Define.second && (value->kind == AST_Call || value->kind == AST_Match))
     {
         c->handled = value; // `n, e := f()`: f's error is e's (also through a stage on f)
+        c->guard = value->kind == AST_Call ? value : NULL;
     }
     int frame = frame_reference(c, value);
     c->local_ref = frame == 1;
@@ -2162,6 +2241,7 @@ static TypeId check_define(Ck *c, Node *n)
     no_kept_write_ref(c, value);
     c->local_ref = 0;
     c->handled = saved_handled;
+    c->guard = saved_guard;
     if (n->Define.second) // `n, e := f()`: the value, then the error (guards.md §5)
     {
         return define_with_error(c, n, type);
@@ -2185,6 +2265,7 @@ static TypeId check_define(Ck *c, Node *n)
     // memory that ends makes it hold one too
     const Node *viewed_at;
     Local *viewed = kept_view_of(c, value, type, &viewed_at);
+    fx_frame(c, type);
     push_local(c, name, type, 0); // immutable, as at module level; visible after its value
     Local *l = &c->locals.data[c->locals.len - 1];
     l->bound = 1;
@@ -2257,6 +2338,7 @@ static TypeId check_local_decl(Ck *c, Node *n)
         }
         mv_take(c, init, n->tok, MV_LOCAL, NULL);
     }
+    fx_frame(c, declared);
     push_local(c, n->tok, declared, (n->flags & AST_F_MUT) != 0); // after its own value
     if (c->locals.len && c->locals.data[c->locals.len - 1].tok == n->tok && c->fn)
     {
@@ -2268,7 +2350,7 @@ static TypeId check_local_decl(Ck *c, Node *n)
         }
         else
         {
-            dies_bind(c, l, declared, init, 0); // `[]u8 v = a`
+            dies_bind(c, l, declared, init, 0);       // `[]u8 v = a`
             if (!l->dies && holds_array(c, declared)) // `box s`: s.arr is its own
             {
                 dies_mark(c, l, DIES_STRUCT);
@@ -2407,6 +2489,7 @@ TypeId check_expr(Ck *c, Node *n)
             if (si && si->ref && !fn_fails(si->ref))
             {
                 error_goes_up(c, s->tok, si->ref); // `run()` alone: its error goes up
+                fx_edge(c, si->ref, EE_ERRORS);
             }
         }
         c->locals.len = saved; // a block's locals end with the block
@@ -2420,6 +2503,19 @@ TypeId check_expr(Ck *c, Node *n)
     default: // import chains: checked by the module linker
         type = T_EXTERN;
         break;
+    }
+    // A part of what another function holds (`xs[i]`, `p.at`, a parameter, a module's variable) is
+    // no value of this frame until it is copied: a local (check_define) or an argument
+    // (check_args).
+    if (type >= T__PRIM_COUNT && n->kind != AST_Index && n->kind != AST_Selector)
+    {
+        const NodeInfo *ni = n->kind == AST_Ident ? ck_info(c, n, 0) : NULL;
+        const Local *nl = n->kind == AST_Ident ? local_named(c, n) : NULL;
+        if (!(n->kind == AST_Ident &&
+              ((ni && ni->ref) || (nl && nl->param && !nl->mut && !nl->frame))))
+        {
+            fx_frame(c, type);
+        }
     }
     if (union_type(c, want) && type != want && type != T_NONE && type != T_ERROR &&
         type != T_EXTERN && type != T_VOID)
@@ -2456,6 +2552,18 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->fn_base = c->locals.len;
     c->owner = owner;
     c->fn = sym;
+    uint32_t saved_tail_base = c->tail_base, saved_tails = c->tails.len;
+    c->tail_base = c->tails.len;
+    if (sym)
+    {
+        fx_seen(c, sym); // its body: what it can raise is noted as it is checked
+        if (sym->kind == SYM_METHOD)
+        {
+            // a pattern that does not match goes on to the next clause: what it does, raises and
+            // lets fail, the call does
+            fx_edge(c, next_clause(c, sym), EE_ERRORS | EE_PANICS | EE_CALLS);
+        }
+    }
     c->has_self = (f->flags & AST_F_SELF) != 0;
     c->in_body = 1;
     c->ret = resolve_type(c, c->m, sig ? sig->Sig.ret : NULL, owner, 1);
@@ -2490,6 +2598,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             ck_error(c, DIAG_DYN_ONLY, p->tok, NULL, NULL, NULL,
                      NULL); // `[..]u32 xs`: read, never written
         }
+        if (p->flags & AST_F_MUT)
+        {
+            fx_frame(c, pt); // the body's own copy
+        }
         push_local(c, p->tok, pt, (p->flags & AST_F_MUT) != 0);
         Local *l = &c->locals.data[c->locals.len - 1];
         l->param = 1;
@@ -2505,6 +2617,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     }
     c->body_base = c->locals.len;
     Node *body = sig ? sig->Sig.body : NULL;
+    if (body && (c->ret == T_VOID || (f->flags & AST_F_ONELINE)))
+    {
+        fx_tail_mark(c, body);
+    }
     if (body && (f->flags & AST_F_ONELINE))
     {
         check_return(c, body, body); // `T name(params): expr` returns the expression
@@ -2518,6 +2634,8 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
             ck_error(c, DIAG_MISSING_RETURN, f->tok, name, ck_type(c, c->ret), NULL, NULL);
         }
     }
+    c->tails.len = saved_tails;
+    c->tail_base = saved_tail_base;
     c->locals.len = saved_locals;
     c->block_base = saved_base;
     c->pw_fork = saved_fork;
@@ -3065,10 +3183,13 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig)
     }
     // Here every body is checked and the facts a body decides on its own are settled (moves, memory
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
-    // (sema_forks_finish: what a function writes through its parameters; sema_views_finish: what a
-    // result views, R69, and what a call keeps, R71) belongs at this point, once, after the last
-    // body: it needs the facts of every callee, and its errors are not part of check_diff's oracle,
-    // which stops just before them. Not ported yet (docs/v3.md, 3c).
+    // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes
+    // that follow it.
+    if (!getenv(
+            "MODAL3_STOP_BEFORE_SETTLE")) // (check_diff.sh: the oracle without --settle stops here)
+    {
+        fx_finish(c);
+    }
     if (out)
     {
         *out = c->out;

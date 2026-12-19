@@ -17,19 +17,21 @@ typedef struct
     uint8_t mut;     // can be assigned to: type-first parameters and locals (`T x`)
     uint8_t context; // a context parameter (`arena: arena`)
     uint8_t param;   // a parameter, not a local declared in the body
+    uint8_t nonzero; // inside an arm whose values exclude 0: as a divisor it needs no guard
     uint8_t bound;   // bound with `name := value`: immutable (2: a `for`'s name)
     uint64_t below;  // an index in range: a `for` over an array of this many (0: not known)
     uint8_t side;    // inside an arm that opened this union: 1 + the side that is open (0: none)
     Sym *err_of;     // `n, e := f()`: the function whose error `e` holds
     uint8_t frame;   // holds a reference into this function's frame (`a: *T = &T{ ... }`)
-    uint8_t heap;    // `[n]T buf` (R58): its elements are written, never assigned (2: a view of one)
+    uint8_t heap; // `[n]T buf` (R58): its elements are written, never assigned (2: a view of one)
     uint8_t moved_how; // MV_*: where its value went (an owner, R54)
-    uint8_t dies;      // DIES_*: its memory is this function's, or it views such memory (0: neither)
-    uint32_t moved;    // 1 + the token of the move (0: not moved): read again, it is an error
-    uint32_t moved_to; // the token it went to (a local, a field), or the function it was passed to
+    uint8_t dies;   // DIES_*: its memory is this function's, or it views such memory (0: neither)
+    uint32_t moved; // 1 + the token of the move (0: not moved): read again, it is an error
+    uint32_t moved_to;  // the token it went to (a local, a field), or the function it was passed to
     uint32_t dies_tok;  // the token of the array it is or views (its own: it is that array)
     uint32_t dies_base; // where the locals of that array's block start: it ends with that block
-    uint32_t block;     // where the locals of its block start (the parameters' and the body's: the function's)
+    uint32_t block;     // where the locals of its block start (the parameters' and the body's: the
+                        // function's)
     uint32_t refers;    // 1 + the local it refers to, bound once with `p := &b` (0: not known)
     Sym *moved_fn;      // MV_ARG: the function it was passed to
 } Local;
@@ -110,12 +112,18 @@ struct Ck
     // moved there is used again the next turn), checking an assignment's target (it revives)
     int mv_on, mv_target, mv_for;
     uint32_t loop_base;
-    int heap_on;      // the body has memory of its own (Local.dies): where a view of it goes is looked at
-    int returning_ref; // checking `return &point{ ... }`: built in self's storage
-    int local_ref;     // checking a local's `&point{ ... }`: built in this function's frame
+    int heap_on; // the body has memory of its own (Local.dies): where a view of it goes is looked
+                 // at
+    int returning_ref;  // checking `return &point{ ... }`: built in self's storage
+    int local_ref;      // checking a local's `&point{ ... }`: built in this function's frame
     uint32_t body_base; // where the locals of the function's body start (after its parameters)
     uint32_t fn_base;   // its first local
     int pw_fork;        // checking a branch of a fork: it only reads what it shares (G1)
+    // the facts over the call graph (effects.c): noted as the bodies are checked, closed after them
+    struct Fx *fx;
+    const Node *guard;       // the call `n, e := f()` binds: f's panics are `e`'s
+    VEC(const Node *) tails; // the calls that are their body's last act (tail_mark)
+    uint32_t tail_base;      // tails[tail_base ..] are the body being checked's
     // domain configuration read once per module
     uint32_t depth;
 };
@@ -190,13 +198,14 @@ void ck_note_use(Ck *c, Sym *member);
 void check_return(Ck *c, const Node *at, Node *value);
 TypeId define_with_error(Ck *c, Node *define, TypeId type);
 void error_goes_up(Ck *c, uint32_t at, Sym *fn);
-uint64_t error_id(const Sym *s); // the number of an error's name: unique, never 0
+uint64_t error_id(Ck *c, const Sym *s); // the number of an error's name: unique, never 0
 
 #define OPEN_SELF -2 // a match opened `self` (the local's index otherwise; -1: none)
 #define OPEN_VAR -3  // a match opened a module's variable
 
 // ---- slices, a struct's body, `==` of structs, the types that own memory (slices.c)
-int type_owns(Ck *c, TypeId t); // R54: a struct holding a writable slice, or one that does, or an array
+int type_owns(Ck *c,
+              TypeId t); // R54: a struct holding a writable slice, or one that does, or an array
 Sym *field_of_decl(Ck *c, Sym *st, const Node *decl);
 Sym *body_field(Ck *c, TypeId t); // the nameless field of a struct (or of what a pointer points to)
 TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the fact kept on parent
@@ -297,6 +306,57 @@ void check_device(Ck *c, const Node *decl, TypeId declared);
 TypeId check_expr(Ck *c, Node *n);
 void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym);
 void ck_note_out(Ck *c, uint32_t category);
+
+// ---- facts over the call graph, settled after the last body (effects.c, docs/v3.md 3f)
+// What a body does that its callers inherit: a call (and whether the callee's errors and panics go
+// up from it, and whether it grows the stack), the errors it returns, the panics it can raise. The
+// graph is built once, here, and the passes that follow read it: fx_error_set now, and the writes
+// and the views of the functions (forks.c, views_finish.c) walk the same calls.
+enum
+{
+    EE_ERRORS = 1, // the callee's errors go up from the caller
+    EE_PANICS = 2, // its panics go up too (the call is not a boundary)
+    EE_CALLS = 4,  // a call (every one: what the callee uses, it uses)
+    EE_GROWS = 8,  // not the caller's last act: in a recursion, the stack grows (panic.stack)
+};
+enum
+{
+    PANIC_DIVISION = 1,
+    PANIC_INDEX,
+    PANIC_ASSERT,
+    PANIC_ANYTYPE,
+    PANIC_UNHANDLED,
+    PANIC_RAISED,
+    PANIC_STACK,
+};
+typedef struct
+{
+    uint32_t from, to; // function numbers (Sym.fx - 1)
+    uint8_t flags;
+} FxEdge;
+void fx_seen(Ck *c, Sym *fn);   // its body is checked here
+void fx_panic(Ck *c, int kind); // the function being checked can raise it
+void fx_any(Ck *c);             // it returns an error it holds: which one is not known
+void fx_error(Ck *c, uint64_t id,
+              const Sym *name); // it returns this error (name: NULL for a panic)
+void fx_edge(Ck *c, Sym *to, uint8_t flags);
+void fx_frame(Ck *c, TypeId t); // it holds a struct or an array of its own
+void fx_tail_mark(Ck *c, const Node *value);
+int fx_tail_jumps(Ck *c, const Node *call, Sym *fn);
+typedef struct
+{
+    uint8_t panics; // a mask of 1 << (PANIC_* - 1)
+    int any;        // it returns an error it holds
+    uint32_t n;     // the errors, in the order they are found
+    const uint64_t *ids;
+    const Sym *const *names;
+    int whole;      // every function it reaches has its body checked
+    int std_unseen; // ... and one of those that has not is std's: its facts are not here
+} FxSet;
+void fx_error_set(Ck *c, Sym *fn, FxSet *out);
+// `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
+void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
+void fx_finish(Ck *c); // the call graph is settled: the passes over it (errors, writes, views)
 
 // ---- --sig
 void sig_print(Ck *c);

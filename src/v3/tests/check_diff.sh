@@ -7,6 +7,7 @@
 # once every body of every unit is checked and before the facts over the call graph (effects,
 # error sets, writes, views) are settled, it prints the contract (`--sig`) and exits with 1 if any
 # unit had errors, 0 otherwise. src/v2 is not touched; the copy is rebuilt when src/v2 is newer.
+# (Without --settle v3 runs with MODAL3_STOP_BEFORE_SETTLE=1: it skips those passes too.)
 # With --settle the hook is a second one, after the passes over the whole program (sema_errors_finish,
 # sema_forks_finish, sema_views_finish, build_limits): the oracle's reports are then everything
 # v2's check says (it runs without the cache, so the cards of sema_cards_* are not in play).
@@ -31,6 +32,8 @@ verbose=0 settle=0
 [ "$1" = "--settle" ] && { settle=1; shift; }
 [ "$1" = "-v" ] && { verbose=1; shift; }
 [ $settle -eq 1 ] && ORACLE=$ORACLE_DIR/modal-settle # one binary for each stop, side by side
+# without --settle v3 stops where the oracle does: before the passes over the whole program
+[ $settle -eq 0 ] && export MODAL3_STOP_BEFORE_SETTLE=1
 files=("$@")
 [ ${#files[@]} -eq 0 ] && mapfile -t files < <(find examples -name '*.modal' | sort)
 

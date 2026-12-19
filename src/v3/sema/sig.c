@@ -117,6 +117,15 @@ int sig_type_of(Ck *c, const Node *decl, char *buf, size_t cap)
     const Mod *m = c->m;
     Str s = {buf, cap, 0};
     const Token *name = ck_tok(m, decl->tok);
+    if (decl->kind == AST_FieldDecl) // a name a module gives, not a function: `division(error)`
+    {
+        buf[0] = 0;
+        put(&s, m->unit.src + name->start, name->len);
+        puts_(&s, "(");
+        str_type(&s, m, decl->FieldDecl.type);
+        puts_(&s, ")");
+        return (int)s.len;
+    }
     const Node *fn = decl->kind == AST_Define ? decl->Define.value : decl;
     const Node *sig = fn->kid[1];
     const Node *ret = sig ? sig->Sig.ret : NULL;
@@ -221,7 +230,7 @@ void sig_print(Ck *c)
                            (s->flags & SYM_F_MUT) ? "  (writable)" : "");
                     c->m = saved;
                 }
-                else if (s->kind == SYM_METHOD)
+                else // a method, or an error a module names (`division: error`)
                 {
                     sig_line_of(c, u, s->owner ? "    " : "  ", s->decl);
                 }
