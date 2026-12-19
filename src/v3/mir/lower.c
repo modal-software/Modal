@@ -772,6 +772,26 @@ static Val bytes_val(Lw *w, const uint8_t *bytes, uint32_t len)
     return (Val){T_STR, slot, 1};
 }
 
+// The place of a call as text, `path:line:col: f(args)`: what the compiler gives a `site` parameter.
+static Val site_val(Lw *w, const Node *call)
+{
+    const Mod *m = w->f.m;
+    uint32_t tok = call->Call.callee->tok;
+    const Token *t = &m->unit.toks[tok];
+    const char *from = m->unit.src + t->start, *to = from + t->len;
+    const Token *open = t + 1;
+    if (open->kind == TOK_LPAREN && open->match)
+    {
+        to = m->unit.src + m->unit.toks[open->match].start + 1;
+    }
+    uint32_t line, col;
+    diag_position(m->file, t->start, &line, &col);
+    size_t n = strlen(m->unit.path) + (size_t)(to - from) + 32;
+    char *s = REGION_NEW(PROG, char, n);
+    int k = snprintf(s, n, "%s:%u:%u: %.*s", m->unit.path, line, col, (int)(to - from), from);
+    return bytes_val(w, (const uint8_t *)s, (uint32_t)k);
+}
+
 static Val string_val(Lw *w, const Node *n)
 {
     uint32_t len;
@@ -2418,12 +2438,20 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
         {
             Var *held = var_find(w, p->tok);
-            if (!held)
+            if (!held && pt == T_STR && typed_tok_is(w->t, typed_mod(w->t, fn->unit), p->tok, "site"))
+            {
+                v = site_val(w, call); // the compiler knows where this call is
+                free_args &= 0;
+            }
+            else if (!held)
             {
                 unsupported(w, "a context the caller does not hold");
             }
-            v = var_value(w, held);
-            free_args &= held->param && !held->own;
+            else
+            {
+                v = var_value(w, held);
+                free_args &= held->param && !held->own;
+            }
         }
         else if (a)
         {
@@ -2559,33 +2587,71 @@ static Val lower_assert(Lw *w, const Node *call)
     return void_val();
 }
 
-// `trap(a, b)`, `panic(a, b)`: the strings as they are, to the error output, then the stop (a
-// `panic` the caller can catch: panic.raised). Only the program's own text: a string it holds is
-// not known here.
+// `trap(a, b)`, `panic(a, b)`: the texts as they are, to the error output, then the stop (a `panic`
+// the caller can catch: panic.raised). Literals are joined at compile time; one text that is not a
+// literal (a `site`) is written by the stop itself, between the literals before it and after it.
 static Val lower_trap(Lw *w, const Node *call)
 {
-    size_t total = 0;
+    const Node *dyn = NULL;
+    size_t pre = 0, post = 0;
     for (const Node *a = call->Call.args; a; a = a->next)
     {
         if (a->kind != AST_StringLit)
         {
-            unsupported(w, "trap or panic with a text that is not a literal");
+            if (dyn)
+            {
+                unsupported(w, "trap or panic with two texts the compiler does not know");
+            }
+            dyn = a;
+            continue;
         }
         uint32_t len;
         string_bytes(w, a, &len);
-        total += len;
+        if (dyn)
+        {
+            post += len;
+        }
+        else
+        {
+            pre += len;
+        }
     }
-    char *text = REGION_NEW(PROG, char, total + 1);
-    size_t at = 0;
+    char *texts[2] = {REGION_NEW(PROG, char, pre + 1), REGION_NEW(PROG, char, post + 1)};
+    size_t at[2] = {0, 0};
+    int side = 0;
     for (const Node *a = call->Call.args; a; a = a->next)
     {
+        if (a == dyn)
+        {
+            side = 1;
+            continue;
+        }
         uint32_t len;
         uint8_t *bytes = string_bytes(w, a, &len);
-        memcpy(text + at, bytes, len);
-        at += len;
+        memcpy(texts[side] + at[side], bytes, len);
+        at[side] += len;
     }
-    text[at] = 0;
-    jump(w, trap_label(w, 6, text));
+    texts[0][at[0]] = texts[1][at[1]] = 0;
+    if (!dyn)
+    {
+        jump(w, trap_label(w, 6, texts[0]));
+        return void_val();
+    }
+    Val v = lower_expr(w, dyn, T_STR);
+    if (v.type != T_STR)
+    {
+        unsupported(w, "trap or panic with a text that is not a string");
+    }
+    uint32_t ptr = reg_new(w), len = reg_new(w);
+    emit(w, MIR_load, ptr, v.reg, 0, 0);
+    emit(w, MIR_load, len, v.reg, 0, 8);
+    uint32_t msg = w->msgs.len;
+    VEC_PUSH(PROG, &w->msgs, texts[0]);
+    VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
+    VEC_PUSH(PROG, &w->msgs, texts[1]);
+    VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
+    emit(w, MIR_trap_str, 0, ptr, len, msg);
+    w->f.dead = 1;
     return void_val();
 }
 
@@ -4352,10 +4418,6 @@ static void lower_function_in(Lw *w, uint32_t id)
             ((p->flags & AST_F_CONTEXT) && type_kind(w->ts, pt) != T_PTR && pt != T_STR))
         {
             unsupported(w, "a parameter type this stage does not cover");
-        }
-        if ((p->flags & AST_F_CONTEXT) && pt == T_STR)
-        {
-            unsupported(w, "the site context");
         }
         if (p->flags & AST_F_PATTERN) // a clause: the test comes after the parameters are known
         {

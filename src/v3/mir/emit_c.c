@@ -417,14 +417,23 @@ static const char runtime_text[] =
 static const char trap_text[] =
     "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
     "static void m_trap(uint64_t k, const char *m)\n{\n    (void)k;\n    mrt_flush();\n"
-    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
+    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n"
+    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *a, const uint8_t *s,\n"
+    "                                                         uint64_t n, const char *b)\n{\n"
+    "    (void)k;\n    mrt_flush();\n    mrt_out(2, (const uint8_t *)a, strlen(a));\n"
+    "    mrt_out(2, s, n);\n    mrt_out(2, (const uint8_t *)b, strlen(b));\n    exit(1);\n}\n\n";
 static const char trap_guard_text[] =
     "#include <setjmp.h>\n"
     "static jmp_buf *m_jb;\nstatic uint64_t m_panic;\n"
     "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
     "static void m_trap(uint64_t k, const char *m)\n{\n"
     "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n    mrt_flush();\n"
-    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n\n";
+    "    mrt_out(2, (const uint8_t *)m, strlen(m));\n    exit(1);\n}\n"
+    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *a, const uint8_t *s,\n"
+    "                                                         uint64_t n, const char *b)\n{\n"
+    "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n"
+    "    mrt_flush();\n    mrt_out(2, (const uint8_t *)a, strlen(a));\n"
+    "    mrt_out(2, s, n);\n    mrt_out(2, (const uint8_t *)b, strlen(b));\n    exit(1);\n}\n\n";
 
 // The guard of a recursion that grows the stack (as v2's: the end of the stack is found at the
 // first check; a frame needs its size and a margin).

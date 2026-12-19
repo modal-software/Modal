@@ -305,6 +305,7 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             memset((void *)(uintptr_t)A, 0, (size_t)K);
             break;
         case MIR_trap:
+        case MIR_trap_str:
         {
             // the nearest boundary of this run takes the stop: it comes back there, as its kind
             int64_t kind = p->kinds ? p->kinds[K] : 0;
@@ -316,6 +317,19 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             if (d == base_depth)
             {
                 vm->trap_msg = (uint32_t)K;
+                vm->trap_dyn = 0;
+                if (i->op == MIR_trap_str) // the text has a part only this run knows
+                {
+                    uint64_t len = (uint64_t)B < 400 ? (uint64_t)B : 400;
+                    if (!MEM_OK((uint64_t)A, len))
+                    {
+                        vm->depth = depth;
+                        return stop_with(vm, MVM_MEMORY, fn);
+                    }
+                    snprintf(vm->trap_text, sizeof(vm->trap_text), "%s%.*s%s", p->msgs[K], (int)len,
+                             (const char *)(uintptr_t)A, p->msgs[K + 1]);
+                    vm->trap_dyn = 1;
+                }
                 vm->depth = depth;
                 return stop_with(vm, MVM_TRAP, fn);
             }

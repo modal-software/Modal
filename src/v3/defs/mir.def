@@ -78,6 +78,8 @@ MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t
 // others do nothing).
 MIR_INST(stack, EFF, N, N, N, I, NONE, NO, (void)0)
 MIR_INST(trap, EFF, N, N, N, I, CTRL_RT, NO, m_trap(m_kinds[K], m_msgs[K]))
+// a stop whose text has a part only the run knows: m_msgs[K], the A bytes of length B, m_msgs[K+1]
+MIR_INST(trap_str, EFF, N, R, R, I, CTRL_RT, NO, m_trap_str(m_kinds[K], m_msgs[K], (const uint8_t *)(uintptr_t)A, (uint64_t)B, m_msgs[K + 1]))
 MIR_INST(wr_uint, EFF, N, R, N, N, MEMW_RT, NO, m_write_uint((uint64_t)A))
 MIR_INST(wr_int, EFF, N, R, N, N, MEMW_RT, NO, m_write_int(A))
 MIR_INST(wr_bool, EFF, N, R, N, N, MEMW_RT, NO, m_write_bool(A != 0))

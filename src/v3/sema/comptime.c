@@ -319,7 +319,7 @@ static const char *stop_reason(CtRun *r, const LowerCt *lc, const MirVm *vm, uin
     case MVM_TRAP:
     {
         uint32_t kind = lc->prog.kinds ? lc->prog.kinds[vm->trap_msg] : 0;
-        const char *msg = lc->prog.msgs[vm->trap_msg];
+        const char *msg = vm->trap_dyn ? vm->trap_text : lc->prog.msgs[vm->trap_msg];
         if (kind == LOWER_CT_STOP_VARIABLE)
         {
             snprintf(buf, 600, "%s%s", name, msg);
