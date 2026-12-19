@@ -1,0 +1,42 @@
+-- function literals and captures: the locals a literal reads are parameters of its own that every
+-- call passes (with the values they have at the call), a literal inside a literal passes them on.
+print := import("std").io.print
+
+point: struct {
+    i64 x,
+    i64 y,
+}
+
+shift(p: point, by: i64): i64 {
+    twice := (k: i64): i64 {
+        inner := (j: i64): j * by + p.x
+        return inner(k) + p.y
+    }
+    return twice(by)
+}
+
+label(name: []u8, loud: bool): u64 {
+    say := (n: u64): u64 {
+        if loud {
+            true: print(name, n)
+            _: print("quiet", n)
+        }
+        return n + 1
+    }
+    return say(say(1))
+}
+
+main(): u8 {
+    u64 base = 10
+    add := (x: u64): u64 { return x + base }
+    print(add(1))
+    base = 20
+    print(add(1), u64(5).(add))
+    p := point{x: 3, y: 4}
+    print(shift(p, 2))
+    print(label("loud", true), label("soft", false))
+    small := (0..10) { print("small", base) }
+    small(u64(3))
+    small(u64(30))
+    return 0
+}

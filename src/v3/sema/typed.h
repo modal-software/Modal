@@ -63,6 +63,9 @@ int typed_union_index(const Typed *t, Sym *st, int side); // side -1: the word; 
 // ---- declarations
 const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
 Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
+// The index-th local of the function around that the literal `lit` reads (a parameter of its own,
+// after the declared ones): its name's token and type. 0: no more.
+int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type);
 int typed_fn_is_generic(const Typed *t, Sym *fn);
 TypeId typed_ret_type(const Typed *t, Sym *fn);
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);
