@@ -556,6 +556,115 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     return b;
 }
 
+// Can a call of fn give back what it is given, or keep it? Its result carries a view or a
+// reference, or its body stores something that could be one outside its own locals (an assignment
+// whose value is not a number or a text, to a place that is not a local), or passes something on
+// to another function (itself apart; a function without a body, std's, may). This reads the body
+// as written: the facts of the call graph that decide it (R69, R71) are not settled here.
+typedef struct
+{
+    const Mod *home;
+    const Sym *fn;
+    uint32_t names[96]; // what the body declares: its parameters and its locals
+    uint32_t nnames;
+    int flows;
+} Flows;
+
+static int flows_local(const Flows *f, const Node *id)
+{
+    for (uint32_t k = 0; k < f->nnames; k++)
+    {
+        if (same_text(f->home, f->names[k], id->tok))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static unsigned flows_declared(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    Flows *f = ctx;
+    if ((n->kind == AST_Define || n->kind == AST_FieldDecl) && f->nnames < 96)
+    {
+        f->names[f->nnames++] = n->tok;
+    }
+    else if (n->kind == AST_ForHead && f->nnames < 94)
+    {
+        for (const Node *x = n->ForHead.item; x; x = NULL)
+        {
+            f->names[f->nnames++] = x->tok;
+        }
+    }
+    return 0;
+}
+
+static int plain_value(const Node *v) // a number, a text, arithmetic: nothing that views memory
+{
+    while (v->kind == AST_ParenGroup)
+    {
+        v = v->ParenGroup.expr;
+    }
+    return v->kind == AST_NumberLit || v->kind == AST_StringLit || v->kind == AST_BinOp;
+}
+
+static unsigned flows_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    Flows *f = ctx;
+    if (n->kind == AST_FnLit)
+    {
+        f->flows = 1;
+    }
+    else if (n->kind == AST_Assign)
+    {
+        const Node *t = n->Assign.target;
+        if (!(t->kind == AST_Ident && flows_local(f, t)) && !plain_value(n->Assign.value))
+        {
+            f->flows = 1;
+        }
+    }
+    else if (n->kind == AST_Call && n->Call.args)
+    {
+        const Node *callee = n->Call.callee;
+        int self = callee->kind == AST_Ident && callee->tok < UINT32_MAX &&
+                   ck_tok(f->home, callee->tok)->len == f->fn->len &&
+                   !memcmp(f->home->unit.src + ck_tok(f->home, callee->tok)->start, f->fn->name,
+                           f->fn->len);
+        if (!self)
+        {
+            f->flows = 1;
+        }
+    }
+    return 0;
+}
+
+int view_flows(Ck *c, Sym *fn)
+{
+    const Node *f = fn->kind == SYM_METHOD && fn->decl ? fn_node(fn) : NULL;
+    if (!f)
+    {
+        return 1;
+    }
+    if (vw_carries_type(c, fn_ret_type(c, fn)))
+    {
+        return 1;
+    }
+    const Node *sig = f->kid[1];
+    Flows fl = {.home = mod_at(c->ms, fn->unit), .fn = fn};
+    for (const Node *p = f->kid[0]; p && fl.nnames < 96; p = p->next)
+    {
+        fl.names[fl.nnames++] = p->tok;
+    }
+    if (sig && sig->Sig.body)
+    {
+        ast_walk(sig->Sig.body, flows_declared, &fl);
+        ast_walk(sig->Sig.body, flows_visit, &fl);
+    }
+    return fl.flows;
+}
+
 static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int skip_contexts)
 {
     Mod *home = fn ? mod_at(c->ms, fn->unit) : c->m;
@@ -597,6 +706,17 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         if (!param)
         {
             continue;
+        }
+        const Node *viewed_at, *ident;
+        if (fn && (kept_view_of(c, a, pt, &viewed_at) ||
+                   (a->kind == AST_UnaryOp && ck_tok(c->m, a->tok)->kind == TOK_AMP &&
+                    immutable_root(c, a->UnaryOp.operand, &ident))) &&
+            view_flows(c, fn))
+        {
+            // A view of memory that ends with this function, or a reference to an immutable
+            // variable, given to a call that may give it back or keep it: that is a fact of the
+            // call graph (R69, R71, R73), which this stage does not settle (docs/v3.md, 3f).
+            ck_note_out(c, OUT_VIEWS);
         }
         if (fn && fits(c, at, pt) &&
             (type_kind(&c->ts, pt) == T_STRUCT || type_kind(&c->ts, pt) == T_ARRAY))
@@ -787,6 +907,12 @@ static TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     if (fn_nil(fn) && c->handled != call)
     {
         ck_error(c, DIAG_NIL_NOT_TAKEN, at, ck_text_n(fn->name, fn->len), NULL, NULL, NULL);
+    }
+    if (c->pw_fork && fn && fn->kind == SYM_METHOD && fn->decl)
+    {
+        // a call in a branch of a fork is held to what the callee writes through its parameters,
+        // the module's variables and a device (G1): facts of the call graph, not settled here
+        ck_note_out(c, OUT_FORK_CALLS);
     }
     fx_edge(c, fn,
             (uint8_t)((fn_fails(fn) && c->handled != call ? EE_ERRORS : 0) |

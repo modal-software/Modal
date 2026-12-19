@@ -332,7 +332,8 @@ DIAG(MOVE_IN_LOOP, 1, "'{0}' would move in a for's body: the next turn would rea
 
 // ---- memory that ends with the function (R58, R69 in the body)
 DIAG(VIEW_GIVEN, 1, "'{0}' views an array whose length is known when it runs: its memory is given back when the function returns, so it is not kept in {1}. Copy its elements into memory that lives on (std's vec)")
-DIAG(VIEW_PLACE, 1, "{0}: its memory ends with its block, before '{1}' does, so {2} is not kept in '{1}'. Declare '{1}' before '{3}', or keep a copy")
+DIAG(VIEW_PLACE, 1, "{0}: its memory ends with its block, before '{1}' does, so {2} is not kept in '{1}'. Declare '{3}' before '{1}', or keep a copy")
+DIAG(VIEW_PLACE_REF, 1, "this is a reference to '{0}': '{0}' ends with its block, before '{1}' does, so the reference is not kept in '{1}'. Declare '{0}' before '{1}', or keep the value")
 DIAG(VIEW_LOCAL, 1, "{0}: its memory ends when the function returns, so {1} is not kept in {2}. Keep a copy of the array, or view memory that outlives the call (a parameter `p: *[N]T`, a module's array, std's vec)")
 DIAG(VIEW_STRUCT, 1, "{0}: its memory ends when the function returns, so {1} is not kept in {2}. Keep a copy of the array, or view a struct that outlives the call (a parameter `{3}: *T`)")
 DIAG(VIEW_COPY, 1, "{0}: its memory ends when the function returns, so {1} is not kept in {2}. Take it in place (`{3}: [N]T`) or by reference (`{3}: *[N]T`) to view the caller's array")

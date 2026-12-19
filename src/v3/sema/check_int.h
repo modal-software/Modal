@@ -234,6 +234,8 @@ int always_returns(const Node *n);
 extern const char the_result[]; // the place a returned value goes
 Local *local_named(Ck *c, const Node *id);
 int holds_array(Ck *c, TypeId t);
+int vw_carries_type(Ck *c, TypeId t); // a view, a reference, or a struct that holds one
+int view_flows(Ck *c, Sym *fn);      // a call of fn may give back or keep what it is given
 void dies_mark(Ck *c, Local *l, int kind);
 void dies_bind(Ck *c, Local *l, TypeId want, const Node *e, int assigned);
 void heap_kept(Ck *c, const Node *e, TypeId want, const char *where);
@@ -356,6 +358,7 @@ typedef struct
 void fx_error_set(Ck *c, Sym *fn, FxSet *out);
 // `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
 void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
+void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);
 void fx_finish(Ck *c); // the call graph is settled: the passes over it (errors, writes, views)
 
 // ---- --sig

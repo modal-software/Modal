@@ -19,7 +19,8 @@
     X(ARRAY_METHODS, "array-methods")                                                              \
     X(COMPTIME_CALL, "comptime-call")                                                              \
     X(TYPE_EACH, "type.each")                                                                      \
-    X(ERROR_SETS, "error-sets")
+    X(ERROR_SETS, "error-sets")                                                                    \
+    X(FORK_CALLS, "fork-calls")
 
 enum
 {

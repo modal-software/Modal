@@ -47,6 +47,14 @@ typedef struct
     uint64_t taken[32];
 } FxMatch;
 
+typedef struct
+{
+    Mod *m;
+    DiagCode code;
+    uint32_t tok;
+    const char *arg[4];
+} FxLate;
+
 typedef struct Fx Fx;
 struct Fx
 {
@@ -54,6 +62,7 @@ struct Fx
     VEC(FxEdge) edges;
     VEC(FxId) ids;
     VEC(FxMatch) matches;
+    VEC(FxLate) late;
     uint32_t facts;  // noted so far
     uint32_t closed; // the facts the closure was made from
     // the closure
@@ -610,8 +619,30 @@ static void errors_finish(Ck *c)
     x->matches.len = 0;
 }
 
+// A diagnostic that v2 gives only once the call graph is settled (it is the same fact seen from
+// the views' side): kept with its place, said in fx_finish.
+void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1)
+{
+    VEC_PUSH(CHECK, &fx_of(c)->late, ((FxLate){c->m, code, tok, {a0, a1, NULL, NULL}}));
+}
+
+static void late_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    Mod *saved = c->m;
+    for (uint32_t k = 0; k < x->late.len; k++)
+    {
+        const FxLate *l = &x->late.data[k];
+        c->m = l->m;
+        ck_error(c, l->code, l->tok, l->arg[0], l->arg[1], l->arg[2], l->arg[3]);
+    }
+    c->m = saved;
+    x->late.len = 0;
+}
+
 // The call graph is settled: every body is checked.
 void fx_finish(Ck *c)
 {
     errors_finish(c);
+    late_finish(c);
 }
