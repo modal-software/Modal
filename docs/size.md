@@ -1,7 +1,7 @@
 # Tamanho do código gerado
 
 Medição de 2026-12-19 em `3ed259c` (branch `claude/loving-liskov-9578bd`), host x86-64 Linux,
-gcc 15, sem mudar o compilador. Programas: `examples/run/*.modal` (131) e
+gcc 16.2, sem mudar o compilador. Programas: `examples/run/*.modal` (131) e
 `src/v3/tests/programs/*.modal` (39), 170 no total, mais a sonda `reached` (gerada com o `awk`
 de `src/v2/tools/bench.sh`). Reproduzir:
 
