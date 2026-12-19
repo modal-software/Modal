@@ -173,6 +173,7 @@ struct Ck
     // functions made once per type: what is known of each generic, each specialization made, the
     // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
     VEC(GenericInfo *) generics;
+    VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
     VEC(Spec *) specs;
     const Spec *binding;
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
@@ -401,6 +402,7 @@ void typefn_drain(Ck *c); // the fields of the structs made, checked once
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
 int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it
+int ct_ran_same(const Ck *c, const Sym *fn); // ... it, or another clause of the same function
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)
@@ -460,7 +462,8 @@ void fx_error_set(Ck *c, Sym *fn, FxSet *out);
 // the arena given back on an error (results.c notes the call, effects.c decides once the graph is
 // closed: does the callee, or one it calls, use a mutable module variable?)
 void fx_global(Ck *c); // the function being checked reads or writes a mutable module variable
-void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked);
+void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked, uint32_t tok);
+int fx_boundary(Ck *c, uint32_t k, const Mod **m, uint32_t *tok, char *text, size_t cap); // --audit
 // the kind effects (docs/comptime.md §2): what a function does that its callers do too
 enum
 {

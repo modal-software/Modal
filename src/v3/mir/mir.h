@@ -88,6 +88,8 @@ uint32_t mir_dce(MirFunc *f);
 // with mir_emit_c_program, which writes the whole program.
 void mir_emit_c_prelude(FILE *out);
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name);
+// Is the call at `pc` of f a tail call (emit_c.c decides it: the rule the C backend uses)? --audit asks.
+int mir_call_is_tail(const MirFunc *f, uint32_t pc);
 
 // A whole program: its functions (by index), its data and the messages of its traps.
 typedef struct

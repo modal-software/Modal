@@ -58,9 +58,18 @@ typedef struct
     uint32_t cap;
 } PosIndex;
 
+// --audit: a member of one domain used by another (the domain that uses it)
+typedef struct
+{
+    Sym *member;
+    uint32_t domain;
+} DomainUse;
+
 struct ModuleSet
 {
     VEC(Mod *) mods;
+    uint8_t audit;           // --audit: record what each domain uses of another
+    VEC(DomainUse) uses;
     VEC(Domain) domains;
     PosIndex by_path, by_inode, domain_by_path;
     const char *std_dir; // the normalized folder of std, or NULL

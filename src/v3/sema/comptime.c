@@ -64,6 +64,22 @@ int ct_ran(const Ck *c, const Sym *fn)
     return 0;
 }
 
+// ... or one that is another clause of the same function (--audit says what only the compiler ran).
+int ct_ran_same(const Ck *c, const Sym *fn)
+{
+    const struct CtStore *st = c->ct;
+    for (size_t i = 0; st && i < st->ran.len; i++)
+    {
+        const Sym *r = st->ran.data[i];
+        if (r == fn || (r->kind == SYM_METHOD && fn->kind == SYM_METHOD && r->owner == fn->owner &&
+                        r->unit == fn->unit && r->len == fn->len && memcmp(r->name, fn->name, fn->len) == 0))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void note_ran(Ck *c, const LowerCt *lc)
 {
     struct CtStore *st = store(c);

@@ -62,7 +62,9 @@ typedef struct
 {
     const Node *define;
     Sym *callee;
-    uint8_t blocked; // something already says the arena stays as the call leaves it
+    uint8_t blocked; // something already says the arena stays as the call leaves it: 1 an argument is a reference, 2 the value could be
+    const Mod *m;    // where the call is (--audit says it)
+    uint32_t tok;
 } FxArena;
 
 typedef struct
@@ -216,9 +218,45 @@ void fx_note(Ck *c, int fx, uint32_t tok)
     }
 }
 
-void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked)
+static void fx_close(Ck *c);
+
+void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked, uint32_t tok)
 {
-    VEC_PUSH(CHECK, &fx_of(c)->arenas, ((FxArena){define, callee, (uint8_t)blocked}));
+    VEC_PUSH(CHECK, &fx_of(c)->arenas, ((FxArena){define, callee, (uint8_t)blocked, c->m, tok}));
+}
+
+// --audit: the k-th `n, e := f()` that takes the arena, and what an error does to it ("'f': on an
+// error the arena goes back ..."). 0 when there is no k-th.
+int fx_boundary(Ck *c, uint32_t k, const Mod **m, uint32_t *tok, char *text, size_t cap)
+{
+    Fx *x = fx_of(c);
+    if (k >= x->arenas.len)
+    {
+        return 0;
+    }
+    fx_close(c);
+    const FxArena *a = &x->arenas.data[k];
+    uint32_t f = a->callee->fx ? a->callee->fx - 1 : x->n;
+    const char *why = a->blocked == 1   ? "an argument is a reference, which could keep what it allocates"
+                      : a->blocked == 2 ? "its value could hold a reference to what it allocates"
+                      : f >= x->n || ((x->val[f] & FXC_NOTWHOLE) && !(x->val[f] & FXC_GLOBALS))
+                          ? "what it does is not known here yet"
+                      : (x->val[f] & FXC_GLOBALS)
+                          ? "it, or a function it calls, uses a mutable module variable, which could keep what it allocates"
+                          : NULL;
+    int len = (int)a->callee->len;
+    if (why)
+    {
+        snprintf(text, cap, "'%.*s': the arena keeps what it allocated on an error: %s", len, a->callee->name, why);
+    }
+    else
+    {
+        snprintf(text, cap, "'%.*s': on an error the arena goes back to where it was at the call", len,
+                 a->callee->name);
+    }
+    *m = a->m;
+    *tok = a->tok;
+    return 1;
 }
 
 void fx_error(Ck *c, uint64_t id, const Sym *name)

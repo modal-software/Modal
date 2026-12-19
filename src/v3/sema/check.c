@@ -354,6 +354,10 @@ void ck_note_use(Ck *c, Sym *member)
     if (mod_at(c->ms, member->unit)->domain != c->m->domain)
     {
         member->flags |= SYM_F_PUBLIC;
+        if (c->ms->audit && !mod_at(c->ms, member->unit)->provided)
+        {
+            VEC_PUSH(CHECK, &c->ms->uses, ((DomainUse){member, c->m->domain}));
+        }
     }
 }
 
@@ -3052,6 +3056,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     c->ret = saved_ret;
     c->fails = saved_fails;
     c->gives_nil = saved_nil;
+    if (sym && !c->m->is_manifest)
+    {
+        VEC_PUSH(CHECK, &c->done, sym);
+    }
 }
 
 // A field or a module-level variable: its type is resolved loudly, its initializer must fit it.
@@ -3838,7 +3846,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         *out = c->out;
     }
     ct_release(c); // (v2 prints what the compile ran before the contract)
-    if (sig)
+    if (sig == 1)
     {
         sig_print(c);
         if (getenv("MODAL3_SIG_MARK")) // (check_diff.sh: where the contract ends and the build's output begins)
