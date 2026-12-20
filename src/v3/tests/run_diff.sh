@@ -34,9 +34,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0
 
+# v2's own backends name a different function here (PERF-13: C names the function whose code was
+# running, native the recursion); counted apart until the native aligns, then v3 follows the rule.
+KNOWN_SPLIT=" examples/stack_names/main.modal "
+
 # run_set LABEL FILE...: compares each covered runnable file, prints one line and the differences
 run_set() {
-    local label=$1 f cat s2 s3 why same=0 n=0 diffs=() unsup=() by
+    local label=$1 f cat s2 s3 why same=0 n=0 diffs=() unsup=() by known=0
     shift
     for f in "$@"; do
         cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
@@ -44,6 +48,7 @@ run_set() {
         timeout 60 "$V3" --check "$f" >/dev/null 2>&1 || continue
         timeout 60 "$V2" --backend c --run "$f" >"$tmp/o2.out" 2>"$tmp/o2.err"; s2=$?
         grep -a -q '^error \[' "$tmp/o2.err" && continue
+        case "$KNOWN_SPLIT" in *" $f "*) known=$((known + 1)); continue;; esac
         n=$((n + 1))
         timeout 60 "$V3" --run $V3FLAGS "$f" >"$tmp/o3.out" 2>"$tmp/o3.err"; s3=$?
         why=$(grep -a -m1 '^modal3: unsupported: ' "$tmp/o3.err")
@@ -66,7 +71,7 @@ run_set() {
         by=$(printf '%s\n' "${unsup[@]}" | sort | uniq -c |
             awk 'NF { c = $1; $1 = ""; sub(/^ /, ""); printf "%s%s %d", sep, $0, c; sep = ", " }')
     fi
-    echo "$label: $n covered runnable: $same same, ${#diffs[@]} different, ${#unsup[@]} unsupported${by:+ ($by)}"
+    echo "$label: $n covered runnable: $same same, ${#diffs[@]} different, ${#unsup[@]} unsupported${by:+ ($by)}${known:+$( [ $known -gt 0 ] && echo ", $known known split")}"
     for f in "${diffs[@]}"; do echo "  DIFF $f"; done
     [ ${#diffs[@]} -eq 0 ] || failed=1
 }
