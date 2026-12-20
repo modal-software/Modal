@@ -165,6 +165,20 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    `assign_place` `0x40024c`). Dono: backend-optimizer (ou frontend-optimizer, se o inline
    for do MIR). Arquivos: `src/v2/compiler/mir/opt.c`, `backend/native/emit.c`. Prova: MIR
    dump antes e depois; saída e `panic.stack` iguais (§8.4 cita o fuzz diferencial).
+   **Medido** (20/12, x86-64, `--mir`, 127 programas de `examples/run` e `v3/tests/programs` que
+   compilam): os 1.112 «callees» de `size_fn.py` não são funções; a ferramenta toma como início
+   todo alvo de `call`/`jmp rel32`, e isso conta o salto por cima de cada literal, os de `if` e
+   de laço e os helpers do runtime. No MIR há 932 `call` em todo o conjunto; funções do usuário
+   chamadas de um só lugar (fora do tempo de compilação, não recursivas): 158, com 3.557
+   instruções. Por que não foram inline-adas: 63 só passam do limite de 16 instruções fora de
+   laço (`INLINE_MAX`); 100 têm `call`, `addr`, `zero`, `move` ou `loadn` (`keep_if_small` as
+   recusa); 25 têm mais de 32. Teto com oráculo (a lista exata de chamadas únicas dada ao
+   `lower.c` por variável de ambiente, limite 32 só para elas; o resto como está): regs 520.960
+   → 517.776 B (-0,61 %), stencils 859.544 → 858.992 (-0,06 %). Subir `INLINE_MAX` para 32 para
+   todos piora: regs +5,8 KB, stencils +18,9 KB. **Não implementado:** o `lower.c` baixa o
+   callee antes do chamador, quando ainda não há contagem de sítios, então «chamado de um só
+   lugar» exige um passe depois da baixa (união de quadros, janelas aninhadas, `ADDR` de slots
+   da janela) para um teto de cerca de 3 a 5 KB (0,6 a 1 %), não 22 KB.
 4. **C v2: `--run` com `-O1`; `-Os` dá 47 % menos.** Soma de text+rodata dos objetos: -O1
    345.298, -O2 321.995, -Os 180.609 B. Ganho: 164 KB (48 %) do que o `--run` produz, a custo
    de velocidade a medir (`bench.sh`). Dono: embedded-optimizer (modo de tamanho) ou o driver.
