@@ -1171,6 +1171,15 @@ static const char stack_text[] =
     "#else\n"
     "#define M_FN\n"
     "#endif\n"
+    // The entry and the init (called once, from main): clang takes the whole program in when they
+    // are inlined into main (and then main is the function of the table), gcc runs them faster out of line.
+    "#ifdef __clang__\n"
+    "#define M_ENTRY static inline __attribute__((always_inline))\n"
+    "#define M_MAIN M_FN\n"
+    "#else\n"
+    "#define M_ENTRY static M_FN\n"
+    "#define M_MAIN\n"
+    "#endif\n"
     "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
     "static void m_stack_find(uintptr_t at)\n{\n"
     "    if (m_stack_end == UINTPTR_MAX)\n    {\n"
@@ -1515,7 +1524,7 @@ static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32
 // nearest address below it, in the section m_fn that holds the program's functions) and stops the
 // program as m_stack_low does. A position outside them (the runtime's) has no name.
 static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const *texts,
-                               const uint8_t *twin, const char *main_text)
+                               const uint8_t *twin, const char *main_text, int fold_main)
 {
     fputs("\n#include <signal.h>\n#include <ucontext.h>\n"
           "int main(void);\n"
@@ -1523,14 +1532,16 @@ static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const
           out);
     if (main_text) // the entry and the init, inlined into main: its code position names them
     {
-        fputs("    {(uintptr_t)&main, ", out);
+        fputs("#ifdef __clang__\n    {(uintptr_t)&main, ", out);
         emit_c_string(out, main_text);
-        fputs("},\n", out);
+        fputs("},\n#endif\n", out);
     }
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
         if (texts[v])
         {
+            int folded = fold_main && (v == p->entry || v == p->init);
+            fputs(folded ? "#ifndef __clang__\n" : "", out);
             fprintf(out, "    {(uintptr_t)&f%u, ", v);
             emit_c_string(out, texts[v]);
             fputs("},\n", out);
@@ -1540,6 +1551,7 @@ static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const
                 emit_c_string(out, texts[v]);
                 fputs("},\n", out);
             }
+            fputs(folded ? "#endif\n" : "", out);
         }
     }
     fputs(stack_handler_text, out);
@@ -1669,7 +1681,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         int folded = fold_main && !inl;
         if (folded)
         {
-            snprintf(storage, sizeof(storage), "static inline __attribute__((always_inline)) ");
+            snprintf(storage, sizeof(storage), "M_ENTRY ");
         }
         else if (recursive && inl)
         {
@@ -1711,7 +1723,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             {
                 if (f->code[pc].op == MIR_stack)
                 {
-                    texts[i] = fold_main && (i == p->entry || i == p->init) ? NULL : p->msgs[f->code[pc].k];
+                    texts[i] = p->msgs[f->code[pc].k];
                     break;
                 }
             }
@@ -1725,7 +1737,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
                 main_text = f->code[pc].op == MIR_stack ? p->msgs[f->code[pc].k] : NULL;
             }
         }
-        emit_stack_handler(out, p, texts, twin, main_text);
+        emit_stack_handler(out, p, texts, twin, main_text, fold_main);
         free(texts);
     }
     free(twin);
@@ -1733,7 +1745,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     free(grows);
     free(sp.check);
     free(sp.probe);
-    fputs(fold_main ? "\nM_FN int main(void)\n{\n" : "\nint main(void)\n{\n", out);
+    fputs(fold_main ? "\nM_MAIN int main(void)\n{\n" : "\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {
         fprintf(out, "    f%u();\n", p->init);
