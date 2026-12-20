@@ -1515,11 +1515,18 @@ static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32
 // nearest address below it, in the section m_fn that holds the program's functions) and stops the
 // program as m_stack_low does. A position outside them (the runtime's) has no name.
 static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const *texts,
-                               const uint8_t *twin)
+                               const uint8_t *twin, const char *main_text)
 {
     fputs("\n#include <signal.h>\n#include <ucontext.h>\n"
+          "int main(void);\n"
           "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n",
           out);
+    if (main_text) // the entry and the init, inlined into main: its code position names them
+    {
+        fputs("    {(uintptr_t)&main, ", out);
+        emit_c_string(out, main_text);
+        fputs("},\n", out);
+    }
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
         if (texts[v])
@@ -1623,6 +1630,22 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     uint32_t *owner = sp.hardware ? stack_owners(p, edges, nedges) : NULL;
     free(edges);
     const char *fn_attr = sp.hardware ? "M_FN " : "";
+    // (not where a stop comes back to the function, or its frame is taken late: those cannot be inlined)
+    int fold_main = 1;
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        if (i != p->entry && i != p->init)
+        {
+            continue;
+        }
+        fold_main &= p->funcs[i].nframe <= 4096;
+        for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
+        {
+            fold_main &= p->funcs[i].code[pc].op != MIR_callg &&
+                         !(p->funcs[i].code[pc].op == MIR_call && (uint32_t)p->funcs[i].code[pc].k == i);
+        }
+    }
+    fold_main &= sp.hardware != 0;
     uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
@@ -1639,7 +1662,16 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         // (a function the C compiler may inline; the entry and the init stay out of line)
         char storage[96];
         int inl = !(i == p->entry || i == p->init);
-        if (recursive && inl)
+        // The entry and the init are called once, from main: inlined there (as a C compiler sees v2's
+        // main), and main is the function of the table that names them. A function whose address is
+        // in the table stays out of line, and a C compiler then does not see the whole program
+        // (clang -O2 stops taking a pure recursion out of a loop: pure 2.9 -> 489 ms).
+        int folded = fold_main && !inl;
+        if (folded)
+        {
+            snprintf(storage, sizeof(storage), "static inline __attribute__((always_inline)) ");
+        }
+        else if (recursive && inl)
         {
             // A recursion is entered at the same place again and again: its entry sits on a
             // 32-byte boundary, so how fast it runs does not depend on where the linker put it
@@ -1679,12 +1711,21 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             {
                 if (f->code[pc].op == MIR_stack)
                 {
-                    texts[i] = p->msgs[f->code[pc].k];
+                    texts[i] = fold_main && (i == p->entry || i == p->init) ? NULL : p->msgs[f->code[pc].k];
                     break;
                 }
             }
         }
-        emit_stack_handler(out, p, texts, twin);
+        const char *main_text = NULL;
+        if (fold_main)
+        {
+            const MirFunc *f = &p->funcs[owner[p->entry]];
+            for (uint32_t pc = 0; pc < f->len && !main_text; pc++)
+            {
+                main_text = f->code[pc].op == MIR_stack ? p->msgs[f->code[pc].k] : NULL;
+            }
+        }
+        emit_stack_handler(out, p, texts, twin, main_text);
         free(texts);
     }
     free(twin);
@@ -1692,7 +1733,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     free(grows);
     free(sp.check);
     free(sp.probe);
-    fputs("\nint main(void)\n{\n", out);
+    fputs(fold_main ? "\nM_FN int main(void)\n{\n" : "\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {
         fprintf(out, "    f%u();\n", p->init);

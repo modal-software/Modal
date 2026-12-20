@@ -11,7 +11,7 @@ objsize() { # alloc sections of an object: prints "text rodata data" (eh_frame l
     LC_ALL=C readelf -SW "$1" | sed 's/\[ */[/' | awk '
       /^ *\[[0-9]+\]/ { n=$2; sz=strtonum("0x"$6); fl=($8 ~ /^[WAXMSILGTExOop]+$/) ? $8 : ""
         if (index(fl,"A")==0) next
-        if (n ~ /^\.text/) t+=sz; else if (n ~ /^\.rodata/) r+=sz; else if (n ~ /^\.(data|bss)/) d+=sz }
+        if (n ~ /^\.text/ || n == "m_fn") t+=sz; else if (n ~ /^\.rodata/) r+=sz; else if (n ~ /^\.(data|bss)/) d+=sz }
       END { print t+0, r+0, d+0 }'
 }
 echo -e "file\tn_regs\tn_sten\tc_bytes\tc_O1\tc_O2\tc_Os\tv3_bytes\tv3_O1\tv3_O2\tv3_Os"
