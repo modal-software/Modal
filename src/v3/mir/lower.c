@@ -3,9 +3,15 @@
 // What a value is in MIR: a number, a bool or a pointer is a register that holds it widened to
 // 64 bits (a u8 is zero-extended, an i32 sign-extended, so a result goes back into its type with
 // one sext/zext); a struct, an array or a slice is memory, and its register holds its address (a
-// slice is two words, the address and the length). Locals that are numbers live in registers;
-// the others, and the arguments being passed, in the function's frame. Everything a call needs
-// is in the argument area (`arg`) and the result register.
+// slice is two words, the address and the length). Locals that are numbers live in registers, the
+// others, and the arguments being passed, in the function's frame. Everything a call needs is in
+// the argument area (`arg`) and the result register.
+//
+// The registers are in SSA form (docs/v3.md 4j), built here with Braun et al.'s algorithm: a variable
+// that is written again is a new register, a read finds the one that reaches it through the blocks,
+// and a phi joins the values where paths meet. The phis are taken out (ssa.c) when the function is
+// done, so nothing past the lowering sees one. r0, the result, is the exception: it is written where
+// the function returns, once for each return.
 //
 // The reach pass decides which functions are made before any is: a walk of the bodies from
 // `main` that finds the calls. Nothing else is lowered, and so nothing is emitted for it.
@@ -23,20 +29,74 @@
 #define LOWER (&regions[REGION_LOWER])
 #define PROG (&regions[REGION_EMIT])
 
+// ---- the SSA form (docs/v3.md 4j) ---------------------------------------------------------------
+// Braun et al. 2013: a variable (a register that more than one instruction writes) is read through
+// the blocks, and a phi is made where the paths that bring it meet. A block is a run of code that
+// is entered at its start and left at its end by a jump or a branch; it has its predecessors, the
+// edges that enter it, and it is sealed when they are all known (a loop head is, after its back
+// edge). The code is a flat array as before: a block is where it starts, and an edge is the
+// instruction (the jump or the branch) that takes it. The phis live beside the code until the
+// function is finished (materialize), and mir_ssa_exit takes them out of the code (ssa.c).
+
+typedef struct Edge Edge;
+struct Edge
+{
+    Edge *next;
+    int64_t pc;   // the jump or branch that takes the edge (-1: a fall through after a branch)
+    uint32_t blk; // the block it leaves
+};
+
+typedef struct Phi Phi;
+typedef struct PhiUse PhiUse;
+struct PhiUse
+{
+    Phi *phi; // a phi that has the register as an operand
+    PhiUse *next;
+};
+struct Phi
+{
+    uint32_t reg, var, blk;
+    uint8_t removed, filling;
+    VEC(uint32_t) ops; // one for each edge of the block, in the order of its predecessors
+};
+
+typedef struct
+{
+    uint32_t var, reg; // the register a variable holds at the end of the block
+} Def;
+
+typedef struct
+{
+    uint32_t start; // the first instruction
+    Edge *preds, *last;
+    uint32_t npreds;
+    uint8_t sealed;
+    VEC(Def) defs;
+    VEC(Phi *) phis;
+    VEC(Phi *) incomplete; // phis made before the block was sealed
+} Blk;
+
 typedef struct
 {
     int64_t pos;    // the instruction it stands at (-1: not placed yet)
     int64_t chain;  // the last instruction that names it, each holding the one before in k
     uint32_t nrefs; // how many instructions jump to it
-    uint32_t first; // the first of them (UINT32_MAX: none)
+    Edge *edges, *edges_last; // those jumps, before it is placed
+    uint32_t blk;   // the block it starts, once it is placed
+    uint8_t open;   // placed as a loop head: more edges come, and then seal_label
+    uint8_t has_blk;
 } Label;
 
 typedef struct
 {
     int64_t val; // what the register holds, when known
-    uint32_t at; // where the fact was made: the length of the code just after it
     uint8_t known;
-    uint8_t mut; // written more than once: what is known of it ends at a join
+    uint8_t var;      // written more than once: a variable, read through the blocks
+    uint32_t ndefs;   // how many times it has been written (a variable: the first write is itself)
+    uint32_t defblk1; // the block of its first write, plus 1
+    uint32_t fwd1;    // a phi that was removed: the register that stands for it, plus 1
+    uint16_t defop;   // the instruction that wrote it (a call is not renamed into r0)
+    PhiUse *uses;     // the phis that read it
 } RegInfo;
 
 typedef struct
@@ -108,12 +168,13 @@ typedef struct
     TypeId ret;
     VEC(MirInst) code;
     VEC(RegInfo) regs;
-    VEC(uint32_t) muts; // the registers with mut set
+    VEC(Blk) blks;
+    uint32_t cur;   // the block being filled
+    uint32_t undef; // the register of a value nothing wrote (0: none made)
     VEC(Var) vars;
     uint32_t scope_base;
     uint32_t nframe, fp, nargs, nouts, sret;
-    int dead;          // what follows cannot run: nothing is emitted
-    int64_t placed_at; // where the last label was placed (+1; 0: none): the code before it stays
+    int dead; // what follows cannot run: nothing is emitted
     Label end;
     Trap *traps;
     Shape sh;              // what this function gives back
@@ -242,32 +303,346 @@ static uint32_t reg_new(Lw *w)
     return w->f.regs.len - 1;
 }
 
+// The register that stands for `r`: a phi that was removed is the value it was found to be.
+static uint32_t resolve(const Lw *w, uint32_t r)
+{
+    while (w->f.regs.data[r].fwd1)
+    {
+        r = w->f.regs.data[r].fwd1 - 1;
+    }
+    return r;
+}
+
+// ---- blocks, variables and phis -----------------------------------------------------------------
+
+static uint32_t blk_new(Lw *w, int sealed)
+{
+    Blk b = {0};
+    b.start = w->f.code.len;
+    b.sealed = (uint8_t)sealed;
+    VEC_PUSH(LOWER, &w->f.blks, b);
+    return w->f.blks.len - 1;
+}
+
+// An edge into `blk` from block `from`, taken by the instruction at `pc` (-1: a fall through).
+static void blk_edge(Lw *w, uint32_t blk, int64_t pc, uint32_t from)
+{
+    Edge *e = REGION_NEW(LOWER, Edge, 1);
+    *e = (Edge){NULL, pc, from};
+    Blk *b = &w->f.blks.data[blk];
+    if (b->last)
+    {
+        b->last->next = e;
+    }
+    else
+    {
+        b->preds = e;
+    }
+    b->last = e;
+    b->npreds++;
+}
+
+static int def_find(const Blk *b, uint32_t var, uint32_t *reg)
+{
+    for (uint32_t i = b->defs.len; i-- > 0;)
+    {
+        if (b->defs.data[i].var == var)
+        {
+            *reg = b->defs.data[i].reg;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void write_var(Lw *w, uint32_t var, uint32_t blk, uint32_t reg)
+{
+    Blk *b = &w->f.blks.data[blk];
+    for (uint32_t i = b->defs.len; i-- > 0;)
+    {
+        if (b->defs.data[i].var == var)
+        {
+            b->defs.data[i].reg = reg;
+            return;
+        }
+    }
+    VEC_PUSH(LOWER, &b->defs, ((Def){var, reg}));
+}
+
+// The register for a value nothing wrote (the path is one the program cannot take, or it reads a
+// variable it never gave a value): materialize makes it a const 0 at the entry.
+static uint32_t undef_reg(Lw *w)
+{
+    if (!w->f.undef)
+    {
+        w->f.undef = reg_new(w);
+    }
+    return w->f.undef;
+}
+
+static void add_use(Lw *w, uint32_t reg, Phi *p)
+{
+    PhiUse *u = REGION_NEW(LOWER, PhiUse, 1);
+    *u = (PhiUse){p, w->f.regs.data[reg].uses};
+    w->f.regs.data[reg].uses = u;
+}
+
+static Phi *phi_new(Lw *w, uint32_t blk, uint32_t var)
+{
+    Phi *p = REGION_ZNEW(LOWER, Phi, 1);
+    p->reg = reg_new(w);
+    p->var = var;
+    p->blk = blk;
+    VEC_PUSH(LOWER, &w->f.blks.data[blk].phis, p);
+    return p;
+}
+
+static uint32_t read_var(Lw *w, uint32_t var, uint32_t blk);
+
+// A phi whose operands are all one value (or itself) is that value (Braun et al., 2013, 3.2.1).
+// When they are different registers that all hold the same constant, the phi is that constant.
+// Returns the register that stands for the phi.
+static uint32_t phi_trivial(Lw *w, Phi *p)
+{
+    if (p->removed)
+    {
+        return resolve(w, p->reg);
+    }
+    if (p->filling) // its operands are still being read: it is not known yet what it is
+    {
+        return p->reg;
+    }
+    uint32_t same = UINT32_MAX;
+    int trivial = 1;
+    for (uint32_t i = 0; i < p->ops.len && trivial; i++)
+    {
+        uint32_t o = resolve(w, p->ops.data[i]);
+        if (o == p->reg || o == same)
+        {
+            continue;
+        }
+        if (same != UINT32_MAX)
+        {
+            trivial = 0;
+        }
+        same = o;
+    }
+    if (!trivial)
+    {
+        if (w->fold & 1)
+        {
+            int all = 1, first = 1;
+            int64_t v = 0;
+            for (uint32_t i = 0; i < p->ops.len && all; i++)
+            {
+                uint32_t o = resolve(w, p->ops.data[i]);
+                if (o == p->reg)
+                {
+                    continue;
+                }
+                const RegInfo *ri = &w->f.regs.data[o];
+                if (!ri->known || (!first && ri->val != v))
+                {
+                    all = 0;
+                }
+                v = ri->val;
+                first = 0;
+            }
+            if (all && !first)
+            {
+                w->f.regs.data[p->reg].known = 1;
+                w->f.regs.data[p->reg].val = v;
+            }
+        }
+        return p->reg;
+    }
+    if (same == UINT32_MAX)
+    {
+        same = undef_reg(w);
+    }
+    p->removed = 1;
+    w->f.regs.data[p->reg].fwd1 = same + 1;
+    // the phis that read it read `same` now, and may have become trivial
+    uint32_t n = 0;
+    for (PhiUse *u = w->f.regs.data[p->reg].uses; u; u = u->next)
+    {
+        n++;
+    }
+    Phi **users = REGION_NEW(LOWER, Phi *, n + 1);
+    n = 0;
+    for (PhiUse *u = w->f.regs.data[p->reg].uses, *next; u; u = next)
+    {
+        next = u->next;
+        if (u->phi != p && !u->phi->removed)
+        {
+            users[n++] = u->phi;
+            u->next = w->f.regs.data[same].uses;
+            w->f.regs.data[same].uses = u;
+        }
+    }
+    w->f.regs.data[p->reg].uses = NULL;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        phi_trivial(w, users[i]);
+    }
+    return resolve(w, same);
+}
+
+// The operands of a phi in a sealed block: the variable as each predecessor has it.
+static uint32_t phi_complete(Lw *w, Phi *p)
+{
+    p->filling = 1;
+    for (const Edge *e = w->f.blks.data[p->blk].preds; e; e = e->next)
+    {
+        uint32_t o = read_var(w, p->var, e->blk);
+        VEC_PUSH(LOWER, &p->ops, o);
+        add_use(w, o, p);
+    }
+    p->filling = 0;
+    return phi_trivial(w, p);
+}
+
+// What the variable `var` holds at the end of block `blk`. A run of blocks with one predecessor
+// each is walked, not recursed into, and every block of it remembers the answer.
+static uint32_t read_var(Lw *w, uint32_t var, uint32_t blk)
+{
+    uint32_t b = blk, val;
+    for (;;)
+    {
+        uint32_t r;
+        if (def_find(&w->f.blks.data[b], var, &r))
+        {
+            val = resolve(w, r);
+            break;
+        }
+        const Blk *B = &w->f.blks.data[b];
+        if (!B->sealed) // the predecessors are not all known: a phi to be completed at the seal
+        {
+            Phi *p = phi_new(w, b, var);
+            VEC_PUSH(LOWER, &w->f.blks.data[b].incomplete, p);
+            val = p->reg;
+            write_var(w, var, b, val);
+            break;
+        }
+        if (B->npreds == 0)
+        {
+            val = undef_reg(w);
+            break;
+        }
+        if (B->npreds == 1)
+        {
+            b = B->preds->blk;
+            continue;
+        }
+        Phi *p = phi_new(w, b, var);
+        write_var(w, var, b, p->reg); // (a loop back to this block finds the phi)
+        val = phi_complete(w, p);
+        break;
+    }
+    for (uint32_t x = blk; x != b; x = w->f.blks.data[x].preds->blk)
+    {
+        write_var(w, var, x, val);
+    }
+    write_var(w, var, b, val);
+    return val;
+}
+
+static void seal_block(Lw *w, uint32_t b)
+{
+    for (uint32_t i = 0; i < w->f.blks.data[b].incomplete.len; i++)
+    {
+        Phi *p = w->f.blks.data[b].incomplete.data[i];
+        uint32_t v = phi_complete(w, p);
+        if (v != p->reg)
+        {
+            write_var(w, p->var, b, v);
+        }
+    }
+    w->f.blks.data[b].sealed = 1;
+}
+
+// A register that more than one instruction writes is a variable: a write makes it a new register
+// (its first, itself), and a read is the one that reaches the block (read_var).
 static void reg_mut(Lw *w, uint32_t r)
 {
-    if (!w->f.regs.data[r].mut)
+    RegInfo *ri = &w->f.regs.data[r];
+    if (!ri->var)
     {
-        w->f.regs.data[r].mut = 1;
-        VEC_PUSH(LOWER, &w->f.muts, r);
+        ri->var = 1;
+        if (ri->ndefs > 0) // what it already holds (a parameter, a value computed) is its first
+        {
+            write_var(w, r, ri->defblk1 - 1, r);
+        }
     }
 }
 
-static int known(const Lw *w, uint32_t r)
+// The register an instruction that writes `d` writes.
+static uint32_t def(Lw *w, uint32_t d)
 {
-    return (w->fold & 1) && w->f.regs.data[r].known;
+    Fn *f = &w->f;
+    if (d == 0) // the result register is written where the function returns, as many times as it returns
+    {
+        return 0;
+    }
+    if (!f->regs.data[d].var && f->regs.data[d].ndefs > 0)
+    {
+        reg_mut(w, d); // written a second time: from now on it is read through the blocks
+    }
+    if (!f->regs.data[d].var)
+    {
+        f->regs.data[d].ndefs = 1;
+        f->regs.data[d].defblk1 = f->cur + 1;
+        return d;
+    }
+    uint32_t n = d;
+    if (f->regs.data[d].ndefs > 0)
+    {
+        n = reg_new(w);
+    }
+    if (!f->regs.data[d].ndefs)
+    {
+        f->regs.data[d].defblk1 = f->cur + 1;
+    }
+    f->regs.data[d].ndefs++;
+    write_var(w, d, f->cur, n);
+    return n;
 }
 
-static int64_t value_of(const Lw *w, uint32_t r)
+// The register that holds `r` here: a variable's current value, a removed phi's replacement.
+static uint32_t use(Lw *w, uint32_t r)
 {
-    return w->f.regs.data[r].val;
+    if (w->f.regs.data[r].var && !w->f.dead)
+    {
+        return read_var(w, r, w->f.cur);
+    }
+    return resolve(w, r);
 }
 
-// What is known of a register from here on.
+static int known(Lw *w, uint32_t r)
+{
+    if (!(w->fold & 1) || w->f.dead)
+    {
+        return 0;
+    }
+    uint32_t u = use(w, r); // (use may make registers: the table moves)
+    return w->f.regs.data[u].known;
+}
+
+static int64_t value_of(Lw *w, uint32_t r)
+{
+    uint32_t u = use(w, r);
+    return w->f.regs.data[u].val;
+}
+
+// What is known of a register from here on: a value (the register a variable holds now).
 static void fact(Lw *w, uint32_t r, int is_known, int64_t v)
 {
-    RegInfo *ri = &w->f.regs.data[r];
-    ri->known = (uint8_t)is_known;
-    ri->val = v;
-    ri->at = w->f.code.len;
+    if (is_known && !w->f.dead)
+    {
+        uint32_t u = use(w, r);
+        w->f.regs.data[u].known = 1;
+        w->f.regs.data[u].val = v;
+    }
 }
 
 static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t k)
@@ -275,6 +650,35 @@ static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t
     if (w->f.dead)
     {
         return -1;
+    }
+    const MirInfo *mi = &mir_info[op];
+    if (mi->role[1] == MIR_ROLE_R)
+    {
+        a = use(w, a);
+    }
+    if (mi->role[2] == MIR_ROLE_R)
+    {
+        b = use(w, b);
+    }
+    int known_a = mi->role[1] == MIR_ROLE_R && (w->fold & 1) && w->f.regs.data[a].known;
+    if (mi->role[0] == MIR_ROLE_W)
+    {
+        d = def(w, d);
+        w->f.regs.data[d].defop = (uint16_t)op;
+        if (d == 0)
+        {
+            // (nothing is known of r0)
+        }
+        else if (op == MIR_const)
+        {
+            w->f.regs.data[d].known = 1;
+            w->f.regs.data[d].val = k;
+        }
+        else if (op == MIR_move && known_a)
+        {
+            w->f.regs.data[d].known = 1;
+            w->f.regs.data[d].val = w->f.regs.data[a].val;
+        }
     }
     VEC_PUSH(LOWER, &w->f.code, ((MirInst){(uint16_t)op, (int32_t)d, (int32_t)a, (int32_t)b, k}));
     return (int64_t)w->f.code.len - 1;
@@ -307,29 +711,41 @@ static uint32_t op_val(Lw *w, MirOp op, uint32_t a, uint32_t b, int64_t k)
     return d;
 }
 
-// Writes `src` into the variable register `dst`.
+// Writes `src` into the variable `dst`: from here on it holds the register `src` holds (no code).
 static void assign(Lw *w, uint32_t dst, uint32_t src)
 {
-    if (dst == src)
+    if (w->f.dead || dst == src)
     {
         return;
     }
-    if (known(w, src))
+    if (dst == 0) // the result: a write at the return
     {
-        emit(w, MIR_const, dst, 0, 0, value_of(w, src));
-        fact(w, dst, 1, value_of(w, src));
+        if (known(w, src))
+        {
+            emit(w, MIR_const, 0, 0, 0, value_of(w, src));
+        }
+        else
+        {
+            emit(w, MIR_move, 0, src, 0, 0);
+        }
         return;
     }
-    emit(w, MIR_move, dst, src, 0, 0);
-    fact(w, dst, 0, 0);
+    uint32_t s = use(w, src);
+    reg_mut(w, dst);
+    RegInfo *ri = &w->f.regs.data[dst];
+    if (!ri->ndefs)
+    {
+        ri->defblk1 = w->f.cur + 1;
+    }
+    ri->ndefs++;
+    write_var(w, dst, w->f.cur, s);
 }
 
 static void label_init(Label *l)
 {
+    *l = (Label){0};
     l->pos = -1;
     l->chain = -1;
-    l->nrefs = 0;
-    l->first = UINT32_MAX;
 }
 
 static void label_ref(Lw *w, Label *l, int64_t at)
@@ -339,19 +755,29 @@ static void label_ref(Lw *w, Label *l, int64_t at)
         return;
     }
     l->nrefs++;
-    if ((uint32_t)at < l->first)
+    if (l->pos >= 0) // a back edge: the label is a loop head that is still open
     {
-        l->first = (uint32_t)at;
-    }
-    if (l->pos >= 0)
-    {
+        if (!l->has_blk || !l->open)
+        {
+            unsupported(w, "an edge back to a label that is not an open loop head");
+        }
+        blk_edge(w, l->blk, at, w->f.cur);
         w->f.code.data[at].k = l->pos;
+        return;
+    }
+    Edge *e = REGION_NEW(LOWER, Edge, 1);
+    *e = (Edge){NULL, at, w->f.cur};
+    if (l->edges_last)
+    {
+        l->edges_last->next = e;
     }
     else
     {
-        w->f.code.data[at].k = l->chain;
-        l->chain = at;
+        l->edges = e;
     }
+    l->edges_last = e;
+    w->f.code.data[at].k = l->chain;
+    l->chain = at;
 }
 
 static void jump(Lw *w, Label *l)
@@ -378,27 +804,27 @@ static void branch(Lw *w, MirOp op, uint32_t a, uint32_t b, Label *l)
             return;
         }
     }
-    label_ref(w, l, emit(w, op, 0, a, b, 0));
+    int64_t at = emit(w, op, 0, a, b, 0);
+    if (at < 0)
+    {
+        return;
+    }
+    label_ref(w, l, at);
+    uint32_t from = w->f.cur, next = blk_new(w, 1); // what follows is a block of its own
+    blk_edge(w, next, -1, from);
+    w->f.cur = next;
 }
 
-// Here the label's position is set. What is known of a register written more than once stays
-// when it was made before the first jump to this label (every way here has it, and nothing
-// wrote the register since: a write makes a fact of its own, later); at the head of a loop the
-// back edge brings what the body wrote, so none stays.
+// Here the label's position is set, and a block starts if any jump comes to it. A loop head is
+// left open (more edges come): seal_label closes it after its back edge.
 static void place_as(Lw *w, Label *l, int loop)
 {
     Fn *f = &w->f;
-    int fall = !f->dead;
-    if (f->code.len && f->code.data[f->code.len - 1].op == MIR_jump &&
-        l->chain == (int64_t)f->code.len - 1 && f->placed_at != (int64_t)f->code.len + 1)
+    if (!f->dead && (l->nrefs > 0 || loop))
     {
-        l->chain = f->code.data[f->code.len - 1].k; // a jump to the next instruction: not needed
-        l->nrefs--;
-        f->code.len--;
-        fall = 1;
+        jump(w, l); // the way in from above is a jump like the others (ssa.c drops it if it is the next)
     }
     l->pos = f->code.len;
-    f->placed_at = (int64_t)l->pos + 1;
     for (int64_t c = l->chain; c >= 0;)
     {
         int64_t next = f->code.data[c].k;
@@ -406,20 +832,35 @@ static void place_as(Lw *w, Label *l, int loop)
         c = next;
     }
     l->chain = -1;
-    f->dead = !(fall || l->nrefs > 0);
-    for (uint32_t i = 0; i < f->muts.len; i++)
+    if (l->nrefs > 0)
     {
-        RegInfo *ri = &f->regs.data[f->muts.data[i]];
-        if (loop || ri->at > l->first)
-        {
-            ri->known = 0;
-        }
+        uint32_t b = blk_new(w, !loop);
+        Blk *B = &f->blks.data[b];
+        B->preds = l->edges;
+        B->last = l->edges_last;
+        B->npreds = l->nrefs;
+        l->edges = l->edges_last = NULL;
+        l->blk = b;
+        l->has_blk = 1;
+        l->open = (uint8_t)loop;
+        f->cur = b;
+        f->dead = 0;
     }
 }
 
 static void place(Lw *w, Label *l)
 {
     place_as(w, l, 0);
+}
+
+// The edges into a loop head are all there: its phis get their operands.
+static void seal_label(Lw *w, Label *l)
+{
+    if (l->has_blk && l->open)
+    {
+        seal_block(w, l->blk);
+        l->open = 0;
+    }
 }
 
 // A stop: the check jumps to a stub at the end of the function that says why.
@@ -602,7 +1043,7 @@ static Val place_load(Lw *w, Place p)
 {
     if (p.reg)
     {
-        return (Val){p.type, p.r, 0};
+        return (Val){p.type, use(w, p.r), 0};
     }
     if (is_mem(w, p.type))
     {
@@ -1426,7 +1867,7 @@ static Val var_value(Lw *w, const Var *v)
     {
         return place_load(w, place_mem(v->reg, 0, v->type));
     }
-    return (Val){v->type, v->reg, 0};
+    return (Val){v->type, use(w, v->reg), 0};
 }
 
 static Val lower_ident(Lw *w, const Node *n, TypeId want)
@@ -1988,7 +2429,7 @@ static uint32_t view_equal_regs(Lw *w, uint32_t lr, uint32_t rr, uint32_t esize)
     uint32_t i = reg_new(w);
     reg_mut(w, i);
     emit(w, MIR_const, i, 0, 0, 0);
-    place(w, &loop);
+    place_as(w, &loop, 1);
     branch(w, MIR_br_geu, i, total, &done);
     uint32_t a = reg_new(w), b = reg_new(w);
     emit(w, MIR_ld8u, a, op_val(w, MIR_add, pl, i, 0), 0, 0);
@@ -1996,6 +2437,7 @@ static uint32_t view_equal_regs(Lw *w, uint32_t lr, uint32_t rr, uint32_t esize)
     branch(w, MIR_br_if, op_val(w, MIR_ne, a, b, 0), 0, &differ);
     assign(w, i, op_val(w, MIR_addi, i, 0, 1));
     jump(w, &loop);
+    seal_label(w, &loop);
     place(w, &done);
     emit(w, MIR_const, res, 0, 0, 1);
     jump(w, &end);
@@ -4049,11 +4491,12 @@ static void bind(Lw *w, uint32_t tok, TypeId type, Val v, int mut)
         var_push(w, tok, type, slot, 1, 0);
         return;
     }
-    uint32_t r = v.reg;
-    if (w->f.regs.data[r].mut || mut)
+    uint32_t r = use(w, v.reg); // (the value it has now: a later write to the variable is not this name)
+    if (mut)
     {
+        uint32_t src = r;
         r = reg_new(w);
-        assign(w, r, v.reg);
+        assign(w, r, src);
     }
     var_push(w, tok, type, r, 0, mut);
 }
@@ -4368,8 +4811,8 @@ static void lower_for(Lw *w, const Node *n)
         uint32_t more = op_val(w, MIR_ne, i, hi_reg, 0);
         branch(w, MIR_br_ifz, more, 0, &exit);
         emit(w, MIR_addi, i, i, 0, 1);
-        fact(w, i, 0, 0);
         jump(w, &head);
+        seal_label(w, &head);
     }
     else
     {
@@ -4404,8 +4847,8 @@ static void lower_for(Lw *w, const Node *n)
         bind(w, names == 2 ? second : first, e.elem, ev, 0);
         lower_stmt(w, n->For.body);
         emit(w, MIR_addi, idx, idx, 0, 1);
-        fact(w, idx, 0, 0);
         jump(w, &head);
+        seal_label(w, &head);
     }
     place(w, &exit);
     w->f.vars.len = saved;
@@ -4504,14 +4947,144 @@ static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
     f->sym = sym;
     f->owner = sym ? sym->owner : NULL;
     f->nargs = nargs;
-    reg_new(w); // r0: the result
+    f->cur = blk_new(w, 1); // the entry: nothing comes into it
+    reg_new(w);             // r0: the result (not in SSA form: every return writes it)
     for (uint32_t i = 0; i < nargs; i++)
     {
-        reg_new(w);
+        uint32_t a = reg_new(w);
+        w->f.regs.data[a].ndefs = 1; // (the caller writes it)
+        w->f.regs.data[a].defblk1 = 1;
     }
     f->fp = reg_new(w);
     label_init(&f->end);
-    reg_mut(w, 0);
+}
+
+// The function as MIR with its phis (the SSA form, docs/v3.md 4j): the code of the blocks, each
+// block's phis at its start. A phi whose operands all hold one constant is that constant. A
+// register that stands for another (a removed phi) is replaced.
+static MirFunc materialize(Lw *w)
+{
+    Fn *f = &w->f;
+    uint32_t len = f->code.len, nphi = 0, nops = 0;
+    for (uint32_t b = 0; b < f->blks.len; b++)
+    {
+        if (!f->blks.data[b].sealed)
+        {
+            seal_block(w, b);
+        }
+    }
+    for (uint32_t b = 0; b < f->blks.len; b++)
+    {
+        const Blk *B = &f->blks.data[b];
+        for (uint32_t i = 0; i < B->phis.len; i++)
+        {
+            const Phi *p = B->phis.data[i];
+            if (!p->removed)
+            {
+                nphi++;
+                nops += 1 + 2 * p->ops.len;
+            }
+        }
+    }
+    MirInst *code = REGION_NEW(LOWER, MirInst, len + nphi + 2);
+    int32_t *ops = REGION_NEW(LOWER, int32_t, nops + 1);
+    uint32_t *at = REGION_NEW(LOWER, uint32_t, len + 1), *idx = REGION_NEW(LOWER, uint32_t, len + 1);
+    uint32_t n = 0, nop = 0, bi = 0;
+#define MAP(r) resolve(w, (r))
+    if (f->undef)
+    {
+        code[n++] = (MirInst){MIR_const, (int32_t)f->undef, 0, 0, 0};
+    }
+    for (uint32_t pc = 0; pc <= len; pc++)
+    {
+        at[pc] = n;
+        for (; bi < f->blks.len && f->blks.data[bi].start == pc; bi++)
+        {
+            const Blk *B = &f->blks.data[bi];
+            for (uint32_t i = 0; i < B->phis.len; i++) // the phis first, then the constants
+            {
+                const Phi *p = B->phis.data[i];
+                if (p->removed || f->regs.data[p->reg].known)
+                {
+                    continue;
+                }
+                code[n++] = (MirInst){MIR_phi, (int32_t)MAP(p->reg), 0, 0, nop};
+                ops[nop++] = (int32_t)p->ops.len;
+                const Edge *e = B->preds;
+                for (uint32_t j = 0; j < p->ops.len; j++, e = e->next)
+                {
+                    if (!e || e->pc < 0)
+                    {
+                        unsupported(w, "a phi on an edge that no jump takes");
+                    }
+                    ops[nop++] = (int32_t)e->pc; // (the instruction's index in the new code, below)
+                    ops[nop++] = (int32_t)MAP(p->ops.data[j]);
+                }
+            }
+            for (uint32_t i = 0; i < B->phis.len; i++)
+            {
+                const Phi *p = B->phis.data[i];
+                if (!p->removed && f->regs.data[p->reg].known)
+                {
+                    code[n++] = (MirInst){MIR_const, (int32_t)MAP(p->reg), 0, 0,
+                                          f->regs.data[p->reg].val};
+                }
+            }
+        }
+        if (pc == len)
+        {
+            break;
+        }
+        idx[pc] = n;
+        MirInst i = f->code.data[pc];
+        const MirInfo *mi = &mir_info[i.op];
+        if (mi->role[0] == MIR_ROLE_W)
+        {
+            i.d = (int32_t)MAP((uint32_t)i.d);
+        }
+        if (mi->role[1] == MIR_ROLE_R)
+        {
+            i.a = (int32_t)MAP((uint32_t)i.a);
+        }
+        if (mi->role[2] == MIR_ROLE_R)
+        {
+            i.b = (int32_t)MAP((uint32_t)i.b);
+        }
+        code[n++] = i;
+    }
+#undef MAP
+    for (uint32_t x = 0; x < n; x++)
+    {
+        if (mir_info[code[x].op].role[3] == MIR_ROLE_T)
+        {
+            code[x].k = at[code[x].k];
+        }
+        if (code[x].op == MIR_phi)
+        {
+            int32_t *o = ops + code[x].k;
+            for (int32_t j = 0; j < o[0]; j++)
+            {
+                o[1 + 2 * j] = (int32_t)idx[o[1 + 2 * j]];
+            }
+        }
+    }
+    MirFunc mf = {0};
+    mf.code = code;
+    mf.len = n;
+    mf.nregs = f->regs.len;
+    mf.nargs = f->nargs;
+    mf.nframe = f->nframe;
+    mf.fp = f->fp;
+    mf.phi_ops = ops;
+    mf.nphi_ops = nop;
+    mf.ssa = 1;
+    return mf;
+}
+
+static void *prog_alloc(void *ctx, size_t n)
+{
+    (void)ctx;
+    return region_alloc(PROG, n, _Alignof(MirInst));
 }
 
 // The end of the body: the stops it made, then the label every return jumps to.
@@ -4532,22 +5105,18 @@ static MirFunc finish(Lw *w)
         }
     }
     place(w, &f->end);
-    MirFunc mf = {0};
-    mf.len = f->code.len;
-    mf.code = REGION_NEW(PROG, MirInst, f->code.len ? f->code.len : 1);
-    if (f->code.len)
-    {
-        memcpy(mf.code, f->code.data, sizeof(MirInst) * f->code.len);
-    }
-    mf.nregs = f->regs.len;
-    mf.nargs = f->nargs;
-    mf.nframe = f->nframe;
-    mf.fp = f->fp;
-    if (w->fold & 2)
+    MirFunc mf = materialize(w);
+    if (w->fold & 2) // over the SSA form: what is known holds everywhere, and nothing is cleared at a join
     {
         mir_fold(&mf);
         mir_dce(&mf);
     }
+    mir_ssa_exit(&mf, prog_alloc, NULL);
+    if (w->fold & 2)
+    {
+        mir_dce(&mf); // (the copies leave the defs they copy from unread, when they were consts)
+    }
+    mir_regs_compact(&mf);
     w->insts += mf.len;
     return mf;
 }
