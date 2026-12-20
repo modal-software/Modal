@@ -1,0 +1,22 @@
+-- The stack ends in a function with no check (leaf, a frame of some size): in C the message names
+-- the function whose code was running (leaf, when it is not inlined); the native code, which checks
+-- at the entry of the recursion, names `down`.
+print := import("std").io.print
+u64 count = 100000000
+u64 slot = 3
+
+leaf(n: u64): u64 {
+    [60]u64 a = {}
+    a[slot] = n
+    return a[slot] + a[slot + 1]
+}
+
+down(n: u64): u64 {
+    0: return 0
+    _: return leaf(n) + down(n - 1)
+}
+
+main(): u8 {
+    print(down(count))
+    return 0
+}
