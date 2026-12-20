@@ -203,6 +203,19 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    extremo e feito para isso (§8.4). Nos exemplos o ganho não foi medido; `--audit` já lista
    o que cada função escreve. Dono: frontend-optimizer. Arquivos: `src/v2/compiler/sema/audit.c`,
    `mir/opt.c`. Prova: `--audit` antes e depois; saída igual com a global trocada por const.
+   **Medido** (branch `worktree-agent-ae78e2bc0d968d29f`, x86-64 Linux, `size.sh`, 170 programas
+   de `examples/run` e `src/v3/tests/programs`): `reached` nativo regs 2.599.770 → 242 B e
+   stencils 5.434.314 → 242 B, mesma saída (`all 458994`); o C v2 não muda (o gcc já dobrava).
+   Nos exemplos o ganho é pequeno: 6 dos 170 programas mudam (`for_inline`, `loop_args`,
+   `loop_constants`, `stack_arms`, `stack_full`, `vector_sums`); regs 520.812 → 518.136 (-0,5 %),
+   stencils 862.280 → 854.628 (-0,9 %), o maior caso `loop_args` -26 % regs / -41 % stencils.
+   Tempo de execução do programa: dentro do ruído (melhor de 30, ≈150 µs, dominado pelo
+   arranque). Tempo de compilação: hello 0,8 → 0,7 ms, `reached` 318 → 512 ms (a VM do
+   compilador agora roda 540 cadeias de 100 chamadas que antes ficavam no programa; melhor de 3).
+   Mecanismo: `module_global_unwritten` (`sema/module.c`) prova pelo texto de todos os arquivos
+   carregados que ninguém escreve a global; `lower.c` troca o load pela constante e `main` não a
+   grava. Fora: com `--cache` (a chave do produto não leva a prova), globais com inicializador
+   que o compilador calculou, structs e `[]u8`, e quando algum arquivo tem `import` em corpo.
 8. **Nativo: sítios de trap.** 130 sítios, 7,9 KB (1,5 %). Textos repetidos são só 228 B, então
    deduplicar não vale; montar a mensagem de `index out of range (N to N)` (41 sítios, 2.483 B)
    a partir de uma palavra e dos limites poupa ≈1,5 KB. Prioridade baixa. Dono:

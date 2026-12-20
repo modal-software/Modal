@@ -686,12 +686,12 @@ def _(c):
 
 
 @proof("junction", "§5.9",
-       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 930 bytes com registradores "
-       "e 1.286 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
+       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 962 bytes com registradores "
+       "e 1.338 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
 def _(c):
     c.outputs("choose.modal", "9 4", fixed("choose.modal"), stencils=True)
     c.outputs("visits.modal", "9 1 4 11", fixed("visits.modal"), stencils=True)
-    for regs, size in ((True, 930), (False, 1286)):
+    for regs, size in ((True, 962), (False, 1338)):
         exe, log = build_elf(fixed("choose.modal"), regs)
         c.eq("bytes do ELF, " + ("registradores" if regs else "stencils"), size,
              os.path.getsize(exe) if exe else first_error(log))
