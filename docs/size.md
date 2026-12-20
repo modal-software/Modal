@@ -169,10 +169,10 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    compilam): os 1.112 «callees» de `size_fn.py` não são funções; a ferramenta toma como início
    todo alvo de `call`/`jmp rel32`, e isso conta o salto por cima de cada literal, os de `if` e
    de laço e os helpers do runtime. No MIR há 932 `call` em todo o conjunto; funções do usuário
-   chamadas de um só lugar (fora do tempo de compilação, não recursivas): 158, com 3.557
+   chamadas de um só lugar (fora do tempo de compilação, não recursivas): 154 (158 com as de nome repetido), com cerca de 3.500
    instruções. Por que não foram inline-adas: 63 só passam do limite de 16 instruções fora de
-   laço (`INLINE_MAX`); 100 têm `call`, `addr`, `zero`, `move` ou `loadn` (`keep_if_small` as
-   recusa); 25 têm mais de 32. Teto com oráculo (a lista exata de chamadas únicas dada ao
+   laço (`INLINE_MAX`); 66 têm `call`, `addr`, `zero` ou `loadn` (`keep_if_small` as
+   recusa); 25 têm mais de 32 (21 delas também com essas operações). Teto com oráculo (a lista exata de chamadas únicas dada ao
    `lower.c` por variável de ambiente, limite 32 só para elas; o resto como está): regs 520.960
    → 517.776 B (-0,61 %), stencils 859.544 → 858.992 (-0,06 %). Subir `INLINE_MAX` para 32 para
    todos piora: regs +5,8 KB, stencils +18,9 KB. **Não implementado:** o `lower.c` baixa o
