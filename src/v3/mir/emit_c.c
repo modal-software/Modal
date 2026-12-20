@@ -63,7 +63,14 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     fprintf(out, "%s)", f->nargs ? "" : "void");
 }
 
-static uint8_t cur_grows; // the function being written grows the stack (see mir_emit_c_program)
+// What the stack plan decides for one function (see stack_plan_of): whether it checks the stack
+// (a call cycle that is not cut by a tail call), and how far down its entry touches the stack
+// when it has no check but a frame of some size (M_PROBE; 0: it does not).
+typedef struct
+{
+    int check;
+    uint32_t probe;
+} FnPlan;
 
 // Is the call at `pc` a tail call (written M_TAIL, which does not grow the stack)? A tail call
 // returns the result straight to r0 and ends the function; it needs the same prototype and no
@@ -107,9 +114,625 @@ int mir_call_is_tail(const MirFunc *f, uint32_t pc)
     return tail;
 }
 
-static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
-                    uint32_t self, const char *callee_self, int by_pointer)
+// ---- the frame in registers (docs/size.md, finding 1). The lowering gives a function one block of
+// memory, `fp`, and takes every slot of it as `addi fp, offset`. A C compiler cannot see through
+// that block: it is one array, and an address handed to a call (or kept in a register that is
+// copied) makes all of it escape, so none of its slots can live in a register. Here the block is
+// split where the lowering split it, at the offsets `addi fp` names, into objects of their own, and
+// each object whose address is only ever used to read or write at a constant offset (never
+// handed to a call, stored, copied into a variable, or indexed by a value) becomes C locals, one
+// for each (offset, width) it is accessed at. The other objects stay arrays, each its own, and
+// an access at a known place names the array. Nothing of this reaches the MIR: the instructions
+// are the same, the emission reads them differently.
+typedef struct
 {
+    uint32_t obj;
+    uint32_t off;
+    uint8_t w;
+} FrSlot;
+
+typedef struct
+{
+    uint32_t start, extent;
+    uint8_t escaped; // its address is used for more than reading and writing at a known offset
+    uint8_t scalar;  // it is C locals
+    uint32_t slot0, nslots;
+} FrObj;
+
+typedef struct
+{
+    uint32_t nobj;
+    FrObj *obj;
+    FrSlot *slots; // by object, then offset
+    uint32_t nslots;
+    int32_t *aobj; // per register: the object it points into (-1: it is not a known address)
+    int64_t *aoff; // and the offset
+    uint8_t *derive; // per instruction: it computes a known address from another
+    uint8_t *dead;   // per register: it only holds the address of a scalar object
+} FramePlan;
+
+static int slot_cmp(const void *x, const void *y)
+{
+    const FrSlot *a = x, *b = y;
+    if (a->obj != b->obj)
+    {
+        return a->obj < b->obj ? -1 : 1;
+    }
+    if (a->off != b->off)
+    {
+        return a->off < b->off ? -1 : 1;
+    }
+    return (int)a->w - (int)b->w;
+}
+
+// The width of an access of memory by an instruction (0: it is not one); *store says it writes.
+static int access_width(uint16_t op, int *store)
+{
+    *store = 0;
+    switch (op)
+    {
+    case MIR_load: return 8;
+    case MIR_ld8u: case MIR_ld8s: return 1;
+    case MIR_ld16u: case MIR_ld16s: return 2;
+    case MIR_ld32u: case MIR_ld32s: return 4;
+    case MIR_store: *store = 1; return 8;
+    case MIR_st8: *store = 1; return 1;
+    case MIR_st16: *store = 1; return 2;
+    case MIR_st32: *store = 1; return 4;
+    default: return 0;
+    }
+}
+
+static void frame_plan_free(FramePlan *p)
+{
+    if (p)
+    {
+        free(p->obj);
+        free(p->slots);
+        free(p->aobj);
+        free(p->aoff);
+        free(p->derive);
+        free(p->dead);
+        free(p);
+    }
+}
+
+static int obj_find(const FramePlan *p, int64_t start)
+{
+    for (uint32_t o = 0; o < p->nobj; o++)
+    {
+        if ((int64_t)p->obj[o].start == start)
+        {
+            return (int)o;
+        }
+    }
+    return -1;
+}
+
+// The slots of object o that start in [off, off+len) must tile it exactly (tile = 1) or at least
+// lie wholly within it (tile = 0). Returns the first slot index of the range in *first and their
+// count in *n.
+static int slots_in(const FramePlan *p, uint32_t o, int64_t off, int64_t len, int tile, uint32_t *first,
+                    uint32_t *n)
+{
+    const FrObj *ob = &p->obj[o];
+    int64_t pos = off;
+    *first = ob->slot0;
+    *n = 0;
+    int started = 0;
+    for (uint32_t s = ob->slot0; s < ob->slot0 + ob->nslots; s++)
+    {
+        const FrSlot *sl = &p->slots[s];
+        int64_t lo = sl->off, hi = lo + sl->w;
+        if (hi <= off || lo >= off + len)
+        {
+            continue; // (outside the range)
+        }
+        if (lo < off || hi > off + len)
+        {
+            return 0; // straddles its edge
+        }
+        if (!started)
+        {
+            started = 1;
+            *first = s;
+        }
+        if (tile && lo != pos)
+        {
+            return 0; // a gap
+        }
+        pos = hi;
+        (*n)++;
+    }
+    return !tile || pos == off + len;
+}
+
+static FramePlan *frame_plan(const MirFunc *f)
+{
+    if (!f->nframe)
+    {
+        return NULL;
+    }
+    uint32_t nr = f->nregs;
+    uint32_t *defs = calloc(nr + 1, sizeof(uint32_t));
+    int64_t *cv = calloc(nr + 1, sizeof(int64_t));
+    uint8_t *isc = calloc(nr + 1, 1);
+    FramePlan *p = calloc(1, sizeof(FramePlan));
+    p->aobj = malloc((nr + 1) * sizeof(int32_t));
+    p->aoff = calloc(nr + 1, sizeof(int64_t));
+    p->derive = calloc(f->len + 1, 1);
+    p->dead = calloc(nr + 1, 1);
+    for (uint32_t r = 0; r <= nr; r++)
+    {
+        p->aobj[r] = -1;
+    }
+    int ok = 1;
+    for (uint32_t r = 1; r <= f->nargs; r++)
+    {
+        defs[r]++;
+    }
+    defs[f->fp]++;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *info = &mir_info[i->op];
+        if (info->role[0] == MIR_ROLE_W)
+        {
+            defs[i->d]++;
+        }
+        for (int s = 1; s <= 2; s++) // fp is only the base of `addi`
+        {
+            int32_t r = s == 1 ? i->a : i->b;
+            if (info->role[s] == MIR_ROLE_R && (uint32_t)r == f->fp && !(i->op == MIR_addi && s == 1))
+            {
+                ok = 0;
+            }
+        }
+    }
+    // the objects: the offsets `addi fp` names
+    uint32_t cap = 8, n = 0;
+    uint32_t *starts = malloc(cap * sizeof(uint32_t));
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        if (i->op == MIR_const && defs[i->d] == 1)
+        {
+            isc[i->d] = 1;
+            cv[i->d] = i->k;
+        }
+        if (i->op == MIR_addi && (uint32_t)i->a == f->fp)
+        {
+            if (i->k < 0 || (uint64_t)i->k >= f->nframe)
+            {
+                ok = 0;
+                continue;
+            }
+            if (n == cap)
+            {
+                cap *= 2;
+                starts = realloc(starts, cap * sizeof(uint32_t));
+            }
+            starts[n++] = (uint32_t)i->k;
+        }
+    }
+    // (r0 and the parameters are not single-def constants; a `const` of a register written again is not one)
+    for (uint32_t a = 1; a < n; a++) // insertion sort, then unique
+    {
+        for (uint32_t b = a; b > 0 && starts[b - 1] > starts[b]; b--)
+        {
+            uint32_t t = starts[b];
+            starts[b] = starts[b - 1];
+            starts[b - 1] = t;
+        }
+    }
+    uint32_t u = 0;
+    for (uint32_t a = 0; a < n; a++)
+    {
+        if (u == 0 || starts[u - 1] != starts[a])
+        {
+            starts[u++] = starts[a];
+        }
+    }
+    p->nobj = u;
+    p->obj = calloc(u ? u : 1, sizeof(FrObj));
+    for (uint32_t o = 0; o < u; o++)
+    {
+        p->obj[o].start = starts[o];
+        p->obj[o].extent = (o + 1 < u ? starts[o + 1] : f->nframe) - starts[o];
+    }
+    free(starts);
+    if (!ok || !u)
+    {
+        goto fail;
+    }
+    // the registers that hold a known address
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *i = &f->code[pc];
+            if (p->derive[pc] || defs[i->d] != 1 || mir_info[i->op].role[0] != MIR_ROLE_W)
+            {
+                continue;
+            }
+            int32_t obj = -1;
+            int64_t off = 0;
+            if (i->op == MIR_addi && (uint32_t)i->a == f->fp)
+            {
+                obj = obj_find(p, i->k);
+            }
+            else if (i->op == MIR_addi && p->aobj[i->a] >= 0)
+            {
+                obj = p->aobj[i->a];
+                off = p->aoff[i->a] + i->k;
+            }
+            else if (i->op == MIR_add && p->aobj[i->a] >= 0 && isc[i->b])
+            {
+                obj = p->aobj[i->a];
+                off = p->aoff[i->a] + cv[i->b];
+            }
+            else if (i->op == MIR_add && p->aobj[i->b] >= 0 && isc[i->a])
+            {
+                obj = p->aobj[i->b];
+                off = p->aoff[i->b] + cv[i->a];
+            }
+            else if (i->op == MIR_sub && p->aobj[i->a] >= 0 && isc[i->b])
+            {
+                obj = p->aobj[i->a];
+                off = p->aoff[i->a] - cv[i->b];
+            }
+            else if (i->op == MIR_move && p->aobj[i->a] >= 0)
+            {
+                obj = p->aobj[i->a];
+                off = p->aoff[i->a];
+            }
+            if (obj >= 0)
+            {
+                p->aobj[i->d] = obj;
+                p->aoff[i->d] = off;
+                p->derive[pc] = 1;
+                changed = 1;
+            }
+        }
+    }
+    // an `addi fp` into a register written more than once is an address we do not follow
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        if (i->op == MIR_addi && (uint32_t)i->a == f->fp && !p->derive[pc])
+        {
+            int o = obj_find(p, i->k);
+            if (o >= 0)
+            {
+                p->obj[o].escaped = 1;
+            }
+        }
+    }
+    // the uses
+    uint32_t scap = 16;
+    FrSlot *acc = malloc(scap * sizeof(FrSlot));
+    uint32_t nacc = 0;
+    for (uint32_t pc = 0; pc < f->len && ok; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *info = &mir_info[i->op];
+        if (p->derive[pc])
+        {
+            continue;
+        }
+        int store, w = access_width(i->op, &store);
+        for (int s = 1; s <= 2; s++)
+        {
+            int32_t r = s == 1 ? i->a : i->b;
+            if (info->role[s] != MIR_ROLE_R || p->aobj[r] < 0)
+            {
+                continue;
+            }
+            FrObj *ob = &p->obj[p->aobj[r]];
+            int64_t off = p->aoff[r];
+            int64_t len = 0;
+            if (w && s == 1)
+            {
+                off += i->k;
+                len = w;
+            }
+            else if ((i->op == MIR_zero && s == 1) || (i->op == MIR_copy))
+            {
+                len = i->k;
+            }
+            else
+            {
+                ob->escaped = 1; // (a store of the address itself is this too)
+                continue;
+            }
+            if (off < 0 || len < 0 || off + len > (int64_t)ob->extent)
+            {
+                ok = 0; // an access that leaves its object: the lowering does not mean them apart
+                break;
+            }
+            if (w)
+            {
+                if (nacc == scap)
+                {
+                    scap *= 2;
+                    acc = realloc(acc, scap * sizeof(FrSlot));
+                }
+                acc[nacc++] = (FrSlot){(uint32_t)p->aobj[r], (uint32_t)off, (uint8_t)w};
+            }
+        }
+    }
+    if (!ok)
+    {
+        free(acc);
+        goto fail;
+    }
+    qsort(acc, nacc, sizeof(FrSlot), slot_cmp);
+    p->slots = malloc((nacc + 1) * sizeof(FrSlot));
+    for (uint32_t a = 0; a < nacc; a++)
+    {
+        if (p->nslots && slot_cmp(&p->slots[p->nslots - 1], &acc[a]) == 0)
+        {
+            continue;
+        }
+        p->slots[p->nslots++] = acc[a];
+    }
+    free(acc);
+    for (uint32_t s = 0; s < p->nslots; s++)
+    {
+        FrObj *ob = &p->obj[p->slots[s].obj];
+        if (!ob->nslots)
+        {
+            ob->slot0 = s;
+        }
+        ob->nslots++;
+        if (s > ob->slot0 && p->slots[s].off < p->slots[s - 1].off + p->slots[s - 1].w)
+        {
+            ob->escaped = 1; // (two accesses overlap: not one slot)
+        }
+    }
+    // zero and copy need slots that fit them; what does not leaves its object an array
+    for (int changed = 1; changed;)
+    {
+        changed = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *i = &f->code[pc];
+            if (i->op != MIR_zero && i->op != MIR_copy)
+            {
+                continue;
+            }
+            int32_t ro[2] = {p->aobj[i->a], i->op == MIR_copy ? p->aobj[i->b] : -1};
+            int64_t of[2] = {p->aoff[i->a], i->op == MIR_copy ? p->aoff[i->b] : 0};
+            uint32_t first[2], cnt[2];
+            int cand[2] = {0, 0};
+            for (int side = 0; side < 2; side++)
+            {
+                if (ro[side] < 0 || p->obj[ro[side]].escaped)
+                {
+                    continue;
+                }
+                if (!slots_in(p, (uint32_t)ro[side], of[side], i->k, i->op == MIR_copy, &first[side],
+                              &cnt[side]))
+                {
+                    p->obj[ro[side]].escaped = 1;
+                    changed = 1;
+                    continue;
+                }
+                cand[side] = 1;
+            }
+            if (cand[0] && cand[1]) // both are locals: the same slots, at the same places
+            {
+                int same = cnt[0] == cnt[1];
+                for (uint32_t s = 0; same && s < cnt[0]; s++)
+                {
+                    const FrSlot *x = &p->slots[first[0] + s], *y = &p->slots[first[1] + s];
+                    same = (int64_t)x->off - of[0] == (int64_t)y->off - of[1] && x->w == y->w;
+                }
+                if (!same)
+                {
+                    p->obj[ro[0]].escaped = p->obj[ro[1]].escaped = 1;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    int any = 0;
+    for (uint32_t o = 0; o < p->nobj; o++)
+    {
+        p->obj[o].scalar = !p->obj[o].escaped && p->obj[o].nslots > 0;
+        any |= p->obj[o].scalar;
+    }
+    for (uint32_t r = 0; r <= nr; r++)
+    {
+        p->dead[r] = p->aobj[r] >= 0 && p->obj[p->aobj[r]].scalar;
+    }
+    // an object nothing touches by a slot but has an address used: not a local (no slots)
+    free(defs);
+    free(cv);
+    free(isc);
+    (void)any;
+    return p;
+fail:
+    free(defs);
+    free(cv);
+    free(isc);
+    frame_plan_free(p);
+    return NULL;
+}
+
+static uint32_t obj_align(uint32_t start)
+{
+    uint32_t a = 16;
+    while (a > 1 && start % a)
+    {
+        a /= 2;
+    }
+    return a;
+}
+
+// The declarations of the plan: an array for each object that stays in memory, locals for the others.
+static void frame_declare(FILE *out, const FramePlan *p)
+{
+    for (uint32_t o = 0; o < p->nobj; o++)
+    {
+        const FrObj *ob = &p->obj[o];
+        if (ob->scalar)
+        {
+            for (uint32_t s = ob->slot0; s < ob->slot0 + ob->nslots; s++)
+            {
+                fprintf(out, "    uint%u_t s%u_%u = 0;\n", p->slots[s].w * 8u, ob->start, p->slots[s].off);
+            }
+        }
+        else
+        {
+            fprintf(out, "    uint8_t o%u[%u] __attribute__((aligned(%u)));\n", ob->start,
+                    ob->extent ? ob->extent : 1, obj_align(ob->start));
+        }
+    }
+}
+
+// The text of the address in register r when it is a known place in an array: a use of it as the
+// address of an access names the array.
+static const char *frame_place(const FramePlan *p, int32_t r, char *buf, size_t n)
+{
+    if (r < 0 || p->aobj[r] < 0 || p->obj[p->aobj[r]].scalar)
+    {
+        return NULL;
+    }
+    snprintf(buf, n, "(uint64_t)(uintptr_t)(o%u + %lld)", p->obj[p->aobj[r]].start,
+             (long long)p->aoff[r]);
+    return buf;
+}
+
+static const char *slot_text(const FramePlan *p, uint32_t s, char *buf, size_t n)
+{
+    snprintf(buf, n, "s%u_%u", p->obj[p->slots[s].obj].start, p->slots[s].off);
+    return buf;
+}
+
+static uint32_t slot_find(const FramePlan *p, int32_t obj, int64_t off, int w)
+{
+    const FrObj *ob = &p->obj[obj];
+    for (uint32_t s = ob->slot0; s < ob->slot0 + ob->nslots; s++)
+    {
+        if ((int64_t)p->slots[s].off == off && p->slots[s].w == w)
+        {
+            return s;
+        }
+    }
+    abort(); // (the plan made a slot of every access)
+}
+
+// Writes the instruction at pc when the plan takes it over; 0: the generic emission does.
+static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t pc)
+{
+    const MirInst *i = &f->code[pc];
+    char sb[48], ab[96];
+    if (i->op == MIR_addi && (uint32_t)i->a == f->fp)
+    {
+        const FrObj *ob = &p->obj[obj_find(p, i->k)];
+        if (!ob->scalar)
+        {
+            fprintf(out, "    r%d = (uint64_t)(uintptr_t)o%u;\n", i->d, ob->start);
+        }
+        return 1;
+    }
+    if (p->derive[pc])
+    {
+        return p->dead[i->d];
+    }
+    int store, w = access_width(i->op, &store);
+    int sa = i->a >= 0 && mir_info[i->op].role[1] == MIR_ROLE_R && p->aobj[i->a] >= 0 &&
+             p->obj[p->aobj[i->a]].scalar;
+    if (w && sa)
+    {
+        uint32_t s = slot_find(p, p->aobj[i->a], p->aoff[i->a] + i->k, w);
+        slot_text(p, s, sb, sizeof(sb));
+        if (store)
+        {
+            fprintf(out, "    %s = (uint%d_t)r%d;\n", sb, w * 8, i->b);
+        }
+        else
+        {
+            const char *sgn = i->op == MIR_ld8s ? "(int64_t)(int8_t)" : i->op == MIR_ld16s ? "(int64_t)(int16_t)"
+                              : i->op == MIR_ld32s ? "(int64_t)(int32_t)" : "";
+            fprintf(out, "    r%d = (uint64_t)%s%s;\n", i->d, sgn, sb);
+        }
+        return 1;
+    }
+    if (i->op == MIR_zero && sa)
+    {
+        uint32_t first, n;
+        slots_in(p, (uint32_t)p->aobj[i->a], p->aoff[i->a], i->k, 0, &first, &n);
+        for (uint32_t s = first; s < first + n; s++)
+        {
+            fprintf(out, "    %s = 0;\n", slot_text(p, s, sb, sizeof(sb)));
+        }
+        return 1;
+    }
+    if (i->op == MIR_copy)
+    {
+        int sb_ = p->aobj[i->b] >= 0 && p->obj[p->aobj[i->b]].scalar;
+        if (!sa && !sb_)
+        {
+            return 0;
+        }
+        uint32_t fd = 0, nd = 0, fs = 0, ns = 0;
+        if (sa)
+        {
+            slots_in(p, (uint32_t)p->aobj[i->a], p->aoff[i->a], i->k, 1, &fd, &nd);
+        }
+        if (sb_)
+        {
+            slots_in(p, (uint32_t)p->aobj[i->b], p->aoff[i->b], i->k, 1, &fs, &ns);
+        }
+        uint32_t n = sa ? nd : ns;
+        for (uint32_t s = 0; s < n; s++)
+        {
+            char t1[48], t2[48];
+            if (sa && sb_)
+            {
+                fprintf(out, "    %s = %s;\n", slot_text(p, fd + s, t1, sizeof(t1)),
+                        slot_text(p, fs + s, t2, sizeof(t2)));
+            }
+            else if (sa)
+            {
+                const FrSlot *sl = &p->slots[fd + s];
+                const char *src = frame_place(p, i->b, ab, sizeof(ab));
+                char rb[24];
+                if (!src)
+                {
+                    snprintf(rb, sizeof(rb), "r%d", i->b);
+                    src = rb;
+                }
+                fprintf(out, "    %s = *(const uint%u_t *)(uintptr_t)((uint64_t)%s + %lld);\n",
+                        slot_text(p, fd + s, t1, sizeof(t1)), sl->w * 8u, src,
+                        (long long)sl->off - p->aoff[i->a]);
+            }
+            else
+            {
+                const FrSlot *sl = &p->slots[fs + s];
+                const char *dst = frame_place(p, i->a, ab, sizeof(ab));
+                char ra[24];
+                if (!dst)
+                {
+                    snprintf(ra, sizeof(ra), "r%d", i->a);
+                    dst = ra;
+                }
+                fprintf(out, "    *(uint%u_t *)(uintptr_t)((uint64_t)%s + %lld) = %s;\n", sl->w * 8u,
+                        dst, (long long)sl->off - p->aoff[i->b], slot_text(p, fs + s, t1, sizeof(t1)));
+            }
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
+                    uint32_t self, const char *callee_self, int by_pointer, FnPlan plan)
+{
+    const int cur_grows = plan.check;
     uint8_t *is_target = calloc((size_t)f->len + 1, 1);
     for (uint32_t pc = 0; pc < f->len; pc++)
     {
@@ -128,6 +751,10 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         emit_params(out, f, 1);
     }
     fputs("\n{\n", out);
+    if (plan.probe && !by_pointer)
+    {
+        fprintf(out, "    M_PROBE(%u);\n", plan.probe);
+    }
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
     // A big frame in a function that checks the stack is taken after the check (as v2 declares
@@ -187,12 +814,32 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             check_at = call;
         }
     }
-    if (f->nframe && !late)
+    // The frame in pieces (frame_plan): not where a stop comes back to the function (a boundary), where
+    // a local changed since its setjmp has no value to come back to, nor in the big frame taken late.
+    FramePlan *fpn = NULL;
+    if (!by_pointer && !late)
+    {
+        int boundary = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            boundary |= f->code[pc].op == MIR_callg;
+        }
+        fpn = boundary ? NULL : frame_plan(f);
+    }
+    if (fpn)
+    {
+        frame_declare(out, fpn);
+    }
+    else if (f->nframe && !late)
     {
         fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
     }
     for (uint32_t r = 0; r < f->nregs; r++)
     {
+        if (fpn && (fpn->dead[r] || r == f->fp))
+        {
+            continue;
+        }
         if (r >= 1 && r <= f->nargs)
         {
             if (by_pointer)
@@ -342,7 +989,11 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             continue;
         }
-        char a[24] = "0", b[24] = "0", k[40] = "0";
+        if (fpn && frame_emit(out, f, fpn, pc))
+        {
+            continue;
+        }
+        char a[96] = "0", b[96] = "0", k[40] = "0";
         if (info->role[1] == MIR_ROLE_R)
         {
             snprintf(a, sizeof(a), "r%d", i->a);
@@ -350,6 +1001,18 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         if (info->role[2] == MIR_ROLE_R)
         {
             snprintf(b, sizeof(b), "r%d", i->b);
+        }
+        if (fpn) // an address that is a known place in an array names the array
+        {
+            int st, mem = access_width(i->op, &st) || i->op == MIR_zero || i->op == MIR_copy;
+            if (mem && info->role[1] == MIR_ROLE_R)
+            {
+                frame_place(fpn, i->a, a, sizeof(a)) ? 0 : snprintf(a, sizeof(a), "r%d", i->a);
+            }
+            if (i->op == MIR_copy)
+            {
+                frame_place(fpn, i->b, b, sizeof(b)) ? 0 : snprintf(b, sizeof(b), "r%d", i->b);
+            }
         }
         if (info->role[3] == MIR_ROLE_I || info->role[3] == MIR_ROLE_Q)
         {
@@ -395,12 +1058,13 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         }
     }
     fprintf(out, "    return r0;\n}\n");
+    frame_plan_free(fpn);
     free(is_target);
 }
 
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
 {
-    emit_fn(out, f, name, "", UINT32_MAX, "", 1);
+    emit_fn(out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0});
 }
 
 // What a program needs around its functions: the output (buffered, as v2's runtime does it,
@@ -416,6 +1080,7 @@ static const char runtime_text[] =
     "}\n}\n"
     "static void mrt_flush(void) { mrt_out(1, mrt_buf, mrt_len); mrt_len = 0; }\n"
     "static void m_write_str(const uint8_t *p, uint64_t n)\n{\n"
+    "    if (!n) return;\n"
     "    if (n > sizeof(mrt_buf) - mrt_len)\n    {\n        mrt_flush();\n"
     "        if (n > sizeof(mrt_buf)) { mrt_out(1, p, n); return; }\n    }\n"
     "    memcpy(mrt_buf + mrt_len, p, n);\n    mrt_len += n;\n}\n"
@@ -497,14 +1162,34 @@ static const char trap_guard_text[] =
 static const char stack_text[] =
     "#include <sys/resource.h>\n"
     "extern char **environ;\n"
+    // the program's functions in a section of their own, where the linker names its ends: a code
+    // position outside it (the runtime's) is not a function of the program
+    "#if defined(__linux__) && defined(__GNUC__) && !defined(__TINYC__)\n"
+    "#define M_FN __attribute__((section(\"m_fn\")))\n"
+    "#define M_FN_ENDS 1\n"
+    "extern char __start_m_fn[], __stop_m_fn[];\n"
+    "#else\n"
+    "#define M_FN\n"
+    "#endif\n"
+    // The entry and the init (called once, from main): clang takes the whole program in when they
+    // are inlined into main (and then main is the function of the table), gcc runs them faster out of line.
+    "#ifdef __clang__\n"
+    "#define M_ENTRY static inline __attribute__((always_inline))\n"
+    "#define M_MAIN M_FN\n"
+    "#else\n"
+    "#define M_ENTRY static M_FN\n"
+    "#define M_MAIN\n"
+    "#endif\n"
     "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
-    "__attribute__((cold, noinline)) static void m_stack_low(uintptr_t at, uint64_t k)\n{\n"
+    "static void m_stack_find(uintptr_t at)\n{\n"
     "    if (m_stack_end == UINTPTR_MAX)\n    {\n"
     "        struct rlimit r; uintptr_t top = at, size = (uintptr_t)1 << 30;\n"
     "        if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur < size) size = "
     "(uintptr_t)r.rlim_cur;\n"
     "        for (char **p = environ; p && *p; p++) if ((uintptr_t)*p > top) top = (uintptr_t)*p;\n"
-    "        m_stack_end = top - size + 65536 + 131072u;\n    }\n"
+    "        m_stack_end = top - size + 65536 + 131072u;\n    }\n}\n"
+    "__attribute__((cold, noinline)) static void m_stack_low(uintptr_t at, uint64_t k)\n{\n"
+    "    m_stack_find(at);\n"
     "    if (at < m_stack_end) m_trap(m_kinds[k], m_msgs[k]);\n}\n"
     // The stack pointer is read from its register, as v2 does: __builtin_frame_address would make
     // every checked function set up a frame pointer (fib(38): 10% slower).
@@ -515,9 +1200,63 @@ static const char stack_text[] =
     "#else\n"
     "#define M_SP volatile char m_here; uintptr_t sp = (uintptr_t)&m_here;\n"
     "#endif\n"
+    // a frame of some size in a function with no check: its entry touches the stack where the
+    // frame would end, so the end of the stack is met in this function, not in what it calls
+    "#define M_PROBE(n) do { M_SP (void)*(volatile char *)(sp - (n)); } while (0)\n"
     "#define M_STACK(need, k) do { M_SP \\\n"
     "    if (__builtin_expect(sp - (need) < m_stack_end, 0)) m_stack_low(sp - (need), (k)); } "
     "while (0)\n";
+
+// The handler of the guard (see emit_stack_handler): what m_stack_low writes, with the place of the
+// function the fault was in; nothing that was left on the stack is read.
+static const char stack_handler_text[] =
+    "};\n"
+    "#define M_NFNS (sizeof(m_fns) / sizeof(m_fns[0]))\n"
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext.gregs[16])\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext.pc)\n"
+    "#elif defined(__APPLE__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__rip)\n"
+    "#elif defined(__APPLE__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__pc)\n"
+    "#else\n"
+    "#define M_CTX(uc, pc) ((pc) = 0)\n"
+    "#endif\n"
+    "static long m_fn_at(uintptr_t pc, uintptr_t lo, uintptr_t hi) {\n"
+    "    long best = -1;\n"
+    "    if (pc < lo || pc >= hi) return -1;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) if (m_fns[i].at <= pc && (best < 0 || m_fns[i].at > m_fns[best].at)) best = (long)i;\n"
+    "    return best;\n"
+    "}\n"
+    "#ifdef __GNUC__\n__attribute__((no_sanitize_address)) /* it runs on the end of the stack */\n#endif\n"
+    "static void m_stack_fault(int sig, siginfo_t *si, void *uc) {\n"
+    "    uintptr_t a = (uintptr_t)si->si_addr, pc;\n"
+    "    uintptr_t end = m_stack_end - 65536 - 131072u; /* the end of the stack, as m_stack_find has it */\n"
+    "    if (!(a < m_stack_end && a + ((uintptr_t)64 << 20) > end)) { signal(sig, SIG_DFL); return; }\n"
+    "    M_CTX((ucontext_t *)uc, pc);\n"
+    "#ifdef M_FN_ENDS\n"
+    "    uintptr_t lo = (uintptr_t)__start_m_fn, hi = (uintptr_t)__stop_m_fn;\n"
+    "#else\n"
+    "    uintptr_t lo = UINTPTR_MAX, hi = 0;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) { lo = m_fns[i].at < lo ? m_fns[i].at : lo; hi = m_fns[i].at > hi ? m_fns[i].at : hi; }\n"
+    "    hi += 65536;\n"
+    "#endif\n"
+    "    long f = m_fn_at(pc, lo, hi);\n"
+    "    m_trap(7, f < 0 ? \"the stack is full\\n\" : m_fns[f].text);\n"
+    "}\n"
+    "#ifdef __GNUC__\n"
+    "__attribute__((constructor)) static void m_stack_guard(void) {\n"
+    "    static char alt[16384];\n" // (a signal for the end of a stack runs on its own)
+    "    char here; stack_t ss = {.ss_sp = alt, .ss_size = sizeof(alt)};\n"
+    "    m_stack_find((uintptr_t)&here); /* the stack's end, found while it is near its top */\n"
+    "    if (sigaltstack(&ss, NULL) != 0) return;\n"
+    "    struct sigaction sa = {0};\n"
+    "    sa.sa_sigaction = m_stack_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;\n"
+    "    sigemptyset(&sa.sa_mask);\n"
+    "    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);\n"
+    "}\n"
+    "#endif\n";
 
 static void emit_c_string(FILE *out, const char *s)
 {
@@ -585,11 +1324,24 @@ static void scc_visit(Scc *s, uint32_t v)
     }
 }
 
-static uint8_t *stack_growers(const MirProgram *p)
+typedef struct
+{
+    uint32_t from, to;
+    uint8_t tail;
+    uint8_t cycle; // the callee is in the caller's call cycle
+} CallEdge;
+
+// The functions that check the stack, and how the others are told apart: `grows[v]` is 1 for a
+// function with a call (not a tail call) into its own cycle of the call graph; `*edges` are all its
+// calls (the caller frees them).
+static uint8_t *stack_growers(const MirProgram *p, CallEdge **edges, uint32_t *nedges)
 {
     uint32_t n = p->nfuncs ? p->nfuncs : 1;
     Scc s = {p, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
     uint8_t *grows = calloc(n, 1);
+    uint32_t ecap = 16;
+    *edges = malloc(ecap * sizeof(CallEdge));
+    *nedges = 0;
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
         if (!s.index[v])
@@ -629,6 +1381,13 @@ static uint8_t *stack_growers(const MirProgram *p)
             }
             npend = 0;
             grows[v] |= !tail && s.comp[v] == s.comp[(uint32_t)i->k];
+            if (*nedges == ecap)
+            {
+                ecap *= 2;
+                *edges = realloc(*edges, ecap * sizeof(CallEdge));
+            }
+            (*edges)[(*nedges)++] = (CallEdge){v, (uint32_t)i->k, (uint8_t)tail,
+                                           (uint8_t)(s.comp[v] == s.comp[(uint32_t)i->k])};
         }
     }
     free(s.index);
@@ -637,6 +1396,165 @@ static uint8_t *stack_growers(const MirProgram *p)
     free(s.stack);
     free(s.on);
     return grows;
+}
+
+// ---- which of those drop the check (PERF-13, as v2's C: backend/c/emit.c stack_guards). The end of
+// the stack is a guard page then; a handler on its own stack (sigaltstack) names the function by the
+// code position of the fault. A function that grows the stack needs no check when what it uses
+// until the next check (its frame, and the callees that do not check) fits in STACK_HW_MAX. What
+// the C compiler makes of a frame is not known here: `own` is an estimate from above (the text's
+// instructions, the frame's bytes twice, a jump buffer for each boundary); an overestimate only
+// keeps a check.
+#define STACK_HW_MAX (256u << 10)   // a function needing no more than this until the next check has none
+#define STACK_NEED_CAP (3u << 20)   // (a wrong estimate never takes all of the stack)
+#define STACK_PROBE_MIN 256u        // from this frame, a function with no check probes the stack
+#define STACK_PROBE_MAX 32768u      // (never further down than a kernel lets a read go)
+
+typedef struct
+{
+    uint8_t *check; // per function: it writes the check (a call cycle, and what it needs is large)
+    uint32_t *probe;
+    int hardware;   // some function has none: the guard and the handler are written
+} StackPlan;
+
+static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const CallEdge *edges,
+                               uint32_t nedges)
+{
+    uint32_t n = p->nfuncs ? p->nfuncs : 1;
+    StackPlan sp = {calloc(n, 1), calloc(n, sizeof(uint32_t)), 0};
+    uint64_t *own = calloc(n, sizeof(uint64_t)), *need = calloc(n, sizeof(uint64_t));
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        const MirFunc *f = &p->funcs[v];
+        uint64_t jb = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            jb += f->code[pc].op == MIR_callg ? 512 : 0;
+        }
+        own[v] = 512 + 8 * (uint64_t)f->len + 2 * (uint64_t)f->nframe + jb;
+        need[v] = own[v];
+    }
+    // callees first as far as the order allows; a loop of tail calls shares the largest among them
+    for (uint32_t round = 0, changed = 1; changed && round < 2 * n + 4; round++)
+    {
+        changed = 0;
+        for (uint32_t e = 0; e < nedges; e++)
+        {
+            const CallEdge *c = &edges[e];
+            uint64_t below = grows[c->to] ? own[c->to] : need[c->to];
+            uint64_t w = c->tail ? below : own[c->from] + below;
+            w = w > STACK_NEED_CAP ? STACK_NEED_CAP : w;
+            if (w > need[c->from])
+            {
+                need[c->from] = w;
+                changed = 1;
+            }
+        }
+    }
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        int drop = grows[v] && need[v] <= STACK_HW_MAX;
+        sp.check[v] = grows[v] && !drop;
+        sp.hardware |= drop;
+    }
+    for (uint32_t v = 0; v < p->nfuncs && sp.hardware; v++)
+    {
+        uint32_t fr = p->funcs[v].nframe;
+        sp.probe[v] = !sp.check[v] && fr >= STACK_PROBE_MIN ? (fr < STACK_PROBE_MAX ? fr : STACK_PROBE_MAX) : 0;
+    }
+    free(own);
+    free(need);
+    return sp;
+}
+
+// The naming rule of panic.stack, the same in every backend (docs/issues.md PERF-13): the message
+// names the function that checks the stack in the plan of the machine-code backend (the callee of
+// a call that is not a tail call inside a cycle of the call graph), not the leaf the stack ended in.
+// A function that does not check takes the name of the first one (in index order) that reaches it
+// through calls that do not check; if none does, its own. (`edges` are grouped by caller.)
+static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32_t nedges)
+{
+    uint32_t n = p->nfuncs ? p->nfuncs : 1;
+    uint32_t *owner = malloc(n * sizeof(uint32_t)), *queue = malloc(n * sizeof(uint32_t));
+    uint32_t *first = calloc(n + 2, sizeof(uint32_t));
+    uint8_t *check = calloc(n, 1), *seen = calloc(n, 1);
+    for (uint32_t e = 0; e < nedges; e++)
+    {
+        first[edges[e].from + 1]++;
+        check[edges[e].to] |= !edges[e].tail && edges[e].cycle;
+    }
+    for (uint32_t v = 0; v < n; v++)
+    {
+        first[v + 1] += first[v];
+        owner[v] = v;
+    }
+    for (uint32_t g = 0; g < p->nfuncs; g++)
+    {
+        if (!check[g])
+        {
+            continue;
+        }
+        uint32_t head = 0, tail = 0;
+        seen[g] = 1;
+        queue[tail++] = g;
+        while (head < tail)
+        {
+            uint32_t f = queue[head++];
+            for (uint32_t e = first[f]; e < first[f + 1]; e++)
+            {
+                uint32_t to = edges[e].to;
+                if (!seen[to] && !check[to])
+                {
+                    seen[to] = 1;
+                    owner[to] = g;
+                    queue[tail++] = to;
+                }
+            }
+        }
+    }
+    free(queue);
+    free(first);
+    free(check);
+    free(seen);
+    return owner;
+}
+
+// The functions' addresses and what each says when the stack ends in it, then the handler: a
+// signal on the end of the stack, on its own stack, finds the function by the code position (the
+// nearest address below it, in the section m_fn that holds the program's functions) and stops the
+// program as m_stack_low does. A position outside them (the runtime's) has no name.
+static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const *texts,
+                               const uint8_t *twin, const char *main_text, int fold_main)
+{
+    fputs("\n#include <signal.h>\n#include <ucontext.h>\n"
+          "int main(void);\n"
+          "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n",
+          out);
+    if (main_text) // the entry and the init, inlined into main: its code position names them
+    {
+        fputs("#ifdef __clang__\n    {(uintptr_t)&main, ", out);
+        emit_c_string(out, main_text);
+        fputs("},\n#endif\n", out);
+    }
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        if (texts[v])
+        {
+            int folded = fold_main && (v == p->entry || v == p->init);
+            fputs(folded ? "#ifndef __clang__\n" : "", out);
+            fprintf(out, "    {(uintptr_t)&f%u, ", v);
+            emit_c_string(out, texts[v]);
+            fputs("},\n", out);
+            if (twin[v])
+            {
+                fprintf(out, "    {(uintptr_t)&m2_f%u, ", v);
+                emit_c_string(out, texts[v]);
+                fputs("},\n", out);
+            }
+            fputs(folded ? "#endif\n" : "", out);
+        }
+    }
+    fputs(stack_handler_text, out);
 }
 
 void mir_emit_c_program(FILE *out, const MirProgram *p)
@@ -717,47 +1635,117 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     }
     emit_ops(out, 0);
     emit_ops(out, 1);
-    uint8_t *grows = stack_growers(p);
+    CallEdge *edges;
+    uint32_t nedges;
+    uint8_t *grows = stack_growers(p, &edges, &nedges);
+    StackPlan sp = stack_plan_of(p, grows, edges, nedges);
+    uint32_t *owner = sp.hardware ? stack_owners(p, edges, nedges) : NULL;
+    free(edges);
+    const char *fn_attr = sp.hardware ? "M_FN " : "";
+    // (not where a stop comes back to the function, or its frame is taken late: those cannot be inlined)
+    int fold_main = 1;
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        if (i != p->entry && i != p->init)
+        {
+            continue;
+        }
+        fold_main &= p->funcs[i].nframe <= 4096;
+        for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
+        {
+            fold_main &= p->funcs[i].code[pc].op != MIR_callg &&
+                         !(p->funcs[i].code[pc].op == MIR_call && (uint32_t)p->funcs[i].code[pc].k == i);
+        }
+    }
+    fold_main &= sp.hardware != 0;
+    uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
         const MirFunc *f = &p->funcs[i];
-        cur_grows = grows[i];
-        char name[24], twin[28];
+        FnPlan plan = {sp.check[i], sp.probe[i]};
+        char name[24], twin_name[28];
         snprintf(name, sizeof(name), "f%u", i);
-        snprintf(twin, sizeof(twin), "m2_f%u", i);
+        snprintf(twin_name, sizeof(twin_name), "m2_f%u", i);
         int recursive = 0;
         for (uint32_t pc = 0; pc < f->len; pc++)
         {
             recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
         }
         // (a function the C compiler may inline; the entry and the init stay out of line)
-        const char *storage = i == p->entry || i == p->init ? "static " : "static inline ";
-        if (recursive && storage[7] == 'i')
+        char storage[96];
+        int inl = !(i == p->entry || i == p->init);
+        // The entry and the init are called once, from main: inlined there (as a C compiler sees v2's
+        // main), and main is the function of the table that names them. A function whose address is
+        // in the table stays out of line, and a C compiler then does not see the whole program
+        // (clang -O2 stops taking a pure recursion out of a loop: pure 2.9 -> 489 ms).
+        int folded = fold_main && !inl;
+        if (folded)
+        {
+            snprintf(storage, sizeof(storage), "M_ENTRY ");
+        }
+        else if (recursive && inl)
         {
             // A recursion is entered at the same place again and again: its entry sits on a
             // 32-byte boundary, so how fast it runs does not depend on where the linker put it
             // (a 3-4% swing on perf_fib_loop at -O1, where gcc does not align functions).
-            storage = "static inline __attribute__((aligned(32))) ";
-        }
-        if (recursive)
-        {
-            fprintf(out, "%suint64_t %s(", storage, twin);
-            emit_params(out, f, 0);
-            fputs(";\n", out);
-            emit_fn(out, f, name, storage, i, twin, 0);
-            fputc('\n', out);
-            cur_grows =
-                grows[i] && f->nframe > 4096; // (the twin is entered from f: one check serves both)
-            emit_fn(out, f, twin, storage, i, name, 0);
+            snprintf(storage, sizeof(storage), "static inline __attribute__((aligned(32))) %s",
+                     fn_attr);
         }
         else
         {
-            emit_fn(out, f, name, storage, UINT32_MAX, "", 0);
+            snprintf(storage, sizeof(storage), "%s%s", inl ? "static inline " : "static ", fn_attr);
+        }
+        twin[i] = (uint8_t)recursive;
+        if (recursive)
+        {
+            fprintf(out, "%suint64_t %s(", storage, twin_name);
+            emit_params(out, f, 0);
+            fputs(";\n", out);
+            emit_fn(out, f, name, storage, i, twin_name, 0, plan);
+            fputc('\n', out);
+            // (the twin is entered from f: one check serves both)
+            FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe};
+            emit_fn(out, f, twin_name, storage, i, name, 0, tplan);
+        }
+        else
+        {
+            emit_fn(out, f, name, storage, UINT32_MAX, "", 0, plan);
         }
         fputc('\n', out);
     }
+    if (sp.hardware)
+    {
+        const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            const MirFunc *f = &p->funcs[owner[i]];
+            for (uint32_t pc = 0; pc < f->len; pc++)
+            {
+                if (f->code[pc].op == MIR_stack)
+                {
+                    texts[i] = p->msgs[f->code[pc].k];
+                    break;
+                }
+            }
+        }
+        const char *main_text = NULL;
+        if (fold_main)
+        {
+            const MirFunc *f = &p->funcs[owner[p->entry]];
+            for (uint32_t pc = 0; pc < f->len && !main_text; pc++)
+            {
+                main_text = f->code[pc].op == MIR_stack ? p->msgs[f->code[pc].k] : NULL;
+            }
+        }
+        emit_stack_handler(out, p, texts, twin, main_text, fold_main);
+        free(texts);
+    }
+    free(twin);
+    free(owner);
     free(grows);
-    fputs("\nint main(void)\n{\n", out);
+    free(sp.check);
+    free(sp.probe);
+    fputs(fold_main ? "\nM_MAIN int main(void)\n{\n" : "\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {
         fprintf(out, "    f%u();\n", p->init);
