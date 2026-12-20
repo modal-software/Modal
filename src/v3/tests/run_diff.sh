@@ -34,9 +34,9 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0
 
-# v2's own backends name a different function here (PERF-13: C names the function whose code was
-# running, native the recursion); counted apart until the native aligns, then v3 follows the rule.
-KNOWN_SPLIT=" examples/stack_names/main.modal "
+# A file both backends of v2 treat differently would go here (counted apart, never a difference). None now:
+# PERF-13's naming rule is the same in every backend, and v3 follows it.
+KNOWN_SPLIT=" "
 
 # run_set LABEL FILE...: compares each covered runnable file, prints one line and the differences
 run_set() {

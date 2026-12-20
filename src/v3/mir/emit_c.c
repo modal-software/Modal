@@ -665,6 +665,7 @@ typedef struct
 {
     uint32_t from, to;
     uint8_t tail;
+    uint8_t cycle; // the callee is in the caller's call cycle
 } CallEdge;
 
 // The functions that check the stack, and how the others are told apart: `grows[v]` is 1 for a
@@ -722,7 +723,8 @@ static uint8_t *stack_growers(const MirProgram *p, CallEdge **edges, uint32_t *n
                 ecap *= 2;
                 *edges = realloc(*edges, ecap * sizeof(CallEdge));
             }
-            (*edges)[(*nedges)++] = (CallEdge){v, (uint32_t)i->k, (uint8_t)tail};
+            (*edges)[(*nedges)++] = (CallEdge){v, (uint32_t)i->k, (uint8_t)tail,
+                                           (uint8_t)(s.comp[v] == s.comp[(uint32_t)i->k])};
         }
     }
     free(s.index);
@@ -800,6 +802,58 @@ static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const 
     free(own);
     free(need);
     return sp;
+}
+
+// The naming rule of panic.stack, the same in every backend (docs/issues.md PERF-13): the message
+// names the function that checks the stack in the plan of the machine-code backend (the callee of
+// a call that is not a tail call inside a cycle of the call graph), not the leaf the stack ended in.
+// A function that does not check takes the name of the first one (in index order) that reaches it
+// through calls that do not check; if none does, its own. (`edges` are grouped by caller.)
+static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32_t nedges)
+{
+    uint32_t n = p->nfuncs ? p->nfuncs : 1;
+    uint32_t *owner = malloc(n * sizeof(uint32_t)), *queue = malloc(n * sizeof(uint32_t));
+    uint32_t *first = calloc(n + 2, sizeof(uint32_t));
+    uint8_t *check = calloc(n, 1), *seen = calloc(n, 1);
+    for (uint32_t e = 0; e < nedges; e++)
+    {
+        first[edges[e].from + 1]++;
+        check[edges[e].to] |= !edges[e].tail && edges[e].cycle;
+    }
+    for (uint32_t v = 0; v < n; v++)
+    {
+        first[v + 1] += first[v];
+        owner[v] = v;
+    }
+    for (uint32_t g = 0; g < p->nfuncs; g++)
+    {
+        if (!check[g])
+        {
+            continue;
+        }
+        uint32_t head = 0, tail = 0;
+        seen[g] = 1;
+        queue[tail++] = g;
+        while (head < tail)
+        {
+            uint32_t f = queue[head++];
+            for (uint32_t e = first[f]; e < first[f + 1]; e++)
+            {
+                uint32_t to = edges[e].to;
+                if (!seen[to] && !check[to])
+                {
+                    seen[to] = 1;
+                    owner[to] = g;
+                    queue[tail++] = to;
+                }
+            }
+        }
+    }
+    free(queue);
+    free(first);
+    free(check);
+    free(seen);
+    return owner;
 }
 
 // The functions' addresses and what each says when the stack ends in it, then the handler: a
@@ -912,6 +966,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     uint32_t nedges;
     uint8_t *grows = stack_growers(p, &edges, &nedges);
     StackPlan sp = stack_plan_of(p, grows, edges, nedges);
+    uint32_t *owner = sp.hardware ? stack_owners(p, edges, nedges) : NULL;
     free(edges);
     const char *fn_attr = sp.hardware ? "M_FN " : "";
     uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
@@ -965,7 +1020,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
         for (uint32_t i = 0; i < p->nfuncs; i++)
         {
-            const MirFunc *f = &p->funcs[i];
+            const MirFunc *f = &p->funcs[owner[i]];
             for (uint32_t pc = 0; pc < f->len; pc++)
             {
                 if (f->code[pc].op == MIR_stack)
@@ -979,6 +1034,7 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         free(texts);
     }
     free(twin);
+    free(owner);
     free(grows);
     free(sp.check);
     free(sp.probe);
