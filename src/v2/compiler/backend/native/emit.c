@@ -80,6 +80,29 @@ typedef struct
     Fixup *rtcalls; // calls into the runtime, which is placed (only what is used) at the end
     size_t nrtcalls, rtcalls_cap;
 
+    // String literals: each distinct text is kept once (the pool) and the code reaches it by a
+    // pc-relative address. x86-64: one pool at the end of the image (`lits`: the displacements to
+    // fill, `ref` the pool entry). arm64's `adr` reaches 1 MB, so there each function has its own
+    // pool after its last instruction (lit_flush).
+    struct PoolStr
+    {
+        uint64_t head;   // the length word, a panic's number in the top byte (a []u8's: none)
+        uint32_t len;    // text bytes
+        uint32_t text;   // where they are in pool_text
+        uint32_t serial; // arm64: the function whose tail has it
+        uint8_t bare;    // a []u8's: the text alone
+        uint8_t used;
+        size_t at;       // where it was placed
+    } *pool;
+    size_t npool, pool_cap;
+    uint8_t *pool_text;
+    size_t pool_text_len, pool_text_cap;
+    uint32_t *pool_hash; // 1 + the entry, 0 empty; a power of two long
+    size_t pool_hash_cap;
+    Fixup *lits;
+    size_t nlits, lits_cap;
+    uint32_t fn_serial; // arm64: counts the functions
+
     int far;      // the function being emitted is too long for arm64's short branches
     Fixup *jumps; // branches of the function being emitted
     size_t njumps, jumps_cap;
@@ -257,6 +280,100 @@ static void push_extern(size_t at, uint32_t sym)
     nat.externs[nat.nexterns++] = (MachoImportCall){at, sym};
 }
 
+// ---- the literal pool ---------------------------------------------------------------------------
+
+static uint64_t pool_hash_of(uint64_t head, const uint8_t *text, uint32_t len, int bare)
+{
+    uint64_t h = 1469598103934665603ull ^ head ^ (uint64_t)bare << 60;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        h = (h ^ text[i]) * 1099511628211ull;
+    }
+    return h ^ (h >> 29);
+}
+
+static uint32_t pool_intern(uint64_t head, const uint8_t *text, uint32_t len, int bare)
+{
+    if ((nat.npool + 1) * 2 > nat.pool_hash_cap)
+    {
+        size_t cap = nat.pool_hash_cap ? nat.pool_hash_cap * 2 : 256;
+        free(nat.pool_hash);
+        nat.pool_hash = (uint32_t *)calloc(cap, sizeof(uint32_t));
+        nat.pool_hash_cap = cap;
+        for (size_t i = 0; i < nat.npool; i++)
+        {
+            const struct PoolStr *e = &nat.pool[i];
+            size_t b = (size_t)pool_hash_of(e->head, nat.pool_text + e->text, e->len, e->bare) & (cap - 1);
+            while (nat.pool_hash[b])
+            {
+                b = (b + 1) & (cap - 1);
+            }
+            nat.pool_hash[b] = (uint32_t)i + 1;
+        }
+    }
+    size_t b = (size_t)pool_hash_of(head, text, len, bare) & (nat.pool_hash_cap - 1);
+    for (; nat.pool_hash[b]; b = (b + 1) & (nat.pool_hash_cap - 1))
+    {
+        const struct PoolStr *e = &nat.pool[nat.pool_hash[b] - 1];
+        if (e->head == head && e->len == len && e->bare == bare &&
+            (len == 0 || memcmp(nat.pool_text + e->text, text, len) == 0))
+        {
+            return nat.pool_hash[b] - 1;
+        }
+    }
+    if (nat.npool == nat.pool_cap)
+    {
+        nat.pool_cap = nat.pool_cap ? nat.pool_cap * 2 : 128;
+        nat.pool = (struct PoolStr *)realloc(nat.pool, nat.pool_cap * sizeof(*nat.pool));
+    }
+    if (nat.pool_text_len + len > nat.pool_text_cap)
+    {
+        nat.pool_text_cap = (nat.pool_text_len + len) * 2 + 256;
+        nat.pool_text = (uint8_t *)realloc(nat.pool_text, nat.pool_text_cap);
+    }
+    if (len)
+    {
+        memcpy(nat.pool_text + nat.pool_text_len, text, len);
+    }
+    nat.pool[nat.npool] = (struct PoolStr){head, len, (uint32_t)nat.pool_text_len, UINT32_MAX, (uint8_t)bare, 0, 0};
+    nat.pool_text_len += len;
+    nat.pool_hash[b] = (uint32_t)++nat.npool;
+    return (uint32_t)nat.npool - 1;
+}
+
+static void lit_push(size_t at, uint32_t id)
+{
+    if (nat.nlits == nat.lits_cap)
+    {
+        nat.lits_cap = nat.lits_cap ? nat.lits_cap * 2 : 256;
+        nat.lits = (Fixup *)realloc(nat.lits, nat.lits_cap * sizeof(Fixup));
+    }
+    nat.lits[nat.nlits++] = (Fixup){at, 0, 0, id};
+}
+
+// The code holds the address of a string at `at` (x86-64: the 32-bit displacement of a
+// `lea r, [rip + d]`; arm64: an `adr`), filled when the pool is placed.
+static void lit_ref(size_t at, const MirString *str, int bare)
+{
+    uint64_t head = bare ? 0 : (uint64_t)str->len | (uint64_t)str->panic << 56;
+    lit_push(at, pool_intern(head, (const uint8_t *)str->bytes, (uint32_t)str->len, bare));
+}
+
+// Appends the entry's bytes to the code (and remembers where): the length word first, unless it
+// is a []u8's.
+static void pool_place(struct PoolStr *e)
+{
+    e->at = nat.len;
+    if (!e->bare)
+    {
+        put_bytes(&e->head, 8);
+    }
+    if (e->len)
+    {
+        put_bytes(nat.pool_text + e->text, e->len);
+    }
+}
+
 // Is the stencil's last instruction its jump to the next stencil? It is then left out.
 static size_t without_final_jump(const Stencil *s)
 {
@@ -377,22 +494,66 @@ static void string_data(const MirString *str, int bytes, size_t padded)
     put_bytes(zero, padded - (bytes ? 0 : 8) - str->len);
 }
 
-// A string: its length and bytes are placed in the code, right after the instructions that
-// store their address in slot d; the code jumps over them. No absolute address is written.
+// A function too long to have its literals within an `adr`'s reach (1 MB) keeps each in line.
+#define A64_LIT_INSTS 12000
+static int a64_pooled;
+
+// arm64: the function's literals, after its last instruction (a function does not fall off its
+// end). Each distinct text once; every `adr` is filled with its distance.
+static void lit_flush(void)
+{
+    if (nat.arch->cpu != CPU_ARM64)
+    {
+        return;
+    }
+    uint32_t serial = ++nat.fn_serial;
+    for (size_t i = 0; i < nat.nlits; i++)
+    {
+        struct PoolStr *e = &nat.pool[nat.lits[i].ref];
+        if (e->serial != serial)
+        {
+            e->serial = serial;
+            pool_place(e);
+            while (nat.len & 3)
+            {
+                put_bytes("", 1);
+            }
+        }
+        int64_t off = (int64_t)e->at - (int64_t)nat.lits[i].at;
+        if (off >= (1 << 20) || off < -(1 << 20))
+        {
+            fatal("a function is too large for its literals");
+        }
+        uint32_t w = get32(nat.lits[i].at);
+        set32(nat.lits[i].at, w | (((uint32_t)off & 3u) << 29) | ((((uint32_t)off >> 2) & 0x7ffffu) << 5));
+    }
+    nat.nlits = 0;
+}
+
+// A string: the instruction that takes its address is placed here and the text is in the pool.
 static void emit_string(uint32_t d, const MirString *str, int bytes)
 {
-    size_t data = (bytes ? 0 : 8) + str->len; // (MIR_STR_BYTES: a []u8's, no length word)
-    size_t padded = (data + 3) & ~(size_t)3;
     if (nat.arch->cpu == CPU_ARM64)
     {
         if (d >= 4096)
         {
             a64_imm(16, (uint64_t)d * 8); // the slot's byte offset, out of reach of `str`'s
         }
+        if (a64_pooled)
+        {
+            lit_ref(nat.len, str, bytes);
+            put32(0x10000009u); // adr x9, <literal>
+            put32(d < 4096 ? 0xf9000000u | (d << 10) | 9u // str x9, [x0, #d*8]
+                           : 0xf8306809u);                // str x9, [x0, x16]
+            return;
+        }
+        size_t data = (bytes ? 0 : 8) + str->len; // (MIR_STR_BYTES: a []u8's, no length word)
+        size_t padded = (data + 3) & ~(size_t)3;
         put32(0x10000000u | (3u << 5) | 9u); // adr x9, .+12 (immhi:immlo = 3:0)
         put32(d < 4096 ? 0xf9000000u | (d << 10) | 9u // str x9, [x0, #d*8]
                        : 0xf8306809u);                // str x9, [x0, x16]
         put32(0x14000000u | (uint32_t)((4 + padded) / 4)); // b over the data
+        string_data(str, bytes, padded);
     }
     else
     {
@@ -400,16 +561,14 @@ static void emit_string(uint32_t d, const MirString *str, int bytes)
         {
             fatal("a frame is too large");
         }
-        static const uint8_t lea[] = {0x48, 0x8d, 0x05}; // lea rax, [rip + 12]
+        static const uint8_t lea[] = {0x48, 0x8d, 0x05}; // lea rax, [rip + pool]
         put_bytes(lea, 3);
-        put32(12);
+        lit_ref(nat.len, str, bytes);
+        put32(0);
         static const uint8_t mov[] = {0x48, 0x89, 0x87}; // mov [rdi + d*8], rax
         put_bytes(mov, 3);
         put32(d * 8);
-        put_bytes("\xe9", 1); // jmp over the data
-        put32((uint32_t)padded);
     }
-    string_data(str, bytes, padded);
 }
 
 // ---- keeping only what is reached
@@ -467,6 +626,7 @@ typedef struct
     uint32_t first_call, ncalls; // its calls: nat.calls[first_call ..]
     uint32_t rt_lo, rt_hi;       // its runtime calls in nat.rtcalls
     uint32_t ext_lo, ext_hi;     // its C calls in nat.externs
+    uint32_t lit_lo, lit_hi;     // its literals in nat.lits
 } FnFixups; // (indices, not pointers and size_t: 24 bytes a function, not 48)
 
 static int same_function(size_t i, size_t j, const FnFixups *fx)
@@ -477,6 +637,7 @@ static int same_function(size_t i, size_t j, const FnFixups *fx)
     if (na != nb || fx[i].ncalls != fx[j].ncalls ||
         fx[i].rt_hi - fx[i].rt_lo != fx[j].rt_hi - fx[j].rt_lo ||
         fx[i].ext_hi - fx[i].ext_lo != fx[j].ext_hi - fx[j].ext_lo ||
+        fx[i].lit_hi - fx[i].lit_lo != fx[j].lit_hi - fx[j].lit_lo ||
         memcmp(nat.code + a->at, nat.code + b->at, na) != 0)
     {
         return 0;
@@ -493,6 +654,14 @@ static int same_function(size_t i, size_t j, const FnFixups *fx)
     for (size_t k = 0; k < fx[i].rt_hi - fx[i].rt_lo; k++)
     {
         const Fixup *x = &nat.rtcalls[fx[i].rt_lo + k], *y = &nat.rtcalls[fx[j].rt_lo + k];
+        if (x->at - a->at != y->at - b->at || x->ref != y->ref)
+        {
+            return 0;
+        }
+    }
+    for (size_t k = 0; k < fx[i].lit_hi - fx[i].lit_lo; k++)
+    {
+        const Fixup *x = &nat.lits[fx[i].lit_lo + k], *y = &nat.lits[fx[j].lit_lo + k];
         if (x->at - a->at != y->at - b->at || x->ref != y->ref)
         {
             return 0;
@@ -525,7 +694,7 @@ static uint32_t *fold_identical(uint8_t *keep)
     {
         bucket[b] = UINT32_MAX;
     }
-    size_t rt = 0, ext = 0;
+    size_t rt = 0, ext = 0, lit = 0;
     for (size_t i = 0; i < nf; i++)
     {
         alias[i] = UINT32_MAX;
@@ -553,6 +722,16 @@ static uint32_t *fold_identical(uint8_t *keep)
             ext++;
         }
         fx[i].ext_hi = (uint32_t)ext;
+        while (lit < nat.nlits && nat.lits[lit].at < at)
+        {
+            lit++;
+        }
+        fx[i].lit_lo = (uint32_t)lit;
+        while (lit < nat.nlits && nat.lits[lit].at < end)
+        {
+            lit++;
+        }
+        fx[i].lit_hi = (uint32_t)lit;
         if (!keep[i] || i + 1 == nf || !nat.order[i].sym ||
             (nat.guarded && nat.guarded[nat.order[i].sym]))
         {
@@ -566,6 +745,10 @@ static uint32_t *fold_identical(uint8_t *keep)
         for (size_t k = 0; k < fx[i].ncalls; k++)
         {
             h = (h ^ nat.calls[fx[i].first_call + k].ref) * 1099511628211ull;
+        }
+        for (size_t k = fx[i].lit_lo; k < fx[i].lit_hi; k++)
+        {
+            h = (h ^ nat.lits[k].ref) * 1099511628211ull;
         }
         size_t b = (size_t)(h ^ (h >> 29)) & (nbuckets - 1);
         for (; bucket[b] != UINT32_MAX; b = (b + 1) & (nbuckets - 1))
@@ -789,6 +972,7 @@ static void shake(void)
     nat.ncalls = remap(nat.calls, nat.ncalls, sizeof(Fixup), keep, start);
     nat.nrtcalls = remap(nat.rtcalls, nat.nrtcalls, sizeof(Fixup), keep, start);
     nat.nexterns = remap(nat.externs, nat.nexterns, sizeof(MachoImportCall), keep, start);
+    nat.nlits = remap(nat.lits, nat.nlits, sizeof(Fixup), keep, start);
     for (size_t i = 0; i < nf; i++)
     {
         if (nat.order[i].sym)
@@ -1289,11 +1473,12 @@ typedef struct
 {
     size_t start;            // the function's code
     size_t calls, rts, exts; // its first call, runtime call and C call
+    size_t lits;             // and literal
 } CodeMark;
 
 static CodeMark code_mark(void)
 {
-    return (CodeMark){nat.len, nat.ncalls, nat.nrtcalls, nat.nexterns};
+    return (CodeMark){nat.len, nat.ncalls, nat.nrtcalls, nat.nexterns, nat.nlits};
 }
 
 // How many branches are before `at`.
@@ -1355,10 +1540,11 @@ static void x_shorten(const MirFunc *f, CodeMark from)
     {
         void *list;
         size_t n, stride;
-    } placed[3] = {{nat.calls + from.calls, nat.ncalls - from.calls, sizeof(*nat.calls)},
+    } placed[4] = {{nat.calls + from.calls, nat.ncalls - from.calls, sizeof(*nat.calls)},
                    {nat.rtcalls + from.rts, nat.nrtcalls - from.rts, sizeof(*nat.rtcalls)},
-                   {nat.externs + from.exts, nat.nexterns - from.exts, sizeof(*nat.externs)}};
-    for (int k = 0; k < 3; k++)
+                   {nat.externs + from.exts, nat.nexterns - from.exts, sizeof(*nat.externs)},
+                   {nat.lits + from.lits, nat.nlits - from.lits, sizeof(*nat.lits)}};
+    for (int k = 0; k < 4; k++)
     {
         size_t i = 0;
         for (size_t c = 0; c < placed[k].n; c++)
@@ -3005,35 +3191,39 @@ static void regs_trap(const MirString *str)
     string_data(str, 0, 8 + str->len);
 }
 
-// A string: its length and bytes in the code, after the instruction that takes its address.
+// A string: the instruction that takes its address; the text is in the pool.
 static void regs_string(const MirInst *in, const MirString *str)
 {
     int bytes = in->sub == MIR_STR_BYTES; // a []u8's: no length word
-    size_t data = (bytes ? 0 : 8) + str->len;
-    size_t padded = (data + 3) & ~(size_t)3;
     int r = R(in->d);
     if (nat.arch->cpu == CPU_ARM64)
     {
         int t = r >= 0 ? r : 9;
+        if (a64_pooled)
+        {
+            lit_ref(nat.len, str, bytes);
+            put32(0x10000000u | (uint32_t)t); // adr t, <literal>
+            a64_fin(in->d, t);
+            return;
+        }
+        size_t data = (bytes ? 0 : 8) + str->len;
+        size_t padded = (data + 3) & ~(size_t)3;
         uint32_t off = r >= 0 ? 8 : 12;
         put32(0x10000000u | (off >> 2) << 5 | (uint32_t)t); // adr t, data
         a64_fin(in->d, t);
         put32(0x14000000u | (uint32_t)((4 + padded) / 4)); // b over the data
+        string_data(str, bytes, padded);
     }
     else
     {
         int t = r >= 0 ? r : XAX;
         xb((uint8_t)(0x48 | (t & 8 ? 4 : 0)));
         xb(0x8d);
-        xb((uint8_t)(0x05 | (t & 7) << 3)); // lea t, [rip + disp]
-        size_t disp_at = nat.len;
+        xb((uint8_t)(0x05 | (t & 7) << 3)); // lea t, [rip + pool]
+        lit_ref(nat.len, str, bytes);
         put32(0);
         x_store(t, in->d);
-        xb(padded < 128 ? 0xeb : 0xe9); // jmp over the data
-        put_bytes(&(uint32_t){(uint32_t)padded}, padded < 128 ? 1 : 4);
-        set32(disp_at, (uint32_t)(nat.len - (disp_at + 4)));
     }
-    string_data(str, bytes, padded);
 }
 
 // A call: the callee's frame is this one's window, so f moves up by the frame for the call and
@@ -4058,15 +4248,18 @@ static void emit_mir(const MirFunc *f)
     // stay saved under every nested call (RAM along the deepest chain).
     ra_base = clobber && runtime && !modal ? 2 : 0;
     ra_lr = clobber && nat.arch->cpu == CPU_ARM64 && (runtime || modal);
+    a64_pooled = nat.arch->cpu == CPU_ARM64 && f->n <= A64_LIT_INSTS;
     if (!clobber || !regalloc(f, regs_count() - ra_base, scratch_count(), reach, clobber, nat.arch->cpu == CPU_ARM64, &ra))
     {
         emit_stencils(f);
+        lit_flush();
         nat.order[nat.norder - 1].call_frame += boundary;
         arena_release(mark);
         return;
     }
     nat.far = f->n > A64_NEAR_INSTS;
     emit_regs(f);
+    lit_flush();
     nat.order[nat.norder - 1].saved =
         (uint32_t)(nat.arch->cpu == CPU_ARM64 ? a64_nsave : ra_saved) * 8;
     nat.order[nat.norder - 1].frame = H(f->frame_size); // the frame without its register-only slots
@@ -4085,6 +4278,10 @@ static void native_begin(const BackendJob *job, const NativeArch *arch)
     Unit *u = job->entry;
     free(nat.guards);
     free(nat.guarded);
+    free(nat.pool);
+    free(nat.pool_text);
+    free(nat.pool_hash);
+    free(nat.lits);
     size_t *labels = nat.labels, labels_cap = nat.labels_cap; // kept from the last program
     nat = (Native){.arch = arch, .u = u, .labels = labels, .labels_cap = labels_cap};
     if (arch->set_hash != STENCIL_SET_HASH)
@@ -4163,7 +4360,7 @@ static void note_const_main(const MirFunc *f)
 // absolute address (strings live in it): the same bytes fit wherever the function starts.
 static struct
 {
-    size_t start, calls, rts, exts, order;
+    size_t start, calls, rts, exts, lits, order;
     uint32_t regs;
 } mark;
 
@@ -4175,6 +4372,7 @@ static void native_function(const BackendJob *job, const MirFunc *f)
     mark.calls = nat.ncalls;
     mark.rts = nat.nrtcalls;
     mark.exts = nat.nexterns;
+    mark.lits = nat.nlits;
     mark.order = nat.norder;
     mark.regs = nat.regs_functions;
     emit_mir(f);
@@ -4185,7 +4383,7 @@ typedef struct
     uint32_t len, ncalls, nrt, next;
     uint32_t frame, uses, saved, call_frame;
     uint64_t out;
-    uint32_t regs, pad;
+    uint32_t regs, lit_bytes; // lit_bytes: the size of what follows the fixes (FragmentLit, text)
     uint64_t starts;
 } FragmentHead;
 
@@ -4196,6 +4394,22 @@ typedef struct
     uint8_t reloc;
     uint16_t pad;
 } FragmentFix;
+
+// A literal the function's code points at: where, and the text (the pool is the program's).
+typedef struct
+{
+    uint32_t at, len;
+    uint64_t head;
+    uint32_t bare, pad;
+} FragmentLit; // (the text follows, padded to 8)
+
+static size_t fragment_bytes(const FragmentHead *h)
+{
+    size_t code = ((size_t)h->len + 7) & ~(size_t)7;
+    return sizeof(*h) + code + ((size_t)h->ncalls + h->nrt + h->next) * sizeof(FragmentFix) +
+           h->lit_bytes;
+}
+
 
 static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId))
 {
@@ -4211,7 +4425,11 @@ static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_
                       r->frame, r->uses, r->saved, r->call_frame, r->out,
                       nat.regs_functions - mark.regs, 0, r->starts};
     size_t code = ((size_t)h.len + 7) & ~(size_t)7;
-    size_t total = sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix);
+    for (size_t k = mark.lits; k < nat.nlits; k++)
+    {
+        h.lit_bytes += sizeof(FragmentLit) + ((nat.pool[nat.lits[k].ref].len + 7) & ~7u);
+    }
+    size_t total = fragment_bytes(&h);
     uint8_t *b = (uint8_t *)calloc(1, total);
     memcpy(b, &h, sizeof(h));
     memcpy(b + sizeof(h), nat.code + mark.start, h.len);
@@ -4231,6 +4449,18 @@ static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_
         const MachoImportCall *c = &nat.externs[mark.exts + k];
         *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->sym, 0, 0, 0};
     }
+    uint8_t *l = (uint8_t *)(void *)x;
+    for (size_t k = mark.lits; k < nat.nlits; k++)
+    {
+        const struct PoolStr *e = &nat.pool[nat.lits[k].ref];
+        FragmentLit lit = {(uint32_t)(nat.lits[k].at - mark.start), e->len, e->head, e->bare, 0};
+        memcpy(l, &lit, sizeof(lit));
+        if (e->len)
+        {
+            memcpy(l + sizeof(lit), nat.pool_text + e->text, e->len);
+        }
+        l += sizeof(lit) + ((e->len + 7) & ~7u);
+    }
     *out = b;
     return total;
 }
@@ -4245,7 +4475,7 @@ static size_t native_fragment_named(const uint8_t *b, size_t size, SymId (*sym)(
     }
     memcpy(&h, b, sizeof(h));
     size_t code = ((size_t)h.len + 7) & ~(size_t)7;
-    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    if (size != fragment_bytes(&h))
     {
         return 0;
     }
@@ -4271,7 +4501,7 @@ static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b
     }
     memcpy(&h, b, sizeof(h));
     size_t code = ((size_t)h.len + 7) & ~(size_t)7;
-    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    if (size != fragment_bytes(&h))
     {
         return 0;
     }
@@ -4282,6 +4512,24 @@ static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b
         {
             return 0;
         }
+    }
+    // the literals: each record and its text inside what the header says (checked before any is used)
+    const uint8_t *lend = b + size;
+    const uint8_t *lp = (const uint8_t *)(x + h.ncalls + h.nrt + h.next);
+    while (lp < lend)
+    {
+        FragmentLit lit;
+        if ((size_t)(lend - lp) < sizeof(lit))
+        {
+            return 0;
+        }
+        memcpy(&lit, lp, sizeof(lit));
+        size_t step = sizeof(lit) + (((size_t)lit.len + 7) & ~(size_t)7);
+        if (step > (size_t)(lend - lp) || lit.at + 4 > h.len)
+        {
+            return 0;
+        }
+        lp += step;
     }
     fn_at_fit();
     nat.fn_at[fn] = nat.len;
@@ -4308,6 +4556,13 @@ static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b
     for (uint32_t k = 0; k < h.next; k++, x++)
     {
         push_extern(start + x->at, x->ref);
+    }
+    for (const uint8_t *p = (const uint8_t *)x; p < lend;)
+    {
+        FragmentLit lit;
+        memcpy(&lit, p, sizeof(lit));
+        lit_push(start + lit.at, pool_intern(lit.head, p + sizeof(lit), lit.len, (int)lit.bare));
+        p += sizeof(lit) + (((size_t)lit.len + 7) & ~(size_t)7);
     }
     nat.regs_functions += h.regs;
     return 1;
@@ -5200,6 +5455,23 @@ static int native_end(const BackendJob *job)
     {
         const Fixup *c = &nat.rtcalls[i];
         fill_branch(c->at, c->reloc, c->addend, nat.runtime_at[c->ref]);
+    }
+
+    // The literals of the kept functions, each text once, after the runtime (x86-64; arm64's are
+    // after their functions).
+    for (size_t i = 0; i < nat.nlits; i++)
+    {
+        struct PoolStr *e = &nat.pool[nat.lits[i].ref];
+        if (!e->used)
+        {
+            e->used = 1;
+            pool_place(e);
+        }
+        set32(nat.lits[i].at, (uint32_t)(int32_t)((int64_t)e->at - (int64_t)(nat.lits[i].at + 4)));
+    }
+    while (nat.len & 3)
+    {
+        put_bytes("", 1);
     }
 
     // Every call, now that each function has its final place.

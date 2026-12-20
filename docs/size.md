@@ -158,6 +158,22 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    `src/v2/compiler/backend/native/emit.c`, `arch_x86_64.c`, `arch_arm64.c`. Prova: a saída dos
    programas com texto é o mesmo (`make test`, `backends.sh`); `size_sites.py` mostra os mesmos
    textos de trap.
+   **Medido** (20/12, x86-64 Linux, `size.sh` só nas colunas `n_regs`/`n_sten`, 172 programas de
+   `examples/run` e `src/v3/tests/programs`, antes → depois): regs 525.044 → 503.368 B (-21.676,
+   -4,1 %), stencils 867.432 → 832.360 B (-35.072, -4,0 %); arm64 (sem host, só desmontagem com
+   `llvm-objdump` e a soma dos ELFs, regs + stencils juntos) 1.501.856 → 1.448.024 B (-3,6 %).
+   Os sítios de trap ficaram byte a byte iguais (`size_sites.py`: 20/82/7/10/8 sítios, 981/5.672/
+   238/600/248 B, antes e depois). Tempo de execução (melhor de 100, `bestof`): hello 0,091 →
+   0,093 ms, structs 0,097 → 0,098, closures 42,00 → 42,12 (ruído); compilação (melhor de 40):
+   hello 0,43 → 0,41 ms, structs 0,79 → 0,73, closures 0,69 → 0,81 (ruído; arranque domina).
+   Mecanismo: x86-64 tem um pool só, no fim da imagem (depois do runtime), `lea r,[rip+disp32]`
+   por sítio e cada texto uma vez (a tabela de dedup tem o texto e o `u64` do comprimento/número
+   de trap); a cópia do cache de funções (`FragmentLit`) leva o texto do que a função usa, e o
+   `fold_identical` compara os literais. arm64: `adr` alcança 1 MB, então cada função tem o seu
+   pool depois da última instrução (dedup por função; funções de mais de 12.000 instruções MIR
+   guardam o texto no corpo, como antes). O texto do trap (`trap_text`, `regs_trap`) segue no
+   sítio. `examples/budget/build.modal` passou a `max_code := 1100` (o `deep.modal` caiu de 1.202
+   para 1.114 B e deixou de passar de 1.200).
 3. **Nativo: funções chamadas de um só lugar (e corpos de laço fora de linha) inline-adas.**
    2.076 callees na área de usuário, 1.112 chamados uma vez; cada um paga prólogo, epílogo,
    `call` e cola, cerca de 20 B. Limite superior ≈22 KB (4 %) (hipótese: parte são trap
