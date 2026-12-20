@@ -158,6 +158,22 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    `src/v2/compiler/backend/native/emit.c`, `arch_x86_64.c`, `arch_arm64.c`. Prova: a saída dos
    programas com texto é o mesmo (`make test`, `backends.sh`); `size_sites.py` mostra os mesmos
    textos de trap.
+   **Medido** (20/12, x86-64 Linux, `size.sh` só nas colunas `n_regs`/`n_sten`, 172 programas de
+   `examples/run` e `src/v3/tests/programs`, antes → depois): regs 525.044 → 503.368 B (-21.676,
+   -4,1 %), stencils 867.432 → 832.360 B (-35.072, -4,0 %); arm64 (sem host, só desmontagem com
+   `llvm-objdump` e a soma dos ELFs, regs + stencils juntos) 1.501.856 → 1.448.024 B (-3,6 %).
+   Os sítios de trap ficaram byte a byte iguais (`size_sites.py`: 20/82/7/10/8 sítios, 981/5.672/
+   238/600/248 B, antes e depois). Tempo de execução (melhor de 100, `bestof`): hello 0,091 →
+   0,093 ms, structs 0,097 → 0,098, closures 42,00 → 42,12 (ruído); compilação (melhor de 40):
+   hello 0,43 → 0,41 ms, structs 0,79 → 0,73, closures 0,69 → 0,81 (ruído; arranque domina).
+   Mecanismo: x86-64 tem um pool só, no fim da imagem (depois do runtime), `lea r,[rip+disp32]`
+   por sítio e cada texto uma vez (a tabela de dedup tem o texto e o `u64` do comprimento/número
+   de trap); a cópia do cache de funções (`FragmentLit`) leva o texto do que a função usa, e o
+   `fold_identical` compara os literais. arm64: `adr` alcança 1 MB, então cada função tem o seu
+   pool depois da última instrução (dedup por função; funções de mais de 12.000 instruções MIR
+   guardam o texto no corpo, como antes). O texto do trap (`trap_text`, `regs_trap`) segue no
+   sítio. `examples/budget/build.modal` passou a `max_code := 1100` (o `deep.modal` caiu de 1.202
+   para 1.114 B e deixou de passar de 1.200).
 3. **Nativo: funções chamadas de um só lugar (e corpos de laço fora de linha) inline-adas.**
    2.076 callees na área de usuário, 1.112 chamados uma vez; cada um paga prólogo, epílogo,
    `call` e cola, cerca de 20 B. Limite superior ≈22 KB (4 %) (hipótese: parte são trap
@@ -207,6 +223,24 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    backend-optimizer. Arquivos: `backend/native/regalloc.c`, `emit.c` (runtime em
    `arch_x86_64.c`). Prova: recontar `mov rdi,r14` e `mov rdi,rbx; mov rsi,r14`
    (`size_sites.py` ou o histograma deste doc).
+   **Medido** (20/12, x86-64 Linux, depois do achado 2; contadores temporários no emissor, 172
+   programas de `examples/run` e `src/v3/tests/programs`, já tirados): o número de 55 KB é
+   limite superior frouxo, porque a desmontagem de 0xb0 em diante inclui o runtime copiado em
+   cada ELF (stencils: `mov rbx,rsi`, `mov rdi,rsi` etc.), que não muda com a convenção do
+   código gerado. A cola real do código gerado: 808 chamadas de runtime que voltam (cada uma com
+   `mov rdi,r14` 3 B, `mov rdi,rbx; mov rsi,r14` 6 B e o par `push rax`/`pop rcx`), 251 que não
+   voltam (traps, `mov rdi,r14`) e 329 funções que guardam `f`/`c` em `rbx`/`r14` (prólogo de
+   6 B). Se os helpers recebessem `f`, `c` em `rdi`, `rsi` e os preservassem, o ganho bruto é
+   de 808 × 9 + 251 × 3 + 329 × 6 ≈ 10 KB (1,9 %); o alinhamento (`push rax`) fica. O custo: clang
+   só dá essa convenção com `__attribute__((preserve_most))` nos helpers (medido com
+   `RUNTIME` marcada assim: `rt_write_str` +10 B, `rt_write_uint` +14, `rt_write_bool` +14,
+   `rt_trap` +12, `rt_trap_part` +19, `rt_flush` +22, `rt_put` -10, `rt_write_int` -5), uns 30
+   a 60 B por programa, 5 a 10 KB nos 172; o líquido fica entre 0 e 5 KB. **Desistido** pela
+   regra do passo (menos de 5 KB na soma do `size.sh`); nada foi mudado. Caminho mais barato e
+   que também não chega a 5 KB: restauração preguiçosa de `rdi`/`rsi` depois de uma chamada de
+   runtime (a próxima instrução de runtime não os lê se o quadro for lido por `rbx` e os globais
+   por `r14`): 112 chamadas vêm logo depois de outra e 251 depois de um `str`/`const`, no
+   máximo 363 × 6 B ≈ 2,2 KB (0,4 %).
 6. **Nativo: prólogo/epílogo.** 15,8 KB (3 %). A distribuição de callee-saved salvos por
    epílogo é 91×1, 580×2, 345×3, 262×4, 148×5, 66×6, 1×8; a regra «contagem par» força um
    registrador a mais. Hipótese: 4 a 6 KB (≈1 %) usando caller-saved primeiro em folhas e sem o

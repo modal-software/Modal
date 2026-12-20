@@ -1167,7 +1167,7 @@ expect_output "identical functions are folded into one" "^functions .* 1 folded 
 expect_output "the value stack is sized exactly from the call graph" "^memory .*value stack 16 B (2 slots, exact)" $EX/run/counter.modal --backend native -o "$BG" --stats
 expect_output "a recursive program says which function has no known depth" "'fact' calls itself" $EX/run/patterns.modal --backend native -o "$BG" --stats
 expect_output "a program within its budgets compiles" "^ok: .*small.modal" $EX/budget/small.modal --backend native -o "$BG"
-expect_output "code over max_code is an error" "deep.modal:21:.*code is [0-9]* bytes, over max_code = 1200" $EX/budget/deep.modal --backend native -o "$BG"
+expect_output "code over max_code is an error" "deep.modal:21:.*code is [0-9]* bytes, over max_code = 1100" $EX/budget/deep.modal --backend native -o "$BG"
 expect_output "memory over max_ram is an error, with what it is made of" "deep.modal:21:.*over max_ram = 512 (build.modal): value stack 24, output buffer 64, 2 nested calls" $EX/budget/deep.modal --backend native -o "$BG"
 rm -f "$BG"
 BM=${TMPDIR:-/tmp}/modal-test-bare-$$

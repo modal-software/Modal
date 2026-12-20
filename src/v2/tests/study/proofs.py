@@ -686,12 +686,12 @@ def _(c):
 
 
 @proof("junction", "§5.9",
-       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 962 bytes com registradores "
-       "e 1.338 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
+       "A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 954 bytes com registradores "
+       "e 1.322 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.")
 def _(c):
     c.outputs("choose.modal", "9 4", fixed("choose.modal"), stencils=True)
     c.outputs("visits.modal", "9 1 4 11", fixed("visits.modal"), stencils=True)
-    for regs, size in ((True, 962), (False, 1338)):
+    for regs, size in ((True, 954), (False, 1322)):
         exe, log = build_elf(fixed("choose.modal"), regs)
         c.eq("bytes do ELF, " + ("registradores" if regs else "stencils"), size,
              os.path.getsize(exe) if exe else first_error(log))
@@ -739,8 +739,8 @@ def _(c):
     if not ELF:
         c.skip("native-sizes", "needs Linux x86-64")
         return
-    table = {"generic_loop": (850, 1042), "loops": (1398, 1902),
-             "map_fold": (2662, 5306), "matching": (4622, 7774)}
+    table = {"generic_loop": (838, 1038), "loops": (1366, 1850),
+             "map_fold": (2630, 5166), "matching": (4250, 7262)}
     for ex, (regs, stencils) in table.items():
         src = os.path.join(ROOT, "examples", "run", ex + ".modal")
         outs = []
