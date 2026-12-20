@@ -63,7 +63,14 @@ static void emit_params(FILE *out, const MirFunc *f, int names)
     fprintf(out, "%s)", f->nargs ? "" : "void");
 }
 
-static uint8_t cur_grows; // the function being written grows the stack (see mir_emit_c_program)
+// What the stack plan decides for one function (see stack_plan_of): whether it checks the stack
+// (a call cycle that is not cut by a tail call), and how far down its entry touches the stack
+// when it has no check but a frame of some size (M_PROBE; 0: it does not).
+typedef struct
+{
+    int check;
+    uint32_t probe;
+} FnPlan;
 
 // Is the call at `pc` a tail call (written M_TAIL, which does not grow the stack)? A tail call
 // returns the result straight to r0 and ends the function; it needs the same prototype and no
@@ -108,8 +115,9 @@ int mir_call_is_tail(const MirFunc *f, uint32_t pc)
 }
 
 static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
-                    uint32_t self, const char *callee_self, int by_pointer)
+                    uint32_t self, const char *callee_self, int by_pointer, FnPlan plan)
 {
+    const int cur_grows = plan.check;
     uint8_t *is_target = calloc((size_t)f->len + 1, 1);
     for (uint32_t pc = 0; pc < f->len; pc++)
     {
@@ -128,6 +136,10 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         emit_params(out, f, 1);
     }
     fputs("\n{\n", out);
+    if (plan.probe && !by_pointer)
+    {
+        fprintf(out, "    M_PROBE(%u);\n", plan.probe);
+    }
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
     // A big frame in a function that checks the stack is taken after the check (as v2 declares
@@ -400,7 +412,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
 
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
 {
-    emit_fn(out, f, name, "", UINT32_MAX, "", 1);
+    emit_fn(out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0});
 }
 
 // What a program needs around its functions: the output (buffered, as v2's runtime does it,
@@ -497,14 +509,25 @@ static const char trap_guard_text[] =
 static const char stack_text[] =
     "#include <sys/resource.h>\n"
     "extern char **environ;\n"
+    // the program's functions in a section of their own, where the linker names its ends: a code
+    // position outside it (the runtime's) is not a function of the program
+    "#if defined(__linux__) && defined(__GNUC__) && !defined(__TINYC__)\n"
+    "#define M_FN __attribute__((section(\"m_fn\")))\n"
+    "#define M_FN_ENDS 1\n"
+    "extern char __start_m_fn[], __stop_m_fn[];\n"
+    "#else\n"
+    "#define M_FN\n"
+    "#endif\n"
     "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
-    "__attribute__((cold, noinline)) static void m_stack_low(uintptr_t at, uint64_t k)\n{\n"
+    "static void m_stack_find(uintptr_t at)\n{\n"
     "    if (m_stack_end == UINTPTR_MAX)\n    {\n"
     "        struct rlimit r; uintptr_t top = at, size = (uintptr_t)1 << 30;\n"
     "        if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur < size) size = "
     "(uintptr_t)r.rlim_cur;\n"
     "        for (char **p = environ; p && *p; p++) if ((uintptr_t)*p > top) top = (uintptr_t)*p;\n"
-    "        m_stack_end = top - size + 65536 + 131072u;\n    }\n"
+    "        m_stack_end = top - size + 65536 + 131072u;\n    }\n}\n"
+    "__attribute__((cold, noinline)) static void m_stack_low(uintptr_t at, uint64_t k)\n{\n"
+    "    m_stack_find(at);\n"
     "    if (at < m_stack_end) m_trap(m_kinds[k], m_msgs[k]);\n}\n"
     // The stack pointer is read from its register, as v2 does: __builtin_frame_address would make
     // every checked function set up a frame pointer (fib(38): 10% slower).
@@ -515,9 +538,62 @@ static const char stack_text[] =
     "#else\n"
     "#define M_SP volatile char m_here; uintptr_t sp = (uintptr_t)&m_here;\n"
     "#endif\n"
+    // a frame of some size in a function with no check: its entry touches the stack where the
+    // frame would end, so the end of the stack is met in this function, not in what it calls
+    "#define M_PROBE(n) do { M_SP (void)*(volatile char *)(sp - (n)); } while (0)\n"
     "#define M_STACK(need, k) do { M_SP \\\n"
     "    if (__builtin_expect(sp - (need) < m_stack_end, 0)) m_stack_low(sp - (need), (k)); } "
     "while (0)\n";
+
+// The handler of the guard (see emit_stack_handler): what m_stack_low writes, with the place of the
+// function the fault was in; nothing that was left on the stack is read.
+static const char stack_handler_text[] =
+    "};\n"
+    "#define M_NFNS (sizeof(m_fns) / sizeof(m_fns[0]))\n"
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext.gregs[16])\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext.pc)\n"
+    "#elif defined(__APPLE__) && defined(__x86_64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__rip)\n"
+    "#elif defined(__APPLE__) && defined(__aarch64__)\n"
+    "#define M_CTX(uc, pc) ((pc) = (uintptr_t)(uc)->uc_mcontext->__ss.__pc)\n"
+    "#else\n"
+    "#define M_CTX(uc, pc) ((pc) = 0)\n"
+    "#endif\n"
+    "static long m_fn_at(uintptr_t pc, uintptr_t lo, uintptr_t hi) {\n"
+    "    long best = -1;\n"
+    "    if (pc < lo || pc >= hi) return -1;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) if (m_fns[i].at <= pc && (best < 0 || m_fns[i].at > m_fns[best].at)) best = (long)i;\n"
+    "    return best;\n"
+    "}\n"
+    "static void m_stack_fault(int sig, siginfo_t *si, void *uc) {\n"
+    "    uintptr_t a = (uintptr_t)si->si_addr, pc;\n"
+    "    uintptr_t end = m_stack_end - 65536 - 131072u; /* the end of the stack, as m_stack_find has it */\n"
+    "    if (!(a < m_stack_end && a + ((uintptr_t)64 << 20) > end)) { signal(sig, SIG_DFL); return; }\n"
+    "    M_CTX((ucontext_t *)uc, pc);\n"
+    "#ifdef M_FN_ENDS\n"
+    "    uintptr_t lo = (uintptr_t)__start_m_fn, hi = (uintptr_t)__stop_m_fn;\n"
+    "#else\n"
+    "    uintptr_t lo = UINTPTR_MAX, hi = 0;\n"
+    "    for (size_t i = 0; i < M_NFNS; i++) { lo = m_fns[i].at < lo ? m_fns[i].at : lo; hi = m_fns[i].at > hi ? m_fns[i].at : hi; }\n"
+    "    hi += 65536;\n"
+    "#endif\n"
+    "    long f = m_fn_at(pc, lo, hi);\n"
+    "    m_trap(7, f < 0 ? \"the stack is full\\n\" : m_fns[f].text);\n"
+    "}\n"
+    "#ifdef __GNUC__\n"
+    "__attribute__((constructor)) static void m_stack_guard(void) {\n"
+    "    static char alt[16384];\n" // (a signal for the end of a stack runs on its own)
+    "    char here; stack_t ss = {.ss_sp = alt, .ss_size = sizeof(alt)};\n"
+    "    m_stack_find((uintptr_t)&here); /* the stack's end, found while it is near its top */\n"
+    "    if (sigaltstack(&ss, NULL) != 0) return;\n"
+    "    struct sigaction sa = {0};\n"
+    "    sa.sa_sigaction = m_stack_fault; sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;\n"
+    "    sigemptyset(&sa.sa_mask);\n"
+    "    sigaction(SIGSEGV, &sa, NULL); sigaction(SIGBUS, &sa, NULL);\n"
+    "}\n"
+    "#endif\n";
 
 static void emit_c_string(FILE *out, const char *s)
 {
@@ -585,11 +661,23 @@ static void scc_visit(Scc *s, uint32_t v)
     }
 }
 
-static uint8_t *stack_growers(const MirProgram *p)
+typedef struct
+{
+    uint32_t from, to;
+    uint8_t tail;
+} CallEdge;
+
+// The functions that check the stack, and how the others are told apart: `grows[v]` is 1 for a
+// function with a call (not a tail call) into its own cycle of the call graph; `*edges` are all its
+// calls (the caller frees them).
+static uint8_t *stack_growers(const MirProgram *p, CallEdge **edges, uint32_t *nedges)
 {
     uint32_t n = p->nfuncs ? p->nfuncs : 1;
     Scc s = {p, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
     uint8_t *grows = calloc(n, 1);
+    uint32_t ecap = 16;
+    *edges = malloc(ecap * sizeof(CallEdge));
+    *nedges = 0;
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
         if (!s.index[v])
@@ -629,6 +717,12 @@ static uint8_t *stack_growers(const MirProgram *p)
             }
             npend = 0;
             grows[v] |= !tail && s.comp[v] == s.comp[(uint32_t)i->k];
+            if (*nedges == ecap)
+            {
+                ecap *= 2;
+                *edges = realloc(*edges, ecap * sizeof(CallEdge));
+            }
+            (*edges)[(*nedges)++] = (CallEdge){v, (uint32_t)i->k, (uint8_t)tail};
         }
     }
     free(s.index);
@@ -637,6 +731,103 @@ static uint8_t *stack_growers(const MirProgram *p)
     free(s.stack);
     free(s.on);
     return grows;
+}
+
+// ---- which of those drop the check (PERF-13, as v2's C: backend/c/emit.c stack_guards). The end of
+// the stack is a guard page then; a handler on its own stack (sigaltstack) names the function by the
+// code position of the fault. A function that grows the stack needs no check when what it uses
+// until the next check (its frame, and the callees that do not check) fits in STACK_HW_MAX. What
+// the C compiler makes of a frame is not known here: `own` is an estimate from above (the text's
+// instructions, the frame's bytes twice, a jump buffer for each boundary); an overestimate only
+// keeps a check.
+#define STACK_HW_MAX (256u << 10)   // a function needing no more than this until the next check has none
+#define STACK_NEED_CAP (3u << 20)   // (a wrong estimate never takes all of the stack)
+#define STACK_PROBE_MIN 256u        // from this frame, a function with no check probes the stack
+#define STACK_PROBE_MAX 32768u      // (never further down than a kernel lets a read go)
+
+typedef struct
+{
+    uint8_t *check; // per function: it writes the check (a call cycle, and what it needs is large)
+    uint32_t *probe;
+    int hardware;   // some function has none: the guard and the handler are written
+} StackPlan;
+
+static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const CallEdge *edges,
+                               uint32_t nedges)
+{
+    uint32_t n = p->nfuncs ? p->nfuncs : 1;
+    StackPlan sp = {calloc(n, 1), calloc(n, sizeof(uint32_t)), 0};
+    uint64_t *own = calloc(n, sizeof(uint64_t)), *need = calloc(n, sizeof(uint64_t));
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        const MirFunc *f = &p->funcs[v];
+        uint64_t jb = 0;
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            jb += f->code[pc].op == MIR_callg ? 512 : 0;
+        }
+        own[v] = 512 + 8 * (uint64_t)f->len + 2 * (uint64_t)f->nframe + jb;
+        need[v] = own[v];
+    }
+    // callees first as far as the order allows; a loop of tail calls shares the largest among them
+    for (uint32_t round = 0, changed = 1; changed && round < 2 * n + 4; round++)
+    {
+        changed = 0;
+        for (uint32_t e = 0; e < nedges; e++)
+        {
+            const CallEdge *c = &edges[e];
+            uint64_t below = grows[c->to] ? own[c->to] : need[c->to];
+            uint64_t w = c->tail ? below : own[c->from] + below;
+            w = w > STACK_NEED_CAP ? STACK_NEED_CAP : w;
+            if (w > need[c->from])
+            {
+                need[c->from] = w;
+                changed = 1;
+            }
+        }
+    }
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        int drop = grows[v] && need[v] <= STACK_HW_MAX;
+        sp.check[v] = grows[v] && !drop;
+        sp.hardware |= drop;
+    }
+    for (uint32_t v = 0; v < p->nfuncs && sp.hardware; v++)
+    {
+        uint32_t fr = p->funcs[v].nframe;
+        sp.probe[v] = !sp.check[v] && fr >= STACK_PROBE_MIN ? (fr < STACK_PROBE_MAX ? fr : STACK_PROBE_MAX) : 0;
+    }
+    free(own);
+    free(need);
+    return sp;
+}
+
+// The functions' addresses and what each says when the stack ends in it, then the handler: a
+// signal on the end of the stack, on its own stack, finds the function by the code position (the
+// nearest address below it, in the section m_fn that holds the program's functions) and stops the
+// program as m_stack_low does. A position outside them (the runtime's) has no name.
+static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const *texts,
+                               const uint8_t *twin)
+{
+    fputs("\n#include <signal.h>\n#include <ucontext.h>\n"
+          "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n",
+          out);
+    for (uint32_t v = 0; v < p->nfuncs; v++)
+    {
+        if (texts[v])
+        {
+            fprintf(out, "    {(uintptr_t)&f%u, ", v);
+            emit_c_string(out, texts[v]);
+            fputs("},\n", out);
+            if (twin[v])
+            {
+                fprintf(out, "    {(uintptr_t)&m2_f%u, ", v);
+                emit_c_string(out, texts[v]);
+                fputs("},\n", out);
+            }
+        }
+    }
+    fputs(stack_handler_text, out);
 }
 
 void mir_emit_c_program(FILE *out, const MirProgram *p)
@@ -717,46 +908,80 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     }
     emit_ops(out, 0);
     emit_ops(out, 1);
-    uint8_t *grows = stack_growers(p);
+    CallEdge *edges;
+    uint32_t nedges;
+    uint8_t *grows = stack_growers(p, &edges, &nedges);
+    StackPlan sp = stack_plan_of(p, grows, edges, nedges);
+    free(edges);
+    const char *fn_attr = sp.hardware ? "M_FN " : "";
+    uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
         const MirFunc *f = &p->funcs[i];
-        cur_grows = grows[i];
-        char name[24], twin[28];
+        FnPlan plan = {sp.check[i], sp.probe[i]};
+        char name[24], twin_name[28];
         snprintf(name, sizeof(name), "f%u", i);
-        snprintf(twin, sizeof(twin), "m2_f%u", i);
+        snprintf(twin_name, sizeof(twin_name), "m2_f%u", i);
         int recursive = 0;
         for (uint32_t pc = 0; pc < f->len; pc++)
         {
             recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
         }
         // (a function the C compiler may inline; the entry and the init stay out of line)
-        const char *storage = i == p->entry || i == p->init ? "static " : "static inline ";
-        if (recursive && storage[7] == 'i')
+        char storage[96];
+        int inl = !(i == p->entry || i == p->init);
+        if (recursive && inl)
         {
             // A recursion is entered at the same place again and again: its entry sits on a
             // 32-byte boundary, so how fast it runs does not depend on where the linker put it
             // (a 3-4% swing on perf_fib_loop at -O1, where gcc does not align functions).
-            storage = "static inline __attribute__((aligned(32))) ";
-        }
-        if (recursive)
-        {
-            fprintf(out, "%suint64_t %s(", storage, twin);
-            emit_params(out, f, 0);
-            fputs(";\n", out);
-            emit_fn(out, f, name, storage, i, twin, 0);
-            fputc('\n', out);
-            cur_grows =
-                grows[i] && f->nframe > 4096; // (the twin is entered from f: one check serves both)
-            emit_fn(out, f, twin, storage, i, name, 0);
+            snprintf(storage, sizeof(storage), "static inline __attribute__((aligned(32))) %s",
+                     fn_attr);
         }
         else
         {
-            emit_fn(out, f, name, storage, UINT32_MAX, "", 0);
+            snprintf(storage, sizeof(storage), "%s%s", inl ? "static inline " : "static ", fn_attr);
+        }
+        twin[i] = (uint8_t)recursive;
+        if (recursive)
+        {
+            fprintf(out, "%suint64_t %s(", storage, twin_name);
+            emit_params(out, f, 0);
+            fputs(";\n", out);
+            emit_fn(out, f, name, storage, i, twin_name, 0, plan);
+            fputc('\n', out);
+            // (the twin is entered from f: one check serves both)
+            FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe};
+            emit_fn(out, f, twin_name, storage, i, name, 0, tplan);
+        }
+        else
+        {
+            emit_fn(out, f, name, storage, UINT32_MAX, "", 0, plan);
         }
         fputc('\n', out);
     }
+    if (sp.hardware)
+    {
+        const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
+        for (uint32_t i = 0; i < p->nfuncs; i++)
+        {
+            const MirFunc *f = &p->funcs[i];
+            for (uint32_t pc = 0; pc < f->len; pc++)
+            {
+                if (f->code[pc].op == MIR_stack)
+                {
+                    texts[i] = p->msgs[f->code[pc].k];
+                    break;
+                }
+            }
+        }
+        emit_stack_handler(out, p, texts, twin);
+        free(texts);
+    }
+    free(twin);
     free(grows);
+    free(sp.check);
+    free(sp.probe);
     fputs("\nint main(void)\n{\n", out);
     if (p->init != UINT32_MAX)
     {
