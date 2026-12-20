@@ -209,6 +209,24 @@ sem subir FAIL e `make backends F=<prog>` com o mesmo status e hash em todos os 
    backend-optimizer. Arquivos: `backend/native/regalloc.c`, `emit.c` (runtime em
    `arch_x86_64.c`). Prova: recontar `mov rdi,r14` e `mov rdi,rbx; mov rsi,r14`
    (`size_sites.py` ou o histograma deste doc).
+   **Medido** (20/12, x86-64 Linux, depois do achado 2; contadores temporários no emissor, 172
+   programas de `examples/run` e `src/v3/tests/programs`, já tirados): o número de 55 KB é
+   limite superior frouxo, porque a desmontagem de 0xb0 em diante inclui o runtime copiado em
+   cada ELF (stencils: `mov rbx,rsi`, `mov rdi,rsi` etc.), que não muda com a convenção do
+   código gerado. A cola real do código gerado: 808 chamadas de runtime que voltam (cada uma com
+   `mov rdi,r14` 3 B, `mov rdi,rbx; mov rsi,r14` 6 B e o par `push rax`/`pop rcx`), 251 que não
+   voltam (traps, `mov rdi,r14`) e 329 funções que guardam `f`/`c` em `rbx`/`r14` (prólogo de
+   6 B). Se os helpers recebessem `f`, `c` em `rdi`, `rsi` e os preservassem, o ganho bruto é
+   de 808 × 9 + 251 × 3 + 329 × 6 ≈ 10 KB (1,9 %); o alinhamento (`push rax`) fica. O custo: clang
+   só dá essa convenção com `__attribute__((preserve_most))` nos helpers (medido com
+   `RUNTIME` marcada assim: `rt_write_str` +10 B, `rt_write_uint` +14, `rt_write_bool` +14,
+   `rt_trap` +12, `rt_trap_part` +19, `rt_flush` +22, `rt_put` -10, `rt_write_int` -5), uns 30
+   a 60 B por programa, 5 a 10 KB nos 172; o líquido fica entre 0 e 5 KB. **Desistido** pela
+   regra do passo (menos de 5 KB na soma do `size.sh`); nada foi mudado. Caminho mais barato e
+   que também não chega a 5 KB: restauração preguiçosa de `rdi`/`rsi` depois de uma chamada de
+   runtime (a próxima instrução de runtime não os lê se o quadro for lido por `rbx` e os globais
+   por `r14`): 112 chamadas vêm logo depois de outra e 251 depois de um `str`/`const`, no
+   máximo 363 × 6 B ≈ 2,2 KB (0,4 %).
 6. **Nativo: prólogo/epílogo.** 15,8 KB (3 %). A distribuição de callee-saved salvos por
    epílogo é 91×1, 580×2, 345×3, 262×4, 148×5, 66×6, 1×8; a regra «contagem par» força um
    registrador a mais. Hipótese: 4 a 6 KB (≈1 %) usando caller-saved primeiro em folhas e sem o
