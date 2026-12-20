@@ -1047,6 +1047,7 @@ typedef struct
     uint8_t *joined; // `inline`
     uint8_t *twin;
     int hardware; // some function has none: the end of the stack is a guard (stack_handler)
+    uint32_t *owner; // the piece the message names when the stack ends in piece k (naming rule)
 } Guarded;
 
 // Is the piece small enough to be written twice, or joined into another? (A frame with arrays is
@@ -1086,6 +1087,62 @@ static int calls_itself_twice(const Emit *e, const Piece *p)
     return 0;
 }
 
+// The naming rule of panic.stack, the same in every backend (issues.md PERF-13). The message names
+// the function that checks the stack in the plan of the machine-code backend (checks when called,
+// one per turn of a recursion, stack_plan with its defaults), which is the one running when the
+// check fails: the recursion, not the leaf under it that the stack ended in. Here the end of the
+// stack is found by the hardware, in whatever piece the code was in, so each piece takes the name
+// of the checking function it is under: a checking function is itself; any other, the first one
+// (in piece order) that reaches it through calls that do not check.
+static void stack_names(const StackPlan *base, size_t n, size_t guarded, uint32_t *owner)
+{
+    for (size_t k = 0; k < n; k++)
+    {
+        owner[k] = (uint32_t)k;
+    }
+    if (!guarded)
+    {
+        return;
+    }
+    uint8_t *check = calloc(n, 1), *seen = calloc(n, 1);
+    uint32_t *order = malloc(n * sizeof(uint32_t)), *queue = malloc(n * sizeof(uint32_t));
+    StackPlan q = {.n = n, .first = base->first, .edges = base->edges, .guard = check, .order = order};
+    if (!check || !seen || !order || !queue)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    stack_plan(&q, (uint32_t)(n - 1));
+    for (size_t g = 0; g < n; g++)
+    {
+        if (!check[g])
+        {
+            continue;
+        }
+        seen[g] = 1;
+        size_t head = 0, tail = 0;
+        queue[tail++] = (uint32_t)g;
+        while (head < tail)
+        {
+            uint32_t f = queue[head++];
+            for (uint32_t e = base->first[f]; e < base->first[f + 1]; e++)
+            {
+                uint32_t to = base->edges[e].to;
+                if (to < n && !seen[to] && !check[to])
+                {
+                    seen[to] = 1;
+                    owner[to] = (uint32_t)g;
+                    queue[tail++] = to;
+                }
+            }
+        }
+    }
+    free(check);
+    free(seen);
+    free(order);
+    free(queue);
+}
+
 // Which of the kept functions check the stack. 0: none.
 static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Guarded *out)
 {
@@ -1095,9 +1152,9 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
     uint32_t *order = malloc(n * sizeof(uint32_t));
     uint32_t *group = malloc(n * sizeof(uint32_t));
     uint8_t *guard = malloc(n);
-    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1), 0};
+    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1), 0, malloc(n * sizeof(uint32_t))};
     uint64_t *frame = malloc(n * sizeof(uint64_t)), *need = malloc(n * sizeof(uint64_t));
-    if (!first || !edges || !order || !group || !guard || !out->joined || !out->twin || !frame || !need)
+    if (!first || !edges || !order || !group || !guard || !out->owner || !out->joined || !out->twin || !frame || !need)
     {
         fprintf(stderr, "fatal: out of memory\n");
         exit(2);
@@ -1163,6 +1220,7 @@ static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Gua
         }
         need[k] = !guarded || !guard[k] ? 0 : (need[k] > STACK_NEED_MAX ? STACK_NEED_MAX : need[k]) + 65536;
     }
+    stack_names(&p, n, guarded, out->owner);
     free(first);
     free(edges);
     free(order);
@@ -1266,7 +1324,7 @@ static void write_check(const Emit *e, const char *text, size_t n, uint64_t need
 // the handler (a signal on its own stack) says which function ran out of it: the table is of the
 // functions' addresses, the signal's code position is looked up in it. What it writes, and the
 // status, are what the check wrote.
-static void write_stack_handler(const Emit *e)
+static void write_stack_handler(const Emit *e, const uint32_t *owner)
 {
     fputs(stack_handler_head, e->out);
     for (size_t k = 0; k < npieces; k++)
@@ -1276,7 +1334,7 @@ static void write_stack_handler(const Emit *e)
             continue;
         }
         char text[700];
-        size_t n = stack_panic_text(pieces[k].fn, text, sizeof(text));
+        size_t n = stack_panic_text(pieces[owner[k]].fn ? pieces[owner[k]].fn : pieces[k].fn, text, sizeof(text));
         fprintf(e->out, "    {(uintptr_t)&%s, ", piece_names + pieces[k].name);
         put_c_string(e, text, n);
         fputs("},\n", e->out);
@@ -1535,11 +1593,12 @@ static void keep_reached(Emit *e)
     fwrite(e->mem + at, 1, e->mem_len - at, e->out);
     if (guarded && g.hardware)
     {
-        write_stack_handler(e);
+        write_stack_handler(e, g.owner);
     }
     free(g.need);
     free(g.joined);
     free(g.twin);
+    free(g.owner);
     free(calls);
     free(table);
     free(next);

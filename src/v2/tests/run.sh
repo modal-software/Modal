@@ -764,9 +764,8 @@ $EX/stack_small/main.modal:4:1: the stack is full" # (C has the system's stack: 
         fi
     done
 done
-# the end of the stack in a function with no check: the message names the function whose code was
-# running (the leaf at -O0, where it is a function of its own; the recursion in the native code, whose
-# check is at its entry), and the status is 1
+# the end of the stack in a function with no check: one message in every backend, the function of
+# the recursion that checks (issues.md PERF-13, naming rule), and the status is 1
 sn=$(mktemp -d)
 $BIN --backend c -o "$sn/n.c" $EX/stack_names/main.modal >/dev/null 2>&1
 for b in c native; do
@@ -775,8 +774,7 @@ for b in c native; do
     else
         out=$($BIN --backend native --run $EX/stack_names/main.modal 2>&1); status=$?
     fi
-    line=$([ $b = c ] && echo 8 || echo 14)
-    if [ "$out" = "$EX/stack_names/main.modal:$line:1: the stack is full" ] && [ $status = 1 ]; then
+    if [ "$out" = "$EX/stack_names/main.modal:13:1: the stack is full" ] && [ $status = 1 ]; then
         echo "ok    the end of the stack in a function without a check ($b)"
     else
         echo "FAIL  the end of the stack in a function without a check ($b)"
