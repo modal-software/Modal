@@ -599,7 +599,8 @@ enum
 void fx_note(Ck *c, int fx, uint32_t tok);   // the function being checked has it, first met here
 int fx_kinds(Ck *c, Sym *fn);                // its kind effects and its callees', -1: not checked here
 int fx_effects(Ck *c, Sym *fn);              // ... and the errors and panics that come back
-int fx_returns(const Ck *c, const Sym *fn);  // it always comes back, with no error and no panic
+uint64_t ct_fork_message(Ck *c);             // build.modal's `fork_message` (UINT64_MAX: "all")
+int fx_returns(const Ck *c, const Sym *fn);  // it always comes back: no panic goes up from it
 const char *fx_names_of(int fx);             // "prints, error" or "none"
 const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
 

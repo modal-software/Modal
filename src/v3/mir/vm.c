@@ -23,6 +23,7 @@ typedef struct
     int64_t *regs;   // its registers
     int32_t d;       // the register the result goes to
     int32_t guard;   // the register that holds the address of the kind of a stop that comes back (-1: none)
+    int32_t rec;     // ... and the one with the address of the record that keeps it (a fork's; -1: none)
     uint8_t *sp;     // the value stack's top at the call: where the callee's registers start
 } Frame;
 
@@ -48,6 +49,52 @@ static int writes_result(const MirFunc *f)
         }
     }
     return 0;
+}
+
+// The text of the stop that instruction i is, in vm->trap_text: its message, and between its parts those
+// only this run knows (pairs in pend). How many bytes, or -1: one of them is not in the program's memory.
+static int64_t stop_text(MirVm *vm, const MirInst *i, const int64_t *pend, uint32_t npend)
+{
+    size_t at = 0, cap = sizeof(vm->trap_text) - 1;
+    uint32_t nd = i->op == MIR_trap_str || i->op == MIR_hold_str ? npend / 2 : 0;
+    for (uint32_t j = 0; j <= nd; j++)
+    {
+        const char *m = vm->prog->msgs[i->k + j];
+        size_t ml = strlen(m);
+        ml = ml < cap - at ? ml : cap - at;
+        memcpy(vm->trap_text + at, m, ml);
+        at += ml;
+        if (j < nd)
+        {
+            uint64_t len = (uint64_t)pend[2 * j + 1];
+            len = len < cap - at ? len : cap - at;
+            if (!MEM_OK((uint64_t)pend[2 * j], len))
+            {
+                return -1;
+            }
+            memcpy(vm->trap_text + at, (const void *)(uintptr_t)pend[2 * j], len);
+            at += len;
+        }
+    }
+    return (int64_t)at;
+}
+
+// A stop kept in the record at `at`, when it has none (mir.def, callf). 0: the record is not in the
+// program's memory.
+static int rec_keep(MirVm *vm, uint64_t at, int64_t kind, const char *text, uint64_t n)
+{
+    uint64_t *rec = (uint64_t *)(uintptr_t)at;
+    if (!MEM_OK(at, MIR_REC_TEXT) || !MEM_OK(at + MIR_REC_TEXT, rec[1]))
+    {
+        return 0;
+    }
+    if (!rec[0])
+    {
+        rec[0] = (uint64_t)kind;
+        rec[2] = n < rec[1] ? n : rec[1];
+        memcpy(rec + 3, text, rec[2]);
+    }
+    return 1;
 }
 
 static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result);
@@ -240,9 +287,10 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             return stop_with(vm, MVM_UNKNOWN, fn);
         case MIR_call:
         case MIR_callg:
+        case MIR_callf:
         {
             uint32_t callee = (uint32_t)i->k;
-            int guarded = i->op == MIR_callg;
+            int guarded = i->op != MIR_call;
             const MirFunc *g = &p->funcs[callee];
             // a call that ends this function (as the C emission sees it): in this frame's place
             int tail = 0;
@@ -283,7 +331,7 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
                 vm->depth = depth;
                 return stop_with(vm, MVM_DEPTH, fn);
             }
-            frames[depth++] = (Frame){fn, pc, R, i->d, guarded ? i->a : -1, vm->sp};
+            frames[depth++] = (Frame){fn, pc, R, i->d, guarded ? i->a : -1, i->op == MIR_callf ? i->b : -1, vm->sp};
             vm->depth = depth;
             ENTER(callee, av, na);
             pc = 0;
@@ -308,11 +356,45 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             }
             memset((void *)(uintptr_t)A, 0, (size_t)K);
             break;
+        case MIR_hold:
+        case MIR_hold_str:
+        {
+            int64_t n = stop_text(vm, i, pend, npend);
+            npend = 0;
+            if (n < 0 || !rec_keep(vm, (uint64_t)A, p->kinds ? p->kinds[K] : 0, vm->trap_text, (uint64_t)n))
+            {
+                vm->depth = depth;
+                return stop_with(vm, MVM_MEMORY, fn);
+            }
+            break;
+        }
         case MIR_trap:
         case MIR_trap_str:
+        case MIR_raise:
         {
+            int64_t kind = i->op != MIR_raise && p->kinds ? p->kinds[K] : 0, n;
+            if (i->op == MIR_raise) // the stop a fork kept
+            {
+                const uint64_t *rec = (const uint64_t *)(uintptr_t)A;
+                n = !MEM_OK(A, MIR_REC_TEXT) || !MEM_OK(A + MIR_REC_TEXT, rec[2]) ? -1 : (int64_t)rec[2];
+                if (n >= 0)
+                {
+                    kind = (int64_t)rec[0];
+                    n = n < (int64_t)sizeof(vm->trap_text) ? n : (int64_t)sizeof(vm->trap_text) - 1;
+                    memcpy(vm->trap_text, rec + 3, (size_t)n);
+                }
+            }
+            else
+            {
+                n = stop_text(vm, i, pend, npend);
+            }
+            if (n < 0)
+            {
+                vm->depth = depth;
+                return stop_with(vm, MVM_MEMORY, fn);
+            }
+            vm->trap_text[n] = 0;
             // the nearest boundary of this run takes the stop: it comes back there, as its kind
-            int64_t kind = p->kinds ? p->kinds[K] : 0;
             uint32_t d = depth;
             while (d > base_depth && frames[d - 1].guard < 0)
             {
@@ -320,42 +402,17 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
             }
             if (d == base_depth)
             {
-                vm->trap_msg = (uint32_t)K;
-                vm->trap_dyn = 0;
-                if (i->op == MIR_trap_str) // the text has parts only this run knows (pairs in pend)
-                {
-                    size_t at = 0, cap = sizeof(vm->trap_text) - 1;
-                    uint32_t nd = npend / 2;
-                    for (uint32_t j = 0; j <= nd; j++)
-                    {
-                        const char *m = p->msgs[K + j];
-                        size_t ml = strlen(m);
-                        ml = ml < cap - at ? ml : cap - at;
-                        memcpy(vm->trap_text + at, m, ml);
-                        at += ml;
-                        if (j < nd)
-                        {
-                            uint64_t len = (uint64_t)pend[2 * j + 1];
-                            len = len < cap - at ? len : cap - at;
-                            if (!MEM_OK((uint64_t)pend[2 * j], len))
-                            {
-                                vm->depth = depth;
-                                return stop_with(vm, MVM_MEMORY, fn);
-                            }
-                            memcpy(vm->trap_text + at, (const void *)(uintptr_t)pend[2 * j], len);
-                            at += len;
-                        }
-                    }
-                    vm->trap_text[at] = 0;
-                    vm->trap_dyn = 1;
-                }
+                vm->trap_msg = i->op == MIR_raise ? 0 : (uint32_t)K;
+                vm->trap_kind = (uint32_t)kind;
+                vm->trap_dyn = i->op != MIR_trap;
                 vm->depth = depth;
                 return stop_with(vm, MVM_TRAP, fn);
             }
             Frame *fr = &frames[d - 1];
             int64_t *caller = fr->regs;
             uint64_t at = (uint64_t)caller[fr->guard];
-            if (!MEM_OK(at, 8))
+            if (!MEM_OK(at, 8) ||
+                (fr->rec >= 0 && !rec_keep(vm, (uint64_t)caller[fr->rec], kind, vm->trap_text, (uint64_t)n)))
             {
                 vm->depth = depth;
                 return stop_with(vm, MVM_MEMORY, fn);

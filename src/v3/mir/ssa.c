@@ -76,7 +76,7 @@ static int renameable(const Ctx *c, uint32_t e, int32_t s, int32_t d)
         return 0;
     }
     const MirInst *def = &f->code[q];
-    if (def->op == MIR_call || def->op == MIR_callg || def->op == MIR_sys || def->op == MIR_phi ||
+    if (mir_is_call(def->op) || def->op == MIR_sys || def->op == MIR_phi ||
         mir_info[def->op].role[0] != MIR_ROLE_W || def->d != s)
     {
         return 0;
@@ -177,7 +177,7 @@ static uint32_t result_into_r0(MirFunc *f)
         const MirInst *i = &f->code[pc];
         const MirInfo *mi = &mir_info[i->op];
         if (mi->role[0] == MIR_ROLE_W && i->d == s &&
-            (pc > (uint32_t)q || i->op == MIR_call || i->op == MIR_callg || i->op == MIR_sys))
+            (pc > (uint32_t)q || mir_is_call(i->op) || i->op == MIR_sys))
         {
             return f->len; // a def after the move, or a call's result
         }

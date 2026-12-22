@@ -107,7 +107,7 @@ static uint32_t count_writes(const MirFunc *f)
     for (uint32_t pc = 0; pc < f->len; pc++)
     {
         const MirInst *in = &f->code[pc];
-        if (target[pc] || mir_info[in->op].kind == MIR_KIND_CTL || in->op == MIR_call || in->op == MIR_callg)
+        if (target[pc] || mir_info[in->op].kind == MIR_KIND_CTL || mir_is_call(in->op))
         {
             open = 0;
         }
@@ -197,7 +197,7 @@ static void reach(Audit *a)
         const MirFunc *mf = &p->funcs[f];
         for (uint32_t pc = 0; pc < mf->len; pc++)
         {
-            if (mf->code[pc].op == MIR_call || mf->code[pc].op == MIR_callg)
+            if (mir_is_call(mf->code[pc].op))
             {
                 mark(a, (uint32_t)mf->code[pc].k, work, &nwork);
             }
@@ -559,7 +559,7 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
         for (uint32_t pc = 0; s && !self_call && pc < mf->len; pc++)
         {
             const MirInst *in = &mf->code[pc];
-            if ((in->op == MIR_call && !mir_call_is_tail(mf, pc)) || in->op == MIR_callg)
+            if (mir_is_call(in->op) && (in->op != MIR_call || !mir_call_is_tail(mf, pc)))
             {
                 self_call = same_function(s, syms[in->k]);
             }

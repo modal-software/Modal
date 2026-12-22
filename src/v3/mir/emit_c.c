@@ -30,7 +30,9 @@ static void emit_ops(Out *out, int rt)
 #define MIR_INST(name, kind, d, a, b, k, fx, fold, ...)                                            \
     if (((MIR_FX_(fx) & MIR_FX_RT) != 0) == rt && strcmp(#name, "arg") != 0 &&                     \
         strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0 &&                               \
-        strcmp(#name, "phi") != 0)                                                                 \
+        strcmp(#name, "phi") != 0 && strcmp(#name, "callf") != 0 &&                                \
+        strcmp(#name, "hold") != 0 && strcmp(#name, "hold_str") != 0 &&                            \
+        strcmp(#name, "raise") != 0)                                                               \
     {                                                                                              \
         out_fmt(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(uint64_t a_, uint64_t b_, uint64_t k_)\n{\n"            \
@@ -81,6 +83,7 @@ typedef struct
 {
     int check;
     uint32_t probe;
+    int forks; // the program has a fork with a branch that may stop: a boundary sets its record apart
 } FnPlan;
 
 // Is the call at `pc` a tail call (written M_TAIL, which does not grow the stack)? A tail call
@@ -798,7 +801,7 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
         // (a tail call does not grow the stack: the check goes to the first call that does)
         uint32_t call = check_at + 1, ignored = 0;
         while (call < f->len &&
-               ((f->code[call].op != MIR_call && f->code[call].op != MIR_callg) ||
+               (!mir_is_call(f->code[call].op) ||
                 call_is_tail(f, is_target, call, by_pointer, &ignored)))
         {
             call++;
@@ -833,7 +836,8 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
         int boundary = 0;
         for (uint32_t pc = 0; pc < f->len; pc++)
         {
-            boundary |= f->code[pc].op == MIR_callg;
+            int op = f->code[pc].op;
+            boundary |= op == MIR_callg || op == MIR_callf || op == MIR_hold || op == MIR_hold_str;
         }
         fpn = boundary ? NULL : frame_plan(f);
     }
@@ -925,7 +929,18 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
             npend = 0;
             continue;
         }
-        if (i->op == MIR_trap_str) // the pairs before it are the parts only the run knows
+        if (i->op == MIR_raise)
+        {
+            out_fmt(out, "    m_raise((m_rec *)(uintptr_t)r%d);\n", i->a);
+            continue;
+        }
+        if (i->op == MIR_hold)
+        {
+            out_fmt(out, "    m_hold((m_rec *)(uintptr_t)r%d, m_kinds[%lld], &m_msgs[%lld], 0, 0, 0);\n", i->a,
+                    (long long)i->k, (long long)i->k);
+            continue;
+        }
+        if (i->op == MIR_trap_str || i->op == MIR_hold_str) // the pairs before it are the parts only the run knows
         {
             uint32_t nd = npend / 2;
             out_fmt(out, "    { const uint8_t *tp[] = {");
@@ -938,25 +953,35 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
             {
                 out_fmt(out, "r%d,", pend[2 * n + 1]->a);
             }
-            out_fmt(out, "0}; m_trap_str(m_kinds[%lld], &m_msgs[%lld], tp, tn, %u); }\n",
-                    (long long)i->k, (long long)i->k, nd);
+            out_str(out, i->op == MIR_trap_str ? "0}; m_trap_str(" : "0}; m_hold(");
+            if (i->op == MIR_hold_str)
+            {
+                out_fmt(out, "(m_rec *)(uintptr_t)r%d, ", i->a);
+            }
+            out_fmt(out, "m_kinds[%lld], &m_msgs[%lld], tp, tn, %u); }\n", (long long)i->k, (long long)i->k, nd);
             npend = 0;
             continue;
         }
-        if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
+        if (i->op == MIR_callg || i->op == MIR_callf) // a boundary: a stop below comes back here with its kind
         {
-            out_fmt(out,
-                    "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n      if (!setjmp(jb)) "
-                    "r%d = f%u(",
-                    i->d, (unsigned)i->k);
+            out_str(out, "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n");
+            if (i->op == MIR_callf)
+            {
+                out_fmt(out, "      m_rec *keep = m_keep; m_keep = (m_rec *)(uintptr_t)r%d;\n", i->b);
+            }
+            else if (plan.forks) // (what stops below is this boundary's, not a fork's around it)
+            {
+                out_str(out, "      m_rec *keep = m_keep; m_keep = 0;\n");
+            }
+            out_fmt(out, "      if (!setjmp(jb)) r%d = f%u(", i->d, (unsigned)i->k);
             for (uint32_t n = 0; n < npend; n++)
             {
                 out_fmt(out, "%sr%d", n ? ", " : "", pend[n]->a);
             }
             out_fmt(out,
                     ");\n      else { r%d = 0; *(int64_t *)(uintptr_t)r%d = (int64_t)m_panic; }\n"
-                    "      m_jb = outer; }\n",
-                    i->d, i->a);
+                    "      m_jb = outer;%s }\n",
+                    i->d, i->a, i->op == MIR_callf || plan.forks ? " m_keep = keep;" : "");
             npend = 0;
             continue;
         }
@@ -1076,7 +1101,7 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
 void mir_emit_c(FILE *file, const MirFunc *f, const char *name)
 {
     Out out = {0};
-    emit_fn(&out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0});
+    emit_fn(&out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0, 0});
     out_done(file, &out);
 }
 
@@ -1170,6 +1195,35 @@ static const char trap_guard_text[] =
     "    for (int i = 0; i <= nd; i++)\n    {\n"
     "        mrt_out(2, (const uint8_t *)m[i], strlen(m[i]));\n"
     "        if (i < nd) mrt_out(2, p[i], n[i]);\n    }\n    exit(1);\n}\n\n";
+// The same, in a program with a fork whose branches may stop: the stop that comes back to a branch is
+// kept, with its text (up to the room its record has), and raised once every branch has run.
+static const char trap_fork_text[] =
+    "#include <setjmp.h>\n"
+    "typedef struct { uint64_t kind, room, len; uint8_t text[]; } m_rec;\n"
+    "static jmp_buf *m_jb;\nstatic uint64_t m_panic;\nstatic m_rec *m_keep;\n"
+    "static void m_hold_text(m_rec *r, const uint8_t *p, uint64_t n)\n{\n"
+    "    if (n > r->room - r->len) n = r->room - r->len;\n"
+    "    if (n) memcpy(r->text + r->len, p, n);\n    r->len += n;\n}\n"
+    "static void m_hold(m_rec *r, uint64_t k, const char *const *m, const uint8_t *const *p,\n"
+    "                   const uint64_t *n, int nd)\n{\n"
+    "    if (!r || r->kind) return;\n    r->kind = k;\n"
+    "    for (int i = 0; i <= nd; i++)\n    {\n"
+    "        m_hold_text(r, (const uint8_t *)m[i], strlen(m[i]));\n"
+    "        if (i < nd) m_hold_text(r, p[i], n[i]);\n    }\n}\n"
+    "__attribute__((unused, noreturn)) static void m_raise(const m_rec *r)\n{\n"
+    "    if (m_jb)\n    {\n"
+    "        if (m_keep && !m_keep->kind) { m_keep->kind = r->kind; m_hold_text(m_keep, r->text, r->len); }\n"
+    "        m_panic = r->kind;\n        longjmp(*m_jb, 1);\n    }\n"
+    "    mrt_flush();\n    mrt_out(2, r->text, r->len);\n    exit(1);\n}\n"
+    "__attribute__((unused, noreturn)) static void m_trap_str(uint64_t k, const char *const *m,\n"
+    "                                                         const uint8_t *const *p, const uint64_t *n, int nd)\n{\n"
+    "    if (m_jb) { m_hold(m_keep, k, m, p, n, nd); m_panic = k; longjmp(*m_jb, 1); }\n"
+    "    mrt_flush();\n"
+    "    for (int i = 0; i <= nd; i++)\n    {\n"
+    "        mrt_out(2, (const uint8_t *)m[i], strlen(m[i]));\n"
+    "        if (i < nd) mrt_out(2, p[i], n[i]);\n    }\n    exit(1);\n}\n"
+    "static void m_trap(uint64_t k, const char *m) __attribute__((noreturn));\n"
+    "static void m_trap(uint64_t k, const char *m) { m_trap_str(k, &m, 0, 0, 0); }\n\n";
 // The guard of a recursion that grows the stack (as v2's: the end of the stack is found at the
 // first check; a frame needs its size and a margin).
 static const char stack_text[] =
@@ -1309,6 +1363,7 @@ typedef struct
     uint32_t ncalls, len, nframe;
     uint32_t jumpbufs; // calls that are a boundary
     uint8_t recursive; // it calls itself
+    uint8_t forks;     // it has a fork with a branch that may stop
     uint8_t sinks;     // it writes through a put method
 } Digest;
 
@@ -1613,8 +1668,17 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
             d->sinks = 1;
             __atomic_store_n(&j->sunk[in->k], 1, __ATOMIC_RELAXED);
             break;
+        case MIR_hold: // (a stop written in the branch itself)
+        case MIR_raise:
+            d->forks = 1;
+            break;
+        case MIR_hold_str:
+            d->forks = 1;
+            npend = 0;
+            break;
         case MIR_call:
         case MIR_callg:
+        case MIR_callf:
         {
             int tail = 0; // (as emit_fn decides it)
             uint32_t n = pc + 1;
@@ -1637,7 +1701,8 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
                 cap *= 2;
             }
             calls[d->ncalls++] = (Call){(uint32_t)in->k, (uint8_t)tail};
-            d->jumpbufs += in->op == MIR_callg;
+            d->jumpbufs += in->op != MIR_call;
+            d->forks |= in->op == MIR_callf;
             d->recursive |= in->op == MIR_call && (uint32_t)in->k == i;
             break;
         }
@@ -1669,6 +1734,7 @@ typedef struct
     const StackPlan *sp;
     const char *fn_attr;
     int fold_main;
+    int forks; // a fork with a branch that may stop
     const Digest *d;
     const char *const *texts; // m_fns: what each function says (NULL: it is not there)
     uint8_t *twin; // (one byte for each function: a line of it is shared only where two ranges meet)
@@ -1686,7 +1752,7 @@ static void emit_fn_job(void *ctx, uint32_t i, uint32_t worker)
     Out *out = &c->own[worker].out;
     size_t at = out->len;
     const MirFunc *f = &p->funcs[i];
-    FnPlan plan = {c->sp->check[i], c->sp->probe[i]};
+    FnPlan plan = {c->sp->check[i], c->sp->probe[i], c->forks};
     char name[24], twin_name[28];
     fmt_text(name, sizeof(name), "f%u", i);
     fmt_text(twin_name, sizeof(twin_name), "m2_f%u", i);
@@ -1724,7 +1790,7 @@ static void emit_fn_job(void *ctx, uint32_t i, uint32_t worker)
         emit_fn(out, f, name, storage, i, twin_name, 0, plan);
         out_ch(out, '\n');
         // (the twin is entered from f: one check serves both)
-        FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe};
+        FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe, plan.forks};
         emit_fn(out, f, twin_name, storage, i, name, 0, tplan);
     }
     else
@@ -1815,12 +1881,13 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     *fns = (EmitFns){.p = p, .d = digest};
     fns->piece = malloc(((nf > p->nmsgs ? nf : p->nmsgs) + 1) * sizeof(Piece));
     int guarded = 0;
-    for (uint32_t i = 0; i < p->nfuncs && !guarded; i++)
+    for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        guarded = digest[i].jumpbufs != 0;
+        guarded |= digest[i].jumpbufs != 0;
+        fns->forks |= digest[i].forks;
     }
     out_str(out, sys_text);
-    out_str(out, guarded ? trap_guard_text : trap_text);
+    out_str(out, fns->forks ? trap_fork_text : guarded ? trap_guard_text : trap_text);
     out_fmt(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
     for (uint32_t i = 0; i < p->data_init; i++)
     {

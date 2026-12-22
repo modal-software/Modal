@@ -207,6 +207,11 @@ int typed_fn_nil(Sym *fn)
     return fn_nil(fn);
 }
 
+uint64_t typed_fork_message(const Typed *t)
+{
+    return ct_fork_message(t->c);
+}
+
 int typed_fn_returns(const Typed *t, const Sym *fn)
 {
     return fx_returns(t->c, fn);

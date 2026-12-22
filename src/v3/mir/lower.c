@@ -155,6 +155,15 @@ struct Trap
     Trap *next;
 };
 
+// The branch of a fork being lowered, when it may stop: where the first failure is kept, and where a
+// failure of this branch goes, for the next one to run.
+typedef struct
+{
+    uint32_t rec; // the register with the address of the record (mir.def, callf)
+    int fails;    // an error can be what it keeps
+    Label done;
+} Branch;
+
 // What a function gives back: a value, or the value beside a word (`T, error`: 0 or the error;
 // `T, nil`: 0 or 1) in a block the caller owns: the value, then the word at `eoff`.
 typedef struct
@@ -182,6 +191,7 @@ typedef struct
     int dead; // what follows cannot run: nothing is emitted
     Label end;
     Trap *traps;
+    Branch *branch; // of a fork, when it may stop (NULL: none)
     Shape sh;              // what this function gives back
     const Node *handled;   // the call whose error the construct around it takes (no going up)
     const Node *guard;     // the call that is a boundary: a stop below comes back as its error
@@ -252,6 +262,7 @@ typedef struct
     // the compiler's own run (lower_comptime): the program is one expression and what it reaches
     int ct;
     const Mod *ct_home;
+    uint64_t fork_text; // how many bytes of a failed branch's message a fork keeps
 } Lw;
 
 // ---- stopping at what is not covered ------------------------------------------------------------
@@ -1641,6 +1652,18 @@ static void propagate(Lw *w, uint32_t e)
     Label ok;
     label_init(&ok);
     branch(w, MIR_br_ifz, e, 0, &ok);
+    if (f->branch) // of a fork: kept, when it is the first, and the next branch runs
+    {
+        uint32_t held = reg_new(w);
+        emit(w, MIR_load, held, f->branch->rec, 0, 0);
+        branch(w, MIR_br_if, held, 0, &f->branch->done);
+        emit(w, MIR_store, 0, f->branch->rec, konst(w, MIR_REC_ERROR), 0);
+        emit(w, MIR_store, 0, f->branch->rec, e, 16);
+        f->branch->fails = 1;
+        jump(w, &f->branch->done);
+        place(w, &ok);
+        return;
+    }
     if (f->sh.two && f->sh.fails)
     {
         emit(w, MIR_zero, 0, f->sret, 0, f->sh.eoff);
@@ -1781,6 +1804,7 @@ static Lw *worker_lw(LowerJobs *j, uint32_t worker)
         w->ts = typed_types(w->t);
         w->ms = typed_set(w->t);
         w->fold = j->w->fold;
+        w->fork_text = j->w->fork_text;
         w->local = 1;
     }
     w->fns = j->w->fns;
@@ -2438,6 +2462,74 @@ static unsigned may_stop_visit(const Node *n, unsigned depth, void *ctx)
     return 0;
 }
 
+// A fork with branches that may stop (study G2 to G4, R88): every branch runs, in the order written,
+// and the first failure in the text goes on after the last one, as it would have gone without the fork:
+// a stop with its text, or an error. It is kept meanwhile in a record of the frame.
+static uint32_t fork_open(Lw *w)
+{
+    if (!w->fork_text || w->fork_text > 65536)
+    {
+        unsupported(w, "a fork that keeps no text of a failure, or all of it (`fork_message`)");
+    }
+    uint32_t rec = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, MIR_REC_TEXT + (uint32_t)w->fork_text, 8));
+    emit(w, MIR_store, 0, rec, konst(w, 0), 0);
+    emit(w, MIR_store, 0, rec, konst(w, (int64_t)w->fork_text), 8);
+    emit(w, MIR_store, 0, rec, konst(w, 0), 16);
+    return rec;
+}
+
+// The end of the branch b: the stops written in it are kept here, and what follows runs either way.
+static void branch_end(Lw *w, Branch *b, Trap *around)
+{
+    Fn *f = &w->f;
+    if (!f->dead)
+    {
+        jump(w, &b->done);
+    }
+    for (Trap *t = f->traps; t; t = t->next)
+    {
+        place(w, &t->l);
+        emit(w, MIR_hold, 0, b->rec, 0, t->msg);
+        jump(w, &b->done);
+    }
+    f->traps = around;
+    place(w, &b->done);
+}
+
+static void fork_close(Lw *w, uint32_t rec, int fails)
+{
+    Fn *f = &w->f;
+    Label ok;
+    label_init(&ok);
+    uint32_t kind = reg_new(w);
+    emit(w, MIR_load, kind, rec, 0, 0);
+    branch(w, MIR_br_ifz, kind, 0, &ok);
+    if (fails)
+    {
+        Label stop;
+        label_init(&stop);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, kind, konst(w, MIR_REC_ERROR), 0), 0, &stop);
+        uint32_t e = reg_new(w);
+        emit(w, MIR_load, e, rec, 0, 16);
+        propagate(w, e);
+        place(w, &stop);
+    }
+    if (f->branch) // this fork is in the branch of another: what it keeps is handed over
+    {
+        uint32_t held = reg_new(w);
+        emit(w, MIR_load, held, f->branch->rec, 0, 0);
+        branch(w, MIR_br_if, held, 0, &f->branch->done);
+        copy_mem(w, f->branch->rec, rec, MIR_REC_TEXT + (uint32_t)w->fork_text);
+        jump(w, &f->branch->done);
+    }
+    else
+    {
+        emit(w, MIR_raise, 0, rec, 0, 0);
+        f->dead = 1;
+    }
+    place(w, &ok);
+}
+
 static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
 {
     Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
@@ -2446,16 +2538,9 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
         unsupported(w, "a struct literal of this kind");
     }
     // a fork (`v.T{ a: f, b: g }`): its branches run in the order written, which is what every
-    // executor must give (study G6). When one stops the others still run (G3): not covered yet.
-    for (const Node *f = n->aux == 1 || n->aux == 2 ? n->StructLit.inits : NULL; f; f = f->next)
-    {
-        MayStop m = {w, 0};
-        ast_walk(f->FieldInit.value, may_stop_visit, &m);
-        if (m.found)
-        {
-            unsupported(w, "a fork with a branch that may stop");
-        }
-    }
+    // executor must give (study G6)
+    int fork = n->aux == 1 || n->aux == 2, fails = 0;
+    uint32_t rec = 0;
     uint32_t slot = slot_addr(w, t);
     emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
     for (const Node *f = n->StructLit.inits; f; f = f->next)
@@ -2484,8 +2569,32 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
         }
         uint32_t off = typed_field_offset(w->t, st, (uint32_t)idx);
         TypeId ft = typed_field_type(w->t, st, (uint32_t)idx);
+        MayStop m = {w, 0};
+        if (fork)
+        {
+            ast_walk(f->FieldInit.value, may_stop_visit, &m);
+        }
+        Branch b = {.rec = rec}, *around = w->f.branch;
+        Trap *traps = w->f.traps;
+        if (m.found)
+        {
+            b.rec = rec = rec ? rec : fork_open(w);
+            label_init(&b.done);
+            w->f.branch = &b;
+            w->f.traps = NULL;
+        }
         Val v = lower_expr(w, f->FieldInit.value, ft);
         place_store(w, place_mem(slot, off, ft), v);
+        if (m.found)
+        {
+            w->f.branch = around;
+            branch_end(w, &b, traps);
+            fails |= b.fails;
+        }
+    }
+    if (rec)
+    {
+        fork_close(w, rec, fails);
     }
     return (Val){t, slot, 1};
 }
@@ -3222,6 +3331,9 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         unsupported(w, "a result this stage does not cover");
     }
     int guarded = w->f.guard == written;
+    // in a branch of a fork: a stop below ends the branch, and is kept
+    int kept = !guarded && w->f.branch && !typed_fn_returns(w->t, fn);
+    uint32_t stopped = 0;
     int free_args = !guarded; // nothing given points into this function's frame
     uint32_t args[64], n = 0, block = 0, gslot = 0;
     Val result = void_val();
@@ -3378,7 +3490,16 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
     }
     uint32_t d = reg_new(w);
     w->f.last_d = d;
-    if (guarded)
+    if (kept)
+    {
+        stopped = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, 8, 8));
+        emit(w, MIR_store, 0, stopped, konst(w, 0), 0);
+        emit(w, MIR_callf, d, stopped, w->f.branch->rec, id);
+        uint32_t kind = reg_new(w);
+        emit(w, MIR_load, kind, stopped, 0, 0);
+        branch(w, MIR_br_if, kind, 0, &w->f.branch->done);
+    }
+    else if (guarded)
     {
         emit(w, MIR_callg, d, sh.two ? op_val(w, MIR_addi, block, 0, sh.eoff) : gslot, 0, id);
     }
@@ -3439,16 +3560,60 @@ static Val lower_convert(Lw *w, const Node *call, Callee c)
     return (Val){c.to, fit_to(w, v.reg, c.to), 0};
 }
 
+enum { TRAP_PARTS = 8 };
+
+// A stop whose text has nd parts that only the run knows, each between two the compiler does (seg).
+static void stop_str(Lw *w, int kind, const char *const *seg, const Val *dyn, uint32_t nd)
+{
+    uint32_t regs[2 * TRAP_PARTS];
+    for (uint32_t i = 0; i < nd; i++)
+    {
+        regs[2 * i] = reg_new(w);
+        regs[2 * i + 1] = reg_new(w);
+        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
+        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
+    }
+    for (uint32_t i = 0; i < 2 * nd; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
+    uint32_t msg = w->msgs.len;
+    for (uint32_t i = 0; i <= nd; i++)
+    {
+        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)kind);
+    }
+    if (w->f.branch)
+    {
+        emit(w, MIR_hold_str, 0, w->f.branch->rec, 0, msg);
+        jump(w, &w->f.branch->done);
+        return;
+    }
+    emit(w, MIR_trap_str, 0, 0, 0, msg);
+    w->f.dead = 1;
+}
+
 // `assert(cond)` run by the compiler: a false condition is a stop that says where and which call
 // (std's assert is `true: {}, false: trap(site, " is false\n")`; its body is not checked here).
 static Val lower_assert(Lw *w, const Node *call)
 {
     const Node *cond = call->Call.args;
-    if (!cond || cond->next)
+    if (!cond || (cond->next && cond->next->next))
     {
-        unsupported(w, "assert with more or fewer than one argument");
+        unsupported(w, "assert with more than a condition and its text");
     }
     Val v = lower_expr(w, cond, T_BOOL);
+    if (cond->next) // the `site` given by hand: a text only the run knows
+    {
+        Val text = lower_expr(w, cond->next, T_STR);
+        Label ok;
+        label_init(&ok);
+        branch(w, MIR_br_if, v.reg, 0, &ok);
+        const char *const seg[2] = {"", " is false\n"};
+        stop_str(w, 3, seg, &text, 1);
+        place(w, &ok);
+        return void_val();
+    }
     const Mod *m = w->f.m;
     const Token *t = &m->unit.toks[call->Call.callee->tok];
     const char *src = m->unit.src + t->start;
@@ -3475,9 +3640,8 @@ static Val lower_assert(Lw *w, const Node *call)
 // before it and after it.
 static Val lower_trap(Lw *w, const Node *call)
 {
-    enum { PARTS = 8 };
-    char *seg[PARTS + 1];
-    Val dyn[PARTS];
+    char *seg[TRAP_PARTS + 1];
+    Val dyn[TRAP_PARTS];
     uint32_t nd = 0;
     size_t cap = 1;
     for (const Node *a = call->Call.args; a; a = a->next)
@@ -3503,7 +3667,7 @@ static Val lower_trap(Lw *w, const Node *call)
             seg[nd][at] = 0;
             continue;
         }
-        if (nd >= PARTS)
+        if (nd >= TRAP_PARTS)
         {
             unsupported(w, "trap or panic with more than eight texts the compiler does not know");
         }
@@ -3522,26 +3686,7 @@ static Val lower_trap(Lw *w, const Node *call)
         jump(w, trap_label(w, 6, seg[0]));
         return void_val();
     }
-    uint32_t regs[2 * PARTS];
-    for (uint32_t i = 0; i < nd; i++)
-    {
-        regs[2 * i] = reg_new(w);
-        regs[2 * i + 1] = reg_new(w);
-        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
-        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
-    }
-    for (uint32_t i = 0; i < 2 * nd; i++)
-    {
-        emit(w, MIR_arg, 0, regs[i], 0, i);
-    }
-    uint32_t msg = w->msgs.len;
-    for (uint32_t i = 0; i <= nd; i++)
-    {
-        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
-        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)6);
-    }
-    emit(w, MIR_trap_str, 0, 0, 0, msg);
-    w->f.dead = 1;
+    stop_str(w, 6, (const char *const *)seg, dyn, nd);
     return void_val();
 }
 
@@ -5629,6 +5774,7 @@ static void lower_function_in(Lw *w, uint32_t id)
 
 static const uint8_t names_place[MIR__COUNT] = {
     [MIR_data] = 1, [MIR_bss] = 1, [MIR_trap] = 1, [MIR_trap_str] = 1, [MIR_stack] = 1,
+    [MIR_hold] = 1, [MIR_hold_str] = 1,
 };
 
 #define KEEP(T, v) ((T *)memcpy(REGION_NEW(PROG, T, (v).len), (v).data, (v).len * sizeof(T)))
@@ -5853,6 +5999,7 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
     w->ts = typed_types(t);
     w->ms = typed_set(t);
     w->fold = 3;
+    w->fork_text = typed_fork_message(w->t);
     w->ct = 1;
     w->ct_home = home;
     if (setjmp(w->bail))
@@ -5923,6 +6070,7 @@ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerSt
     w.ts = typed_types(t);
     w.ms = typed_set(t);
     w.fold = fold;
+    w.fork_text = typed_fork_message(w.t);
     if (setjmp(w.bail))
     {
         *why = w.why;

@@ -71,6 +71,14 @@ MIR_INST(bss, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_bss + K))
 MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, (void)0) // emit_c.c writes arg and call itself:
 MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, 0) // a direct C call f<k>(the args since the last call); b = 1 (not a register): no argument points into the frame, so a call that ends the function may be a tail call
 MIR_INST(callg, VAL, W, R, N, I, CTRL_RT, NO, 0) // the same, a boundary: a stop below comes back here, as 0 in d and its kind (m_panic) at the address A
+// The branches of a fork that may stop (lower.c, fork_open). A record keeps the first stop: its kind,
+// how many bytes of text it has room for, how many it has, then the text. `callf` is callg whose stop
+// is kept in the record at B as well, `hold` and `hold_str` are trap and trap_str that keep the stop in
+// the record at A and go on, and `raise` is the stop the record at A keeps. Kept only when it has none.
+MIR_INST(callf, VAL, W, R, R, I, CTRL_RT, NO, 0)
+MIR_INST(hold, EFF, N, R, N, I, MEMW_RT, NO, 0)
+MIR_INST(hold_str, EFF, N, R, N, I, MEMW_RT, NO, 0)
+MIR_INST(raise, EFF, N, R, N, N, CTRL_RT, NO, 0)
 MIR_INST(sys, VAL, W, N, N, N, CTRL_RT, NO, 0) // std.sys.call: a system call of the 7 values given by the last 7 args (number first); the output so far is written first. The compiler's interpreter has no system to call: it stops
 MIR_INST(copy, EFF, N, R, R, I, MEMW_RT, NO, __builtin_memcpy((void *)(uintptr_t)A, (const void *)(uintptr_t)B, (size_t)K))
 MIR_INST(zero, EFF, N, R, N, I, MEMW_RT, NO, __builtin_memset((void *)(uintptr_t)A, 0, (size_t)K))

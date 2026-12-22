@@ -1080,13 +1080,13 @@ int fx_effects(Ck *c, Sym *fn)
 }
 
 // Once the graph is closed (the lowering's jobs only read it): every body fn reaches was checked,
-// and no error and no panic comes back from it.
+// and no panic goes up from it.
 int fx_returns(const Ck *c, const Sym *fn)
 {
     const Fx *x = c->fx;
     uint32_t f = fn->fx - 1;
     return x && fn->fx && x->panics && (x->fns.data[f].flags & EF_SEEN) && !x->panics[f] &&
-           !(x->val[f] & (FXC_ANY | FXC_NOTWHOLE | FXC_STD));
+           !(x->val[f] & (FXC_NOTWHOLE | FXC_STD));
 }
 
 // `prints, error`, or `none`: the names of the bits of fx, in the order --sig lists them.

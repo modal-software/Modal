@@ -206,6 +206,23 @@ static uint64_t build_int(Ck *c, const char *key, uint64_t fallback)
     return fallback;
 }
 
+uint64_t ct_fork_message(Ck *c)
+{
+    for (uint32_t i = 0; i < c->ms->mods.len; i++) // (`fork_message := "all"`)
+    {
+        const Mod *b = mod_at(c->ms, i);
+        for (const Node *d = b->is_build && b->unit.root ? b->unit.root->Module.decls : NULL; d; d = d->next)
+        {
+            if (d->kind == AST_Define && ck_tok_is(b, d->tok, "fork_message") &&
+                d->Define.value->kind == AST_StringLit)
+            {
+                return UINT64_MAX;
+            }
+        }
+    }
+    return build_int(c, "fork_message", 1024);
+}
+
 // Can a value of this type leave the compiler for the program? Numbers, bools, errors, strings, and
 // structs of these can: their bytes are the same in both. A reference cannot (it would point into the
 // compiler), nor can a device's registers. NULL: it can; else why not. *kind: 1 a number, 2 bytes.
@@ -318,7 +335,7 @@ static const char *stop_reason(CtRun *r, const LowerCt *lc, const MirVm *vm, uin
         break;
     case MVM_TRAP:
     {
-        uint32_t kind = lc->prog.kinds ? lc->prog.kinds[vm->trap_msg] : 0;
+        uint32_t kind = vm->trap_kind;
         const char *msg = vm->trap_dyn ? vm->trap_text : lc->prog.msgs[vm->trap_msg];
         if (kind == LOWER_CT_STOP_VARIABLE)
         {
