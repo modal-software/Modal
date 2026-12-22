@@ -75,6 +75,19 @@ Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
 // The index-th local of the function around that the literal `lit` reads (a parameter of its own,
 // after the declared ones): its name's token and type. 0: no more.
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type);
+// What every call of `fn` passes after its written arguments: the captures of fn itself (a literal),
+// then those of each function fn was made for (`map(xs, x: x + base)`: map's specialization takes
+// `base` too, and gives it to the literal). The index-th, or 0.
+typedef struct
+{
+    const Sym *lit; // the literal that reads it
+    uint32_t tok;   // its name there
+    TypeId type;
+} TypedHidden;
+int typed_hidden(const Typed *t, const Sym *fn, uint32_t index, TypedHidden *out);
+// The function a parameter `f: function(...)` of a specialization stands for (NULL: no such
+// parameter). It is known while compiling, so it is not passed.
+Sym *typed_param_function(const Typed *t, const Sym *fn, const Node *param);
 int typed_fn_is_generic(const Typed *t, Sym *fn); // a generic as written (not its specializations)
 // Reading the body of a specialization: the facts of its nodes are kept under it. typed_enter
 // makes `fn` the one read (a function that is not a specialization: the nodes as written) and
@@ -83,6 +96,7 @@ typedef struct
 {
     uint32_t spec_id;
     const void *binding;
+    int in_body;
 } TypedMark;
 TypedMark typed_enter(const Typed *t, const Sym *fn);
 void typed_leave(const Typed *t, TypedMark mark);

@@ -112,6 +112,8 @@ typedef struct
     uint8_t own;   // its memory is in this function's frame
     uint8_t param; // a parameter (what it is or points to is the caller's)
     Sym *fn;       // a name bound to a function literal (`add := (x: u8): x + 1`): the literal
+    const Sym *cap_of; // a capture: the literal that reads it
+    uint8_t passed;    // only passed on to that literal: its name is of no use here
 } Var;
 
 typedef struct
@@ -1159,12 +1161,33 @@ static Var *var_find(Lw *w, uint32_t tok)
 {
     for (int i = (int)w->f.vars.len - 1; i >= 0; i--)
     {
-        if (same_tok(w, w->f.m, w->f.vars.data[i].tok, tok))
+        if (!w->f.vars.data[i].passed && same_tok(w, w->f.m, w->f.vars.data[i].tok, tok))
         {
             return &w->f.vars.data[i];
         }
     }
     return NULL;
+}
+
+// The value here of what a literal captures: what this function was given to pass on, or (where the
+// literal is written) the local of that name.
+static Var *var_hidden(Lw *w, const TypedHidden *h)
+{
+    for (uint32_t i = 0; i < w->f.vars.len; i++)
+    {
+        Var *v = &w->f.vars.data[i];
+        if (v->cap_of == h->lit && v->tok == h->tok)
+        {
+            return v;
+        }
+    }
+    return h->lit->unit == w->f.m->id ? var_find(w, h->tok) : NULL;
+}
+
+// A parameter its function was made for (a type, a function): known while compiling, not passed.
+static int param_is_known(const Lw *w, const Sym *fn, const Node *p)
+{
+    return typed_param_is_type(w->t, fn, p) || typed_param_function(w->t, fn, p) != NULL;
 }
 
 static int is_word(Lw *w, uint32_t tok, const char *word)
@@ -1175,7 +1198,7 @@ static int is_word(Lw *w, uint32_t tok, const char *word)
 static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
 {
     VEC_PUSH(LOWER, &w->f.vars,
-             ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0, NULL}));
+             ((Var){.tok = tok, .type = type, .reg = reg, .mem = (uint8_t)mem, .mut = (uint8_t)mut, .own = (uint8_t)mem}));
     if (mut)
     {
         reg_mut(w, reg);
@@ -1706,8 +1729,15 @@ static void reach_one(Lw *w, uint32_t i, ReachCtx *rc)
     }
     w->f.m = w->fns.data[i].m;
     TypedMark mark = typed_enter(w->t, s);
+    memset(&w->f.vars, 0, sizeof(w->f.vars));
     for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
     {
+        Sym *given = typed_param_function(w->t, s, p); // `f(x)` in its body is a call to it
+        if (given)
+        {
+            var_push(w, p->tok, T_NONE, 0, 0, 0)->fn = given;
+            continue;
+        }
         if (p->Param.type && is_word(w, p->tok, "out"))
         {
             Sym *put = out_put_method(w, typed_param_type(w->t, s, p));
@@ -1715,6 +1745,7 @@ static void reach_one(Lw *w, uint32_t i, ReachCtx *rc)
         }
     }
     ast_walk(f->kid[1], reach_visit, rc);
+    memset(&w->f.vars, 0, sizeof(w->f.vars));
     typed_leave(w->t, mark);
 }
 
@@ -3059,25 +3090,52 @@ static unsigned write_visit(const Node *n, unsigned depth, void *ctx)
     return 0;
 }
 
-static int param_written(Lw *w, Sym *fn, const Node *p)
+static int body_writes(Lw *w, const Sym *fn, uint32_t tok)
 {
-    // a reference given beside it may reach the same struct (`both(a, &a)`): a copy is taken
-    for (const Node *q = typed_fn_params(w->t, fn); q; q = q->next)
-    {
-        if (q != p && !typed_param_is_type(w->t, fn, q) &&
-            type_kind(w->ts, typed_param_type(w->t, fn, q)) == T_PTR)
-        {
-            return 1;
-        }
-    }
     const Node *f = typed_fn_node(fn);
     if (!f->kid[1] || !f->kid[1]->Sig.body)
     {
         return 0;
     }
-    WriteScan a = {w, typed_mod(w->t, fn->unit), p->tok, 0};
+    WriteScan a = {w, typed_mod(w->t, fn->unit), tok, 0};
     ast_walk(f->kid[1]->Sig.body, write_visit, &a);
     return a.found;
+}
+
+// Is fn given a reference, by a parameter or by what a literal given to it captures?
+static int takes_reference(Lw *w, Sym *fn)
+{
+    for (const Node *q = typed_fn_params(w->t, fn); q; q = q->next)
+    {
+        if (!param_is_known(w, fn, q) && type_kind(w->ts, typed_param_type(w->t, fn, q)) == T_PTR)
+        {
+            return 1;
+        }
+    }
+    TypedHidden h;
+    for (uint32_t k = 0; typed_hidden(w->t, fn, k, &h); k++)
+    {
+        if (type_kind(w->ts, h.type) == T_PTR)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// May `held`, an immutable value in memory, be passed to fn's parameter `p` as it is? Not when fn
+// writes it, nor when a reference given beside it may reach the same memory (`both(a, &a)`): fn
+// takes a copy. A parameter this function was given beside a reference is apart from it already
+// (whoever called made that copy), so passing both on, as a loop over an array does, takes none.
+static int may_share(Lw *w, Sym *fn, const Node *p, const Var *held)
+{
+    if (body_writes(w, fn, p->tok))
+    {
+        return 0;
+    }
+    return !takes_reference(w, fn) ||
+           (held->param && !held->own && w->f.sym && takes_reference(w, w->f.sym) &&
+            !body_writes(w, w->f.sym, held->tok));
 }
 
 static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
@@ -3162,7 +3220,7 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
     int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
     for (const Node *p = params; p; p = p->next)
     {
-        if (typed_param_is_type(w->t, fn, p)) // `T: type` of a specialization: known, not passed
+        if (param_is_known(w, fn, p)) // `T: type`, `f: function(T)` of a specialization
         {
             a = a ? a->next : a;
             continue;
@@ -3188,7 +3246,7 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
             }
             Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
             shared = held && held->mem && !held->mut && held->type == pt &&
-                     !param_written(w, fn, p);
+                     may_share(w, fn, p, held);
         }
         if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
         {
@@ -3228,18 +3286,20 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         }
         args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0 || shared);
     }
-    // a literal's captures: the locals it reads, with the values they have at this call
-    uint32_t ctok;
-    TypeId cty;
-    for (uint32_t k = 0; (fn->flags & SYM_F_LITERAL) && typed_capture(w->t, fn, k, &ctok, &cty); k++)
+    // the captures of a literal, and of the literals given to fn: the locals they read, with the
+    // values they have at this call
+    TypedHidden h;
+    for (uint32_t k = 0; typed_hidden(w->t, fn, k, &h); k++)
     {
-        Var *held = var_find(w, ctok);
+        Var *held = var_hidden(w, &h);
         if (!held || n >= 60)
         {
             unsupported(w, "a capture this stage does not cover");
         }
-        free_args &= !is_mem(w, cty) && (type_kind(w->ts, cty) != T_PTR || (held->param && !held->mut && !held->own));
-        args[n++] = as_argument(w, var_value(w, held), cty, 0);
+        int on = held->passed && fn != h.lit; // passed on as it came: only the literal takes a copy
+        free_args &= on || (!is_mem(w, h.type) && (type_kind(w->ts, h.type) != T_PTR ||
+                                                   (held->param && !held->mut && !held->own)));
+        args[n++] = on ? held->reg : as_argument(w, var_value(w, held), h.type, 0);
     }
     for (uint32_t i = 0; i < n; i++)
     {
@@ -4188,7 +4248,7 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
         {
-            if (typed_param_is_type(w->t, w->f.sym, p)) // `T: type`: only `_` matches it
+            if (param_is_known(w, w->f.sym, p)) // `T: type`: only `_` matches it
             {
                 subs[ns++] = (Subject){0, T_NONE};
                 continue;
@@ -5271,7 +5331,7 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
                    (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
     for (const Node *p = params; p; p = p->next, reg++)
     {
-        if (typed_param_is_type(w->t, sym, p))
+        if (param_is_known(w, sym, p))
         {
             reg--; // (not passed)
             continue;
@@ -5340,18 +5400,15 @@ static void lower_function_in(Lw *w, uint32_t id)
     int is_sret = is_mem(w, ret) || sh.two;
     const Node *params = typed_fn_params(w->t, sym);
     uint32_t ncaps = 0;
+    TypedHidden h;
+    while (typed_hidden(w->t, sym, ncaps, &h))
     {
-        uint32_t ctok;
-        TypeId cty;
-        while ((sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, ncaps, &ctok, &cty))
-        {
-            ncaps++;
-        }
+        ncaps++;
     }
     int ntypes = 0;
     for (const Node *p = params; p; p = p->next)
     {
-        ntypes += typed_param_is_type(w->t, sym, p);
+        ntypes += param_is_known(w, sym, p);
     }
     uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) - ntypes + ncaps);
     if (nargs > 60)
@@ -5388,6 +5445,12 @@ static void lower_function_in(Lw *w, uint32_t id)
         {
             continue;
         }
+        Sym *given = typed_param_function(w->t, sym, p);
+        if (given)
+        {
+            var_push(w, p->tok, T_NONE, 0, 0, 0)->fn = given;
+            continue;
+        }
         if (!p->Param.type && !(sym->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
@@ -5406,13 +5469,13 @@ static void lower_function_in(Lw *w, uint32_t id)
         pv->own = 0;
         pv->param = 1;
     }
-    uint32_t ctok;
-    TypeId cty;
-    for (uint32_t k = 0; (sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, k, &ctok, &cty); k++)
+    for (uint32_t k = 0; typed_hidden(w->t, sym, k, &h); k++)
     {
-        Var *cv = var_push(w, ctok, cty, next++, is_mem(w, cty), 0); // a parameter after the declared
+        Var *cv = var_push(w, h.tok, h.type, next++, is_mem(w, h.type), 0); // after the declared
         cv->own = 0;
         cv->param = 1;
+        cv->cap_of = h.lit;
+        cv->passed = h.lit != sym;
     }
     Label miss;
     label_init(&miss);

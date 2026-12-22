@@ -154,6 +154,16 @@ Sym *spec_function_param(const Spec *sp, const Mod *home, const Node *param)
     return NULL;
 }
 
+uint32_t spec_nfunctions(const Spec *sp)
+{
+    return sp->g->nfn;
+}
+
+Sym *spec_function(const Spec *sp, uint32_t i)
+{
+    return sp->fns[i];
+}
+
 // `xs.len` of `xs: []T` in a specialization: the length it was made for (context.md §64). Read
 // in its body, or in its signature (`[xs.len]U`, the binding of the call that makes it).
 int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out)

@@ -121,6 +121,43 @@ int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok,
     return 0;
 }
 
+static int hidden_at(const Typed *t, const Sym *fn, uint32_t *index, TypedHidden *out)
+{
+    if (fn->flags & SYM_F_CAPTURES)
+    {
+        uint32_t k = 0;
+        for (; typed_capture(t, fn, k, &out->tok, &out->type); k++)
+        {
+            if (k == *index)
+            {
+                out->lit = fn;
+                return 1;
+            }
+        }
+        *index -= k;
+    }
+    const Spec *sp = spec_of(t->c, fn);
+    for (uint32_t i = 0; sp && i < spec_nfunctions(sp); i++)
+    {
+        if (hidden_at(t, spec_function(sp, i), index, out))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int typed_hidden(const Typed *t, const Sym *fn, uint32_t index, TypedHidden *out)
+{
+    return hidden_at(t, fn, &index, out);
+}
+
+Sym *typed_param_function(const Typed *t, const Sym *fn, const Node *param)
+{
+    const Spec *sp = spec_of(t->c, fn);
+    return sp ? spec_function_param(sp, mod_at(t->c->ms, fn->unit), param) : NULL;
+}
+
 int typed_fn_is_generic(const Typed *t, Sym *fn)
 {
     return !spec_of(t->c, fn) && fn_is_generic(t->c, fn);
@@ -128,10 +165,12 @@ int typed_fn_is_generic(const Typed *t, Sym *fn)
 
 TypedMark typed_enter(const Typed *t, const Sym *fn)
 {
-    TypedMark m = {t->c->spec_id, t->c->binding};
-    const Spec *sp = spec_of(t->c, fn);
-    t->c->spec_id = sp ? fn->spec : 0;
-    t->c->binding = sp;
+    TypedMark m = {t->c->spec_id, t->c->binding, t->c->in_body};
+    // (a literal's facts are those of the specialization it is written in)
+    uint32_t id = fn_is_literal(fn) ? fn->home_spec : fn->spec;
+    t->c->spec_id = id;
+    t->c->binding = id ? spec_by_id(t->c, id) : NULL;
+    t->c->in_body = 1; // (`[xs.len]U out`: the length it was made for)
     return m;
 }
 
@@ -139,6 +178,7 @@ void typed_leave(const Typed *t, TypedMark mark)
 {
     t->c->spec_id = mark.spec_id;
     t->c->binding = mark.binding;
+    t->c->in_body = mark.in_body;
 }
 
 TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok)
