@@ -16,6 +16,7 @@
 // The reach pass decides which functions are made before any is: a walk of the bodies from
 // `main` that finds the calls. Nothing else is lowered, and so nothing is emitted for it.
 #include "v3/mir/lower.h"
+#include <stdlib.h>
 
 #include "v3/base/diag.h"
 #include "v3/base/region.h"
@@ -205,6 +206,7 @@ typedef struct
     jmp_buf bail;
     const char *why;
     VEC(FnEntry) fns;
+    uint32_t *fh, fhcap; // 1 + the index of a function, by its symbol
     VEC(Global) globals;
     uint32_t bss_len;
     VEC(uint8_t) data;
@@ -1242,16 +1244,20 @@ static Val string_val(Lw *w, const Node *n)
 
 // ---- the functions the program holds ------------------------------------------------------------
 
+static uint32_t fn_slot(const Lw *w, const Sym *s)
+{
+    uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull >> 32) & (w->fhcap - 1);
+    while (w->fh[h] && w->fns.data[w->fh[h] - 1].sym != s)
+    {
+        h = (h + 1) & (w->fhcap - 1);
+    }
+    return h;
+}
+
 static uint32_t fn_index(Lw *w, Sym *s)
 {
-    for (uint32_t i = 0; i < w->fns.len; i++)
-    {
-        if (w->fns.data[i].sym == s)
-        {
-            return i;
-        }
-    }
-    return UINT32_MAX;
+    uint32_t at = w->fhcap ? w->fh[fn_slot(w, s)] : 0;
+    return at ? at - 1 : UINT32_MAX;
 }
 
 static uint32_t fn_add(Lw *w, Sym *s)
@@ -1262,6 +1268,23 @@ static uint32_t fn_add(Lw *w, Sym *s)
         return i;
     }
     VEC_PUSH(PROG, &w->fns, ((FnEntry){s, typed_mod(w->t, s->unit), {0}, 0}));
+    if (w->fns.len * 2 > w->fhcap)
+    {
+        free(w->fh);
+        w->fhcap = w->fhcap ? w->fhcap * 2 : 64;
+        w->fh = calloc(w->fhcap, sizeof(uint32_t));
+        for (uint32_t k = 0; k < w->fns.len; k++)
+        {
+            if (w->fns.data[k].sym)
+            {
+                w->fh[fn_slot(w, w->fns.data[k].sym)] = k + 1;
+            }
+        }
+    }
+    else
+    {
+        w->fh[fn_slot(w, s)] = w->fns.len;
+    }
     return w->fns.len - 1;
 }
 

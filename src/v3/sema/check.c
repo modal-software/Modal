@@ -93,7 +93,7 @@ static NodeInfo *info_slot(Ck *c, const Node *n, uint32_t spec, int add)
         c->info = REGION_ZNEW(CHECK, NodeInfo, c->info_cap);
     }
     uint32_t mask = c->info_cap - 1;
-    uint32_t i = (uint32_t)(((uintptr_t)n >> 4) * 0x9E3779B1u + spec * 0x85EBCA6Bu) & mask;
+    uint32_t i = (uint32_t)(((uintptr_t)n >> 3) + spec * 0x85EBCA6Bu) & mask; // (nodes near in memory stay near)
     while (c->info[i].node)
     {
         if (c->info[i].node == n && c->info[i].spec == spec)

@@ -1038,13 +1038,13 @@ static void imms_report(Ck *c)
     for (uint32_t k = 0; k < p->imms.len; k++)
     {
         const PwImm *f = &p->imms.data[k];
-        int dup = 0; // a body checked twice: once
-        for (uint32_t j = 0; j < k && !dup; j++)
+        int writes = pw_writes_immutable(p, f->callee, f->param, f->how);
+        int dup = 0; // a body checked twice: once (asked only of what is reported)
+        for (uint32_t j = 0; (writes || f->asks) && j < k && !dup; j++)
         {
             dup = p->imms.data[j].m == f->m && p->imms.data[j].name == f->name &&
                   p->imms.data[j].callee == f->callee;
         }
-        int writes = pw_writes_immutable(p, f->callee, f->param, f->how);
         if (dup || (!writes && !f->asks))
         {
             continue;

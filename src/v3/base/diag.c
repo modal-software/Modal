@@ -2,6 +2,7 @@
 #include "v3/base/diag.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 
 static const struct
 {
@@ -42,18 +43,42 @@ uint32_t diag_add_file(const char *name, const char *src, size_t len)
 
 void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
 {
+    static uint32_t *starts[MAX_FILES], count[MAX_FILES]; // where each line starts, made once per file
     const char *src = files[file].src;
-    uint32_t l = 1, line_start = 0;
-    for (uint32_t i = 0; i < offset && i < files[file].len; i++)
+    uint32_t len = (uint32_t)files[file].len;
+    if (!starts[file])
     {
-        if (src[i] == '\n')
+        uint32_t n = 1;
+        for (uint32_t i = 0; i < len; i++)
         {
-            l++;
-            line_start = i + 1;
+            n += src[i] == '\n';
+        }
+        starts[file] = malloc(n * sizeof(uint32_t));
+        starts[file][0] = 0;
+        count[file] = 1;
+        for (uint32_t i = 0; i < len; i++)
+        {
+            if (src[i] == '\n')
+            {
+                starts[file][count[file]++] = i + 1;
+            }
         }
     }
-    *line = l;
-    *col = offset - line_start + 1;
+    uint32_t lo = 0, hi = count[file];
+    while (hi - lo > 1)
+    {
+        uint32_t mid = lo + (hi - lo) / 2;
+        if (starts[file][mid] <= offset)
+        {
+            lo = mid;
+        }
+        else
+        {
+            hi = mid;
+        }
+    }
+    *line = lo + 1;
+    *col = offset - starts[file][lo] + 1;
 }
 
 static void print_text(const Diag *d)
