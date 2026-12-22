@@ -59,11 +59,24 @@ typedef struct
     // A fork (types_fork) reads the tables of the one it was made from. A type that is not there is
     // made in tables of its own, copied from those the first time: its id means nothing outside.
     uint8_t fork, own;
-    uint32_t shared_syms; // the ones before it are known by their tref
+    uint32_t shared_syms, shared_types; // the ones before these are everybody's
 } Types;
+
+// What a fork added, for the tables it was forked from: the types it made, by its own numbers.
+typedef struct
+{
+    const Type *types;
+    Sym *const *syms;
+    uint32_t ntypes, nsyms;
+} TypesLog;
 
 void types_init(Types *ts); // into REGION_CHECK
 void types_fork(Types *ts); // ts is a copy: from here on nothing it does is written to the original
+void types_take(const Types *fork, TypesLog *log); // what it added, copied out ...
+void types_drop(Types *fork);                      // ... and let go: it is as it was forked
+// The types of a log made in ts, which `base` was forked from: the number each has there, from
+// base->shared_types on (NULL: the same as in the fork).
+const TypeId *types_join(Types *ts, const TypesLog *log, uint32_t types0, uint32_t syms0);
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref);
 TypeId type_find(const Types *ts, TypeKind kind, uint32_t ref); // read only: T_NONE if never made
 TypeId type_sym(Types *ts, TypeKind kind, Sym *s); // a struct, function or type, by its symbol

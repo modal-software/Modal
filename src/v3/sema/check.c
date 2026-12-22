@@ -30,6 +30,7 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
     {
         return;
     }
+    ck_alone(c);
     if (!diag_is_warning(code))
     {
         // after 20 the rest are counted but not printed (v2's MAX_REPORTED): a mistake repeated
@@ -91,12 +92,21 @@ static uint32_t info_new(Ck *c)
     Region *r = &regions[REGION_INFO];
     if (!c->infos)
     {
+        region_slices(r, sizeof(NodeInfo)); // (a worker's part has its own place in the one table)
         c->infos = REGION_ZNEW(r, NodeInfo, 1); // (0 is none)
         c->node_at = (uint32_t *)region_base(&regions[REGION_NODEAT]);
         c->nodes = region_base(&regions[REGION_PARSE]);
         region_whole(&regions[REGION_NODEAT]);
     }
     return (uint32_t)(REGION_ZNEW(r, NodeInfo, 1) - c->infos);
+}
+
+void ck_info_start(Ck *c)
+{
+    if (!c->infos)
+    {
+        info_new(c);
+    }
 }
 
 static uint32_t spec_slot(const Ck *c, const Node *n, uint32_t spec)
@@ -110,17 +120,8 @@ static uint32_t spec_slot(const Ck *c, const Node *n, uint32_t spec)
     return i;
 }
 
-static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
+static void spec_put(Ck *c, const Node *n, uint32_t spec, uint32_t at)
 {
-    uint32_t i = c->spec_cap ? spec_slot(c, n, spec) : 0;
-    if (c->spec_cap && c->spec_at[i].node)
-    {
-        return &c->infos[c->spec_at[i].at];
-    }
-    if (!add)
-    {
-        return NULL;
-    }
     if ((c->spec_used + 1) * 2 > c->spec_cap)
     {
         SpecInfo *old = c->spec_at;
@@ -134,11 +135,34 @@ static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
                 c->spec_at[spec_slot(c, old[k].node, old[k].spec)] = old[k];
             }
         }
-        i = spec_slot(c, n, spec);
     }
     c->spec_used++;
-    c->spec_at[i] = (SpecInfo){n, spec, info_new(c)};
-    return &c->infos[c->spec_at[i].at];
+    c->spec_at[spec_slot(c, n, spec)] = (SpecInfo){n, spec, at};
+}
+
+void ck_info_beside(Ck *c, const Node *n, uint32_t at)
+{
+    spec_put(c, n, 0, at);
+}
+
+static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
+{
+    uint32_t i = c->spec_cap ? spec_slot(c, n, spec) : 0;
+    if (c->spec_cap && c->spec_at[i].node)
+    {
+        return &c->infos[c->spec_at[i].at];
+    }
+    if (!add)
+    {
+        return NULL;
+    }
+    uint32_t at = info_new(c);
+    spec_put(c, n, spec, at);
+    if (c->job)
+    {
+        job_beside(c, n, at);
+    }
+    return &c->infos[at];
 }
 
 // What is known of a node, in the specialization being checked (none: the node as written).
@@ -164,6 +188,10 @@ NodeInfo *ck_info(Ck *c, const Node *n, int add)
             return NULL;
         }
         *at = info_new(c);
+        if (c->job)
+        {
+            job_placed(c, (uint32_t)NODE_PLACE(c, n));
+        }
     }
     return &c->infos[*at];
 }
@@ -392,11 +420,7 @@ void ck_note_use(Ck *c, Sym *member)
 {
     if (mod_at(c->ms, member->unit)->domain != c->m->domain)
     {
-        member->flags |= SYM_F_PUBLIC;
-        if (c->ms->audit && !mod_at(c->ms, member->unit)->provided)
-        {
-            VEC_PUSH(CHECK, &c->ms->uses, ((DomainUse){member, c->m->domain}));
-        }
+        module_use(c->ms, member, mod_at(c->ms, member->unit)->provided ? UINT32_MAX : c->m->domain);
     }
 }
 
@@ -1993,6 +2017,7 @@ static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
     Sym *m = st ? scope_find(st->members, c->m->unit.src + t->start, t->len) : NULL;
     if (m && m->kind == SYM_METHOD)
     {
+        ck_alone(c); // (the tree is written)
         Node *sel = node_make(AST_Selector, fn->tok, recv, NULL);
         value->Call.callee = sel; // `grow(bytes)` becomes `bytes.grow()`
         value->Call.args = NULL;
@@ -3138,8 +3163,16 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         TypeId made = check_expr(c, body);
         if (sym)
         {
-            sym->vtype = made == T_INT_LIT ? T_INT : made == T_NONE ? T_VOID : made;
-            sym->vstate = 2;
+            TypeId t = made == T_INT_LIT ? T_INT : made == T_NONE ? T_VOID : made;
+            if (c->job)
+            {
+                job_result(c, sym, t);
+            }
+            else
+            {
+                sym->vtype = t;
+                sym->vstate = 2;
+            }
         }
         TypeId declared = c->ret;
         c->ret = made; // (what it views of its parameters is its function's, as a `return` of it)
@@ -3447,15 +3480,22 @@ static void check_body_decl(Ck *c, Node *decl, Sym *enclosing)
     }
 }
 
+void check_body(Ck *c, Node *decl)
+{
+    check_body_decl(c, decl, NULL);
+}
+
+// Is there anything check_body does with it?
+int has_body(const Node *d)
+{
+    return d->kind == AST_MethodDecl || d->kind == AST_StructDecl ||
+           (d->kind == AST_Define && d->Define.value->kind == AST_FnLit);
+}
+
 // ---- the order bodies are checked in ------------------------------------------------------------
 //
 // A function's body after the functions it calls: what a body calls is read from its tokens (a
 // name followed by `(`) and, when the name is a function of the file, that one is placed first.
-
-typedef struct
-{
-    uint32_t i, t, to, chain;
-} OrderFrame;
 
 static uint32_t text_hash(const char *p, size_t n)
 {
@@ -3473,20 +3513,96 @@ static int is_function_decl(const Node *d)
            (d->kind == AST_Define && d->Define.value && d->Define.value->kind == AST_FnLit);
 }
 
-static uint32_t body_order(Ck *c, Node ***out)
+// The functions of the unit by name: what a lookup compares is in the entry, so a name that is not
+// there, or is found, costs one place of memory and its text.
+typedef struct
+{
+    uint32_t hash, start, len;
+    uint32_t first; // 1 + the first declaration of the name (0: free)
+} OrderName;
+
+typedef struct
+{
+    const uint32_t *to; // the first declaration of each name its body calls, in order
+    uint32_t n;
+} OrderCalls;
+
+typedef struct
+{
+    const Mod *m;
+    Node **decls;
+    uint32_t n, mask;
+    const OrderName *names;
+    OrderCalls *calls;
+} Order;
+
+static OrderName *order_name(OrderName *names, uint32_t mask, const char *src, const Token *t)
+{
+    uint32_t h = text_hash(src + t->start, t->len);
+    OrderName *e = &names[h & mask];
+    while (e->first && !(e->hash == h && e->len == t->len && !memcmp(src + e->start, src + t->start, t->len)))
+    {
+        e = e == &names[mask] ? names : e + 1;
+    }
+    e->hash = e->first ? e->hash : h; // (a free entry: the caller may take it)
+    return e;
+}
+
+static void calls_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    (void)worker;
+    const Order *o = ctx;
+    if (!is_function_decl(o->decls[i]))
+    {
+        return;
+    }
+    const char *src = o->m->unit.src;
+    uint32_t end = i + 1 < o->n ? o->decls[i + 1]->tok : UINT32_MAX;
+    uint32_t kept[32], n = 0, cap = 32, *to = kept;
+    const Token *t = ck_tok(o->m, o->decls[i]->tok + 1);
+    for (uint32_t at = o->decls[i]->tok + 1; at < end && t->kind != TOK_EOF; at++, t++)
+    {
+        if (t->kind != TOK_IDENTIFIER || at + 1 >= end || t[1].kind != TOK_LPAREN)
+        {
+            continue;
+        }
+        uint32_t h = text_hash(src + t->start, t->len);
+        const OrderName *e = &o->names[h & o->mask];
+        while (e->first && !(e->hash == h && e->len == t->len && !memcmp(src + e->start, src + t->start, t->len)))
+        {
+            e = e == &o->names[o->mask] ? o->names : e + 1;
+        }
+        if (!e->first)
+        {
+            continue;
+        }
+        if (n == cap)
+        {
+            uint32_t *more = REGION_NEW(CHECK, uint32_t, 2 * (size_t)cap);
+            to = memcpy(more, to, n * sizeof(uint32_t));
+            cap *= 2;
+        }
+        to[n++] = e->first - 1;
+    }
+    if (n)
+    {
+        o->calls[i] = (OrderCalls){memcpy(REGION_NEW(CHECK, uint32_t, n), to, n * sizeof(uint32_t)), n};
+    }
+}
+
+uint32_t body_order(Ck *c, Node ***out)
 {
     const Mod *m = c->m;
     uint32_t n = (uint32_t)count_list(m->unit.root->Module.decls);
     Node **decls = REGION_NEW(CHECK, Node *, n + 1), **placed = REGION_NEW(CHECK, Node *, n + 1);
-    uint8_t *state = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    uint32_t *next = REGION_ZNEW(CHECK, uint32_t, n + 1),
-             *last = REGION_ZNEW(CHECK, uint32_t, n + 1);
+    uint32_t *next = REGION_ZNEW(CHECK, uint32_t, n + 1); // 1 + the next declaration of its name
+    uint32_t *last = REGION_NEW(CHECK, uint32_t, n + 1);  // (of a name's first)
     uint32_t cap = 16;
     while (cap < n * 2 + 2)
     {
         cap *= 2;
     }
-    uint32_t *slot = REGION_ZNEW(CHECK, uint32_t, cap); // 1 + the first declaration of a name
+    OrderName *names = REGION_ZNEW(CHECK, OrderName, cap);
     uint32_t i = 0;
     for (Node *d = m->unit.root->Module.decls; d; d = d->next, i++)
     {
@@ -3496,95 +3612,58 @@ static uint32_t body_order(Ck *c, Node ***out)
             continue;
         }
         const Token *t = ck_tok(m, d->tok);
-        uint32_t k = text_hash(m->unit.src + t->start, t->len) & (cap - 1);
-        while (slot[k])
+        OrderName *e = order_name(names, cap - 1, m->unit.src, t);
+        if (e->first) // another definition of the name: chained after the last
         {
-            const Token *f = ck_tok(m, decls[slot[k] - 1]->tok);
-            if (f->len == t->len && !memcmp(m->unit.src + f->start, m->unit.src + t->start, t->len))
-            {
-                break; // another definition of the name: chained after the last
-            }
-            k = (k + 1) & (cap - 1);
-        }
-        if (slot[k])
-        {
-            uint32_t first = slot[k] - 1;
-            next[last[first] - 1] = i + 1;
-            last[first] = i + 1;
+            next[last[e->first - 1]] = i + 1;
         }
         else
         {
-            slot[k] = i + 1;
-            last[i] = i + 1;
+            e->start = t->start, e->len = t->len, e->first = i + 1;
         }
+        last[e->first - 1] = i;
     }
-    OrderFrame *stack = REGION_NEW(CHECK, OrderFrame, n + 1);
+    Order o = {m, decls, n, cap - 1, names, REGION_ZNEW(CHECK, OrderCalls, n + 1)};
+    tear_run(c->tear, n, 64, calls_job, &o);
+    struct
+    {
+        uint32_t i, at, chain; // the declaration, its next call, the next definition of the last one
+    } *stack = region_alloc(CHECK, (n + 1) * sizeof *stack, _Alignof(uint32_t));
+    uint8_t *seen = REGION_ZNEW(CHECK, uint8_t, n + 1);
     uint32_t nout = 0;
     for (uint32_t root = 0; root < n; root++)
     {
-        if (state[root])
+        if (seen[root])
         {
             continue;
         }
+        seen[root] = 1;
         uint32_t sp = 0;
-#define PUSH(idx)                                                                                  \
-    do                                                                                             \
-    {                                                                                              \
-        OrderFrame *f_ = &stack[sp++];                                                             \
-        state[idx] = 1;                                                                            \
-        f_->i = (idx);                                                                             \
-        f_->chain = 0;                                                                             \
-        f_->t = f_->to = 0;                                                                        \
-        if (is_function_decl(decls[idx]))                                                          \
-        {                                                                                          \
-            f_->t = decls[idx]->tok + 1;                                                           \
-            f_->to = (idx) + 1 < n ? decls[(idx) + 1]->tok : UINT32_MAX;                           \
-        }                                                                                          \
-    } while (0)
-        PUSH(root);
+        stack[sp].i = root, stack[sp].at = stack[sp].chain = 0, sp++;
         while (sp)
         {
-            OrderFrame *f = &stack[sp - 1];
-            if (f->chain)
+            uint32_t me = stack[sp - 1].i, to;
+            if (stack[sp - 1].chain)
             {
-                uint32_t k = f->chain;
-                f->chain = next[k - 1];
-                if (!state[k - 1])
-                {
-                    PUSH(k - 1);
-                }
+                to = stack[sp - 1].chain - 1;
+            }
+            else if (stack[sp - 1].at < o.calls[me].n)
+            {
+                to = o.calls[me].to[stack[sp - 1].at++];
+            }
+            else
+            {
+                placed[nout++] = decls[me];
+                sp--;
                 continue;
             }
-            if (f->t < f->to)
+            stack[sp - 1].chain = next[to];
+            if (!seen[to])
             {
-                uint32_t t = f->t++;
-                const Token *k = ck_tok(m, t);
-                if (k->kind == TOK_EOF)
-                {
-                    f->t = f->to;
-                }
-                else if (k->kind == TOK_IDENTIFIER && t + 1 < f->to &&
-                         ck_tok(m, t + 1)->kind == TOK_LPAREN)
-                {
-                    uint32_t h = text_hash(m->unit.src + k->start, k->len);
-                    for (uint32_t s = h & (cap - 1); slot[s]; s = (s + 1) & (cap - 1))
-                    {
-                        const Token *g = ck_tok(m, decls[slot[s] - 1]->tok);
-                        if (g->len == k->len &&
-                            !memcmp(m->unit.src + g->start, m->unit.src + k->start, k->len))
-                        {
-                            f->chain = slot[s];
-                            break;
-                        }
-                    }
-                }
-                continue;
+                seen[to] = 1;
+                stack[sp].i = to, stack[sp].at = stack[sp].chain = 0, sp++;
             }
-            state[f->i] = 2;
-            placed[nout++] = decls[f->i];
-            sp--;
         }
-#undef PUSH
     }
     *out = placed;
     return nout;
@@ -3902,9 +3981,10 @@ static void late_units(Ck *c)
     c->out = out_was;
 }
 
-int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
+int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
 {
     Ck *c = check_new(ms);
+    c->tear = tear;
     *checked = c;
     uint32_t n = ms->mods.len;
     c->units_done = n;
@@ -3977,21 +4057,17 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Ck **checked)
         c->errors = errors_was;
     }
     ptime_mark("std_bodies");
+    Mod **units = REGION_NEW(CHECK, Mod *, norder + 1);
+    uint32_t nunits = 0;
     for (uint32_t k = 0; k < norder; k++)
     {
         Mod *m = mod_at(ms, order[k]);
-        if (m->broken || m->in_std || !m->unit.root)
+        if (!m->broken && !m->in_std && m->unit.root)
         {
-            continue;
-        }
-        begin_unit(c, m);
-        Node **decls;
-        uint32_t nd = body_order(c, &decls);
-        for (uint32_t i = 0; i < nd; i++)
-        {
-            check_body_decl(c, decls[i], NULL);
+            units[nunits++] = m;
         }
     }
+    bodies_check(c, units, nunits);
     ptime_mark("bodies");
     late_units(c);
     ptime_mark("late_units");

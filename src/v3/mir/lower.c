@@ -1786,7 +1786,7 @@ static void reach_from(Lw *w, uint32_t first, LowerJobs *jobs, Tear *tear)
         }
         jobs->first = first;
         jobs->found = region_zalloc(LOWER, n * sizeof(*jobs->found), 8);
-        typed_freeze(1);
+        typed_freeze(first ? 1 : 2);
         tear_run(tear, n, 32, reach_job, jobs);
         typed_freeze(0);
         for (uint32_t i = 0; i < n; i++)

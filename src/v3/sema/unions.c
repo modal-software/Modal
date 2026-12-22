@@ -403,6 +403,7 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
             return type_sym(&c->ts, T_STRUCT, u->made);
         }
     }
+    ck_alone(c);
     for (uint32_t i = 0; i < c->anon_unions.len; i++)
     {
         if (c->anon_unions.data[i]->tn == tn)

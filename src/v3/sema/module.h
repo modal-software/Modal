@@ -85,7 +85,8 @@ struct ModuleSet
     VEC(EachMade *) each;
     VEC(Mod *) mods;
     uint8_t audit;           // --audit: record what each domain uses of another
-    int frozen; // the check is over and several threads read this: nothing is noted
+    int frozen; // several threads read this: a fork of the set notes nothing (1: the check is over), or
+                // notes the uses of the body it checks, whatever is known of them (2: jobs.c)
     VEC(DomainUse) uses;
     VEC(Domain) domains;
     PosIndex by_path, by_inode, domain_by_path;
@@ -135,6 +136,8 @@ static inline Mod *mod_at(const ModuleSet *ms, uint32_t id)
     return ms->mods.data[id];
 }
 
+// `s` is used from another domain (`domain`; UINT32_MAX: from where is not listed): it is public.
+void module_use(ModuleSet *ms, Sym *s, uint32_t domain);
 // The member `name_tok` (a token of module `m`) of what the chain `base` leads to; NULL if none.
 Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok);
 int module_chain_known(ModuleSet *ms, Mod *m, const Node *base); // its members can be listed

@@ -3,6 +3,7 @@
 #ifndef MODAL_V3_CHECK_H
 #define MODAL_V3_CHECK_H
 
+#include "tear/tear.h"
 #include "v3/sema/module.h"
 
 // What stage 3a does not cover, by what the tree holds (docs/v3.md §7): a program that has one is
@@ -46,6 +47,6 @@ void classify_print(uint32_t mask);
 // With --sig (sig 1), the contract is printed after; with --audit (sig 2), std's bodies are checked (in
 // silence) for the effects they bring in, and nothing is printed. *checked is the checker: what typed_open reads.
 typedef struct Ck Ck;
-int check_set(ModuleSet *ms, uint32_t *out_mask, int sig, Ck **checked);
+int check_set(ModuleSet *ms, uint32_t *out_mask, int sig, Tear *tear, Ck **checked);
 
 #endif

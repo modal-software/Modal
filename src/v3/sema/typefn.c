@@ -93,6 +93,7 @@ static Sym *make(Ck *c, Mod *at, uint32_t tok, Sym *fn, const TypeId *types, uin
         }
         return NULL;
     }
+    ck_alone(c);
     Node *body = decl->TypefnDecl.body;
     Node *sd = new_StructDecl(fn->tok, body->TypeStruct.members);
     sd->aux = body->aux;

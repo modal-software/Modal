@@ -449,7 +449,7 @@ static ErrorArm error_arm(Ck *c, const Node *pat, uint64_t *id)
 
 // A match or stage that is an arm's whole result was parsed as a statement (MATCH_STATEMENT: it
 // may give nothing); in a match that is a value, it is the arm's value, and so are its own arms.
-static void arm_stages_are_values(Node *m)
+static void arm_stages_are_values(Ck *c, Node *m)
 {
     if (m->aux & MATCH_STATEMENT)
     {
@@ -458,8 +458,9 @@ static void arm_stages_are_values(Node *m)
     for (Node *arm = m->Match.arms; arm; arm = arm->next)
     {
         Node *r = arm->Arm.result;
-        if (r->kind == AST_Match)
+        if (r->kind == AST_Match && (r->aux & MATCH_STATEMENT))
         {
+            job_writes(c, &r->aux);
             r->aux &= (uint16_t)~MATCH_STATEMENT;
         }
     }
@@ -471,7 +472,7 @@ TypeId check_error_match(Ck *c, Node *m)
 {
     TypeId arm_want = c->arm_want;
     c->arm_want = T_NONE;
-    arm_stages_are_values(m);
+    arm_stages_are_values(c, m);
     Node *subject = m->Match.subject;
     const Node *saved = c->handled;
     c->handled = subject; // the stage takes the call's error
@@ -730,7 +731,7 @@ TypeId check_match(Ck *c, Node *m)
 {
     TypeId arm_want = c->arm_want;
     c->arm_want = T_NONE;
-    arm_stages_are_values(m);
+    arm_stages_are_values(c, m);
     TypeId types[16];
     const Node *params[16];
     int ns = match_subjects(c, m, types, params, 16);
@@ -1143,6 +1144,7 @@ static int array_like(Ck *c, TypeId t)
 // first asked for: a value of type t reaches it by a stage, `xs.(each(f))`. NULL if there is none.
 static Sym *std_function_in(Ck *c, const char *file, uint32_t tok)
 {
+    ck_alone(c);
     Mod *m = module_std_file(c->ms, file);
     const Token *name = ck_tok(c->m, tok);
     Sym *s = m ? scope_find(m->r.scope, c->m->unit.src + name->start, name->len) : NULL;

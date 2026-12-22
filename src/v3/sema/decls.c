@@ -7,13 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-int ck_tok_is(const Mod *m, uint32_t tok, const char *word)
-{
-    const Token *t = ck_tok(m, tok);
-    size_t n = strlen(word);
-    return t->len == n && memcmp(m->unit.src + t->start, word, n) == 0;
-}
-
 static int is_self_tok(const Mod *m, uint32_t tok)
 {
     return ck_tok_is(m, tok, "self");
@@ -71,8 +64,8 @@ const Node *fn_node(const Sym *fn)
 
 const char *fn_name(const Sym *s)
 {
-    static char buf[4][128];
-    static unsigned k;
+    static _Thread_local char buf[4][128];
+    static _Thread_local unsigned k;
     char *b = buf[k++ & 3];
     snprintf(b, 128, "%.*s", (int)s->len, s->name);
     return b;
@@ -373,7 +366,14 @@ TypeId param_type(Ck *c, Mod *home, const Node *param, Sym *owner, int loud)
     return type_make(&c->ts, T_PTR, t);
 }
 
+static int generic_read(Ck *c, Sym *fn);
+
 int fn_is_generic(Ck *c, Sym *fn)
+{
+    return fn->generic ? fn->generic == 2 : generic_read(c, fn);
+}
+
+static int generic_read(Ck *c, Sym *fn)
 {
     Mod *home = home_of(c, fn);
     const Spec *saved = c->binding;
@@ -416,6 +416,10 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
     {
         // `(k: u64): k * limit`: the expression's type, once its body is checked
+        if (fn->vstate != 2)
+        {
+            ck_alone(c); // (it may be: another job's)
+        }
         return fn->vstate == 2 ? fn->vtype : T_NONE;
     }
     const Spec *saved = c->binding;

@@ -6,6 +6,9 @@
 #include "v3/sema/layout.h"
 #include "v3/sema/typed.h"
 #include "v3/sema/types.h"
+#include "tear/tear.h"
+
+#include <string.h>
 
 #define CHECK (&regions[REGION_CHECK])
 
@@ -208,6 +211,8 @@ struct Ck
     struct CtStore *ct;
     // domain configuration read once per module
     uint32_t depth;
+    Tear *tear;           // who runs the jobs
+    struct BodyWork *job; // this is the fork of a worker, checking a body as a job (jobs.c); NULL: alone
 };
 
 typedef enum
@@ -232,7 +237,14 @@ static inline const Token *ck_tok(const Mod *m, uint32_t tok)
 {
     return tok_at(m->unit.toks, tok);
 }
-int ck_tok_is(const Mod *m, uint32_t tok, const char *word);
+// Is the token this word? (here, so that the length and the comparison of a word written in the
+// call are known while compiling: a few bytes at once, no call)
+static inline __attribute__((always_inline)) int ck_tok_is(const Mod *m, uint32_t tok, const char *word)
+{
+    const Token *t = ck_tok(m, tok);
+    size_t n = strlen(word);
+    return t->len == n && memcmp(m->unit.src + t->start, word, n) == 0;
+}
 
 // ---- node table
 NodeInfo *ck_info(Ck *c, const Node *n, int add);
@@ -443,6 +455,28 @@ void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's modu
 int ct_find(const Ck *c, const Sym *s, TypedConst *out); // a value computed (typed_const)
 // a limit of build.modal (std's `build.limit`) computed: its domain's name and what it allows (FX_ bits)
 int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed);
+
+// ---- the bodies as jobs (jobs.c)
+// What comes next writes, or asks, what is not settled while the jobs run: a job gives its body up
+// here (it does not return), and the body is checked again in its turn, alone.
+void ck_alone(Ck *c);
+void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods); // units in order, callees' first
+void job_writes(Ck *c, uint16_t *at); // the tree of the body is about to be written here: put back if it is given up
+void job_result(Ck *c, Sym *fn, TypeId t);
+void job_placed(Ck *c, uint32_t place);
+void job_beside(Ck *c, const Node *n, uint32_t at);
+// check.c
+void ck_info_start(Ck *c);
+void ck_info_beside(Ck *c, const Node *n, uint32_t at); // infos[at] is n's, a node a worker made
+void check_body(Ck *c, Node *decl);
+int has_body(const Node *decl);
+uint32_t body_order(Ck *c, Node ***out);
+void generic_ahead(Ck *c, Sym *fn); // generic.c: is fn made once per type? found, and kept in it
+// a job's facts of the call graph: taken, let go, joined (num: the numbers of its functions)
+typedef struct FxLog FxLog;
+const FxLog *fx_take(Ck *c);
+void fx_drop(Ck *c);
+uint32_t *fx_join(Ck *c, const FxLog *l); // (in REGION_LOWER: the caller lets it go)
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

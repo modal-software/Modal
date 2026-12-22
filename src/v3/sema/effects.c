@@ -92,6 +92,7 @@ struct Fx
     VEC(FxArena) arenas;
     VEC(FxWhere) where;
     VEC(FxLimit) limits;
+    uint32_t *slot, slots; // (a job's) by the function's address: 1 + its number in this body
     uint32_t facts;  // noted so far
     uint32_t closed; // the facts the closure was made from
     // the closure
@@ -120,9 +121,45 @@ static Fx *fx_of(Ck *c)
     return c->fx;
 }
 
+// In a job the numbers are of its body alone, in the order it meets the functions: the symbol is
+// everybody's, so they are not written there.
+static uint32_t *fn_slot_of(const Fx *x, const Sym *fn)
+{
+    uint32_t i = (uint32_t)(((uintptr_t)fn >> 4) * 0x9E3779B1u) >> 8 & (x->slots - 1);
+    while (x->slot[i] && x->fns.data[x->slot[i] - 1].sym != fn)
+    {
+        i = (i + 1) & (x->slots - 1);
+    }
+    return &x->slot[i];
+}
+
+static uint32_t fn_number_in_job(Fx *x, Sym *fn)
+{
+    if (2 * (x->fns.len + 1) > x->slots)
+    {
+        x->slots = x->slots ? 2 * x->slots : 64;
+        x->slot = REGION_ZNEW(CHECK, uint32_t, x->slots);
+        for (uint32_t i = 0; i < x->fns.len; i++)
+        {
+            *fn_slot_of(x, x->fns.data[i].sym) = i + 1;
+        }
+    }
+    uint32_t *at = fn_slot_of(x, fn);
+    if (!*at)
+    {
+        VEC_PUSH(CHECK, &x->fns, ((FxFn){fn, 0, 0, 0}));
+        *at = x->fns.len;
+    }
+    return *at - 1;
+}
+
 static uint32_t fn_number(Ck *c, Sym *fn)
 {
     Fx *x = fx_of(c);
+    if (c->job)
+    {
+        return fn_number_in_job(x, fn);
+    }
     if (!fn->fx)
     {
         VEC_PUSH(CHECK, &x->fns, ((FxFn){fn, 0, 0, 0}));
@@ -223,6 +260,85 @@ void fx_note(Ck *c, int fx, uint32_t tok)
                  ((FxWhere){fn_number(c, c->fn), (uint8_t)fx, c->m, ck_tok(c->m, tok)->start}));
         x->facts++;
     }
+}
+
+// ---- the facts of a body checked by a job: taken from its fork, joined to the graph in the order
+// of the bodies, which gives the functions the numbers they would have had
+struct FxLog
+{
+    const FxFn *fns;
+    const FxEdge *edges;
+    const FxId *ids;
+    const FxMatch *matches;
+    const FxArena *arenas;
+    const FxWhere *where;
+    uint32_t nfns, nedges, nids, nmatches, narenas, nwhere;
+};
+
+const FxLog *fx_take(Ck *c)
+{
+    const Fx *x = fx_of(c);
+    FxLog *l = REGION_NEW(CHECK, FxLog, 1);
+    *l = (FxLog){.nfns = x->fns.len, .nedges = x->edges.len, .nids = x->ids.len,
+                 .nmatches = x->matches.len, .narenas = x->arenas.len, .nwhere = x->where.len};
+    l->fns = VEC_COPY(CHECK, &x->fns);
+    l->edges = VEC_COPY(CHECK, &x->edges);
+    l->ids = VEC_COPY(CHECK, &x->ids);
+    l->matches = VEC_COPY(CHECK, &x->matches);
+    l->arenas = VEC_COPY(CHECK, &x->arenas);
+    l->where = VEC_COPY(CHECK, &x->where);
+    return l;
+}
+
+void fx_drop(Ck *c)
+{
+    Fx *x = fx_of(c);
+    if (x->fns.len)
+    {
+        memset(x->slot, 0, x->slots * sizeof(uint32_t));
+    }
+    x->fns.len = x->edges.len = x->ids.len = x->matches.len = x->arenas.len = x->where.len = 0;
+}
+
+uint32_t *fx_join(Ck *c, const FxLog *l)
+{
+    Fx *x = fx_of(c);
+    uint32_t *num = REGION_NEW(&regions[REGION_LOWER], uint32_t, l->nfns + 1);
+    for (uint32_t i = 0; i < l->nfns; i++)
+    {
+        num[i] = fn_number(c, l->fns[i].sym);
+        x->fns.data[num[i]].flags |= l->fns[i].flags;
+        x->fns.data[num[i]].panics |= l->fns[i].panics;
+    }
+    for (uint32_t i = 0; i < l->nwhere; i++)
+    {
+        FxWhere w = l->where[i];
+        w.fn = num[w.fn];
+        if (!(x->fns.data[w.fn].own & w.fx))
+        {
+            x->fns.data[w.fn].own |= w.fx;
+            VEC_PUSH(CHECK, &x->where, w);
+        }
+    }
+    for (uint32_t i = 0; i < l->nedges; i++)
+    {
+        const FxEdge *e = &l->edges[i];
+        VEC_PUSH(CHECK, &x->edges, ((FxEdge){num[e->from], num[e->to], e->flags}));
+    }
+    for (uint32_t i = 0; i < l->nids; i++)
+    {
+        VEC_PUSH(CHECK, &x->ids, ((FxId){num[l->ids[i].fn], l->ids[i].id, l->ids[i].name}));
+    }
+    for (uint32_t i = 0; i < l->nmatches; i++)
+    {
+        VEC_PUSH(CHECK, &x->matches, l->matches[i]);
+    }
+    for (uint32_t i = 0; i < l->narenas; i++)
+    {
+        VEC_PUSH(CHECK, &x->arenas, l->arenas[i]);
+    }
+    x->facts++;
+    return num;
 }
 
 static void fx_close(Ck *c);
@@ -498,6 +614,7 @@ static void components(Fx *x)
 // made again only when facts were noted since.
 static void fx_close(Ck *c)
 {
+    ck_alone(c); // (a job's graph is of its body alone: what another one can do is not in it)
     Fx *x = fx_of(c);
     if (x->closed == x->facts)
     {
@@ -759,6 +876,7 @@ static void errors_finish(Ck *c)
 // the views' side): kept with its place, said in fx_finish.
 void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1)
 {
+    ck_alone(c);
     VEC_PUSH(CHECK, &fx_of(c)->late, ((FxLate){c->m, code, tok, {a0, a1, NULL, NULL}}));
 }
 

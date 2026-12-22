@@ -95,6 +95,71 @@ static uint32_t vw_chain(Vw *w, uint32_t before, VwCond k)
     return w->link_index[h];
 }
 
+// ---- what a job's body views and keeps, joined to the program's (effects.c: fx_join)
+
+struct VwLog
+{
+    const VwLink *links;
+    const VwFact *facts;
+    const VwEsc *esc;
+    uint32_t nlinks, nfacts, nesc;
+};
+
+const VwLog *vw_take(Ck *c)
+{
+    const Vw *w = vw_of(c);
+    if (!(w->facts.len | w->esc.len)) // (a chain nothing kept speaks of is not needed)
+    {
+        return NULL;
+    }
+    VwLog *l = REGION_NEW(CHECK, VwLog, 1);
+    *l = (VwLog){.nlinks = w->links.len, .nfacts = w->facts.len, .nesc = w->esc.len};
+    l->links = VEC_COPY(CHECK, &w->links);
+    l->facts = VEC_COPY(CHECK, &w->facts);
+    l->esc = VEC_COPY(CHECK, &w->esc);
+    return l;
+}
+
+void vw_drop(Ck *c)
+{
+    Vw *w = vw_of(c);
+    if (w->links.len)
+    {
+        memset(w->link_index, 0, w->link_cap * sizeof(uint32_t));
+    }
+    w->links.len = w->facts.len = w->esc.len = w->t.len = w->caps.len = 0;
+    w->owner = NULL;
+}
+
+void vw_join(Ck *c, const VwLog *l, const uint32_t *num)
+{
+    if (!l)
+    {
+        return;
+    }
+    Vw *w = vw_of(c);
+    uint32_t *chain = REGION_NEW(&regions[REGION_LOWER], uint32_t, l->nlinks + 1);
+    chain[0] = 0;
+    for (uint32_t i = 0; i < l->nlinks; i++)
+    {
+        VwCond k = l->links[i].k;
+        k.fn = num[k.fn];
+        chain[i + 1] = vw_chain(w, chain[l->links[i].before], k);
+    }
+    for (uint32_t i = 0; i < l->nfacts; i++)
+    {
+        VwFact f = l->facts[i];
+        f.fn = num[f.fn], f.calls = chain[f.calls];
+        VEC_PUSH(CHECK, &w->facts, f);
+    }
+    for (uint32_t i = 0; i < l->nesc; i++)
+    {
+        VwEsc e = l->esc[i];
+        e.sfn = e.store ? num[e.sfn] : e.sfn, e.calls = chain[e.calls];
+        VEC_PUSH(CHECK, &w->esc, e);
+    }
+}
+
 // The calls of a chain, the innermost first (out: VW_MAXC of them). Returns how many.
 int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out)
 {

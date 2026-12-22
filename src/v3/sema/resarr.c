@@ -141,6 +141,7 @@ static TypeId inferred_result(Ck *c, Sym *fn)
             return c->results.data[i].busy ? T_NONE : c->results.data[i].type;
         }
     }
+    ck_alone(c);
     uint32_t slot = c->results.len;
     VEC_PUSH(CHECK, &c->results, ((ResultSlot){fn, T_NONE, 1}));
     const Mod *home = mod_at(c->ms, fn->unit);

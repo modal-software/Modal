@@ -49,6 +49,7 @@ static int vw_carries(Ck *c, TypeId t)
         {
             return 1;
         }
+        ck_alone(c);
         st->carries = 1; // (one that holds itself by value: an error of its own)
         Mod *home = mod_at(c->ms, st->unit);
         int carries = 0, known = 1;
@@ -413,6 +414,7 @@ TypeId check_runtime_array(Ck *c, Node *n)
     if (elem != T_NONE)
     {
         // its memory is std/local.modal's local_take and local_give, which no import names
+        ck_alone(c);
         Mod *lm = module_std_file(c->ms, "local");
         Sym *take = lm ? scope_find(lm->r.scope, "local_take", 10) : NULL;
         Sym *give = lm ? scope_find(lm->r.scope, "local_give", 10) : NULL;

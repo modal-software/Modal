@@ -358,11 +358,25 @@ GenericInfo *generic_of(Ck *c, Sym *fn)
     {
         return fn->gen >= 2 ? c->generics.data[fn->gen - 2] : NULL;
     }
+    ck_alone(c);
     const Spec *saved = c->binding;
     c->binding = NULL; // (the function as written)
     GenericInfo *g = generic_find(c, fn);
     c->binding = saved;
     return g;
+}
+
+void generic_ahead(Ck *c, Sym *fn)
+{
+    int generic = fn_is_generic(c, fn);
+    if (!fn->gen)
+    {
+        const Spec *saved = c->binding;
+        c->binding = NULL;
+        generic_find(c, fn);
+        c->binding = saved;
+    }
+    fn->generic = generic ? 2 : 1;
 }
 
 static GenericInfo *generic_find(Ck *c, Sym *fn)
@@ -492,6 +506,7 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             return NULL;
         }
     }
+    ck_alone(c); // (the list is everybody's)
     VEC_PUSH(CHECK, &c->generics, g);
     fn->gen = 1 + c->generics.len; // 2 + its index
     return g;
@@ -674,6 +689,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
             return s->fn;
         }
     }
+    ck_alone(c);
     for (uint32_t i = 0; i < c->specs.len && g->applies; i++)
     {
         if (c->specs.data[i]->of == fn && home_of_fn(c, fn)->in_std)
@@ -707,6 +723,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     *made = *fn;
     made->fx = 0;
     made->gen = 1;
+    made->generic = 0; // (its bindings are its own)
     made->flags |= SYM_F_SPEC;
     made->spec = c->specs.len + 1;
     made->next = NULL;

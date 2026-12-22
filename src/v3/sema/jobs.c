@@ -1,0 +1,415 @@
+// jobs.c (v3): the bodies of the program checked as jobs of the engine (src/tear).
+//
+// A body reads the declarations, which are done, and writes what is known of its own nodes. Each
+// worker checks with a fork of the check: its own locals, types, facts of the call graph. What a body
+// adds for everybody (types it is the first to name, the calls it makes, what it writes and views)
+// is a log, by numbers of its own; the union joins the logs in the order of the bodies, which gives
+// each thing the number one worker checking them one by one gives it.
+//
+// A body that needs what only one at a time may do (say an error, make a function for a type, load a
+// file of std, know what another body is found to return) is given up (ck_alone): the union checks it
+// in its turn, alone, with what the ones before it left. Whether it is given up depends on what was
+// known before the round and on nothing else, so it is the same bodies with any number of workers.
+#include "v3/sema/flow.h"
+
+#include "v3/base/ptime.h"
+
+#include <setjmp.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct
+{
+    const Node *node;
+    uint32_t at;
+} Beside; // a node that is not of the parse region (made by a worker), and what is known of it
+
+typedef struct
+{
+    uint16_t *at, was;
+} Written; // in the tree of the body, which is the job's: as it was
+
+struct BodyWork
+{
+    jmp_buf give_up;
+    Ck fresh;             // the fork before a body
+    VEC(uint32_t) placed; // the nodes of the body, by place, that something is known of
+    VEC(Beside) beside;
+    VEC(Written) written;
+    Sym *result; // `(k: u64): k * limit`: its result's type is known once it is checked
+    TypeId result_type;
+};
+
+typedef struct
+{
+    TypesLog types;
+    const FxLog *fx;
+    const PwLog *pw;
+    const VwLog *vw;
+    const Beside *beside;
+    const DomainUse *uses;
+    Sym *const *done;
+    Sym *result;
+    TypeId result_type;
+    uint32_t nbeside, nuses, ndone;
+    uint32_t out;
+    uint32_t info_at, info_end; // what it knows of its nodes: c->infos[info_at .. info_end)
+    uint8_t relays;
+} BodyLog;
+
+typedef struct
+{
+    Mod *m;
+    Node *decl;
+    const BodyLog *log; // NULL: given up
+    const TypeId *map;  // its types' numbers in the program (NULL: the ones it gave them)
+    uint8_t implicit_self;
+} Body;
+
+typedef struct
+{
+    Ck *c;
+    Body *body;
+    NodeInfo *infos;
+    uint32_t first, types0, syms0;
+    Sym **fns; // of the program: what is found of each before the bodies ask
+    Ck *own[TEAR_MAX_WORKERS];
+    uint8_t sliced[TEAR_MAX_WORKERS]; // it has its part of the table of the infos
+} Bodies;
+
+void ck_alone(Ck *c)
+{
+    if (c->job)
+    {
+        longjmp(c->job->give_up, 1);
+    }
+}
+
+static int frozen; // (a check, TEAR_FREEZE: 1 while what the jobs share cannot be written)
+
+void job_writes(Ck *c, uint16_t *at)
+{
+    if (c->job)
+    {
+        VEC_PUSH(CHECK, &c->job->written, ((Written){at, *at}));
+        if (frozen)
+        {
+            region_open(at);
+        }
+    }
+}
+
+void job_result(Ck *c, Sym *fn, TypeId t)
+{
+    c->job->result = fn;
+    c->job->result_type = t;
+}
+
+void job_placed(Ck *c, uint32_t place)
+{
+    VEC_PUSH(CHECK, &c->job->placed, place);
+}
+
+void job_beside(Ck *c, const Node *n, uint32_t at)
+{
+    VEC_PUSH(CHECK, &c->job->beside, ((Beside){n, at}));
+}
+
+static Ck *worker_ck(Bodies *j, uint32_t worker)
+{
+    if (j->own[worker])
+    {
+        return j->own[worker];
+    }
+    if (worker && !j->sliced[worker]) // (the caller is worker 0: its regions are the program's)
+    {
+        j->sliced[worker] = 1;
+        region_slice(&regions[REGION_INFO], (char *)j->infos, worker);
+    }
+    Ck *c = j->own[worker] = REGION_NEW(CHECK, Ck, 1);
+    *c = *j->c;
+    types_fork(&c->ts);
+    c->lay.ts = &c->ts;
+    c->lay.ctx = c;
+    c->ms = REGION_NEW(CHECK, ModuleSet, 1);
+    *c->ms = *j->c->ms;
+    c->ms->frozen = 2;
+    memset(&c->ms->uses, 0, sizeof c->ms->uses);
+    memset(&c->locals, 0, sizeof c->locals);
+    memset(&c->tails, 0, sizeof c->tails);
+    memset(&c->captures, 0, sizeof c->captures);
+    memset(&c->pending, 0, sizeof c->pending);
+    memset(&c->done, 0, sizeof c->done);
+    memset(c->covers, 0, sizeof c->covers);
+    c->spec_at = NULL;
+    c->spec_cap = c->spec_used = 0;
+    c->fx = NULL, c->pw = NULL, c->vw = NULL;
+    c->out = 0;
+    c->relays_pending = 0;
+    c->job = REGION_ZNEW(CHECK, struct BodyWork, 1);
+    fx_drop(c), pw_drop(c), vw_drop(c);
+    c->job->fresh = *c;
+    return c;
+}
+
+// The fork is as it was before the body, but for the memory its lists and tables have grown to.
+static void body_drop(Ck *c)
+{
+    struct BodyWork *w = c->job;
+    fx_drop(c), pw_drop(c), vw_drop(c);
+    types_drop(&c->ts);
+    Ck *f = &w->fresh;
+    f->ts = c->ts;
+    f->locals = c->locals, f->locals.len = 0;
+    f->tails = c->tails, f->tails.len = 0;
+    f->done = c->done, f->done.len = 0;
+    memcpy(f->covers, c->covers, sizeof f->covers);
+    f->spec_at = c->spec_at, f->spec_cap = c->spec_cap, f->spec_used = c->spec_used;
+    *c = *f;
+    c->ms->uses.len = 0;
+    w->placed.len = w->beside.len = w->written.len = 0;
+    w->result = NULL;
+}
+
+// Every parameter is a pattern or of a type the language has (`a: u64`): most functions, and nothing
+// of such a signature is left for a call to say.
+static int plain_signature(const Ck *c, const Sym *fn)
+{
+    const Mod *home = mod_at(c->ms, fn->unit);
+    for (const Node *p = fn->decl ? fn_node(fn)->kid[0] : NULL; p; p = p->next)
+    {
+        const Node *t = p->Param.type;
+        if (!(p->flags & AST_F_PATTERN) && !(t && t->kind == AST_TypeName && !t->aux && prim_type(home, t->tok)))
+        {
+            return 0;
+        }
+    }
+    return fn->decl != NULL;
+}
+
+// Is the function made once per type at its calls? A question of its signature alone, asked at every
+// call: each job writes the answer in its own function.
+static void ahead_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    Bodies *j = ctx;
+    if (plain_signature(j->c, j->fns[i]))
+    {
+        j->fns[i]->gen = 1;
+        j->fns[i]->generic = 1;
+        return;
+    }
+    Ck *c = worker_ck(j, worker);
+    if (setjmp(c->job->give_up))
+    {
+        j->fns[i]->gen = 0; // (it is, or its types are not made yet: found alone)
+        body_drop(c);
+        return;
+    }
+    generic_ahead(c, j->fns[i]);
+    body_drop(c);
+}
+
+// What is found the first time it is asked and kept in the symbol: a body's job only reads it.
+static void facts_ahead(Bodies *j, Mod *const *mods, uint32_t nmods)
+{
+    Ck *c = j->c;
+    VEC(Sym *) fns = {0};
+    for (uint32_t k = 0; k < nmods; k++)
+    {
+        for (uint32_t i = 0; i < mods[k]->r.syms.len; i++)
+        {
+            Sym *s = mods[k]->r.syms.data[i];
+            if (s->kind == SYM_METHOD)
+            {
+                VEC_PUSH(CHECK, &fns, s);
+            }
+            else if (s->kind == SYM_STRUCT && s->decl)
+            {
+                TypeId t = type_sym(&c->ts, T_STRUCT, s);
+                vw_carries_type(c, t);
+                type_owns(c, t);
+            }
+        }
+    }
+    j->fns = fns.data;
+    tear_run(c->tear, fns.len, 64, ahead_job, j);
+    for (uint32_t i = 0; i < fns.len; i++)
+    {
+        if (!fns.data[i]->gen)
+        {
+            generic_ahead(c, fns.data[i]);
+        }
+    }
+}
+
+static uint32_t info_next(const Bodies *j)
+{
+    const Region *r = &regions[REGION_INFO];
+    return (uint32_t)((NodeInfo *)(r->base + r->used) - j->infos);
+}
+
+static void body_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    Bodies *j = ctx;
+    Body *b = &j->body[j->first + i];
+    Ck *c = worker_ck(j, worker);
+    struct BodyWork *w = c->job;
+    c->m = b->m;
+    c->implicit_self = b->implicit_self;
+    uint32_t info_at = info_next(j);
+    RegionMark infos = region_mark(&regions[REGION_INFO]);
+    if (setjmp(w->give_up))
+    {
+        for (uint32_t k = 0; k < w->placed.len; k++)
+        {
+            c->node_at[w->placed.data[k]] = 0; // nothing is known of its nodes
+        }
+        while (w->written.len)
+        {
+            const Written *x = &w->written.data[--w->written.len];
+            *x->at = x->was;
+        }
+        // (the infos beside the tree stay where they are: their nodes are asked about no more)
+        if (!w->beside.len)
+        {
+            region_release(&regions[REGION_INFO], infos);
+        }
+        body_drop(c);
+        return;
+    }
+    check_body(c, b->decl);
+    BodyLog *l = REGION_ZNEW(CHECK, BodyLog, 1);
+    types_take(&c->ts, &l->types);
+    l->fx = fx_take(c);
+    l->pw = pw_take(c);
+    l->vw = vw_take(c);
+    l->beside = VEC_COPY(CHECK, &w->beside), l->nbeside = w->beside.len;
+    l->uses = VEC_COPY(CHECK, &c->ms->uses), l->nuses = c->ms->uses.len;
+    l->done = VEC_COPY(CHECK, &c->done), l->ndone = c->done.len;
+    l->result = w->result, l->result_type = w->result_type;
+    l->out = c->out;
+    l->relays = (uint8_t)c->relays_pending;
+    l->info_at = info_at, l->info_end = info_next(j);
+    b->log = l;
+    body_drop(c);
+}
+
+// What a body knows of its nodes speaks of the types by the program's numbers.
+static void types_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    (void)worker;
+    Bodies *j = ctx;
+    const Body *b = &j->body[j->first + i];
+    if (b->map)
+    {
+        for (uint32_t k = b->log->info_at; k < b->log->info_end; k++)
+        {
+            TypeId t = j->infos[k].type;
+            j->infos[k].type = t >= j->types0 ? b->map[t - j->types0] : t;
+        }
+    }
+}
+
+static void body_join(Bodies *j, Body *b)
+{
+    Ck *c = j->c;
+    const BodyLog *l = b->log;
+    RegionMark mark = region_mark(&regions[REGION_LOWER]);
+    b->map = types_join(&c->ts, &l->types, j->types0, j->syms0);
+    const uint32_t *num = fx_join(c, l->fx);
+    pw_join(c, l->pw, num);
+    vw_join(c, l->vw, num);
+    region_release(&regions[REGION_LOWER], mark);
+    for (uint32_t i = 0; i < l->nbeside; i++)
+    {
+        ck_info_beside(c, l->beside[i].node, l->beside[i].at);
+    }
+    for (uint32_t i = 0; i < l->nuses; i++)
+    {
+        module_use(c->ms, l->uses[i].member, l->uses[i].domain);
+    }
+    for (uint32_t i = 0; i < l->ndone; i++)
+    {
+        VEC_PUSH(CHECK, &c->done, l->done[i]);
+    }
+    if (l->result)
+    {
+        TypeId t = l->result_type;
+        l->result->vtype = b->map && t >= j->types0 ? b->map[t - j->types0] : t;
+        l->result->vstate = 2;
+    }
+    c->out |= l->out;
+    c->relays_pending |= l->relays;
+}
+
+// With TEAR_FREEZE in the environment a write to what the jobs share is a fault at its line.
+static void freeze(int on)
+{
+    static int asked = -1;
+    asked = asked < 0 ? getenv("TEAR_FREEZE") != NULL : asked;
+    if (asked)
+    {
+        frozen = on != 0;
+        node_chunk_at = node_chunk_end = NULL; // (a node made from here on is not among the frozen)
+        region_freeze(&regions[REGION_SOURCE], on);
+        region_freeze(&regions[REGION_PARSE], on);
+        region_freeze(&regions[REGION_CHECK], on);
+    }
+}
+
+void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods)
+{
+    // (the table of the round, where each job writes its own line, is not in the memory they share)
+    Region *table = &regions[REGION_EMIT];
+    Bodies *j = REGION_ZNEW(table, Bodies, 1);
+    VEC(Body) list = {0};
+    for (uint32_t k = 0; k < nmods; k++)
+    {
+        begin_unit(c, mods[k]);
+        Node **decls;
+        uint32_t n = body_order(c, &decls);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            if (has_body(decls[i]))
+            {
+                VEC_PUSH(table, &list, ((Body){mods[k], decls[i], NULL, NULL, (uint8_t)c->implicit_self}));
+            }
+        }
+    }
+    ptime_mark("bodies: order");
+    ck_info_start(c);
+    j->c = c;
+    j->body = list.data;
+    j->infos = c->infos;
+    facts_ahead(j, mods, nmods);
+    ptime_mark("bodies: ahead");
+    memset(j->own, 0, sizeof j->own); // (what was made since is the program's too)
+    j->types0 = c->ts.types.len;
+    j->syms0 = c->ts.syms.len;
+    freeze(2);
+    tear_run(c->tear, list.len, 16, body_job, j);
+    freeze(0);
+    ptime_mark("bodies: round");
+    uint32_t alone = 0;
+    for (uint32_t i = 0; i <= list.len; i++)
+    {
+        if (i < list.len && list.data[i].log)
+        {
+            body_join(j, &list.data[i]);
+            continue;
+        }
+        tear_run(c->tear, i - j->first, 256, types_job, j); // (the ones before the one that comes alone)
+        j->first = i + 1;
+        if (i < list.len)
+        {
+            begin_unit(c, list.data[i].m);
+            check_body(c, list.data[i].decl);
+            alone++;
+        }
+    }
+    if (getenv("MODAL3_JOBS_STATS"))
+    {
+        fprintf(stderr, "bodies: %u, checked alone %u\n", list.len, alone);
+    }
+}

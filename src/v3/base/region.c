@@ -78,6 +78,31 @@ char *region_base(Region *r)
     return r->base;
 }
 
+static size_t slice_size; // (written once, before any thread asks for its part)
+
+void region_slices(Region *r, size_t elem)
+{
+    slice_size = REGION_RESERVE / 2 / (elem * 4096) * (elem * 4096);
+    char *p = mmap(NULL, slice_size * REGION_SLICES, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (p == MAP_FAILED)
+    {
+        fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", slice_size * REGION_SLICES);
+        exit(70);
+    }
+    region_base(r); // (its set is reserved)
+    region_slice(r, p, 0);
+}
+
+void region_slice(Region *r, char *table, uint32_t n)
+{
+    region_base(r);
+    *r = (Region){.base = table + n * slice_size, .reserved = slice_size};
+#ifdef MADV_NOHUGEPAGE
+    madvise(r->base, REGION_HEAD, MADV_NOHUGEPAGE);
+#endif
+}
+
 void region_whole(Region *r)
 {
     r->used = r->reserved; // (peak stays: the pages that were touched are not known here)
@@ -85,7 +110,7 @@ void region_whole(Region *r)
 
 void region_freeze(Region *r, int on)
 {
-    if (r->used && !r->frozen) // (what a round's own worker adds here later is its own: not frozen)
+    if (r->used && on == 2)
     {
         region_alloc(r, 0, 4096);
         r->frozen = r->used;
@@ -94,6 +119,11 @@ void region_freeze(Region *r, int on)
     {
         mprotect(r->base, r->frozen, on ? PROT_READ : PROT_READ | PROT_WRITE);
     }
+}
+
+void region_open(void *at)
+{
+    mprotect((void *)((uintptr_t)at & ~(uintptr_t)4095), 8192, PROT_READ | PROT_WRITE);
 }
 
 void *region_zalloc(Region *r, size_t size, size_t align)

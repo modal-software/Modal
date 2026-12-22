@@ -13,7 +13,7 @@ typedef struct
     size_t used;     // bytes handed out, from base
     size_t reserved; // size of the reservation
     size_t peak;     // the most ever handed out
-    size_t frozen;   // region_freeze: the bytes that were there the first time
+    size_t frozen;   // region_freeze: the bytes it covers
 } Region;
 
 typedef struct
@@ -42,8 +42,16 @@ void *region_alloc(Region *r, size_t size, size_t align);
 void *region_zalloc(Region *r, size_t size, size_t align);
 char *region_base(Region *r);  // where it starts (reserving it if it was not yet)
 void region_whole(Region *r);  // all of it is in use, as one table that starts zero
-// A check: what is in it now cannot be written (a write faults) until it is let go (on = 0).
+// The region, still empty, becomes a table that every thread adds to, each in a part of its own (the
+// caller's is part 0) that starts at a whole number of elements of `elem` bytes; region_slice makes r,
+// another thread's, the part n of the table that starts at `table`.
+void region_slices(Region *r, size_t elem);
+void region_slice(Region *r, char *table, uint32_t n);
+#define REGION_SLICES 64
+// A check: what is in it cannot be written (a write faults) until it is let go (on = 0). What is
+// added while it is frozen can: on = 2 freezes what is there now, on = 1 what was the last time.
 void region_freeze(Region *r, int on);
+void region_open(void *at); // ... but the page of `at`, where who asks has the right to write
 RegionMark region_mark(const Region *r);
 void region_release(Region *r, RegionMark m); // back to a mark; the pages stay mapped
 void region_reset(Region *r);                 // back to empty; the pages are returned

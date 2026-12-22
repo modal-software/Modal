@@ -32,6 +32,7 @@ int type_owns(Ck *c, TypeId t)
     {
         return 0;
     }
+    ck_alone(c);
     st->owns = 1; // (a struct holding itself by value is reported elsewhere)
     Mod *home = mod_at(c->ms, st->unit);
     int owns = 0;

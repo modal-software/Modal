@@ -97,6 +97,7 @@ TypeId fnlit_expr(Ck *c, Node *n)
     {
         return type_sym(&c->ts, T_FUNC, known->ref); // checked already (an argument checked again)
     }
+    ck_alone(c);
     Sym *lit = literal_new(c, n, name_tok);
     lit->home_spec = c->spec_id;
     ck_info(c, n, 1)->ref = lit;

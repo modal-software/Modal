@@ -376,6 +376,89 @@ void pw_body_end(Ck *c, void *body, Sym *fn)
     c->pw_fork = b->fork;
 }
 
+// ---- what a job's body wrote and gave, joined to the program's (effects.c: fx_join) -----------
+
+struct PwLog
+{
+    const PwOwn *own;
+    const PwEdge *edges;
+    const PwFork *forks;
+    const PwImm *imms;
+    const PwRelay *relays;
+    uint32_t nown, nedges, nforks, nimms, nrelays;
+};
+
+const PwLog *pw_take(Ck *c)
+{
+    const Pw *p = pw_of(c);
+    if (!(p->own.len | p->edges.len | p->forks.len | p->imms.len | p->relays.len))
+    {
+        return NULL;
+    }
+    PwLog *l = REGION_NEW(CHECK, PwLog, 1);
+    *l = (PwLog){.nown = p->own.len, .nedges = p->edges.len, .nforks = p->forks.len,
+                 .nimms = p->imms.len, .nrelays = p->relays.len};
+    l->own = VEC_COPY(CHECK, &p->own);
+    l->edges = VEC_COPY(CHECK, &p->edges);
+    l->forks = VEC_COPY(CHECK, &p->forks);
+    l->imms = VEC_COPY(CHECK, &p->imms);
+    l->relays = VEC_COPY(CHECK, &p->relays);
+    return l;
+}
+
+void pw_drop(Ck *c)
+{
+    Pw *p = pw_of(c);
+    p->roots.len = 1; // (key 0)
+    p->alias.len = p->pass.len = p->write.len = 0;
+    p->own.len = p->edges.len = p->forks.len = p->imms.len = p->relays.len = 0;
+    p->depth = 0; // (a body given up half way)
+    p->cur = NULL;
+}
+
+void pw_join(Ck *c, const PwLog *l, const uint32_t *num)
+{
+    if (!l)
+    {
+        return;
+    }
+    Pw *p = pw_of(c);
+    for (uint32_t i = 0; i < l->nown; i++)
+    {
+        PwOwn o = l->own[i];
+        o.fn = num[o.fn];
+        VEC_PUSH(CHECK, &p->own, o);
+    }
+    for (uint32_t i = 0; i < l->nedges; i++)
+    {
+        PwEdge e = l->edges[i];
+        e.from = num[e.from], e.to = num[e.to];
+        VEC_PUSH(CHECK, &p->edges, e);
+    }
+    for (uint32_t i = 0; i < l->nforks; i++)
+    {
+        PwFork f = l->forks[i];
+        f.callee = num[f.callee];
+        VEC_PUSH(CHECK, &p->forks, f);
+    }
+    for (uint32_t i = 0; i < l->nimms; i++)
+    {
+        PwImm m = l->imms[i];
+        m.callee = num[m.callee];
+        VEC_PUSH(CHECK, &p->imms, m);
+    }
+    for (uint32_t i = 0; i < l->nrelays; i++)
+    {
+        PwRelay r = l->relays[i];
+        r.outer = r.outer ? num[r.outer - 1] + 1 : 0;
+        for (uint32_t k = 0; k < r.ncond; k++)
+        {
+            r.cond[k].fn = num[r.cond[k].fn];
+        }
+        VEC_PUSH(CHECK, &p->relays, r);
+    }
+}
+
 // ---- the names an expression reaches ---------------------------------------------------------
 
 static int pw_global_var(Ck *c, const Node *id) // a name of a module variable (or a device)

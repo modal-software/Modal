@@ -102,8 +102,10 @@ static int run_in_vm(const MirProgram *prog)
 // How many workers the engine runs: MODAL_JOBS, or one for each core.
 static Tear *tear_start(void)
 {
+    static Tear *tear;
     const char *jobs = getenv("MODAL_JOBS");
-    return tear_open(jobs ? (uint32_t)strtoul(jobs, NULL, 10) : 0);
+    tear = tear ? tear : tear_open(jobs ? (uint32_t)strtoul(jobs, NULL, 10) : 0);
+    return tear;
 }
 
 // --audit: the program lowered (and optimized), then what it depends on and where it can stop.
@@ -330,7 +332,7 @@ int main(int argc, char **argv)
         Ck *checked = NULL;
         if (mode != RESOLVE && !ms.errors)
         {
-            check_set(&ms, &out, mode == SIG && !diag_count() ? 1 : mode == AUDIT ? 2 : 0, &checked);
+            check_set(&ms, &out, mode == SIG && !diag_count() ? 1 : mode == AUDIT ? 2 : 0, tear_start(), &checked);
         }
         ptime_mark("check_set");
         if (classify)

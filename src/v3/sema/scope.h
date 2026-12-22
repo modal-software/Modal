@@ -53,6 +53,7 @@ struct Sym
     uint32_t tref;
     uint32_t vtype;
     uint8_t vstate;
+    uint8_t generic; // its signature names a type a call gives: 0 not asked ahead, 1 no, 2 yes (fn_is_generic)
     uint32_t fx;   // 1 + its number among the functions the call graph knows (0: none yet)
     uint32_t gen;  // generic.c: 0 not asked, 1 not generic, else 2 + its index in Ck.generics
     uint32_t each; // module.c: 1 + the index in ModuleSet.each of the `type.each` struct this is (0: none)

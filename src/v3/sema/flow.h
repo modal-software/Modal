@@ -148,6 +148,16 @@ uint32_t pw_relay_mark(Ck *c);
 void pw_relay_field(Ck *c, uint32_t first, const Node *target);
 const FxEdge *fx_edges(Ck *c, uint32_t *n); // every call noted, in order
 
+// a job's facts (jobs.c), as fx_take and fx_join (effects.c)
+typedef struct PwLog PwLog;
+const PwLog *pw_take(Ck *c);
+void pw_drop(Ck *c);
+void pw_join(Ck *c, const PwLog *l, const uint32_t *num);
+typedef struct VwLog VwLog;
+const VwLog *vw_take(Ck *c);
+void vw_drop(Ck *c);
+void vw_join(Ck *c, const VwLog *l, const uint32_t *num);
+
 // the end (views_finish.c, forks.c)
 void views_finish(Ck *c);
 void forks_finish(Ck *c);

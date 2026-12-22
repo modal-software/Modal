@@ -58,6 +58,7 @@ void types_fork(Types *ts)
     ts->fork = 1;
     ts->own = 0;
     ts->shared_syms = ts->syms.len;
+    ts->shared_types = ts->types.len;
 }
 
 // The fork's own tables, before the first type it adds.
@@ -109,6 +110,71 @@ static TypeId intern(Types *ts, TypeKind kind, uint32_t ref, uint32_t len)
         put(ts, id);
     }
     return id;
+}
+
+void types_take(const Types *ts, TypesLog *log)
+{
+    uint32_t nt = ts->types.len - ts->shared_types, ns = ts->syms.len - ts->shared_syms;
+    *log = (TypesLog){NULL, NULL, nt, ns};
+    if (ns)
+    {
+        log->syms = memcpy(REGION_NEW(CHECK, Sym *, ns), ts->syms.data + ts->shared_syms, ns * sizeof(Sym *));
+    }
+    if (nt)
+    {
+        log->types = memcpy(REGION_NEW(CHECK, Type, nt), ts->types.data + ts->shared_types, nt * sizeof(Type));
+    }
+}
+
+void types_drop(Types *ts)
+{
+    // (the last one put is the first taken: what was put before it does not lie past its slot)
+    for (TypeId id = ts->types.len; id-- > ts->shared_types;)
+    {
+        const Type *t = &ts->types.data[id];
+        uint32_t i = type_slot(t->kind, t->ref, t->len, ts->cap);
+        while (ts->slots[i] != id + 1)
+        {
+            i = (i + 1) & (ts->cap - 1);
+        }
+        ts->slots[i] = 0;
+    }
+    ts->types.len = ts->shared_types;
+    ts->syms.len = ts->shared_syms;
+}
+
+const TypeId *types_join(Types *ts, const TypesLog *log, uint32_t types0, uint32_t syms0)
+{
+    if (!log->ntypes && !log->nsyms)
+    {
+        return NULL;
+    }
+    TypeId *map = REGION_NEW(CHECK, TypeId, log->ntypes + 1);
+    for (uint32_t i = 0; i < log->nsyms; i++)
+    {
+        if (!log->syms[i]->tref)
+        {
+            VEC_PUSH(CHECK, &ts->syms, log->syms[i]);
+            log->syms[i]->tref = ts->syms.len - 1;
+        }
+    }
+    int same = 1;
+    for (uint32_t i = 0; i < log->ntypes; i++)
+    {
+        const Type *t = &log->types[i];
+        uint32_t ref = t->ref;
+        if (t->kind == T_STRUCT || t->kind == T_FUNC || t->kind == T_TYPE)
+        {
+            ref = ref >= syms0 ? log->syms[ref - syms0]->tref : ref;
+        }
+        else
+        {
+            ref = ref >= types0 ? map[ref - types0] : ref;
+        }
+        map[i] = intern(ts, (TypeKind)t->kind, ref, t->len);
+        same &= map[i] == types0 + i;
+    }
+    return same ? NULL : map;
 }
 
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref)

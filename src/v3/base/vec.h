@@ -27,4 +27,11 @@ void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align)
         (v)->data[(v)->len++] = (x);                                                               \
     } while (0)
 
+// The elements of v in memory of their own, no more than they take (NULL: there are none).
+#define VEC_COPY(r, v)                                                                             \
+    ((v)->len ? memcpy(region_alloc((r), (v)->len * sizeof(*(v)->data),                            \
+                                    _Alignof(__typeof__(*(v)->data))),                             \
+                       (v)->data, (v)->len * sizeof(*(v)->data))                                   \
+              : NULL)
+
 #endif
