@@ -199,6 +199,7 @@ static Ck *worker_ck(Bodies *j, uint32_t worker)
     memset(&c->locals, 0, sizeof c->locals);
     memset(&c->tails, 0, sizeof c->tails);
     memset(&c->captures, 0, sizeof c->captures);
+    memset(&c->capture_of, 0, sizeof c->capture_of);
     memset(&c->pending, 0, sizeof c->pending);
     memset(&c->done, 0, sizeof c->done);
     memset(c->covers, 0, sizeof c->covers);

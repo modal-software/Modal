@@ -55,6 +55,7 @@ int typed_side(const Typed *t, const Node *n);
 // ---- results that can fail
 int typed_fn_fails(Sym *fn);           // the result says `, error`
 int typed_fn_nil(Sym *fn);             // the result says `, nil`
+int typed_fn_returns(const Typed *t, const Sym *fn); // nothing it reaches stops, fails or overflows the stack
 uint64_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name: unique, never 0
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 

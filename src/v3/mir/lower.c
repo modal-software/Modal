@@ -1527,6 +1527,12 @@ static Callee callee_of(Lw *w, const Node *call)
             r.kind = CALL_ANYCAST;
             return r;
         }
+        if (argc == 1 && (!target || target->kind != SYM_METHOD) &&
+            typed_named_type(w->t, w->f.m, c, &r.to) && type_is_int(r.to))
+        {
+            r.kind = CALL_CONVERT; // `id(n)`, with `id: u64`
+            return r;
+        }
         if (target && target->kind == SYM_METHOD && target->len == 6 &&
             !memcmp(target->name, "assert", 6) && typed_mod(w->t, target->unit)->in_std)
         {
@@ -2044,6 +2050,10 @@ static Val var_value(Lw *w, const Var *v)
     return (Val){v->type, use(w, v->reg), 0};
 }
 
+static int is_descriptor(Lw *w, TypeId t);
+static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type);
+static Val lower_typeof_value(Lw *w, TypeId t, TypeId result);
+
 static Val lower_ident(Lw *w, const Node *n, TypeId want)
 {
     if (typed_opened(w->t, n))
@@ -2067,6 +2077,12 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
     if (is_word(w, n->tok, "nil"))
     {
         return konst_val(w, 0, T_NIL);
+    }
+    TypeId named;
+    if (is_descriptor(w, want) && (typed_param_name_is_type(w, n, &named) ||
+                                   typed_named_type(w->t, w->f.m, n, &named)))
+    {
+        return lower_typeof_value(w, named, want); // `size_of(u32)`: the type as a value
     }
     Sym *s = typed_ref(w->t, n);
     if (!s)
@@ -2389,12 +2405,56 @@ static Val zero_value(Lw *w, TypeId t)
     return (Val){t, slot, 1};
 }
 
+// May what a branch of a fork computes stop or fail? (An answer of "no" is exact, "yes" may not be.)
+typedef struct
+{
+    Lw *w;
+    int found;
+} MayStop;
+
+static unsigned may_stop_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    MayStop *m = ctx;
+    switch (n->kind)
+    {
+    case AST_Call:
+    {
+        Callee c = callee_of(m->w, n);
+        m->found |= c.kind == CALL_FN ? !typed_fn_returns(m->w->t, c.fn) || typed_fn_fails(c.fn)
+                                      : c.kind != CALL_CONVERT && c.kind != CALL_PRINT && c.kind != CALL_WRITE;
+        break;
+    }
+    case AST_BinOp:
+        m->found |= tok_kind(m->w, n->tok) == TOK_SLASH;
+        break;
+    case AST_Index:
+    case AST_Match:
+        m->found = 1;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
 static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
 {
     Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
-    if (!st || n->aux == 1 || n->aux == 2)
+    if (!st)
     {
         unsupported(w, "a struct literal of this kind");
+    }
+    // a fork (`v.T{ a: f, b: g }`): its branches run in the order written, which is what every
+    // executor must give (study G6). When one stops the others still run (G3): not covered yet.
+    for (const Node *f = n->aux == 1 || n->aux == 2 ? n->StructLit.inits : NULL; f; f = f->next)
+    {
+        MayStop m = {w, 0};
+        ast_walk(f->FieldInit.value, may_stop_visit, &m);
+        if (m.found)
+        {
+            unsupported(w, "a fork with a branch that may stop");
+        }
     }
     uint32_t slot = slot_addr(w, t);
     emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
@@ -2801,6 +2861,13 @@ static int is_any_ptr(Lw *w, TypeId t)
     }
     Sym *st = typed_struct_of(w->t, t);
     return st && st->name && st->len == 3 && !memcmp(st->name, "any", 3) && typed_mod(w->t, st->unit)->in_std;
+}
+
+// Is `t` std's `type`: the descriptor of a type, given as a value (`size_of(u32)`)?
+static int is_descriptor(Lw *w, TypeId t)
+{
+    Sym *st = type_kind(w->ts, t) == T_STRUCT || type_kind(w->ts, t) == T_PTR ? typed_struct_of(w->t, t) : NULL;
+    return st && st->name && st->len == 4 && !memcmp(st->name, "type", 4) && typed_mod(w->t, st->unit)->in_std;
 }
 
 // Is `n` (parens skipped) a `typeof(x)` of a type known while compiling? Then `*t` is that type: x's
@@ -3864,6 +3931,11 @@ static void lower_result(Lw *w, const Node *expr)
     while (x->kind == AST_ParenGroup)
     {
         x = x->ParenGroup.expr;
+    }
+    if (x->kind == AST_Match && typed_made(w->t, x) != x) // `return xs.(fold(...))`: the call it is
+    {
+        lower_result(w, typed_made(w->t, x));
+        return;
     }
     if (x->kind == AST_Match && is_error_stage(w, x) && !f->sh.two)
     {

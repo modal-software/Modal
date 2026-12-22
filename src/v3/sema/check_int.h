@@ -119,7 +119,9 @@ typedef struct
     Sym *lit;
     uint32_t tok;
     TypeId type;
+    uint32_t next; // 1 + the literal's next one (0: the last)
 } FnCapture;
+#define LITERAL_ID 0x400000u // the id of the first literal: the others follow
 
 // A literal whose parameter is a pattern alone (`(0..10) { ... }`) is typed by its first call and
 // checked then, seeing the locals that were there where it is written.
@@ -208,6 +210,7 @@ struct Ck
     Sym *lits[16];
     uint32_t lit_base[16]; // the first local of each (what is below it is the function around)
     VEC(FnCapture) captures;
+    VEC(uint32_t) capture_of; // of each literal, by its number: 1 + its first capture (0: none)
     VEC(PendingLit) pending;
     uint32_t nliterals;
     // functions made once per type: what is known of each generic, each specialization made, the
@@ -596,6 +599,7 @@ enum
 void fx_note(Ck *c, int fx, uint32_t tok);   // the function being checked has it, first met here
 int fx_kinds(Ck *c, Sym *fn);                // its kind effects and its callees', -1: not checked here
 int fx_effects(Ck *c, Sym *fn);              // ... and the errors and panics that come back
+int fx_returns(const Ck *c, const Sym *fn);  // it always comes back, with no error and no panic
 const char *fx_names_of(int fx);             // "prints, error" or "none"
 const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
 

@@ -107,18 +107,18 @@ Node *typed_fn_params(const Typed *t, const Sym *fn)
 
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type)
 {
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < t->c->captures.len; i++)
+    uint32_t at = t->c->capture_of.data[lit->id - LITERAL_ID];
+    for (; at && index; index--)
     {
-        const FnCapture *c = &t->c->captures.data[i];
-        if (c->lit == lit && k++ == index)
-        {
-            *tok = c->tok;
-            *type = c->type;
-            return 1;
-        }
+        at = t->c->captures.data[at - 1].next;
     }
-    return 0;
+    if (!at)
+    {
+        return 0;
+    }
+    *tok = t->c->captures.data[at - 1].tok;
+    *type = t->c->captures.data[at - 1].type;
+    return 1;
 }
 
 static int hidden_at(const Typed *t, const Sym *fn, uint32_t *index, TypedHidden *out)
@@ -205,6 +205,11 @@ int typed_fn_fails(Sym *fn)
 int typed_fn_nil(Sym *fn)
 {
     return fn_nil(fn);
+}
+
+int typed_fn_returns(const Typed *t, const Sym *fn)
+{
+    return fx_returns(t->c, fn);
 }
 
 uint64_t typed_error_id(const Typed *t, const Sym *s)
@@ -412,7 +417,12 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
     Ck *c = t->c;
     if (spec_of(c, fn)) // the check makes none for the next clause: it is the generic, which the
     {                   // lowering refuses
-        for (Sym *s = fn->next_overload; s; s = s->next_overload)
+        int patterns = 0; // (with none nothing goes on: what follows is another overload)
+        for (const Node *p = fn_params(c, fn); p; p = p->next)
+        {
+            patterns |= (p->flags & AST_F_PATTERN) != 0;
+        }
+        for (Sym *s = patterns ? fn->next_overload : NULL; s; s = s->next_overload)
         {
             if (s->kind == SYM_METHOD && !fn_is_literal(s))
             {
