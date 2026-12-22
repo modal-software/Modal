@@ -306,7 +306,7 @@ uint32_t *fx_join(Ck *c, const FxLog *l)
     uint32_t *num = REGION_NEW(&regions[REGION_LOWER], uint32_t, l->nfns + 1);
     for (uint32_t i = 0; i < l->nfns; i++)
     {
-        num[i] = fn_number(c, l->fns[i].sym);
+        num[i] = fn_number(c, spec_now(c, l->fns[i].sym));
         x->fns.data[num[i]].flags |= l->fns[i].flags;
         x->fns.data[num[i]].panics |= l->fns[i].panics;
     }
@@ -332,10 +332,12 @@ uint32_t *fx_join(Ck *c, const FxLog *l)
     for (uint32_t i = 0; i < l->nmatches; i++)
     {
         VEC_PUSH(CHECK, &x->matches, l->matches[i]);
+        x->matches.data[x->matches.len - 1].callee = spec_now(c, l->matches[i].callee);
     }
     for (uint32_t i = 0; i < l->narenas; i++)
     {
         VEC_PUSH(CHECK, &x->arenas, l->arenas[i]);
+        x->arenas.data[x->arenas.len - 1].callee = spec_now(c, l->arenas[i].callee);
     }
     x->facts++;
     return num;

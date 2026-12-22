@@ -41,16 +41,16 @@ static int vw_carries(Ck *c, TypeId t)
     case T_STRUCT:
     {
         Sym *st = type_symbol(ts, t);
-        if (st->carries)
+        uint8_t said = fact_known(c, st, FACT_CARRIES);
+        if (said)
         {
-            return st->carries == 2;
+            return said == 2;
         }
         if (!st->decl)
         {
             return 1;
         }
-        ck_alone(c);
-        st->carries = 1; // (one that holds itself by value: an error of its own)
+        fact_keep(c, st, FACT_CARRIES, 1); // (one that holds itself by value: an error of its own)
         Mod *home = mod_at(c->ms, st->unit);
         int carries = 0, known = 1;
         for (const Node *m = st->decl->StructDecl.members; m && !carries; m = m->next)
@@ -64,7 +64,7 @@ static int vw_carries(Ck *c, TypeId t)
             known &= k != T_NONE;
             carries = k == T_NONE || k == T_EXTERN || k == T_FUNC || vw_carries(c, ft);
         }
-        st->carries = !known ? 0 : carries ? 2 : 1;
+        fact_keep(c, st, FACT_CARRIES, !known ? 0 : carries ? 2 : 1);
         return carries;
     }
     default:

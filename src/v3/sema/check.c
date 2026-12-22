@@ -140,9 +140,9 @@ static void spec_put(Ck *c, const Node *n, uint32_t spec, uint32_t at)
     c->spec_at[spec_slot(c, n, spec)] = (SpecInfo){n, spec, at};
 }
 
-void ck_info_beside(Ck *c, const Node *n, uint32_t at)
+void ck_info_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at)
 {
-    spec_put(c, n, 0, at);
+    spec_put(c, n, spec, at);
 }
 
 static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
@@ -152,6 +152,15 @@ static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
     {
         return &c->infos[c->spec_at[i].at];
     }
+    if (c->job) // what the bodies of the rounds before left is in the program's table
+    {
+        const Ck *p = job_program(c);
+        uint32_t k = p->spec_cap ? spec_slot(p, n, spec) : 0;
+        if (p->spec_cap && p->spec_at[k].node)
+        {
+            return &c->infos[p->spec_at[k].at];
+        }
+    }
     if (!add)
     {
         return NULL;
@@ -160,7 +169,7 @@ static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
     spec_put(c, n, spec, at);
     if (c->job)
     {
-        job_beside(c, n, at);
+        job_beside(c, n, spec, at);
     }
     return &c->infos[at];
 }
@@ -2017,7 +2026,8 @@ static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
     Sym *m = st ? scope_find(st->members, c->m->unit.src + t->start, t->len) : NULL;
     if (m && m->kind == SYM_METHOD)
     {
-        ck_alone(c); // (the tree is written)
+        job_writes(c, &value->Call.callee, sizeof value->Call.callee);
+        job_writes(c, &value->Call.args, sizeof value->Call.args);
         Node *sel = node_make(AST_Selector, fn->tok, recv, NULL);
         value->Call.callee = sel; // `grow(bytes)` becomes `bytes.grow()`
         value->Call.args = NULL;

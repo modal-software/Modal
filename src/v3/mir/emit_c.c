@@ -1318,57 +1318,82 @@ typedef struct
     uint8_t tail, cycle; // a tail call; inside a cycle of the call graph
 } CallEdge;
 
+// The cycles of the call graph (its strongly connected components), found with a stack of its own: a
+// chain of calls is as deep as the program makes it. `order` is the functions with every component
+// together and after the ones it calls: what a function takes from its callees is known in one walk.
 typedef struct
 {
-    const Digest *d;
-    uint32_t *index, *low, *comp, *stack, next, nstack, ncomp;
-    uint8_t *on;
-} Scc;
+    uint32_t *comp, *order;
+} Cycles;
 
-static void scc_visit(Scc *s, uint32_t v)
+static Cycles call_cycles(const Digest *d, uint32_t nfuncs)
 {
-    s->index[v] = s->low[v] = ++s->next;
-    s->stack[s->nstack++] = v;
-    s->on[v] = 1;
-    const Digest *d = &s->d[v];
-    for (uint32_t c = 0; c < d->ncalls; c++)
+    uint32_t n = nfuncs ? nfuncs : 1, next = 0, nstack = 0, ncomp = 0, norder = 0;
+    Cycles r = {malloc(n * 4), malloc(n * 4)};
+    uint32_t *index = calloc(n, 4), *low = malloc(n * 4), *stack = malloc(n * 4);
+    uint32_t *path = malloc(n * 4), *at = calloc(n, 4); // the functions being visited, the call each is at
+    for (uint32_t root = 0; root < nfuncs; root++)
     {
-        uint32_t t = d->calls[c].to;
-        if (!s->index[t])
+        uint32_t depth = 0;
+        if (!index[root])
         {
-            scc_visit(s, t);
-            s->low[v] = s->low[t] < s->low[v] ? s->low[t] : s->low[v];
+            path[depth++] = root;
+            index[root] = low[root] = ++next;
+            stack[nstack++] = root;
         }
-        else if (s->on[t])
+        while (depth)
         {
-            s->low[v] = s->index[t] < s->low[v] ? s->index[t] : s->low[v];
+            uint32_t v = path[depth - 1];
+            if (at[v] < d[v].ncalls)
+            {
+                uint32_t t = d[v].calls[at[v]++].to;
+                if (!index[t])
+                {
+                    path[depth++] = t;
+                    index[t] = low[t] = ++next;
+                    stack[nstack++] = t;
+                }
+                else if (index[t] < low[v]) // (one whose component is closed has UINT32_MAX)
+                {
+                    low[v] = index[t];
+                }
+                continue;
+            }
+            depth--;
+            if (depth && low[v] < low[path[depth - 1]])
+            {
+                low[path[depth - 1]] = low[v];
+            }
+            if (low[v] == index[v])
+            {
+                uint32_t t;
+                do
+                {
+                    t = stack[--nstack];
+                    index[t] = UINT32_MAX;
+                    r.comp[t] = ncomp;
+                    r.order[norder++] = t;
+                } while (t != v);
+                low[v] = UINT32_MAX;
+                ncomp++;
+            }
         }
     }
-    if (s->low[v] == s->index[v])
-    {
-        uint32_t t;
-        do
-        {
-            t = s->stack[--s->nstack];
-            s->on[t] = 0;
-            s->comp[t] = s->ncomp;
-        } while (t != v);
-        s->ncomp++;
-    }
+    free(index);
+    free(low);
+    free(stack);
+    free(path);
+    free(at);
+    return r;
 }
 
-static uint8_t *stack_growers(const Digest *d, uint32_t nfuncs, CallEdge **edges, uint32_t *nedges)
+static uint8_t *stack_growers(const Digest *d, uint32_t nfuncs, const Cycles *cy, CallEdge **edges, uint32_t *nedges)
 {
-    uint32_t n = nfuncs ? nfuncs : 1, ne = 0;
-    Scc s = {d, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
-    uint8_t *grows = calloc(n, 1);
+    uint32_t ne = 0;
+    uint8_t *grows = calloc(nfuncs ? nfuncs : 1, 1);
     for (uint32_t v = 0; v < nfuncs; v++)
     {
         ne += d[v].ncalls;
-        if (!s.index[v])
-        {
-            scc_visit(&s, v);
-        }
     }
     *edges = malloc((ne + 1) * sizeof(CallEdge));
     *nedges = ne;
@@ -1378,16 +1403,11 @@ static uint8_t *stack_growers(const Digest *d, uint32_t nfuncs, CallEdge **edges
         for (uint32_t c = 0; c < d[v].ncalls; c++)
         {
             const Call *k = &d[v].calls[c];
-            uint8_t cycle = s.comp[v] == s.comp[k->to];
+            uint8_t cycle = cy->comp[v] == cy->comp[k->to];
             grows[v] |= !k->tail && cycle;
             *e++ = (CallEdge){v, k->to, k->tail, cycle};
         }
     }
-    free(s.index);
-    free(s.low);
-    free(s.comp);
-    free(s.stack);
-    free(s.on);
     return grows;
 }
 
@@ -1410,8 +1430,7 @@ typedef struct
     int hardware;   // some function has none: the guard and the handler are written
 } StackPlan;
 
-static StackPlan stack_plan_of(const MirProgram *p, const Digest *d, const uint8_t *grows, const CallEdge *edges,
-                               uint32_t nedges)
+static StackPlan stack_plan_of(const MirProgram *p, const Digest *d, const uint8_t *grows, const Cycles *cy)
 {
     uint32_t n = p->nfuncs ? p->nfuncs : 1;
     StackPlan sp = {calloc(n, 1), calloc(n, sizeof(uint32_t)), 0};
@@ -1421,20 +1440,29 @@ static StackPlan stack_plan_of(const MirProgram *p, const Digest *d, const uint8
         own[v] = 512 + 8 * (uint64_t)d[v].len + 2 * (uint64_t)d[v].nframe + 512 * (uint64_t)d[v].jumpbufs;
         need[v] = own[v];
     }
-    // callees first as far as the order allows; a loop of tail calls shares the largest among them
-    for (uint32_t round = 0, changed = 1; changed && round < 2 * n + 4; round++)
+    // callees first; the functions of a cycle are walked until none needs more (a loop of tail calls
+    // shares the largest among them)
+    for (uint32_t from = 0, to; from < p->nfuncs; from = to)
     {
-        changed = 0;
-        for (uint32_t e = 0; e < nedges; e++)
+        uint32_t comp = cy->comp[cy->order[from]];
+        for (to = from + 1; to < p->nfuncs && cy->comp[cy->order[to]] == comp; to++)
         {
-            const CallEdge *c = &edges[e];
-            uint64_t below = grows[c->to] ? own[c->to] : need[c->to];
-            uint64_t w = c->tail ? below : own[c->from] + below;
-            w = w > STACK_NEED_CAP ? STACK_NEED_CAP : w;
-            if (w > need[c->from])
+        }
+        for (int changed = 1; changed;)
+        {
+            changed = 0;
+            for (uint32_t i = from; i < to; i++)
             {
-                need[c->from] = w;
-                changed = 1;
+                uint32_t v = cy->order[i];
+                for (uint32_t k = 0; k < d[v].ncalls; k++)
+                {
+                    const Call *c = &d[v].calls[k];
+                    uint64_t below = grows[c->to] ? own[c->to] : need[c->to];
+                    uint64_t w = c->tail ? below : own[v] + below;
+                    w = w > STACK_NEED_CAP ? STACK_NEED_CAP : w;
+                    changed |= w > need[v] && to - from > 1;
+                    need[v] = w > need[v] ? w : need[v];
+                }
             }
         }
     }
@@ -1840,10 +1868,16 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     }
     emit_ops(out, 0);
     emit_ops(out, 1);
+    ptime_mark("emit: tables");
     CallEdge *edges;
     uint32_t nedges;
-    uint8_t *grows = stack_growers(digest, p->nfuncs, &edges, &nedges);
-    StackPlan sp = stack_plan_of(p, digest, grows, edges, nedges);
+    Cycles cycles = call_cycles(digest, p->nfuncs);
+    uint8_t *grows = stack_growers(digest, p->nfuncs, &cycles, &edges, &nedges);
+    ptime_mark("emit: cycles");
+    StackPlan sp = stack_plan_of(p, digest, grows, &cycles);
+    ptime_mark("emit: stack plan");
+    free(cycles.comp);
+    free(cycles.order);
     uint32_t *owner = sp.hardware ? stack_owners(p, edges, nedges) : NULL;
     free(edges);
     const char *fn_attr = sp.hardware ? "M_FN " : "";

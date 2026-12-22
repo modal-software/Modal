@@ -460,7 +460,7 @@ static void arm_stages_are_values(Ck *c, Node *m)
         Node *r = arm->Arm.result;
         if (r->kind == AST_Match && (r->aux & MATCH_STATEMENT))
         {
-            job_writes(c, &r->aux);
+            job_writes(c, &r->aux, sizeof r->aux);
             r->aux &= (uint16_t)~MATCH_STATEMENT;
         }
     }

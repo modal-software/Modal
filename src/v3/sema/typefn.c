@@ -273,6 +273,8 @@ void stage_by_address(Ck *c, Node *made, Sym *fn, TypeId known)
     {
         return;
     }
+    job_writes(c, &arg->next, sizeof arg->next);
+    job_writes(c, &made->Call.args, sizeof made->Call.args);
     Node *amp = node_make(AST_UnaryOp, TOK_SYNTH_AMP, arg, NULL);
     amp->next = arg->next;
     arg->next = NULL;

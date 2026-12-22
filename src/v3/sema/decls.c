@@ -429,7 +429,7 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     }
     else if (fn->home_spec != c->spec_id) // (a literal's result is read where it is written)
     {
-        c->binding = fn->home_spec ? c->specs.data[fn->home_spec - 1] : NULL;
+        c->binding = fn->home_spec ? spec_by_id(c, fn->home_spec) : NULL;
     }
     c->resolving_signature++;
     Sym *saved_result = c->result_of;

@@ -74,9 +74,23 @@ void types_init(Types *ts); // into REGION_CHECK
 void types_fork(Types *ts); // ts is a copy: from here on nothing it does is written to the original
 void types_take(const Types *fork, TypesLog *log); // what it added, copied out ...
 void types_drop(Types *fork);                      // ... and let go: it is as it was forked
-// The types of a log made in ts, which `base` was forked from: the number each has there, from
-// base->shared_types on (NULL: the same as in the fork).
-const TypeId *types_join(Types *ts, const TypesLog *log, uint32_t types0, uint32_t syms0);
+// The types of a log made in ts, which the fork was made from when it had types0 types and syms0
+// symbols: map[i] is the number there of the fork's types0 + i. In steps (types_join_to), since a
+// symbol of the log can be one that others are joined to first (generic.c: specs_join).
+typedef struct
+{
+    const TypesLog *log;
+    Sym **syms; // the log's, each as it is known to the program
+    TypeId *map;
+    uint32_t done, types0, syms0;
+    int same; // so far every number is the fork's own
+} TypesJoin;
+void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0);
+void types_join_to(Types *ts, TypesJoin *j, uint32_t n); // the first n of the log
+static inline TypeId types_joined(const TypesJoin *j, TypeId t)
+{
+    return t >= j->types0 ? j->map[t - j->types0] : t;
+}
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref);
 TypeId type_find(const Types *ts, TypeKind kind, uint32_t ref); // read only: T_NONE if never made
 TypeId type_sym(Types *ts, TypeKind kind, Sym *s); // a struct, function or type, by its symbol

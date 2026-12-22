@@ -24,16 +24,16 @@ int type_owns(Ck *c, TypeId t)
         return 0;
     }
     Sym *st = type_symbol(ts, t);
-    if (st->owns)
+    uint8_t known = fact_known(c, st, FACT_OWNS);
+    if (known)
     {
-        return st->owns == 3;
+        return known == 3;
     }
     if (!st->decl)
     {
         return 0;
     }
-    ck_alone(c);
-    st->owns = 1; // (a struct holding itself by value is reported elsewhere)
+    fact_keep(c, st, FACT_OWNS, 1); // (a struct holding itself by value is reported elsewhere)
     Mod *home = mod_at(c->ms, st->unit);
     int owns = 0;
     for (const Node *m = st->decl->StructDecl.members; m && !owns; m = m->next)
@@ -44,7 +44,7 @@ int type_owns(Ck *c, TypeId t)
             owns = type_kind(ts, ft) == T_DYN_MUT || type_owns(c, ft);
         }
     }
-    st->owns = owns ? 3 : 2;
+    fact_keep(c, st, FACT_OWNS, owns ? 3 : 2);
     return owns;
 }
 
