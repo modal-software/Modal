@@ -85,7 +85,7 @@ void ck_note_out_at(Ck *c, uint32_t category, const char *f, int l)
 // A node is at least 16 bytes, on 8: its place in the parse region is its number. The region is
 // address space, so the table by number costs memory only where there are nodes.
 #define NODE_PLACE(c, n) (((uintptr_t)(n) - (uintptr_t)(c)->nodes) >> 3)
-#define NODE_PLACES (regions[REGION_PARSE].reserved >> 3)
+#define NODE_PLACES (REGION_RESERVE >> 3) // (the files parsed by other workers are in it: front.c)
 
 static uint32_t info_new(Ck *c)
 {

@@ -3,6 +3,7 @@
 // REGION_SOURCE); nothing is global: the state is the ModuleSet.
 #define _XOPEN_SOURCE 700
 #include "v3/sema/module.h"
+#include "v3/sema/front.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
@@ -360,9 +361,10 @@ void modules_init(ModuleSet *ms, const char *std_dir)
     ms->std_nwant = 2;
 }
 
-// A unit from its text, read from disk or made by the compiler: scanned, parsed and declared.
+// A unit from its text, read from disk or made by the compiler: scanned and parsed (or that is in
+// `ahead`), and declared.
 static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t canon_len,
-                     const char *src, size_t len, uint64_t dev, uint64_t ino)
+                     const char *src, size_t len, uint64_t dev, uint64_t ino, Ahead *ahead)
 {
     Mod *m = REGION_ZNEW(CHECK, Mod, 1);
     m->id = ms->mods.len;
@@ -390,10 +392,19 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
     m->file = diag_add_file(u->path, src, len);
 
     int before = diag_count();
-    TokenList toks;
-    scan(m->file, src, len, &toks);
-    u->toks = toks.data;
-    u->root = parse(m->file, src, &toks);
+    if (ahead && front_tree(ms->front, ahead))
+    {
+        u->toks = ahead->toks.data;
+        u->root = ahead->root;
+        m->ahead = ahead;
+    }
+    else
+    {
+        TokenList toks;
+        scan(m->file, src, len, &toks);
+        u->toks = toks.data;
+        u->root = parse(m->file, src, &toks);
+    }
     const Domain *dom = &ms->domains.data[m->domain];
     resolve_unit(&m->r, u, m->file, ms, m->id, dom->name, dom->name_len);
     m->errors = diag_count() - before;
@@ -414,6 +425,14 @@ Mod *module_load(ModuleSet *ms, const char *path)
     {
         return known;
     }
+    if (ms->front)
+    {
+        Ahead *ahead = front_take(ms->front, path, canon, canon_len);
+        known = ahead->src ? by_file(ms, ahead->dev, ahead->ino) : NULL;
+        return known || !ahead->src ? known
+                                    : mod_make(ms, path, canon, canon_len, ahead->src, ahead->len,
+                                               ahead->dev, ahead->ino, ahead);
+    }
     // Opening is the existence test: a missing file leaves nothing behind.
     RegionMark mark = region_mark(&regions[REGION_SOURCE]);
     size_t len = 0;
@@ -424,7 +443,7 @@ Mod *module_load(ModuleSet *ms, const char *path)
         region_release(&regions[REGION_SOURCE], mark);
         return src ? known : NULL;
     }
-    return mod_make(ms, path, canon, canon_len, src, len, dev, ino);
+    return mod_make(ms, path, canon, canon_len, src, len, dev, ino, NULL);
 }
 
 // import("target"): the machine compiled for, as compile-time values. Made from text, once.
@@ -442,7 +461,7 @@ static Mod *target_unit(ModuleSet *ms)
         "has_output := true\nbig_endian := false\n";
     char *src = REGION_NEW(&regions[REGION_SOURCE], char, sizeof(text));
     memcpy(src, text, sizeof(text));
-    Mod *m = mod_make(ms, path, path, sizeof(path) - 1, src, sizeof(text) - 1, 0, 0);
+    Mod *m = mod_make(ms, path, path, sizeof(path) - 1, src, sizeof(text) - 1, 0, 0, NULL);
     m->provided = 1;
     m->bound = 1; // part of no domain's face rules: everyone may import it
     return m;
@@ -511,41 +530,92 @@ static void std_face_note(ModuleSet *ms, Mod *m)
 //   import(b)              a bare name: also looked for in every folder above
 // Only `std` may be missing from disk; any other import that resolves to nothing is an error.
 // `sel` is the selector right on the import, if any: what of std it wants.
+ImportName import_name(const char *src, const Token *arg)
+{
+    ImportName in = {.name = src + arg->start, .len = (int)arg->len};
+    if (arg->kind == TOK_STRING)
+    {
+        in.name++;
+        in.len -= (in.len >= 2 && in.name[in.len - 2] == '"') ? 2 : 1;
+    }
+    if (in.len <= 0)
+    {
+        return in;
+    }
+    in.relative =
+        in.name[0] == '.' && (in.name[1] == '/' || (in.name[1] == '.' && in.name[2] == '/'));
+    in.has_ext = in.len > 6 && memcmp(in.name + in.len - 6, ".modal", 6) == 0;
+    in.bare = !in.relative && !in.has_ext && !memchr(in.name, '/', (size_t)in.len);
+    in.compiler = !in.relative && ((in.len == 6 && memcmp(in.name, "target", 6) == 0) ||
+                                   (in.len == 3 && memcmp(in.name, "std", 3) == 0));
+    in.rel = in.name; // "./x" composes as "dir/x", which reads better in diagnostics
+    in.rel_len = in.len;
+    while (in.rel_len > 2 && in.rel[0] == '.' && in.rel[1] == '/')
+    {
+        in.rel += 2;
+        in.rel_len -= 2;
+    }
+    return in;
+}
+
+// A path (`./x`, `a/b`, `x.modal`) is looked for next to the importing file only. A bare name is a
+// module or a domain: it is looked for next to the file, then in each folder above it, so
+// `import("example")` means the same anywhere inside the project, including inside `example/`
+// itself, where it finds the domain's own mod.modal.
+void *import_search(const char *from, const ImportName *in,
+                    void *(*try)(void *ctx, const char *path), void *ctx)
+{
+    const char *slash = strrchr(from, '/');
+    const char *dir = slash ? from : ".";
+    int up_len = slash ? (int)(slash - from) : 1;
+    char path[PATH_MAX];
+    static const char *const forms[] = {"%.*s/%.*s", "%.*s/%.*s.modal", "%.*s/%.*s/mod.modal"};
+    for (;;)
+    {
+        for (int i = in->has_ext ? 0 : 1; i < (in->has_ext ? 1 : 3); i++)
+        {
+            int n = snprintf(path, sizeof(path), forms[i], up_len, dir, in->rel_len, in->rel);
+            void *found = n > 0 && (size_t)n < sizeof(path) ? try(ctx, path) : NULL;
+            if (found)
+            {
+                return found;
+            }
+        }
+        if (!in->bare || !slash)
+        {
+            return NULL;
+        }
+        while (up_len > 0 && dir[up_len - 1] != '/') // one folder up
+        {
+            up_len--;
+        }
+        if (up_len <= 1)
+        {
+            return NULL;
+        }
+        up_len--; // drop the '/'
+    }
+}
+
+static void *try_load(void *ms, const char *path)
+{
+    return module_load(ms, path); // a failed open() is the "not found"
+}
+
 static Mod *import_target(ModuleSet *ms, Mod *m, const Node *import, const Node *sel)
 {
     const Token *arg = res_tok(&m->r, import->tok);
-    const char *name = tok_chars(m, import->tok);
-    int len = (int)arg->len;
-    if (arg->kind == TOK_STRING)
-    {
-        name++;
-        len -= (len >= 2 && name[len - 2] == '"') ? 2 : 1;
-    }
-    if (len <= 0)
+    ImportName in = import_name(m->unit.src, arg);
+    if (in.len <= 0)
     {
         mod_error(m, DIAG_MODULE_NO_NAME, import->tok, NULL, NULL, NULL, NULL);
         return NULL;
     }
-    const char *upath = m->unit.path;
-    const char *slash = strrchr(upath, '/');
-    int dir_len = slash ? (int)(slash - upath) : 1;
-    const char *dir = slash ? upath : ".";
-    int relative = name[0] == '.' && (name[1] == '/' || (name[1] == '.' && name[2] == '/'));
-    int has_ext = len > 6 && memcmp(name + len - 6, ".modal", 6) == 0;
-
-    const char *rel = name; // "./x" composes as "dir/x", which reads better in diagnostics
-    int rel_len = len;
-    while (rel_len > 2 && rel[0] == '.' && rel[1] == '/')
-    {
-        rel += 2;
-        rel_len -= 2;
-    }
-
-    if (!relative && len == 6 && memcmp(name, "target", 6) == 0)
+    if (in.compiler && in.len == 6)
     {
         return target_unit(ms);
     }
-    if (!relative && len == 3 && memcmp(name, "std", 3) == 0)
+    if (in.compiler)
     {
         char std_path[PATH_MAX];
         int n =
@@ -566,57 +636,29 @@ static Mod *import_target(ModuleSet *ms, Mod *m, const Node *import, const Node 
         return s;
     }
 
-    // A path (`./x`, `a/b`, `x.modal`) is looked for next to the importing file only. A bare
-    // name is a module or a domain: it is looked for next to the file, then in each folder
-    // above it, so `import("example")` means the same anywhere inside the project, including
-    // inside `example/` itself, where it finds the domain's own mod.modal.
-    char path[PATH_MAX];
-    static const char *const forms[] = {"%.*s/%.*s", "%.*s/%.*s.modal", "%.*s/%.*s/mod.modal"};
-    int bare = !relative && !has_ext && !memchr(name, '/', (size_t)len);
-    int up_len = dir_len;
-    for (;;)
+    Mod *target = import_search(m->unit.path, &in, try_load, ms);
+    if (target)
     {
-        for (int i = has_ext ? 0 : 1; i < (has_ext ? 1 : 3); i++)
-        {
-            int n = snprintf(path, sizeof(path), forms[i], up_len, dir, rel_len, rel);
-            if (n > 0 && (size_t)n < sizeof(path))
-            {
-                Mod *target = module_load(ms, path); // a failed open() is the "not found"
-                if (target)
-                {
-                    return target;
-                }
-            }
-        }
-        if (!bare || !slash)
-        {
-            break;
-        }
-        while (up_len > 0 && dir[up_len - 1] != '/') // one folder up
-        {
-            up_len--;
-        }
-        if (up_len <= 1)
-        {
-            break;
-        }
-        up_len--; // drop the '/'
+        return target;
     }
 
     // Nothing was found. An unresolved import is always an error, so a mistyped or unreachable
     // path can never pass unchecked.
+    const char *slash = strrchr(m->unit.path, '/');
+    const char *dir = slash ? m->unit.path : ".";
+    int dir_len = slash ? (int)(slash - m->unit.path) : 1;
     const char *written = str_n(tok_chars(m, import->tok), arg->len);
-    if (has_ext)
+    if (in.has_ext)
     {
         mod_error(m, DIAG_MODULE_NOT_FOUND_FILE, import->tok, written,
-                  fmt("%.*s/%.*s", dir_len, dir, rel_len, rel), NULL, NULL);
+                  fmt("%.*s/%.*s", dir_len, dir, in.rel_len, in.rel), NULL, NULL);
     }
     else
     {
         mod_error(m, DIAG_MODULE_NOT_FOUND, import->tok, written,
-                  fmt("%.*s/%.*s.modal", dir_len, dir, rel_len, rel),
-                  fmt("%.*s/%.*s/mod.modal", dir_len, dir, rel_len, rel),
-                  bare ? ", and in the folders above" : "");
+                  fmt("%.*s/%.*s.modal", dir_len, dir, in.rel_len, in.rel),
+                  fmt("%.*s/%.*s/mod.modal", dir_len, dir, in.rel_len, in.rel),
+                  in.bare ? ", and in the folders above" : "");
     }
     return NULL;
 }
@@ -670,31 +712,43 @@ typedef struct
     Mod *m;
 } FindCtx;
 
-static unsigned find_imports(const Node *n, unsigned depth, void *ctx)
+static unsigned site_found(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
-    FindCtx *c = ctx;
+    ImportSites *in = ctx;
     if (n->kind == AST_Import || n->kind == AST_Selector || n->kind == AST_ImportAll ||
         n->kind == AST_ImportPick)
     {
         Node *import = ast_import_root((Node *)n);
-        if (import && !import->aux)
+        if (import && !(in->len && in->data[in->len - 1].import ==
+                                       import)) // (the chain is met whole, then inside it)
         {
-            if (c->m->imports.len == UINT16_MAX)
-            {
-                return 0;
-            }
-            bind_import(c->ms, c->m, n, import);
+            VEC_PUSH(CHECK, in, ((ImportSite){n, import}));
         }
     }
     return 0;
 }
 
+void import_sites(const Node *root, ImportSites *out)
+{
+    ast_walk(root, site_found, out);
+}
+
 // The imports of the whole file, in the order they are written.
 static void discover_imports(ModuleSet *ms, Mod *m)
 {
-    FindCtx c = {ms, m};
-    ast_walk(m->unit.root, find_imports, &c);
+    ImportSites here = {0}, *in = m->ahead ? &m->ahead->imports : &here;
+    if (!m->ahead)
+    {
+        import_sites(m->unit.root, in);
+    }
+    for (uint32_t i = 0; i < in->len && m->imports.len < UINT16_MAX; i++)
+    {
+        if (!in->data[i].import->aux)
+        {
+            bind_import(ms, m, in->data[i].top, in->data[i].import);
+        }
+    }
 }
 
 static Mod *import_of(const ModuleSet *ms, const Mod *m, const Node *import)
