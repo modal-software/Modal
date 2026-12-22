@@ -1,0 +1,464 @@
+diff --color -ruN b/src/v3/base/ptime.c c/src/v3/base/ptime.c
+--- b/src/v3/base/ptime.c	2026-12-22 14:25:52.698276062 -0300
++++ c/src/v3/base/ptime.c	2026-12-22 14:25:52.796986884 -0300
+@@ -4,6 +4,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <time.h>
++#include <sys/resource.h>
+ 
+ int ptime_on;
+ static struct timespec last;
+@@ -26,7 +27,9 @@
+ {
+     struct timespec t;
+     now(&t);
+-    fprintf(stderr, "ptime %-14s %8.1f us\n", name,
+-            (double)(t.tv_sec - last.tv_sec) * 1e6 + (double)(t.tv_nsec - last.tv_nsec) / 1e3);
++    static struct rusage was; struct rusage ru; getrusage(RUSAGE_SELF, &ru);
++    fprintf(stderr, "ptime %-14s %8.1f us  sys %.1f ms faults %ld rss %ld MB\n", name,
++            (double)(t.tv_sec - last.tv_sec) * 1e6 + (double)(t.tv_nsec - last.tv_nsec) / 1e3,
++            (double)(ru.ru_stime.tv_sec - was.ru_stime.tv_sec) * 1e3 + (double)(ru.ru_stime.tv_usec - was.ru_stime.tv_usec) / 1e3, ru.ru_minflt - was.ru_minflt, ru.ru_maxrss / 1024); was = ru;
+     now(&last);
+ }
+diff --color -ruN b/src/v3/base/region.c c/src/v3/base/region.c
+--- b/src/v3/base/region.c	2026-12-22 14:25:52.698311313 -0300
++++ c/src/v3/base/region.c	2026-12-22 14:25:52.797025125 -0300
+@@ -32,6 +32,7 @@
+         exit(70);
+     }
+     p = (char *)(((uintptr_t)p + REGION_HEAD - 1) & ~(uintptr_t)(REGION_HEAD - 1));
++    if (getenv("TEAR_HUGE")) madvise(p, total + REGION_HEAD, MADV_HUGEPAGE);
+     for (int i = 0; i < REGION__COUNT; i++)
+     {
+         regions[i].base = p + (size_t)i * REGION_RESERVE;
+diff --color -ruN b/src/v3/main.c c/src/v3/main.c
+--- b/src/v3/main.c	2026-12-22 14:25:52.698536440 -0300
++++ c/src/v3/main.c	2026-12-22 14:25:52.797219800 -0300
+@@ -138,7 +138,9 @@
+     }
+     if (!run)
+     {
++        ptime_mark("lower_rest");
+         mir_emit_c_program(stdout, &prog);
++        ptime_mark("emit_c");
+         return 0;
+     }
+     char dir[] = "/tmp/modal3-XXXXXX";
+diff --color -ruN b/src/v3/mir/lower.c c/src/v3/mir/lower.c
+--- b/src/v3/mir/lower.c	2026-12-22 14:25:52.724450039 -0300
++++ c/src/v3/mir/lower.c	2026-12-22 14:25:52.797990433 -0300
+@@ -16,6 +16,8 @@
+ // The reach pass decides which functions are made before any is: a walk of the bodies from
+ // `main` that finds the calls. Nothing else is lowered, and so nothing is emitted for it.
+ #include "v3/mir/lower.h"
++#include "v3/mir/tearstudy.h"
++#include "v3/base/ptime.h"
+ #include <stdlib.h>
+ 
+ #include "v3/base/diag.h"
+@@ -5134,6 +5136,10 @@
+         mir_fold(&mf);
+         mir_dce(&mf);
+     }
++    if (tear_on() && !w->ct)
++    {
++        tear_add(&mf);
++    }
+     mir_ssa_exit(&mf, prog_alloc, NULL);
+     if (w->fold & 2)
+     {
+@@ -5571,11 +5577,13 @@
+     }
+     w.f.m = entry;
+     reach(&w, main_fn);
++    ptime_mark("reach");
+     uint32_t reached = w.fns.len;
+     for (uint32_t i = 0; i < reached; i++)
+     {
+         lower_function(&w, i);
+     }
++    ptime_mark("lower");
+     uint32_t init = lower_init(&w, entry);
+     MirFunc *funcs = REGION_NEW(PROG, MirFunc, w.fns.len);
+     Sym **syms = REGION_NEW(PROG, Sym *, w.fns.len);
+@@ -5584,6 +5592,10 @@
+         funcs[i] = w.fns.data[i].mf;
+         syms[i] = w.fns.data[i].sym;
+     }
++    if (tear_on())
++    {
++        tear_finish(init, funcs, w.fns.len);
++    }
+     *out = (MirProgram){funcs,       w.fns.len,    init,       0,
+                         w.data.data, w.data.len,   w.data.len, w.bss_len,
+                         w.msgs.data, w.kinds.data, w.msgs.len};
+diff --color -ruN b/src/v3/mir/tearstudy.c c/src/v3/mir/tearstudy.c
+--- b/src/v3/mir/tearstudy.c	1969-12-31 21:00:00.000000000 -0300
++++ c/src/v3/mir/tearstudy.c	2026-12-22 14:25:52.797973032 -0300
+@@ -0,0 +1,260 @@
++// tearstudy.c: experiments T1/T2 of the Tear study. Four levels of knowledge over the same SSA MIR:
++//   A ast    : what the reach pass lowers today
++//   B graph  : reached in the call graph of the folded MIR
++//   P pess   : separate passes from "varies": SCCP per function, params/returns, reach; to a fixpoint
++//   O optim  : separate passes, constants through calls optimistic, but branches and reach frozen
++//              from the round before; to a fixpoint
++//   J joint  : constants, returns, "never returns", branches and reach in one fixpoint
++// TEAR=stats prints them. TEAR_APPLY=B|P|O|J rewrites the program with the facts of that level.
++#include "v3/mir/mir.h"
++#include "v3/mir/tearstudy.h"
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++typedef struct { int64_t v; uint8_t st; } V; // st 0 not known yet, 1 constant, 2 varies
++static const V TOPV = {0, 2};
++static V join(V a, V b) { return !a.st ? b : !b.st ? a : a.st == 1 && b.st == 1 && a.v == b.v ? a : TOPV; }
++static int same(V a, V b) { return a.st == b.st && (a.st != 1 || a.v == b.v); }
++
++typedef struct { MirFunc f; V *par, ret; uint8_t reached, queued; uint32_t *subs, nsub, csub; uint8_t *decided; } Fn;
++static Fn *F; static uint32_t N, CN;
++static V *val; static uint8_t *edge, *ent, *un, *ex; static uint32_t cval, ccode;
++static uint32_t *q, qh, qt; static uint64_t evals, msgs, sweeps; static int freeze;
++int tear_on(void) { static int on = -1; if (on < 0) on = getenv("TEAR") || getenv("TEAR_APPLY"); return on; }
++
++static MirFunc copy_fn(const MirFunc *f)
++{
++    MirFunc c = *f; c.code = malloc((f->len + 1) * sizeof *c.code); memcpy(c.code, f->code, f->len * sizeof *c.code);
++    c.phi_ops = malloc((f->nphi_ops + 1) * 4); if (f->nphi_ops) memcpy(c.phi_ops, f->phi_ops, f->nphi_ops * 4);
++    return c;
++}
++void tear_add(const MirFunc *f)
++{
++    if (N == CN) F = realloc(F, (CN = CN ? CN * 2 : 256) * sizeof *F);
++    F[N++] = (Fn){.f = copy_fn(f)};
++}
++static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
++static void push(uint32_t i) { if (!F[i].queued) { F[i].queued = 1; q[qt] = i; qt = (qt + 1) % (N + 1); } }
++static int is_sink(int op) { return op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int || op == MIR_sk_bool || op == MIR_sk_str; }
++
++typedef void (*OnCall)(uint32_t from, uint32_t to, const V *args, uint32_t n, int first);
++// One function solved with what is known of its params and callees. Leaves val/ex/edge filled.
++static V solve(uint32_t id, const V *par, OnCall on)
++{
++    MirFunc *f = &F[id].f; evals++;
++    if (cval < f->nregs + 1) val = realloc(val, (cval = f->nregs * 2 + 8) * sizeof *val);
++    if (ccode < f->len + 1) { ccode = f->len * 2 + 8; edge = realloc(edge, ccode); ent = realloc(ent, ccode); un = realloc(un, ccode); ex = realloc(ex, ccode); }
++    memset(edge, 0, f->len + 1); memset(ent, 0, f->len + 1); memset(un, 0, f->len + 1); memset(ex, 0, f->len + 1);
++    for (uint32_t r = 0; r <= f->nregs; r++) val[r] = TOPV;
++    for (uint32_t pc = 0; pc < f->len; pc++) if (mir_info[f->code[pc].op].role[0] == MIR_ROLE_W && f->code[pc].d) val[f->code[pc].d] = (V){0, 0};
++    for (uint32_t a = 0; a < f->nargs; a++) val[1 + a] = par ? par[a] : TOPV;
++    V ret = {0, 0}; int changed = 1;
++    while (changed)
++    {
++        changed = 0; sweeps++; int live = 1, u = 1; ret = (V){0, 0}; V r0 = {0, 0};
++        V args[64]; uint32_t na = 0;
++        for (uint32_t pc = 0; pc <= f->len; pc++)
++        {
++            if (ent[pc]) { u = (live && u) | un[pc]; live = 1; }
++            if (pc == f->len) { if (live) ret = u ? TOPV : r0; break; }
++            if (!live) continue;
++            ex[pc] = 1;
++            const MirInst *i = &f->code[pc]; const MirInfo *in = &mir_info[i->op]; V v = TOPV;
++            if (i->op == MIR_phi)
++            {
++                const int32_t *o = f->phi_ops + i->k; v = (V){0, 0};
++                for (int32_t j = 0; j < o[0]; j++) if (edge[o[1 + 2 * j]]) v = join(v, o[2 + 2 * j] ? val[o[2 + 2 * j]] : TOPV);
++            }
++            else if (i->op == MIR_arg) { if (na < 64) args[na++] = i->a ? val[i->a] : TOPV; continue; }
++            else if (i->op == MIR_call || i->op == MIR_callg)
++            {
++                if (on) on(id, (uint32_t)i->k, args, na, 0);
++                na = 0; v = F[i->k].ret;
++                if (i->op == MIR_callg) v = join(v, (V){0, 1});
++                else if (!v.st) { live = 0; continue; } // it has not come back (yet, or ever)
++            }
++            else if (is_sink(i->op)) { V t[2] = {TOPV, TOPV}; if (on) on(id, (uint32_t)i->k, t, 2, 1); continue; }
++            else if (i->op == MIR_trap || i->op == MIR_trap_str) { live = 0; na = 0; continue; }
++            else if (i->op == MIR_sys) na = 0;
++            else if (in->fold)
++            {
++                V a = in->role[1] == MIR_ROLE_R ? (i->a ? val[i->a] : TOPV) : (V){0, 1}, b = in->role[2] == MIR_ROLE_R ? (i->b ? val[i->b] : TOPV) : (V){0, 1};
++                int bot = !a.st || !b.st, k = a.st == 1 && b.st == 1;
++                if (in->kind == MIR_KIND_CTL)
++                {
++                    int t = 1, n = 1, taken;
++                    if (freeze) { int d = F[id].decided[pc]; t = d != 2; n = d != 1; if (i->op == MIR_jump) n = 0; }
++                    else if (bot) t = n = 0;
++                    else if (k && mir_fold_taken((MirOp)i->op, a.v, b.v, i->k, &taken)) { t = taken; n = !taken; }
++                    if (t)
++                    {
++                        uint32_t to = (uint32_t)i->k;
++                        if (!edge[pc] || !ent[to] || (u && !un[to])) changed |= to <= pc || !edge[pc] ? (to <= pc) : 0;
++                        edge[pc] = 1; ent[to] = 1; un[to] |= (uint8_t)u;
++                    }
++                    if (!n) live = 0;
++                    continue;
++                }
++                if (bot) v = (V){0, 0};
++                else if (k) { v.st = 1; if (!mir_fold_value((MirOp)i->op, a.v, b.v, i->k, &v.v)) v = TOPV; }
++            }
++            if (in->role[0] == MIR_ROLE_W)
++            {
++                if (!i->d) { r0 = join(r0, v); u = 0; }
++                else { V n = join(val[i->d], v); if (!same(n, val[i->d])) { val[i->d] = n; changed = 1; } }
++            }
++        }
++    }
++    return ret;
++}
++
++static void sub(uint32_t callee, uint32_t caller)
++{
++    Fn *c = &F[callee]; for (uint32_t s = 0; s < c->nsub; s++) if (c->subs[c->nsub - 1 - s] == caller) return; else if (s > 8) break;
++    if (c->nsub == c->csub) c->subs = realloc(c->subs, (c->csub = c->csub ? c->csub * 2 : 4) * 4);
++    c->subs[c->nsub++] = caller;
++}
++static void on_joint(uint32_t from, uint32_t to, const V *a, uint32_t n, int first)
++{
++    (void)first; Fn *c = &F[to]; int ch = 0; sub(to, from);
++    for (uint32_t i = 0; i < c->f.nargs; i++) { V v = join(c->par[i], i < n ? a[i] : TOPV); if (!same(v, c->par[i])) { c->par[i] = v; ch = 1; } }
++    if (!c->reached) c->reached = ch = 1;
++    if (ch) { msgs++; push(to); }
++}
++static V *np; static uint32_t *off; static uint8_t *nl; static uint32_t *st, nst;
++static void on_pass(uint32_t from, uint32_t to, const V *a, uint32_t n, int first)
++{
++    (void)from; (void)first;
++    for (uint32_t i = 0; i < F[to].f.nargs; i++) np[off[to] + i] = join(np[off[to] + i], i < n ? a[i] : TOPV);
++}
++static void clear(int st0)
++{
++    for (uint32_t i = 0; i < N; i++) { Fn *f = &F[i]; f->par = realloc(f->par, (f->f.nargs + 1) * sizeof(V)); for (uint32_t a = 0; a < f->f.nargs; a++) f->par[a] = (V){0, (uint8_t)st0}; f->ret = (V){0, (uint8_t)st0}; f->reached = f->queued = 0; f->nsub = 0; }
++    evals = msgs = sweeps = 0; qh = qt = 0;
++}
++static void drain(void)
++{
++    while (qh != qt)
++    {
++        uint32_t i = q[qh]; qh = (qh + 1) % (N + 1); F[i].queued = 0;
++        V r = join(F[i].ret, solve(i, F[i].par, on_joint));
++        if (!same(r, F[i].ret)) { F[i].ret = r; for (uint32_t s = 0; s < F[i].nsub; s++) { msgs++; push(F[i].subs[s]); } }
++    }
++}
++static void root(uint32_t i) { if (i != UINT32_MAX) { F[i].reached = 1; push(i); } }
++static void reach_calls(uint32_t i) // over the instructions the last solve(i) executed
++{
++    MirFunc *f = &F[i].f;
++    for (uint32_t pc = 0; pc < f->len; pc++) { const MirInst *c = &f->code[pc]; if (ex[pc] && (c->op == MIR_call || c->op == MIR_callg || is_sink(c->op)) && !nl[c->k]) { nl[c->k] = 1; st[nst++] = (uint32_t)c->k; } }
++}
++static uint32_t rounds;
++static void level(char L, uint32_t init)
++{
++    freeze = 0; rounds = 0;
++    if (L == 'J') { clear(0); root(0); root(init); drain();
++        // "it never comes back" may be a recursion that fills the stack, and that stop is seen: the
++        // call counts as one that returns, and what comes after it is solved again.
++        for (int more = !getenv("TEAR_NORET"); more;) { more = 0; for (uint32_t i = 0; i < N; i++) if (F[i].reached && !F[i].ret.st) { more = 1; F[i].ret = TOPV; for (uint32_t s = 0; s < F[i].nsub; s++) push(F[i].subs[s]); } drain(); }
++        return; }
++    clear(2);
++    for (uint32_t i = 0; i < N; i++) F[i].reached = 1;
++    if (L == 'A') return;
++    uint8_t *keep = NULL; int more = 1;
++    for (uint32_t i = 0; L == 'O' && i < N; i++) F[i].decided = calloc(F[i].f.len + 1, 1);
++    while (more)
++    {
++        more = 0; rounds++;
++        for (uint32_t i = 0; i < N; i++) for (uint32_t a = 0; a < F[i].f.nargs; a++) np[off[i] + a] = (V){0, 0};
++        if (L == 'O') // constants through calls, optimistic, over the branches decided in the round before
++        {
++            keep = malloc(N); for (uint32_t i = 0; i < N; i++) keep[i] = F[i].reached;
++            uint64_t e = evals, m = msgs, s = sweeps; clear(0); evals = e; msgs = m; sweeps = s; freeze = 1;
++            for (uint32_t i = 0; i < N; i++) if (keep[i]) root(i);
++            drain(); freeze = 0;
++            for (uint32_t i = 0; i < N; i++) { for (uint32_t a = 0; a < F[i].f.nargs; a++) if (!F[i].par[a].st) F[i].par[a] = TOPV; if (!F[i].ret.st) F[i].ret = TOPV; F[i].reached = keep[i]; }
++            free(keep);
++        }
++        V *nr = malloc(N * sizeof *nr); memset(nl, 0, N); nst = 0; nl[0] = 1; st[nst++] = 0; if (init != UINT32_MAX) { nl[init] = 1; st[nst++] = init; }
++        while (nst) // each function folded with those facts; reach follows the calls that stayed
++        {
++            uint32_t i = st[--nst];
++            nr[i] = solve(i, L == 'B' ? NULL : F[i].par, L == 'P' ? on_pass : NULL); reach_calls(i);
++            if (L == 'O') for (uint32_t pc = 0; pc < F[i].f.len; pc++) { const MirInst *c = &F[i].f.code[pc]; if (mir_info[c->op].kind != MIR_KIND_CTL || c->op == MIR_jump) continue;
++                int t = edge[pc], n = 0, tk; V a = val[c->a], b = mir_info[c->op].role[2] == MIR_ROLE_R ? val[c->b] : (V){0, 1};
++                if (!ex[pc]) { continue; } n = !(a.st == 1 && b.st == 1 && c->a && mir_fold_taken((MirOp)c->op, a.v, b.v, c->k, &tk) && tk);
++                uint8_t d = t && n ? 0 : t ? 1 : 2; if (d != F[i].decided[pc]) { F[i].decided[pc] = d; more = 1; } }
++        }
++        for (uint32_t i = 0; i < N; i++) if (nl[i] != F[i].reached) { F[i].reached = nl[i]; more = 1; }
++        if (L == 'P') for (uint32_t i = 0; i < N; i++) if (nl[i])
++        {
++            int is_root = !i || i == init;
++            for (uint32_t a = 0; a < F[i].f.nargs; a++) { V v = is_root ? TOPV : np[off[i] + a]; if (!same(v, F[i].par[a])) { F[i].par[a] = v; more = 1; } }
++            if (!same(nr[i], F[i].ret)) { F[i].ret = nr[i]; more = 1; }
++        }
++        free(nr); if (L == 'B') break;
++    }
++    for (uint32_t i = 0; L == 'O' && i < N; i++) { free(F[i].decided); F[i].decided = NULL; }
++}
++
++static uint32_t c_par, c_ret, c_br, c_arg, c_noret;
++// The function with the facts written into it (still SSA), folded and swept.
++static MirFunc apply(uint32_t id)
++{
++    if (!F[id].reached) { MirFunc e = copy_fn(&F[id].f); e.len = 1; e.ssa = 0; return e; } // (its `stack`)
++    solve(id, F[id].par, NULL);
++    MirFunc f = copy_fn(&F[id].f); uint32_t extra = f.nargs, L = f.len;
++    if (!L) return f;
++    for (uint32_t pc = 0; pc < L; pc++) extra += f.code[pc].op == MIR_call;
++    MirInst *c = malloc((L + extra + 1) * sizeof *c); uint32_t *at = malloc((L + 1) * 4), n = 0;
++    int32_t *map = malloc((f.nregs + 1) * 4), regs = (int32_t)f.nregs; for (uint32_t r = 0; r <= f.nregs; r++) map[r] = (int32_t)r;
++    uint8_t *dead = calloc(L + extra + 1, 1);
++    for (uint32_t pc = 0; pc < L; pc++)
++    {
++        MirInst i = f.code[pc]; const MirInfo *in = &mir_info[i.op]; at[pc] = n; int tk;
++        if (!ex[pc]) { dead[n] = 1; c[n++] = i; continue; }
++        V a = in->role[1] == MIR_ROLE_R && i.a ? val[i.a] : (V){0, in->role[1] == MIR_ROLE_R ? 2 : 1}, b = in->role[2] == MIR_ROLE_R && i.b ? val[i.b] : (V){0, in->role[2] == MIR_ROLE_R ? 2 : 1};
++        if (in->kind == MIR_KIND_CTL && i.op != MIR_jump && a.st == 1 && b.st == 1 && mir_fold_taken((MirOp)i.op, a.v, b.v, i.k, &tk)) { c_br++; if (tk) i = (MirInst){MIR_jump, 0, 0, 0, i.k}; else dead[n] = 1; }
++        else if (in->kind == MIR_KIND_VAL && i.d && i.op != MIR_call && i.op != MIR_callg && i.op != MIR_sys && val[i.d].st == 1) i = (MirInst){MIR_const, i.d, 0, 0, val[i.d].v};
++        if (i.op == MIR_call && !F[i.k].ret.st) c_noret++;
++        c[n++] = i;
++        if (!pc) for (uint32_t p = 1; p <= f.nargs; p++) if (F[id].par[p - 1].st == 1) { c_par++; map[p] = regs; c[n++] = (MirInst){MIR_const, regs++, 0, 0, F[id].par[p - 1].v}; }
++        if (i.op == MIR_call && i.d && val[i.d].st == 1) { c_ret++; map[i.d] = regs; c[n++] = (MirInst){MIR_const, regs++, 0, 0, val[i.d].v}; }
++    }
++    at[L] = n;
++    for (uint32_t k = 0; k < n; k++)
++    {
++        MirInst *i = &c[k]; const MirInfo *in = &mir_info[i->op];
++        if (in->role[3] == MIR_ROLE_T) i->k = at[i->k];
++        if (i->op == MIR_phi) { int32_t *o = f.phi_ops + i->k; for (int32_t j = 0; j < o[0]; j++) { o[1 + 2 * j] = (int32_t)at[o[1 + 2 * j]]; if (o[2 + 2 * j]) o[2 + 2 * j] = map[o[2 + 2 * j]]; } }
++        int tail = k > 1 && i->op == MIR_move && !i->d && c[k - 2].op == MIR_call && c[k - 2].d == i->a; // keep `call d; move 0, d`
++        if (tail) { MirInst t = c[k - 1]; c[k - 1] = *i; c[k] = t; continue; }
++        if (in->role[1] == MIR_ROLE_R && i->a) i->a = map[i->a];
++        if (in->role[2] == MIR_ROLE_R && i->b) i->b = map[i->b];
++    }
++    f.code = c; f.len = n; f.nregs = (uint32_t)regs; mir_compact(&f, dead); mir_fold(&f); mir_dce(&f);
++    free(at); free(map); free(dead);
++    return f;
++}
++static void *alloc(void *x, size_t n) { (void)x; return malloc(n); }
++
++void tear_finish(uint32_t init, MirFunc *out, uint32_t nout)
++{
++    N = nout; q = malloc((N + 1) * 4); st = malloc((N + 2) * 4); nl = malloc(N); off = malloc((N + 1) * 4); uint32_t t = 0;
++    for (uint32_t i = 0; i < N; i++) { off[i] = t; t += F[i].f.nargs; } np = malloc((t + 1) * sizeof *np);
++    const char *ap = getenv("TEAR_APPLY");
++    for (const char *L = getenv("TEAR") ? "ABPOJ" : ""; *L; L++)
++    {
++        double best = 1e9; for (int r = 0; r < 3; r++) { double t0 = now(); level(*L, init); double d = now() - t0; best = d < best ? d : best; }
++        uint64_t e = evals, m = msgs; c_par = c_ret = c_br = c_arg = c_noret = 0; uint32_t kept = 0, ins = 0, calls = 0;
++        for (uint32_t i = 0; i < N; i++) if (F[i].reached)
++        {
++            kept++; MirFunc f = *L == 'A' ? copy_fn(&F[i].f) : apply(i); mir_ssa_exit(&f, alloc, NULL); mir_dce(&f); ins += f.len;
++            uint32_t a = 0; for (uint32_t pc = 0; pc < f.len; pc++) { calls += f.code[pc].op == MIR_call; if (f.code[pc].op == MIR_arg) a++; else { if (f.code[pc].op == MIR_call) for (uint32_t x = 0; x < a && x < F[f.code[pc].k].f.nargs; x++) c_arg += F[f.code[pc].k].par[x].st == 1; a = 0; } }
++            free(f.code);
++        }
++        fprintf(stderr, "tear %c funcs %u insts %u consts_par %u consts_ret %u branches %u args_const %u noret %u calls %u evals %lu msgs %lu rounds %u ms %.3f\n", *L, kept, ins, c_par, c_ret, c_br, c_arg, c_noret, calls, (unsigned long)e, (unsigned long)m, rounds, best);
++    }
++    char L = ap ? *ap : 'A'; level(L, init);
++    for (uint32_t i = 0; i < N; i++) { MirFunc f = L == 'A' ? copy_fn(&F[i].f) : apply(i); if (f.ssa) mir_ssa_exit(&f, alloc, NULL); mir_dce(&f); mir_regs_compact(&f); out[i] = f; }
++}
+diff --color -ruN b/src/v3/mir/tearstudy.h c/src/v3/mir/tearstudy.h
+--- b/src/v3/mir/tearstudy.h	1969-12-31 21:00:00.000000000 -0300
++++ c/src/v3/mir/tearstudy.h	2026-12-22 14:25:52.797907901 -0300
+@@ -0,0 +1,3 @@
++#pragma once
++#include "v3/mir/mir.h"
++int tear_on(void); void tear_add(const MirFunc *f); void tear_finish(uint32_t init, MirFunc *out, uint32_t nout);
+diff --color -ruN b/src/v3/sema/check.c c/src/v3/sema/check.c
+--- b/src/v3/sema/check.c	2026-12-22 14:25:52.726164429 -0300
++++ c/src/v3/sema/check.c	2026-12-22 14:25:52.799823797 -0300
+@@ -11,6 +11,10 @@
+ //   - a local takes the type of its initializer; a return must fit the declared type
+ // What this stage does not cover (arms, unions, views, literals of functions...) is not an error:
+ // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
++#include <time.h>
++#include <sys/resource.h>
++#include <unistd.h>
++#include <sys/wait.h>
+ #include "v3/base/ptime.h"
+ #include "v3/sema/flow.h"
+ 
+@@ -3953,12 +3957,54 @@
+         begin_unit(c, m);
+         Node **decls;
+         uint32_t nd = body_order(c, &decls);
++        // Tear study. TEAR_SPLIT=k/W: only slice k of the bodies. TEAR_FORK: W processes, a slice each.
++        uint32_t sk = 0, sw = 1;
++        if (getenv("TEAR_SPLIT"))
++        {
++            sscanf(getenv("TEAR_SPLIT"), "%u/%u", &sk, &sw);
++        }
++        for (uint32_t W = 1; getenv("TEAR_FORK") && W <= 4; W *= 2)
++        {
++            for (int rep = 0; rep < 5; rep++)
++            {
++                struct timespec t0, t1;
++                clock_gettime(CLOCK_MONOTONIC, &t0);
++                for (uint32_t k = 0; k < W; k++)
++                {
++                    if (!fork())
++                    {
++                        for (uint32_t i = (uint32_t)((uint64_t)nd * k / W); i < (uint64_t)nd * (k + 1) / W; i++)
++                        {
++                            check_body_decl(c, decls[i], NULL);
++                        }
++                        struct rusage ru;
++                        getrusage(RUSAGE_SELF, &ru);
++                        clock_gettime(CLOCK_MONOTONIC, &t1);
++                        fprintf(stderr, "child W=%u k=%u end %.1f user %.1f sys %.1f faults %ld\n", W, k, (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6, (double)ru.ru_utime.tv_sec * 1e3 + (double)ru.ru_utime.tv_usec / 1e3, (double)ru.ru_stime.tv_sec * 1e3 + (double)ru.ru_stime.tv_usec / 1e3, ru.ru_minflt);
++                        _exit(0);
++                    }
++                }
++                while (wait(NULL) > 0)
++                {
++                }
++                clock_gettime(CLOCK_MONOTONIC, &t1);
++                fprintf(stderr, "fork W=%u bodies %.1f ms\n", W, (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6);
++            }
++        }
+         for (uint32_t i = 0; i < nd; i++)
+         {
+-            check_body_decl(c, decls[i], NULL);
++            if (sw == 1 || i % sw == sk)
++            {
++                check_body_decl(c, decls[i], NULL);
++            }
+         }
+     }
+     ptime_mark("bodies");
++    if (getenv("TEAR_SPLIT"))
++    {
++        fflush(stderr);
++        _exit(0);
++    }
+     late_units(c);
+     ptime_mark("late_units");
+     for (uint32_t done = ~0u; done != c->specs.len + c->made.len + c->ms->each.len;)
+diff --color -ruN b/src/v3/sema/effects.c c/src/v3/sema/effects.c
+--- b/src/v3/sema/effects.c	2026-12-22 14:25:52.699464477 -0300
++++ c/src/v3/sema/effects.c	2026-12-22 14:25:52.798801787 -0300
+@@ -9,6 +9,7 @@
+ // kept in the order they were noted, and read as lists by function (a counting sort), so the walk
+ // of a function's errors finds them in the order of the text, as the messages show them.
+ #include "v3/sema/flow.h"
++#include "v3/base/ptime.h"
+ 
+ #include <stdio.h>
+ #include <string.h>
+@@ -922,10 +923,15 @@
+ void fx_finish(Ck *c)
+ {
+     arenas_finish(c);
++    ptime_mark("fx_arenas");
+     errors_finish(c);
++    ptime_mark("fx_errors");
+     forks_finish(c);
++    ptime_mark("fx_forks");
+     views_finish(c);
++    ptime_mark("fx_views");
+     late_finish(c);
++    ptime_mark("fx_late");
+     limits_finish(c); // and every function's card: the build's limits are held to them
+ }
+ 
+Os arquivos binários b/src/v3/tools/mirgen e c/src/v3/tools/mirgen são diferentes
