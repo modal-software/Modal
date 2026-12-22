@@ -85,6 +85,7 @@ struct ModuleSet
     VEC(EachMade *) each;
     VEC(Mod *) mods;
     uint8_t audit;           // --audit: record what each domain uses of another
+    int frozen; // the check is over and several threads read this: nothing is noted
     VEC(DomainUse) uses;
     VEC(Domain) domains;
     PosIndex by_path, by_inode, domain_by_path;

@@ -22,7 +22,8 @@ typedef struct
 
 // Lowers the program a check_set checked (typed_open of its checker). Returns 0 and fills *out; or 1 when the program
 // holds a construct the lowering does not cover yet, with *why naming it (nothing is written).
-int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why);
+// The functions are jobs of `tear`; the program is the same with any number of workers.
+int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why);
 
 // The compiler's own run (docs/comptime.md §1): `expr`, a module-level initializer or statement of
 // unit `home`, as a program of its own that the interpreter (vm.c) runs: function 0 gives its value

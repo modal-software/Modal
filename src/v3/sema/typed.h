@@ -11,6 +11,12 @@ typedef struct Typed Typed;
 // The result of a check_set (which reported nothing): c is the checker it gave back.
 typedef struct Ck Ck;
 Typed *typed_open(Ck *c);
+// Several threads may read what the check knows: each through a fork of its own (what a question
+// changes for a while, as typed_enter, is in it), all over the same tables, which are frozen while
+// they do: nothing is added to them. With TEAR_FREEZE in the environment the memory they are in is
+// read-only from typed_freeze(1) to typed_freeze(0), so a write is a fault at the line that makes it.
+Typed *typed_fork(const Typed *t);
+void typed_freeze(int on);
 
 const Types *typed_types(const Typed *t);
 const ModuleSet *typed_set(const Typed *t);

@@ -81,57 +81,91 @@ void ck_note_out_at(Ck *c, uint32_t category, const char *f, int l)
 
 // ---- the table of what is known of a node ---------------------------------------------------
 
-static NodeInfo *info_slot(Ck *c, const Node *n, uint32_t spec, int add)
+// A node is at least 16 bytes, on 8: its place in the parse region is its number. The region is
+// address space, so the table by number costs memory only where there are nodes.
+#define NODE_PLACE(c, n) (((uintptr_t)(n) - (uintptr_t)(c)->nodes) >> 3)
+#define NODE_PLACES (regions[REGION_PARSE].reserved >> 3)
+
+static uint32_t info_new(Ck *c)
 {
-    if (!c->info_cap)
+    Region *r = &regions[REGION_INFO];
+    if (!c->infos)
     {
-        if (!add)
-        {
-            return NULL;
-        }
-        c->info_cap = 1024;
-        c->info = REGION_ZNEW(CHECK, NodeInfo, c->info_cap);
+        c->infos = REGION_ZNEW(r, NodeInfo, 1); // (0 is none)
+        c->node_at = (uint32_t *)region_base(&regions[REGION_NODEAT]);
+        c->nodes = region_base(&regions[REGION_PARSE]);
+        region_whole(&regions[REGION_NODEAT]);
     }
-    uint32_t mask = c->info_cap - 1;
+    return (uint32_t)(REGION_ZNEW(r, NodeInfo, 1) - c->infos);
+}
+
+static uint32_t spec_slot(const Ck *c, const Node *n, uint32_t spec)
+{
+    uint32_t mask = c->spec_cap - 1;
     uint32_t i = (uint32_t)(((uintptr_t)n >> 3) + spec * 0x85EBCA6Bu) & mask; // (nodes near in memory stay near)
-    while (c->info[i].node)
+    while (c->spec_at[i].node && (c->spec_at[i].node != n || c->spec_at[i].spec != spec))
     {
-        if (c->info[i].node == n && c->info[i].spec == spec)
-        {
-            return &c->info[i];
-        }
         i = (i + 1) & mask;
+    }
+    return i;
+}
+
+static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
+{
+    uint32_t i = c->spec_cap ? spec_slot(c, n, spec) : 0;
+    if (c->spec_cap && c->spec_at[i].node)
+    {
+        return &c->infos[c->spec_at[i].at];
     }
     if (!add)
     {
         return NULL;
     }
-    if ((c->info_used + 1) * 2 > c->info_cap)
+    if ((c->spec_used + 1) * 2 > c->spec_cap)
     {
-        NodeInfo *old = c->info;
-        uint32_t old_cap = c->info_cap;
-        c->info_cap *= 2;
-        c->info = REGION_ZNEW(CHECK, NodeInfo, c->info_cap);
-        c->info_used = 0;
+        SpecInfo *old = c->spec_at;
+        uint32_t old_cap = c->spec_cap;
+        c->spec_cap = old_cap ? old_cap * 2 : 1024;
+        c->spec_at = REGION_ZNEW(CHECK, SpecInfo, c->spec_cap);
         for (uint32_t k = 0; k < old_cap; k++)
         {
             if (old[k].node)
             {
-                *info_slot(c, old[k].node, old[k].spec, 1) = old[k];
+                c->spec_at[spec_slot(c, old[k].node, old[k].spec)] = old[k];
             }
         }
-        return info_slot(c, n, spec, 1);
+        i = spec_slot(c, n, spec);
     }
-    c->info_used++;
-    c->info[i].node = n;
-    c->info[i].spec = spec;
-    return &c->info[i];
+    c->spec_used++;
+    c->spec_at[i] = (SpecInfo){n, spec, info_new(c)};
+    return &c->infos[c->spec_at[i].at];
 }
 
 // What is known of a node, in the specialization being checked (none: the node as written).
 NodeInfo *ck_info(Ck *c, const Node *n, int add)
 {
-    return info_slot(c, n, c->spec_id, add);
+    if (!c->infos)
+    {
+        if (!add)
+        {
+            return NULL;
+        }
+        info_new(c);
+    }
+    if (c->spec_id || NODE_PLACE(c, n) >= NODE_PLACES) // (or a node that is not of the parse region)
+    {
+        return spec_info(c, n, c->spec_id, add);
+    }
+    uint32_t *at = &c->node_at[NODE_PLACE(c, n)];
+    if (!*at)
+    {
+        if (!add)
+        {
+            return NULL;
+        }
+        *at = info_new(c);
+    }
+    return &c->infos[*at];
 }
 
 TypeId set_type(Ck *c, const Node *n, TypeId t)

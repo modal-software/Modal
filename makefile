@@ -62,8 +62,8 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 
 # v3 (docs/v3.md): the compiler rewritten in C, built beside v2 as ./modal3 until it replaces it.
 # tools/ and tests/ have their own main; mir/stencils_v3.c is generated stencil source for clang.
-V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c))
-V3_HDRS = $(wildcard ./src/v3/*/*.h ./src/v3/defs/*.def)
+V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c)) ./src/tear/tear.c
+V3_HDRS = $(wildcard ./src/tear/*.h ./src/v3/*/*.h ./src/v3/defs/*.def)
 V3_CFLAGS = -Wall -Wextra -Werror -O2 -g -std=c17 -I src -D_GNU_SOURCE
 # Linked static where libc.a exists, as v2: no ld.so to run (hello --resolve 0.33 -> 0.22 ms).
 V3_LDFLAGS =
@@ -75,13 +75,21 @@ endif
 
 v3: modal3
 
+# The engine v3 runs on (src/tear) is a project of its own: it includes nothing of the compiler.
+# `make tear` builds it and its test alone, and fails if it comes to need anything else.
+tear:
+	! grep -n '#include "' ./src/tear/*.[ch] | grep -v '"tear/'
+	$(CC) -Wall -Wextra -Werror -O2 -g -std=c17 -I src ./src/tear/*.c -pthread -o ./tear-test
+	./tear-test
+	rm -f ./tear-test
+
 modal3: $(V3_SRCS) $(V3_HDRS)
 	$(CC) $(V3_CFLAGS) $(V3_SRCS) $(V3_LDFLAGS) -o ./modal3
 
 # v3 experiment X1 (docs/v3.md §4): mir.def read by four consumers. `make v3-x1` builds and runs
 # the check; `make v3-x1 ARGS=--bench` the measurements.
 V3_X1_SRCS = ./src/v3/tests/mir_x1.c $(filter-out ./src/v3/mir/lower.c,$(filter ./src/v3/mir/%,$(V3_SRCS))) ./src/v3/base/region.c \
-	./src/v3/base/vec.c
+	./src/v3/base/vec.c ./src/v3/base/out.c ./src/v3/base/ptime.c ./src/tear/tear.c
 
 modal3-mirx1: $(V3_X1_SRCS) $(V3_HDRS)
 	$(CC) $(V3_CFLAGS) $(V3_X1_SRCS) -ldl -o ./modal3-mirx1

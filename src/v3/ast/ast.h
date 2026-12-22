@@ -110,7 +110,7 @@ struct Node
 };
 
 // Nodes are cut from chunks taken from the parse region: a node costs a pointer bump.
-extern char *node_chunk_at, *node_chunk_end;
+extern _Thread_local char *node_chunk_at, *node_chunk_end;
 void node_chunk_refill(size_t size);
 
 // What the table says about a kind.

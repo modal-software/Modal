@@ -13,9 +13,9 @@
 // 4 GB of address space per region: a ceiling, not a cost.
 #define REGION_RESERVE ((size_t)4 << 30)
 
-Region regions[REGION__COUNT];
+_Thread_local Region regions[REGION__COUNT];
 
-// Every region is reserved at once, by one mmap, the first time any is needed.
+// A thread's regions are reserved at once, by one mmap, the first time it needs any.
 // The first HEAD bytes of each region use small pages only: with transparent huge pages "always",
 // the first write would zero a whole 2 MB page (about 0.1 ms) for a file that needs a few KB.
 // Past HEAD the kernel's default stays, so a big file still gets huge pages (fewer page faults).
@@ -67,6 +67,33 @@ void *region_alloc(Region *r, size_t size, size_t align)
         r->peak = r->used;
     }
     return r->base + at;
+}
+
+char *region_base(Region *r)
+{
+    if (!r->base)
+    {
+        region_reserve(r);
+    }
+    return r->base;
+}
+
+void region_whole(Region *r)
+{
+    r->used = r->reserved; // (peak stays: the pages that were touched are not known here)
+}
+
+void region_freeze(Region *r, int on)
+{
+    if (r->used && !r->frozen) // (what a round's own worker adds here later is its own: not frozen)
+    {
+        region_alloc(r, 0, 4096);
+        r->frozen = r->used;
+    }
+    if (r->frozen)
+    {
+        mprotect(r->base, r->frozen, on ? PROT_READ : PROT_READ | PROT_WRITE);
+    }
 }
 
 void *region_zalloc(Region *r, size_t size, size_t align)

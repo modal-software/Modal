@@ -11,6 +11,9 @@
 // with nothing left takes the upper half of another's, [a, b) -> [a, k) and [k, b). No job is ever in
 // two ranges, so none needs a lock, and neighbours stay together: jobs side by side read memory
 // that is side by side.
+//
+// TEAR_JITTER=N in the environment is a test: every job is a range of its own and workers wait for a
+// time drawn from N, so the order things end in is another. The result must not be.
 #ifndef TEAR_H
 #define TEAR_H
 

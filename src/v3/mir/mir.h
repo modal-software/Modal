@@ -3,6 +3,8 @@
 #ifndef MODAL_V3_MIR_H
 #define MODAL_V3_MIR_H
 
+#include "tear/tear.h"
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -129,7 +131,7 @@ typedef struct
     const uint8_t *kinds;    // what kind of stop each is (1 division, 2 index, 5 unhandled)
     uint32_t nmsgs;
 } MirProgram;
-void mir_emit_c_program(FILE *out, const MirProgram *p);
+void mir_emit_c_program(FILE *out, const MirProgram *p, Tear *tear); // its functions are jobs of `tear`
 
 // A program run by the interpreter that has its program (vm.c): the compiler's comptime. The program's
 // memory is one block (its data, its module variables, the value stack); a budget of instructions

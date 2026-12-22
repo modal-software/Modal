@@ -23,7 +23,7 @@ const char *const ast_flag_printed[AST_F__COUNT] = {
 };
 
 #define NODE_CHUNK ((size_t)1 << 20)
-char *node_chunk_at, *node_chunk_end;
+_Thread_local char *node_chunk_at, *node_chunk_end;
 
 void node_chunk_refill(size_t size)
 {

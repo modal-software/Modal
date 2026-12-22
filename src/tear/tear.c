@@ -255,7 +255,7 @@ static void start_threads(Tear *t)
 
 void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
 {
-    grain = grain ? grain : 1;
+    grain = grain && !t->jitter ? grain : 1; // (a test: even three jobs are split)
     if (n > grain && t->workers > 1 && !t->started)
     {
         start_threads(t);

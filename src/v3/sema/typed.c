@@ -3,6 +3,8 @@
 
 #include "v3/sema/check_int.h"
 
+#include <stdlib.h>
+
 struct Typed
 {
     Ck *c;
@@ -16,6 +18,32 @@ Typed *typed_open(Ck *c)
         t->c = c;
     }
     return t;
+}
+
+Typed *typed_fork(const Typed *t)
+{
+    Typed *f = REGION_NEW(CHECK, Typed, 1);
+    f->c = REGION_NEW(CHECK, Ck, 1);
+    *f->c = *t->c;
+    types_fork(&f->c->ts);
+    f->c->lay.ts = &f->c->ts;
+    f->c->lay.ctx = f->c;
+    f->c->ms = REGION_NEW(CHECK, ModuleSet, 1);
+    *f->c->ms = *t->c->ms;
+    f->c->ms->frozen = 1;
+    return f;
+}
+
+void typed_freeze(int on)
+{
+    if (getenv("TEAR_FREEZE"))
+    {
+        node_chunk_at = node_chunk_end = NULL; // (a node made from here on is not among the frozen)
+        region_freeze(&regions[REGION_SOURCE], on);
+        region_freeze(&regions[REGION_PARSE], on);
+        region_freeze(&regions[REGION_CHECK], on);
+        region_freeze(&regions[REGION_INFO], on);
+    }
 }
 
 const Types *typed_types(const Typed *t)

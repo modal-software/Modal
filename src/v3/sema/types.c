@@ -53,6 +53,35 @@ void types_init(Types *ts)
     table_make(ts, 64);
 }
 
+void types_fork(Types *ts)
+{
+    ts->fork = 1;
+    ts->own = 0;
+    ts->shared_syms = ts->syms.len;
+}
+
+// The fork's own tables, before the first type it adds.
+static void types_own(Types *ts)
+{
+    if (!ts->fork || ts->own)
+    {
+        return;
+    }
+    ts->own = 1;
+    uint32_t nt = ts->types.len, ns = ts->syms.len;
+    Type *types = REGION_NEW(CHECK, Type, nt * 2);
+    Sym **syms = REGION_NEW(CHECK, Sym *, ns * 2);
+    uint32_t *slots = REGION_NEW(CHECK, uint32_t, ts->cap);
+    memcpy(types, ts->types.data, nt * sizeof(Type));
+    memcpy(syms, ts->syms.data, ns * sizeof(Sym *));
+    memcpy(slots, ts->slots, ts->cap * sizeof(uint32_t));
+    ts->types.data = types;
+    ts->types.cap = nt * 2;
+    ts->syms.data = syms;
+    ts->syms.cap = ns * 2;
+    ts->slots = slots;
+}
+
 static TypeId intern(Types *ts, TypeKind kind, uint32_t ref, uint32_t len)
 {
     if (kind < T__PRIM_COUNT)
@@ -68,6 +97,7 @@ static TypeId intern(Types *ts, TypeKind kind, uint32_t ref, uint32_t len)
             return ts->slots[i] - 1;
         }
     }
+    types_own(ts);
     TypeId id = ts->types.len;
     VEC_PUSH(CHECK, &ts->types, ((Type){(uint8_t)kind, ref, len}));
     if ((ts->types.len + 1) * 2 > ts->cap)
@@ -110,12 +140,24 @@ TypeId type_array(Types *ts, TypeId elem, uint32_t len)
 
 TypeId type_sym(Types *ts, TypeKind kind, Sym *s)
 {
-    if (!s->tref)
+    uint32_t ref = s->tref;
+    if (!ref && ts->fork) // (the symbol is shared: what the fork calls it stays in the fork)
+    {
+        for (ref = ts->shared_syms; ref < ts->syms.len && ts->syms.data[ref] != s; ref++)
+        {
+        }
+        if (ref == ts->syms.len)
+        {
+            types_own(ts);
+            VEC_PUSH(CHECK, &ts->syms, s);
+        }
+    }
+    else if (!ref)
     {
         VEC_PUSH(CHECK, &ts->syms, s);
-        s->tref = ts->syms.len - 1; // (the entry 0 is empty: a ref is never 0 for a symbol)
+        ref = s->tref = ts->syms.len - 1; // (the entry 0 is empty: a ref is never 0 for a symbol)
     }
-    return intern(ts, kind, s->tref, 0);
+    return intern(ts, kind, ref, 0);
 }
 
 char *type_str(const Types *ts, TypeId t, char *buf, size_t cap)

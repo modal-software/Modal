@@ -7,6 +7,8 @@
 // (its output). mir_emit_c_program writes those before the functions. A call is not one of
 // them: `arg` and `call` become a direct C call, f7(r3, r4), to a function whose parameters
 // are its registers 1..nargs (emit_fn writes them itself).
+#include "v3/base/out.h"
+#include "v3/base/ptime.h"
 #include "v3/mir/mir.h"
 
 #include <stdlib.h>
@@ -16,7 +18,7 @@
 
 // The text of the semantics: here A, B and K are the parameters of the generated function, so
 // they are not macros and the expression is printed as the table wrote it.
-static void emit_ops(FILE *out, int rt)
+static void emit_ops(Out *out, int rt)
 {
 #define MIR_EMIT_RET_VAL(...) "return (uint64_t)(" #__VA_ARGS__ ");"
 #define MIR_EMIT_RET_CTL(...) "return (" #__VA_ARGS__ ") != 0;"
@@ -29,7 +31,7 @@ static void emit_ops(FILE *out, int rt)
         strcmp(#name, "call") != 0 && strcmp(#name, "callg") != 0 &&                               \
         strcmp(#name, "phi") != 0)                                                                 \
     {                                                                                              \
-        fprintf(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
+        out_fmt(out, "static inline " MIR_EMIT_TYPE_##kind                                         \
                 " mir_op_" #name "(uint64_t a_, uint64_t b_, uint64_t k_)\n{\n"            \
                 "    int64_t A = (int64_t)a_, B = (int64_t)b_, K = (int64_t)k_;\n"                \
                 "    (void)A; (void)B; (void)K;\n    " MIR_EMIT_RET_##kind(__VA_ARGS__) "\n}\n\n"); \
@@ -38,29 +40,37 @@ static void emit_ops(FILE *out, int rt)
 #undef MIR_INST
 }
 
-void mir_emit_c_prelude(FILE *out)
+static void out_done(FILE *file, Out *out)
 {
-    fprintf(out, "#include <stdint.h>\n\n");
-    emit_ops(out, 0);
+    fwrite(out->data, 1, out->len, file);
+    out_free(out);
+}
+
+void mir_emit_c_prelude(FILE *file)
+{
+    Out out = {0};
+    out_str(&out, "#include <stdint.h>\n\n");
+    emit_ops(&out, 0);
+    out_done(file, &out);
 }
 
 // `self` is the function's index in its program (UINT32_MAX: none); `callee_self` is the name
 // its calls to itself use: a recursion is written as a pair, f and m2_f, each inline and each
 // calling the other, so the C compiler unrolls it one level (as v2 does).
-static void emit_params(FILE *out, const MirFunc *f, int names)
+static void emit_params(Out *out, const MirFunc *f, int names)
 {
     for (uint32_t r = 1; r <= f->nargs; r++)
     {
         if (names)
         {
-            fprintf(out, "%suint64_t r%u", r > 1 ? ", " : "", r);
+            out_fmt(out, "%suint64_t r%u", r > 1 ? ", " : "", r);
         }
         else
         {
-            fprintf(out, "%suint64_t", r > 1 ? ", " : "");
+            out_fmt(out, "%suint64_t", r > 1 ? ", " : "");
         }
     }
-    fprintf(out, "%s)", f->nargs ? "" : "void");
+    out_fmt(out, "%s)", f->nargs ? "" : "void");
 }
 
 // What the stack plan decides for one function (see stack_plan_of): whether it checks the stack
@@ -572,7 +582,7 @@ static uint32_t obj_align(uint32_t start)
 }
 
 // The declarations of the plan: an array for each object that stays in memory, locals for the others.
-static void frame_declare(FILE *out, const FramePlan *p)
+static void frame_declare(Out *out, const FramePlan *p)
 {
     for (uint32_t o = 0; o < p->nobj; o++)
     {
@@ -581,12 +591,12 @@ static void frame_declare(FILE *out, const FramePlan *p)
         {
             for (uint32_t s = ob->slot0; s < ob->slot0 + ob->nslots; s++)
             {
-                fprintf(out, "    uint%u_t s%u_%u = 0;\n", p->slots[s].w * 8u, ob->start, p->slots[s].off);
+                out_fmt(out, "    uint%u_t s%u_%u = 0;\n", p->slots[s].w * 8u, ob->start, p->slots[s].off);
             }
         }
         else
         {
-            fprintf(out, "    uint8_t o%u[%u] __attribute__((aligned(%u)));\n", ob->start,
+            out_fmt(out, "    uint8_t o%u[%u] __attribute__((aligned(%u)));\n", ob->start,
                     ob->extent ? ob->extent : 1, obj_align(ob->start));
         }
     }
@@ -600,14 +610,14 @@ static const char *frame_place(const FramePlan *p, int32_t r, char *buf, size_t 
     {
         return NULL;
     }
-    snprintf(buf, n, "(uint64_t)(uintptr_t)(o%u + %lld)", p->obj[p->aobj[r]].start,
+    fmt_text(buf, n, "(uint64_t)(uintptr_t)(o%u + %lld)", p->obj[p->aobj[r]].start,
              (long long)p->aoff[r]);
     return buf;
 }
 
 static const char *slot_text(const FramePlan *p, uint32_t s, char *buf, size_t n)
 {
-    snprintf(buf, n, "s%u_%u", p->obj[p->slots[s].obj].start, p->slots[s].off);
+    fmt_text(buf, n, "s%u_%u", p->obj[p->slots[s].obj].start, p->slots[s].off);
     return buf;
 }
 
@@ -625,7 +635,7 @@ static uint32_t slot_find(const FramePlan *p, int32_t obj, int64_t off, int w)
 }
 
 // Writes the instruction at pc when the plan takes it over; 0: the generic emission does.
-static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t pc)
+static int frame_emit(Out *out, const MirFunc *f, const FramePlan *p, uint32_t pc)
 {
     const MirInst *i = &f->code[pc];
     char sb[48], ab[96];
@@ -634,7 +644,7 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
         const FrObj *ob = &p->obj[obj_find(p, i->k)];
         if (!ob->scalar)
         {
-            fprintf(out, "    r%d = (uint64_t)(uintptr_t)o%u;\n", i->d, ob->start);
+            out_fmt(out, "    r%d = (uint64_t)(uintptr_t)o%u;\n", i->d, ob->start);
         }
         return 1;
     }
@@ -651,13 +661,13 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
         slot_text(p, s, sb, sizeof(sb));
         if (store)
         {
-            fprintf(out, "    %s = (uint%d_t)r%d;\n", sb, w * 8, i->b);
+            out_fmt(out, "    %s = (uint%d_t)r%d;\n", sb, w * 8, i->b);
         }
         else
         {
             const char *sgn = i->op == MIR_ld8s ? "(int64_t)(int8_t)" : i->op == MIR_ld16s ? "(int64_t)(int16_t)"
                               : i->op == MIR_ld32s ? "(int64_t)(int32_t)" : "";
-            fprintf(out, "    r%d = (uint64_t)%s%s;\n", i->d, sgn, sb);
+            out_fmt(out, "    r%d = (uint64_t)%s%s;\n", i->d, sgn, sb);
         }
         return 1;
     }
@@ -667,7 +677,7 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
         slots_in(p, (uint32_t)p->aobj[i->a], p->aoff[i->a], i->k, 0, &first, &n);
         for (uint32_t s = first; s < first + n; s++)
         {
-            fprintf(out, "    %s = 0;\n", slot_text(p, s, sb, sizeof(sb)));
+            out_fmt(out, "    %s = 0;\n", slot_text(p, s, sb, sizeof(sb)));
         }
         return 1;
     }
@@ -693,7 +703,7 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
             char t1[48], t2[48];
             if (sa && sb_)
             {
-                fprintf(out, "    %s = %s;\n", slot_text(p, fd + s, t1, sizeof(t1)),
+                out_fmt(out, "    %s = %s;\n", slot_text(p, fd + s, t1, sizeof(t1)),
                         slot_text(p, fs + s, t2, sizeof(t2)));
             }
             else if (sa)
@@ -703,10 +713,10 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
                 char rb[24];
                 if (!src)
                 {
-                    snprintf(rb, sizeof(rb), "r%d", i->b);
+                    fmt_text(rb, sizeof(rb), "r%d", i->b);
                     src = rb;
                 }
-                fprintf(out, "    %s = *(const uint%u_t *)(uintptr_t)((uint64_t)%s + %lld);\n",
+                out_fmt(out, "    %s = *(const uint%u_t *)(uintptr_t)((uint64_t)%s + %lld);\n",
                         slot_text(p, fd + s, t1, sizeof(t1)), sl->w * 8u, src,
                         (long long)sl->off - p->aoff[i->a]);
             }
@@ -717,10 +727,10 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
                 char ra[24];
                 if (!dst)
                 {
-                    snprintf(ra, sizeof(ra), "r%d", i->a);
+                    fmt_text(ra, sizeof(ra), "r%d", i->a);
                     dst = ra;
                 }
-                fprintf(out, "    *(uint%u_t *)(uintptr_t)((uint64_t)%s + %lld) = %s;\n", sl->w * 8u,
+                out_fmt(out, "    *(uint%u_t *)(uintptr_t)((uint64_t)%s + %lld) = %s;\n", sl->w * 8u,
                         dst, (long long)sl->off - p->aoff[i->b], slot_text(p, fs + s, t1, sizeof(t1)));
             }
         }
@@ -729,7 +739,7 @@ static int frame_emit(FILE *out, const MirFunc *f, const FramePlan *p, uint32_t 
     return 0;
 }
 
-static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *storage,
+static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *storage,
                     uint32_t self, const char *callee_self, int by_pointer, FnPlan plan)
 {
     const int cur_grows = plan.check;
@@ -741,19 +751,19 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             is_target[f->code[pc].k] = 1;
         }
     }
-    fprintf(out, "%suint64_t %s(", storage, name);
+    out_fmt(out, "%suint64_t %s(", storage, name);
     if (by_pointer) // the stand-alone function of X1 takes its arguments as an array
     {
-        fputs("const uint64_t *args)", out);
+        out_str(out, "const uint64_t *args)");
     }
     else
     {
         emit_params(out, f, 1);
     }
-    fputs("\n{\n", out);
+    out_str(out, "\n{\n");
     if (plan.probe && !by_pointer)
     {
-        fprintf(out, "    M_PROBE(%u);\n", plan.probe);
+        out_fmt(out, "    M_PROBE(%u);\n", plan.probe);
     }
     const MirInst *pend[64]; // the `arg`s since the last call: the lowering emits them in a row
     uint32_t npend = 0;
@@ -832,7 +842,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     }
     else if (f->nframe && !late)
     {
-        fprintf(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
+        out_fmt(out, "    uint8_t fr[%u] __attribute__((aligned(16)));\n", f->nframe);
     }
     for (uint32_t r = 0; r < f->nregs; r++)
     {
@@ -844,17 +854,17 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         {
             if (by_pointer)
             {
-                fprintf(out, "    uint64_t r%u = args[%u];\n", r, r - 1);
+                out_fmt(out, "    uint64_t r%u = args[%u];\n", r, r - 1);
             }
             continue;
         }
         if (f->nframe && r == f->fp && !late)
         {
-            fprintf(out, "    uint64_t r%u = (uint64_t)(uintptr_t)fr;\n", r);
+            out_fmt(out, "    uint64_t r%u = (uint64_t)(uintptr_t)fr;\n", r);
         }
         else
         {
-            fprintf(out, "    uint64_t r%u = 0;\n", r);
+            out_fmt(out, "    uint64_t r%u = 0;\n", r);
         }
     }
     // `br_ifz c, T; ...; jump E; T:` with nothing else entering the middle is written as the
@@ -865,7 +875,7 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
     {
         if (is_target[pc])
         {
-            fprintf(out, "L%u:;\n", pc);
+            out_fmt(out, "L%u:;\n", pc);
         }
         if (pc == f->len)
         {
@@ -888,16 +898,16 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             {
                 st++;
             }
-            fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)st->k);
+            out_fmt(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)st->k);
         }
         if (i->op == MIR_stack)
         {
             if (cur_grows && !by_pointer && pc == check_at)
             {
-                fprintf(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)i->k);
+                out_fmt(out, "    M_STACK(%u, %lld);\n", f->nframe, (long long)i->k);
                 if (late)
                 {
-                    fprintf(out, "    r%u = (uint64_t)(uintptr_t)__builtin_alloca(%u);\n", f->fp,
+                    out_fmt(out, "    r%u = (uint64_t)(uintptr_t)__builtin_alloca(%u);\n", f->fp,
                             f->nframe);
                 }
             }
@@ -905,44 +915,44 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         }
         if (i->op == MIR_sys) // std.sys.call: the output so far first, then the call
         {
-            fprintf(out, "    if (mrt_len) mrt_flush();\n    r%d = m_sys(", i->d);
+            out_fmt(out, "    if (mrt_len) mrt_flush();\n    r%d = m_sys(", i->d);
             for (uint32_t n = 0; n < 7; n++)
             {
-                fprintf(out, "%sr%d", n ? ", " : "", n < npend ? pend[n]->a : 0);
+                out_fmt(out, "%sr%d", n ? ", " : "", n < npend ? pend[n]->a : 0);
             }
-            fputs(");\n", out);
+            out_str(out, ");\n");
             npend = 0;
             continue;
         }
         if (i->op == MIR_trap_str) // the pairs before it are the parts only the run knows
         {
             uint32_t nd = npend / 2;
-            fprintf(out, "    { const uint8_t *tp[] = {");
+            out_fmt(out, "    { const uint8_t *tp[] = {");
             for (uint32_t n = 0; n < nd; n++)
             {
-                fprintf(out, "(const uint8_t *)(uintptr_t)r%d,", pend[2 * n]->a);
+                out_fmt(out, "(const uint8_t *)(uintptr_t)r%d,", pend[2 * n]->a);
             }
-            fprintf(out, "0}; uint64_t tn[] = {");
+            out_fmt(out, "0}; uint64_t tn[] = {");
             for (uint32_t n = 0; n < nd; n++)
             {
-                fprintf(out, "r%d,", pend[2 * n + 1]->a);
+                out_fmt(out, "r%d,", pend[2 * n + 1]->a);
             }
-            fprintf(out, "0}; m_trap_str(m_kinds[%lld], &m_msgs[%lld], tp, tn, %u); }\n",
+            out_fmt(out, "0}; m_trap_str(m_kinds[%lld], &m_msgs[%lld], tp, tn, %u); }\n",
                     (long long)i->k, (long long)i->k, nd);
             npend = 0;
             continue;
         }
         if (i->op == MIR_callg) // a boundary: a stop below comes back here with its kind
         {
-            fprintf(out,
+            out_fmt(out,
                     "    { jmp_buf jb; jmp_buf *outer = m_jb; m_jb = &jb;\n      if (!setjmp(jb)) "
                     "r%d = f%u(",
                     i->d, (unsigned)i->k);
             for (uint32_t n = 0; n < npend; n++)
             {
-                fprintf(out, "%sr%d", n ? ", " : "", pend[n]->a);
+                out_fmt(out, "%sr%d", n ? ", " : "", pend[n]->a);
             }
-            fprintf(out,
+            out_fmt(out,
                     ");\n      else { r%d = 0; *(int64_t *)(uintptr_t)r%d = (int64_t)m_panic; }\n"
                     "      m_jb = outer; }\n",
                     i->d, i->a);
@@ -961,29 +971,29 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             char nm[24];
             if (!callee)
             {
-                snprintf(nm, sizeof(nm), "f%u", (unsigned)i->k);
+                fmt_text(nm, sizeof(nm), "f%u", (unsigned)i->k);
                 callee = nm;
             }
             if (tail)
             {
-                fprintf(out, "    M_TAIL %s(", callee);
+                out_fmt(out, "    M_TAIL %s(", callee);
             }
             else
             {
-                fprintf(out, "    r%d = %s(", i->d, callee);
+                out_fmt(out, "    r%d = %s(", i->d, callee);
             }
             for (uint32_t n = 0; n < npend; n++)
             {
-                fprintf(out, "%sr%d", n ? ", " : "", pend[n]->a);
+                out_fmt(out, "%sr%d", n ? ", " : "", pend[n]->a);
             }
-            fprintf(out, ");\n");
+            out_fmt(out, ");\n");
             npend = 0;
             if (tail)
             {
                 pc = j < f->len ? j : j - 1; // (what follows is only the end)
                 if (close_at != UINT32_MAX && close_at <= pc)
                 {
-                    fputs("    }\n", out);
+                    out_str(out, "    }\n");
                     close_at = UINT32_MAX;
                 }
             }
@@ -996,39 +1006,39 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
         char a[96] = "0", b[96] = "0", k[40] = "0";
         if (info->role[1] == MIR_ROLE_R)
         {
-            snprintf(a, sizeof(a), "r%d", i->a);
+            fmt_text(a, sizeof(a), "r%d", i->a);
         }
         if (info->role[2] == MIR_ROLE_R)
         {
-            snprintf(b, sizeof(b), "r%d", i->b);
+            fmt_text(b, sizeof(b), "r%d", i->b);
         }
         if (fpn) // an address that is a known place in an array names the array
         {
             int st, mem = access_width(i->op, &st) || i->op == MIR_zero || i->op == MIR_copy;
             if (mem && info->role[1] == MIR_ROLE_R)
             {
-                frame_place(fpn, i->a, a, sizeof(a)) ? 0 : snprintf(a, sizeof(a), "r%d", i->a);
+                frame_place(fpn, i->a, a, sizeof(a)) ? 0 : fmt_text(a, sizeof(a), "r%d", i->a);
             }
             if (i->op == MIR_copy)
             {
-                frame_place(fpn, i->b, b, sizeof(b)) ? 0 : snprintf(b, sizeof(b), "r%d", i->b);
+                frame_place(fpn, i->b, b, sizeof(b)) ? 0 : fmt_text(b, sizeof(b), "r%d", i->b);
             }
         }
         if (info->role[3] == MIR_ROLE_I || info->role[3] == MIR_ROLE_Q)
         {
-            snprintf(k, sizeof(k), "(int64_t)0x%llxULL", (unsigned long long)i->k);
+            fmt_text(k, sizeof(k), "(int64_t)0x%llxULL", (unsigned long long)i->k);
         }
         if (info->kind == MIR_KIND_VAL)
         {
-            fprintf(out, "    r%d = mir_op_%s(%s, %s, %s);\n", i->d, info->name, a, b, k);
+            out_fmt(out, "    r%d = mir_op_%s(%s, %s, %s);\n", i->d, info->name, a, b, k);
         }
         else if (info->kind == MIR_KIND_EFF)
         {
-            fprintf(out, "    mir_op_%s(%s, %s, %s);\n", info->name, a, b, k);
+            out_fmt(out, "    mir_op_%s(%s, %s, %s);\n", info->name, a, b, k);
         }
         else if (pc == close_at)
         {
-            fprintf(out, "        goto L%lld;\n    }\n", (long long)i->k);
+            out_fmt(out, "        goto L%lld;\n    }\n", (long long)i->k);
             close_at = UINT32_MAX;
         }
         else
@@ -1047,24 +1057,26 @@ static void emit_fn(FILE *out, const MirFunc *f, const char *name, const char *s
             }
             if (arm_end != UINT32_MAX)
             {
-                fprintf(out, "    if (!mir_op_%s(%s, %s, 0)) {\n", info->name, a, b);
+                out_fmt(out, "    if (!mir_op_%s(%s, %s, 0)) {\n", info->name, a, b);
                 close_at = arm_end;
             }
             else
             {
-                fprintf(out, "    if (mir_op_%s(%s, %s, 0)) goto L%lld;\n", info->name, a, b,
+                out_fmt(out, "    if (mir_op_%s(%s, %s, 0)) goto L%lld;\n", info->name, a, b,
                         (long long)i->k);
             }
         }
     }
-    fprintf(out, "    return r0;\n}\n");
+    out_fmt(out, "    return r0;\n}\n");
     frame_plan_free(fpn);
     free(is_target);
 }
 
-void mir_emit_c(FILE *out, const MirFunc *f, const char *name)
+void mir_emit_c(FILE *file, const MirFunc *f, const char *name)
 {
-    emit_fn(out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0});
+    Out out = {0};
+    emit_fn(&out, f, name, "", UINT32_MAX, "", 1, (FnPlan){0, 0});
+    out_done(file, &out);
 }
 
 // What a program needs around its functions: the output (buffered, as v2's runtime does it,
@@ -1258,9 +1270,9 @@ static const char stack_handler_text[] =
     "}\n"
     "#endif\n";
 
-static void emit_c_string(FILE *out, const char *s)
+static void emit_c_string(Out *out, const char *s)
 {
-    fputc('"', out);
+    out_ch(out, '"');
     for (; *s; s++)
     {
         unsigned char c = (unsigned char)*s;
@@ -1268,14 +1280,14 @@ static void emit_c_string(FILE *out, const char *s)
             c == ' ' || c == ':' || c == '.' || c == '/' || c == '(' || c == ')' || c == '_' ||
             c == '-' || c == '\'' || c == ',')
         {
-            fputc(c, out);
+            out_ch(out, (char)c);
         }
         else
         {
-            fprintf(out, "\\%03o", c);
+            out_fmt(out, "\\%03o", c);
         }
     }
-    fputc('"', out);
+    out_ch(out, '"');
 }
 
 // ---- which functions grow the stack: those with a call that is not a tail call into their own
@@ -1523,44 +1535,126 @@ static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32
 // signal on the end of the stack, on its own stack, finds the function by the code position (the
 // nearest address below it, in the section m_fn that holds the program's functions) and stops the
 // program as m_stack_low does. A position outside them (the runtime's) has no name.
-static void emit_stack_handler(FILE *out, const MirProgram *p, const char *const *texts,
+static void emit_stack_handler(Out *out, const MirProgram *p, const char *const *texts,
                                const uint8_t *twin, const char *main_text, int fold_main)
 {
-    fputs("\n#include <signal.h>\n#include <ucontext.h>\n"
+    out_str(out, "\n#include <signal.h>\n#include <ucontext.h>\n"
           "int main(void);\n"
-          "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n",
-          out);
+          "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n");
     if (main_text) // the entry and the init, inlined into main: its code position names them
     {
-        fputs("#ifdef __clang__\n    {(uintptr_t)&main, ", out);
+        out_str(out, "#ifdef __clang__\n    {(uintptr_t)&main, ");
         emit_c_string(out, main_text);
-        fputs("},\n#endif\n", out);
+        out_str(out, "},\n#endif\n");
     }
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
         if (texts[v])
         {
             int folded = fold_main && (v == p->entry || v == p->init);
-            fputs(folded ? "#ifndef __clang__\n" : "", out);
-            fprintf(out, "    {(uintptr_t)&f%u, ", v);
+            out_str(out, folded ? "#ifndef __clang__\n" : "");
+            out_fmt(out, "    {(uintptr_t)&f%u, ", v);
             emit_c_string(out, texts[v]);
-            fputs("},\n", out);
+            out_str(out, "},\n");
             if (twin[v])
             {
-                fprintf(out, "    {(uintptr_t)&m2_f%u, ", v);
+                out_fmt(out, "    {(uintptr_t)&m2_f%u, ", v);
                 emit_c_string(out, texts[v]);
-                fputs("},\n", out);
+                out_str(out, "},\n");
             }
-            fputs(folded ? "#endif\n" : "", out);
+            out_str(out, folded ? "#endif\n" : "");
         }
     }
-    fputs(stack_handler_text, out);
+    out_str(out, stack_handler_text);
 }
 
-void mir_emit_c_program(FILE *out, const MirProgram *p)
+// The functions as jobs: each worker writes the ones it runs to its own text, and `piece` says where
+// each function is. The file is the pieces in the order of the functions, whoever wrote them.
+typedef struct
 {
-    fputs("// Generated by modal3 from MIR. Do not edit.\n", out);
-    fputs(runtime_text, out);
+    uint32_t worker, len;
+    size_t at;
+} Piece;
+
+typedef struct
+{
+    const MirProgram *p;
+    const StackPlan *sp;
+    const char *fn_attr;
+    int fold_main;
+    uint8_t *twin; // (one byte for each function: a line of it is shared only where two ranges meet)
+    Piece *piece;
+    struct
+    {
+        _Alignas(TEAR_LINE) Out out;
+    } own[TEAR_MAX_WORKERS];
+} EmitFns;
+
+static void emit_fn_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    EmitFns *c = ctx;
+    const MirProgram *p = c->p;
+    Out *out = &c->own[worker].out;
+    size_t at = out->len;
+    const MirFunc *f = &p->funcs[i];
+    FnPlan plan = {c->sp->check[i], c->sp->probe[i]};
+    char name[24], twin_name[28];
+    fmt_text(name, sizeof(name), "f%u", i);
+    fmt_text(twin_name, sizeof(twin_name), "m2_f%u", i);
+    int recursive = 0;
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
+    }
+    // (a function the C compiler may inline; the entry and the init stay out of line)
+    char storage[96];
+    int inl = !(i == p->entry || i == p->init);
+    // The entry and the init are called once, from main: inlined there (as a C compiler sees v2's
+    // main), and main is the function of the table that names them. A function whose address is
+    // in the table stays out of line, and a C compiler then does not see the whole program
+    // (clang -O2 stops taking a pure recursion out of a loop: pure 2.9 -> 489 ms).
+    int folded = c->fold_main && !inl;
+    if (folded)
+    {
+        fmt_text(storage, sizeof(storage), "M_ENTRY ");
+    }
+    else if (recursive && inl)
+    {
+        // A recursion is entered at the same place again and again: its entry sits on a
+        // 32-byte boundary, so how fast it runs does not depend on where the linker put it
+        // (a 3-4% swing on perf_fib_loop at -O1, where gcc does not align functions).
+        fmt_text(storage, sizeof(storage), "static inline __attribute__((aligned(32))) %s",
+                 c->fn_attr);
+    }
+    else
+    {
+        fmt_text(storage, sizeof(storage), "%s%s", inl ? "static inline " : "static ", c->fn_attr);
+    }
+    c->twin[i] = (uint8_t)recursive;
+    if (recursive)
+    {
+        out_fmt(out, "%suint64_t %s(", storage, twin_name);
+        emit_params(out, f, 0);
+        out_str(out, ";\n");
+        emit_fn(out, f, name, storage, i, twin_name, 0, plan);
+        out_ch(out, '\n');
+        // (the twin is entered from f: one check serves both)
+        FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe};
+        emit_fn(out, f, twin_name, storage, i, name, 0, tplan);
+    }
+    else
+    {
+        emit_fn(out, f, name, storage, UINT32_MAX, "", 0, plan);
+    }
+    out_ch(out, '\n');
+    c->piece[i] = (Piece){worker, (uint32_t)(out->len - at), at};
+}
+
+void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
+{
+    Out text = {0}, *out = &text;
+    out_str(out, "// Generated by modal3 from MIR. Do not edit.\n");
+    out_str(out, runtime_text);
     int guarded = 0;
     for (uint32_t i = 0; i < p->nfuncs && !guarded; i++)
     {
@@ -1569,35 +1663,35 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
             guarded |= p->funcs[i].code[pc].op == MIR_callg;
         }
     }
-    fputs(sys_text, out);
-    fputs(guarded ? trap_guard_text : trap_text, out);
-    fprintf(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
+    out_str(out, sys_text);
+    out_str(out, guarded ? trap_guard_text : trap_text);
+    out_fmt(out, "static uint8_t m_data[%u] = {", p->data_len ? p->data_len : 1);
     for (uint32_t i = 0; i < p->data_init; i++)
     {
-        fprintf(out, "%s%u,", i % 24 ? "" : "\n", p->data[i]);
+        out_fmt(out, "%s%u,", i % 24 ? "" : "\n", p->data[i]);
     }
-    fputs("};\n", out);
-    fprintf(out, "static uint8_t m_bss[%u];\n", p->bss_len ? p->bss_len : 1);
-    fputs("static const char *const m_msgs[] = {", out);
+    out_str(out, "};\n");
+    out_fmt(out, "static uint8_t m_bss[%u];\n", p->bss_len ? p->bss_len : 1);
+    out_str(out, "static const char *const m_msgs[] = {");
     for (uint32_t i = 0; i < p->nmsgs; i++)
     {
         emit_c_string(out, p->msgs[i]);
-        fputs(",", out);
+        out_str(out, ",");
     }
-    fputs("0};\nstatic const uint8_t m_kinds[] = {", out);
+    out_str(out, "0};\nstatic const uint8_t m_kinds[] = {");
     for (uint32_t i = 0; i < p->nmsgs; i++)
     {
-        fprintf(out, "%u,", p->kinds ? p->kinds[i] : 0);
+        out_fmt(out, "%u,", p->kinds ? p->kinds[i] : 0);
     }
-    fputs("0};\n", out);
-    fputs(stack_text, out);
+    out_str(out, "0};\n");
+    out_str(out, stack_text);
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        fprintf(out, "static uint64_t f%u(", i);
+        out_fmt(out, "static uint64_t f%u(", i);
         emit_params(out, &p->funcs[i], 0);
-        fputs(";\n", out);
+        out_str(out, ";\n");
     }
-    fputc('\n', out);
+    out_ch(out, '\n');
     // the put methods the program's `out` is written through (m_put[k] is function k)
     {
         uint8_t *sunk = calloc(p->nfuncs ? p->nfuncs : 1, 1);
@@ -1619,18 +1713,18 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
         {
             if (sunk[i])
             {
-                fprintf(out, "static void m_put%u(int64_t o, uint8_t b) { f%u(o, b); }\n", i, i);
+                out_fmt(out, "static void m_put%u(int64_t o, uint8_t b) { f%u(o, b); }\n", i, i);
             }
         }
-        fputs("static const m_sink m_put[] = {", out);
+        out_str(out, "static const m_sink m_put[] = {");
         for (uint32_t i = 0; i < p->nfuncs; i++)
         {
             if (sunk[i])
             {
-                fprintf(out, "[%u] = m_put%u,", i, i);
+                out_fmt(out, "[%u] = m_put%u,", i, i);
             }
         }
-        fputs(any ? "};\n" : "0};\n", out);
+        out_str(out, any ? "};\n" : "0};\n");
         free(sunk);
     }
     emit_ops(out, 0);
@@ -1659,60 +1753,30 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     }
     fold_main &= sp.hardware != 0;
     uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
-    for (uint32_t i = 0; i < p->nfuncs; i++)
+    EmitFns *fns = aligned_alloc(TEAR_LINE, sizeof(EmitFns));
+    *fns = (EmitFns){.p = p, .sp = &sp, .fn_attr = fn_attr, .fold_main = fold_main, .twin = twin};
+    fns->piece = malloc((p->nfuncs + 1) * sizeof(Piece));
+    out_done(file, out);
+    ptime_mark("emit: head");
+    tear_run(tear, p->nfuncs, 16, emit_fn_job, fns);
+    ptime_mark("emit: functions");
+    for (uint32_t i = 0; i < p->nfuncs;) // (pieces side by side in one text are written at once)
     {
-        const MirFunc *f = &p->funcs[i];
-        FnPlan plan = {sp.check[i], sp.probe[i]};
-        char name[24], twin_name[28];
-        snprintf(name, sizeof(name), "f%u", i);
-        snprintf(twin_name, sizeof(twin_name), "m2_f%u", i);
-        int recursive = 0;
-        for (uint32_t pc = 0; pc < f->len; pc++)
+        Piece k = fns->piece[i];
+        size_t len = k.len;
+        for (i++; i < p->nfuncs && fns->piece[i].worker == k.worker && fns->piece[i].at == k.at + len; i++)
         {
-            recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
+            len += fns->piece[i].len;
         }
-        // (a function the C compiler may inline; the entry and the init stay out of line)
-        char storage[96];
-        int inl = !(i == p->entry || i == p->init);
-        // The entry and the init are called once, from main: inlined there (as a C compiler sees v2's
-        // main), and main is the function of the table that names them. A function whose address is
-        // in the table stays out of line, and a C compiler then does not see the whole program
-        // (clang -O2 stops taking a pure recursion out of a loop: pure 2.9 -> 489 ms).
-        int folded = fold_main && !inl;
-        if (folded)
-        {
-            snprintf(storage, sizeof(storage), "M_ENTRY ");
-        }
-        else if (recursive && inl)
-        {
-            // A recursion is entered at the same place again and again: its entry sits on a
-            // 32-byte boundary, so how fast it runs does not depend on where the linker put it
-            // (a 3-4% swing on perf_fib_loop at -O1, where gcc does not align functions).
-            snprintf(storage, sizeof(storage), "static inline __attribute__((aligned(32))) %s",
-                     fn_attr);
-        }
-        else
-        {
-            snprintf(storage, sizeof(storage), "%s%s", inl ? "static inline " : "static ", fn_attr);
-        }
-        twin[i] = (uint8_t)recursive;
-        if (recursive)
-        {
-            fprintf(out, "%suint64_t %s(", storage, twin_name);
-            emit_params(out, f, 0);
-            fputs(";\n", out);
-            emit_fn(out, f, name, storage, i, twin_name, 0, plan);
-            fputc('\n', out);
-            // (the twin is entered from f: one check serves both)
-            FnPlan tplan = {plan.check && f->nframe > 4096, plan.probe};
-            emit_fn(out, f, twin_name, storage, i, name, 0, tplan);
-        }
-        else
-        {
-            emit_fn(out, f, name, storage, UINT32_MAX, "", 0, plan);
-        }
-        fputc('\n', out);
+        fwrite(fns->own[k.worker].out.data + k.at, 1, len, file);
     }
+    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    {
+        out_free(&fns->own[i].out);
+    }
+    free(fns->piece);
+    free(fns);
+    ptime_mark("emit: write");
     if (sp.hardware)
     {
         const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
@@ -1745,11 +1809,12 @@ void mir_emit_c_program(FILE *out, const MirProgram *p)
     free(grows);
     free(sp.check);
     free(sp.probe);
-    fputs(fold_main ? "\nM_MAIN int main(void)\n{\n" : "\nint main(void)\n{\n", out);
+    out_str(out, fold_main ? "\nM_MAIN int main(void)\n{\n" : "\nint main(void)\n{\n");
     if (p->init != UINT32_MAX)
     {
-        fprintf(out, "    f%u();\n", p->init);
+        out_fmt(out, "    f%u();\n", p->init);
     }
-    fprintf(out, "    int status = (int)f%u();\n    mrt_flush();\n    return status;\n}\n",
+    out_fmt(out, "    int status = (int)f%u();\n    mrt_flush();\n    return status;\n}\n",
             p->entry);
+    out_done(file, out);
 }

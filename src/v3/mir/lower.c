@@ -19,6 +19,7 @@
 #include <stdlib.h>
 
 #include "v3/base/diag.h"
+#include "v3/base/ptime.h"
 #include "v3/base/region.h"
 #include "v3/base/vec.h"
 
@@ -29,6 +30,7 @@
 
 #define LOWER (&regions[REGION_LOWER])
 #define PROG (&regions[REGION_EMIT])
+#define LOG(w) ((w)->local ? LOWER : PROG) // (a log is copied out, tight, when its function is done)
 
 // ---- the SSA form (docs/v3.md 4j) ---------------------------------------------------------------
 // Braun et al. 2013: a variable (a register that more than one instruction writes) is read through
@@ -197,12 +199,40 @@ typedef struct
     uint32_t off, len; // len 0: the slot is free
 } DataSlot;
 
+// A function is lowered by one worker, with nothing written that another one reads: what it adds to
+// the program (texts, variables, messages) goes to a log of its own, and its code names them by their
+// place in the log. The union (lower_union) walks the logs in the order of the functions and gives
+// each its place in the program, the same whoever ran what and when; `fix` says which instructions
+// hold such a name.
+typedef struct
+{
+    const uint8_t *bytes;
+    uint32_t len;
+    uint32_t off; // in m_data, after the union
+} Text;
+
+typedef struct
+{
+    const char *const *msgs;
+    const uint8_t *kinds;
+    Text *texts;
+    Global *vars; // (off: in m_bss, after the union)
+    uint32_t *fix;
+    uint32_t nmsgs, ntexts, nvars, nfix;
+    uint32_t msg0; // where its messages start, after the union
+    uint32_t insts;
+    const char *why; // what is not covered (NULL: all is)
+} FnLog;
+
 typedef struct
 {
     const Typed *t;
     const Types *ts;
     const ModuleSet *ms;
     int fold;
+    int local; // a worker's: the lists below are the log of the function being lowered
+    VEC(Text) texts;
+    VEC(uint32_t) fix;
     jmp_buf bail;
     const char *why;
     VEC(FnEntry) fns;
@@ -233,8 +263,8 @@ static _Noreturn void unsupported(Lw *w, const char *what)
 // The same, naming the kind of the node that is not covered ("a statement: Match").
 static _Noreturn void unsupported_node(Lw *w, const char *what, const Node *n)
 {
-    static char text[96];
-    snprintf(text, sizeof(text), "%s: %s", what, ast_kinds[n->kind].name);
+    char *text = REGION_NEW(PROG, char, 96);
+    snprintf(text, 96, "%s: %s", what, ast_kinds[n->kind].name);
     unsupported(w, text);
 }
 
@@ -872,8 +902,8 @@ static Label *trap_label(Lw *w, int kind,
     Trap *t = REGION_NEW(LOWER, Trap, 1);
     label_init(&t->l);
     t->msg = w->msgs.len;
-    VEC_PUSH(PROG, &w->msgs, text);
-    VEC_PUSH(PROG, &w->kinds, (uint8_t)kind);
+    VEC_PUSH(LOG(w), &w->msgs, text);
+    VEC_PUSH(LOG(w), &w->kinds, (uint8_t)kind);
     t->next = w->f.traps;
     w->f.traps = t;
     return &t->l;
@@ -933,6 +963,13 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
     if (len == 0)
     {
         return 0; // an empty text has no bytes to keep: any offset serves
+    }
+    if (w->local)
+    {
+        uint8_t *kept = REGION_NEW(PROG, uint8_t, len); // (the caller's may be a buffer of its own)
+        memcpy(kept, bytes, len);
+        VEC_PUSH(LOWER, &w->texts, ((Text){kept, len, 0}));
+        return w->texts.len; // 1 + its place in the log
     }
     if (w->data_used * 2 >= w->data_cap) // grow, and place the texts again
     {
@@ -1587,10 +1624,10 @@ static void propagate(Lw *w, uint32_t e)
     else if (w->ct) // nowhere to go: the run stops, as an unhandled error does
     {
         uint32_t msg = w->msgs.len;
-        VEC_PUSH(PROG, &w->msgs,
+        VEC_PUSH(LOG(w), &w->msgs,
                  "gets an error from a call, and nothing here handles it (at module level there "
                  "is no `, e`)");
-        VEC_PUSH(PROG, &w->kinds, (uint8_t)5);
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)5);
         emit(w, MIR_trap, 0, 0, 0, msg);
     }
     else
@@ -1607,6 +1644,7 @@ typedef struct
 {
     Lw *w;
     Sym *put; // the put of the `out` the function holds (a local or a parameter), once seen
+    VEC(Sym *) found; // what it calls, in the order it is met
 } ReachCtx;
 
 static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
@@ -1630,7 +1668,7 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
         Sym *target = r ? typed_target(w->t, r) : NULL;
         if (target && target->kind == SYM_METHOD && !n->Arm.result->next)
         {
-            fn_add(w, target);
+            VEC_PUSH(LOWER, &rc->found, target);
         }
     }
     if (n->kind == AST_Match && typed_made(w->t, n) != n) // a stage that is a call
@@ -1642,52 +1680,128 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
         Callee c = callee_of(w, n);
         if (c.kind == CALL_FN)
         {
-            fn_add(w, c.fn);
+            VEC_PUSH(LOWER, &rc->found, c.fn);
         }
         else if ((c.kind == CALL_PRINT || c.kind == CALL_WRITE) && rc->put)
         {
-            fn_add(w, rc->put);
+            VEC_PUSH(LOWER, &rc->found, rc->put);
         }
     }
     return 0;
 }
 
-// Every function the ones from `first` on call, and those they call.
-static void reach_from(Lw *w, uint32_t first)
+// What function i calls: its body is walked, and nothing of the program is written.
+static void reach_one(Lw *w, uint32_t i, ReachCtx *rc)
 {
-    for (uint32_t i = first; i < w->fns.len; i++)
+    Sym *s = w->fns.data[i].sym;
+    const Node *f = typed_fn_node(s);
+    if (!f->kid[1])
     {
-        Sym *s = w->fns.data[i].sym;
-        const Node *f = typed_fn_node(s);
-        if (!f->kid[1])
-        {
-            continue;
-        }
-        Sym *nx = typed_next_clause(w->t, s); // (the clause a miss goes to)
-        if (nx)
-        {
-            fn_add(w, nx);
-        }
-        w->f.m = w->fns.data[i].m;
-        TypedMark mark = typed_enter(w->t, s);
-        ReachCtx rc = {w, NULL};
-        for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
-        {
-            if (p->Param.type && is_word(w, p->tok, "out"))
-            {
-                Sym *put = out_put_method(w, typed_param_type(w->t, s, p));
-                rc.put = put ? put : rc.put;
-            }
-        }
-        ast_walk(f->kid[1], reach_visit, &rc);
-        typed_leave(w->t, mark);
+        return;
     }
+    Sym *nx = typed_next_clause(w->t, s); // (the clause a miss goes to)
+    if (nx)
+    {
+        VEC_PUSH(LOWER, &rc->found, nx);
+    }
+    w->f.m = w->fns.data[i].m;
+    TypedMark mark = typed_enter(w->t, s);
+    for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
+    {
+        if (p->Param.type && is_word(w, p->tok, "out"))
+        {
+            Sym *put = out_put_method(w, typed_param_type(w->t, s, p));
+            rc->put = put ? put : rc->put;
+        }
+    }
+    ast_walk(f->kid[1], reach_visit, rc);
+    typed_leave(w->t, mark);
 }
 
-static void reach(Lw *w, Sym *main_fn)
+// ---- the functions as jobs of the engine --------------------------------------------------------
+
+typedef struct
 {
-    fn_add(w, main_fn);
-    reach_from(w, 0);
+    Lw *w; // the program's: read during a round, written between rounds
+    uint32_t first;
+    struct
+    {
+        Sym *const *syms;
+        uint32_t n;
+        const char *why;
+    } *found; // of each function of the round
+    FnLog *logs;
+    Lw *own[TEAR_MAX_WORKERS]; // (each worker makes its own, in its own memory)
+} LowerJobs;
+
+static Lw *worker_lw(LowerJobs *j, uint32_t worker)
+{
+    Lw *w = j->own[worker];
+    if (!w)
+    {
+        w = j->own[worker] = REGION_ZNEW(PROG, Lw, 1);
+        w->t = typed_fork(j->w->t);
+        w->ts = typed_types(w->t);
+        w->ms = typed_set(w->t);
+        w->fold = j->w->fold;
+        w->local = 1;
+    }
+    w->fns = j->w->fns;
+    w->fh = j->w->fh;
+    w->fhcap = j->w->fhcap;
+    return w;
+}
+
+static void reach_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    LowerJobs *j = ctx;
+    Lw *w = worker_lw(j, worker);
+    if (setjmp(w->bail))
+    {
+        j->found[i].why = w->why;
+        return;
+    }
+    ReachCtx rc = {.w = w};
+    reach_one(w, j->first + i, &rc);
+    j->found[i].syms = rc.found.data;
+    j->found[i].n = rc.found.len;
+}
+
+// Every function the ones from `first` on call, and those they call: a round for each distance, whose
+// functions are numbered in the order one worker walking them one by one meets them.
+static void reach_from(Lw *w, uint32_t first, LowerJobs *jobs, Tear *tear)
+{
+    while (first < w->fns.len)
+    {
+        uint32_t n = w->fns.len - first;
+        if (!tear)
+        {
+            ReachCtx rc = {.w = w};
+            reach_one(w, first++, &rc);
+            for (uint32_t k = 0; k < rc.found.len; k++)
+            {
+                fn_add(w, rc.found.data[k]);
+            }
+            continue;
+        }
+        jobs->first = first;
+        jobs->found = region_zalloc(LOWER, n * sizeof(*jobs->found), 8);
+        typed_freeze(1);
+        tear_run(tear, n, 32, reach_job, jobs);
+        typed_freeze(0);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            if (jobs->found[i].why)
+            {
+                unsupported(w, jobs->found[i].why);
+            }
+            for (uint32_t k = 0; k < jobs->found[i].n; k++)
+            {
+                fn_add(w, jobs->found[i].syms[k]);
+            }
+        }
+        first += n;
+    }
 }
 
 // ---- expressions --------------------------------------------------------------------------------
@@ -1717,6 +1831,12 @@ static Global *global_of(Lw *w, Sym *s)
         unsupported(w, "a module-level value that is not a variable");
     }
     uint32_t size = size_of(w, t), align = typed_align(w->t, t);
+    if (w->local)
+    {
+        uint32_t at = w->globals.len; // (its place in the log)
+        VEC_PUSH(LOWER, &w->globals, ((Global){s, t, at, 0}));
+        return &w->globals.data[at];
+    }
     w->bss_len = (w->bss_len + align - 1) / align * align;
     VEC_PUSH(PROG, &w->globals, ((Global){s, t, w->bss_len, 0}));
     w->bss_len += size;
@@ -1763,8 +1883,8 @@ static Place global_place(Lw *w, Sym *s)
             unsupported(w, "a module-level value that is not a variable");
         }
         uint32_t msg = w->msgs.len;
-        VEC_PUSH(PROG, &w->msgs, "uses a module variable (in the compiler it has only its first value)");
-        VEC_PUSH(PROG, &w->kinds, (uint8_t)CT_STOP_VARIABLE);
+        VEC_PUSH(LOG(w), &w->msgs, "uses a module variable (in the compiler it has only its first value)");
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)CT_STOP_VARIABLE);
         emit(w, MIR_trap, 0, 0, 0, msg);
         return place_mem(konst(w, 0), 0, t);
     }
@@ -3290,8 +3410,8 @@ static Val lower_trap(Lw *w, const Node *call)
     uint32_t msg = w->msgs.len;
     for (uint32_t i = 0; i <= nd; i++)
     {
-        VEC_PUSH(PROG, &w->msgs, seg[i]);
-        VEC_PUSH(PROG, &w->kinds, (uint8_t)6);
+        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)6);
     }
     emit(w, MIR_trap_str, 0, 0, 0, msg);
     w->f.dead = 1;
@@ -5190,9 +5310,14 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
 static void lower_function_in(Lw *w, uint32_t id);
 static void lower_function(Lw *w, uint32_t id)
 {
+    RegionMark top = region_mark(LOWER);
     TypedMark mark = typed_enter(w->t, w->fns.data[id].sym); // (a specialization's facts)
     lower_function_in(w, id);
     typed_leave(w->t, mark);
+    if (!w->local)
+    {
+        region_release(LOWER, top);
+    }
 }
 
 static void lower_function_in(Lw *w, uint32_t id)
@@ -5233,7 +5358,6 @@ static void lower_function_in(Lw *w, uint32_t id)
     {
         unsupported(w, "a function with more than 60 parameters");
     }
-    RegionMark mark = region_mark(LOWER);
     begin(w, m, sym, nargs);
     w->f.ret = ret;
     w->f.sh = sh;
@@ -5242,8 +5366,8 @@ static void lower_function_in(Lw *w, uint32_t id)
         w->f.m = m;
         const char *text = site_text(w, f->tok, "the stack is full");
         uint32_t msg = w->msgs.len;
-        VEC_PUSH(PROG, &w->msgs, text);
-        VEC_PUSH(PROG, &w->kinds, (uint8_t)7);
+        VEC_PUSH(LOG(w), &w->msgs, text);
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)7);
         emit(w, MIR_stack, 0, 0, 0, msg);
     }
     uint32_t next = 1;
@@ -5366,7 +5490,109 @@ static void lower_function_in(Lw *w, uint32_t id)
         }
     }
     w->fns.data[id].mf = finish(w);
-    region_release(LOWER, mark);
+}
+
+static const uint8_t names_place[MIR__COUNT] = {
+    [MIR_data] = 1, [MIR_bss] = 1, [MIR_trap] = 1, [MIR_trap_str] = 1, [MIR_stack] = 1,
+};
+
+#define KEEP(T, v) ((T *)memcpy(REGION_NEW(PROG, T, (v).len), (v).data, (v).len * sizeof(T)))
+#define EMPTY(v) ((v).data = NULL, (v).len = (v).cap = 0)
+
+static void lower_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    LowerJobs *j = ctx;
+    Lw *w = worker_lw(j, worker);
+    FnLog *log = &j->logs[i];
+    RegionMark top = region_mark(LOWER);
+    EMPTY(w->msgs), EMPTY(w->kinds), EMPTY(w->texts), EMPTY(w->globals), EMPTY(w->fix);
+    w->insts = 0;
+    if (setjmp(w->bail))
+    {
+        j->logs[i].why = w->why;
+        return;
+    }
+    lower_function(w, i);
+    const MirFunc *f = &w->fns.data[i].mf;
+    for (uint32_t pc = 0; pc < f->len; pc++) // (while the code is in this core's cache)
+    {
+        if (names_place[f->code[pc].op])
+        {
+            VEC_PUSH(LOWER, &w->fix, pc);
+        }
+    }
+    *log = (FnLog){.nmsgs = w->msgs.len, .ntexts = w->texts.len, .nvars = w->globals.len, .nfix = w->fix.len, .insts = w->insts};
+    log->msgs = w->msgs.len ? KEEP(const char *, w->msgs) : NULL;
+    log->kinds = w->msgs.len ? KEEP(uint8_t, w->kinds) : NULL;
+    log->texts = w->texts.len ? KEEP(Text, w->texts) : NULL;
+    log->vars = w->globals.len ? KEEP(Global, w->globals) : NULL;
+    log->fix = w->fix.len ? KEEP(uint32_t, w->fix) : NULL;
+    region_release(LOWER, top);
+}
+
+// The second round: every name of a log becomes its place in the program.
+static void place_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    LowerJobs *j = ctx;
+    (void)worker;
+    const FnLog *log = &j->logs[i];
+    if (log->nmsgs)
+    {
+        memcpy(j->w->msgs.data + log->msg0, log->msgs, log->nmsgs * sizeof(char *));
+        memcpy(j->w->kinds.data + log->msg0, log->kinds, log->nmsgs);
+    }
+    MirInst *code = j->w->fns.data[i].mf.code;
+    for (uint32_t k = 0; k < log->nfix; k++)
+    {
+        MirInst *in = &code[log->fix[k]];
+        if (in->op == MIR_data)
+        {
+            in->k = in->k ? log->texts[in->k - 1].off : 0;
+        }
+        else if (in->op == MIR_bss)
+        {
+            in->k = log->vars[in->k].off;
+        }
+        else
+        {
+            in->k += log->msg0;
+        }
+    }
+}
+
+// The functions of the program, each a job, and the union of what they add to it.
+static void lower_all(Lw *w, uint32_t n, LowerJobs *jobs, Tear *tear)
+{
+    jobs->logs = REGION_ZNEW(PROG, FnLog, n);
+    typed_freeze(1);
+    tear_run(tear, n, 8, lower_job, jobs);
+    typed_freeze(0);
+    ptime_mark("lower: bodies");
+    uint32_t nmsgs = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        FnLog *log = &jobs->logs[i];
+        if (log->why)
+        {
+            unsupported(w, log->why);
+        }
+        log->msg0 = nmsgs;
+        nmsgs += log->nmsgs;
+        w->insts += log->insts;
+        for (uint32_t k = 0; k < log->ntexts; k++)
+        {
+            log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
+        }
+        for (uint32_t k = 0; k < log->nvars; k++)
+        {
+            log->vars[k].off = global_of(w, log->vars[k].sym)->off;
+        }
+    }
+    w->msgs.data = REGION_NEW(PROG, const char *, nmsgs + 1);
+    w->kinds.data = REGION_NEW(PROG, uint8_t, nmsgs + 1);
+    w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap = nmsgs;
+    tear_run(tear, n, 256, place_job, jobs);
+    ptime_mark("lower: union");
 }
 
 // The module-level value a name stands for, when it is one the program holds in m_bss.
@@ -5501,9 +5727,13 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
     }
     w->f.m = home;
     VEC_PUSH(PROG, &w->fns, ((FnEntry){NULL, home, {0}, 1})); // function 0: the expression
-    ReachCtx rc = {w, NULL};
+    ReachCtx rc = {.w = w};
     ast_walk(expr, reach_visit, &rc);
-    reach_from(w, 1);
+    for (uint32_t i = 0; i < rc.found.len; i++)
+    {
+        fn_add(w, rc.found.data[i]);
+    }
+    reach_from(w, 1, NULL, NULL);
     uint32_t reached = w->fns.len;
     uint32_t result_off = 0;
     {
@@ -5550,7 +5780,7 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
     return 0;
 }
 
-int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, const char **why)
+int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why)
 {
     static Lw w;
     memset(&w, 0, sizeof(w));
@@ -5570,12 +5800,13 @@ int lower_program(const Typed *t, int fold, MirProgram *out, LowerStats *stats, 
         unsupported(&w, "a program without a main() to start from");
     }
     w.f.m = entry;
-    reach(&w, main_fn);
+    LowerJobs *jobs = REGION_ZNEW(PROG, LowerJobs, 1);
+    jobs->w = &w;
+    fn_add(&w, main_fn);
+    reach_from(&w, 0, jobs, tear);
+    ptime_mark("lower: reach");
     uint32_t reached = w.fns.len;
-    for (uint32_t i = 0; i < reached; i++)
-    {
-        lower_function(&w, i);
-    }
+    lower_all(&w, reached, jobs, tear);
     uint32_t init = lower_init(&w, entry);
     MirFunc *funcs = REGION_NEW(PROG, MirFunc, w.fns.len);
     Sym **syms = REGION_NEW(PROG, Sym *, w.fns.len);

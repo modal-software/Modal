@@ -61,21 +61,28 @@ enum
 };
 
 // What a checked node is known by (the tables of v2's unit->types and unit->refs, only for the
-// nodes that are read again): kept in a hash from the node's address.
+// nodes that are read again). They lie in the order the nodes were checked, which is the order the
+// lowering reads them in, and a node finds its own by where it is in the parse region (check.c).
 typedef struct
 {
-    const Node *node;
     Sym *ref;
-    TypeId type;
-    int64_t value; // a size query (sizeof...): the number it is, when known
-    uint8_t known;
-    int8_t side;   // a value given where a union is expected, or an arm's pattern: 1 + its side
-    uint32_t spec; // 1 + the specialization whose body it is in (0: none): each has its own
     Node *made;    // the call this node is, as it reads (`push(&xs, v)`: the AST is as parsed)
-    int8_t open;   // a name read where a side is open: 1 + that side (its field is `ref`)
     Sym *body;     // the node's target is read through its struct's nameless field, this one
+    int64_t value; // a size query (sizeof...): the number it is, when known
+    TypeId type;
+    uint8_t known;
+    int8_t side;      // a value given where a union is expected, or an arm's pattern: 1 + its side
+    int8_t open;      // a name read where a side is open: 1 + that side (its field is `ref`)
     uint8_t rollback; // `n, e := f()`: the arena the call takes goes back on an error (DEFINE_ROLLBACK)
 } NodeInfo;
+
+// The infos of the body of a specialization: each has its own for the same node, so they are found
+// by both, in a hash.
+typedef struct
+{
+    const Node *node; // NULL: the slot is free
+    uint32_t spec, at;
+} SpecInfo;
 
 // Functions made once per type (generic.c, docs/comptime.md §3.2)
 typedef struct GenericInfo GenericInfo;
@@ -134,9 +141,12 @@ struct Ck
     int type_arg; // the identifier checked is a type a call gives (`same(id, 5)`: a name of a type is fine)
     int quiet; // an expression checked only for its type: what it reports is reported again later
     int resolving_signature;
-    // the node table
-    NodeInfo *info;
-    uint32_t info_cap, info_used;
+    // the node table: infos[1 ..], and which one a node has: node_at[its place in the parse region]
+    NodeInfo *infos;
+    uint32_t *node_at;
+    const char *nodes;
+    SpecInfo *spec_at;
+    uint32_t spec_cap, spec_used;
     VEC(ResultUnion *) anon_unions; // the unions results made (unions.c)
     // placement (stage 3b)
     Sym *placed_owner; // check_register's count of the fields with an offset, of this struct

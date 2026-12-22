@@ -1,8 +1,10 @@
 // diag.c (v3): see diag.h.
 #include "v3/base/diag.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 static const struct
 {
@@ -41,44 +43,62 @@ uint32_t diag_add_file(const char *name, const char *src, size_t len)
     return nfiles++;
 }
 
+// Where each line of a file starts, made the first time a place in it is asked for. Two threads may
+// make it at once: both are the same, and the one that comes second gives its own up.
+typedef struct
+{
+    uint32_t n;
+    uint32_t at[];
+} Lines;
+
+static const Lines *lines_of(uint32_t file)
+{
+    static _Atomic(Lines *) made[MAX_FILES];
+    Lines *l = atomic_load_explicit(&made[file], memory_order_acquire);
+    if (l)
+    {
+        return l;
+    }
+    const char *src = files[file].src, *end = src + files[file].len;
+    uint32_t n = 1;
+    for (const char *p = src; p < end && (p = memchr(p, '\n', (size_t)(end - p))); p++)
+    {
+        n++;
+    }
+    l = malloc(sizeof(Lines) + n * sizeof(uint32_t));
+    if (!l)
+    {
+        fprintf(stderr, "modal: no memory for the lines of %s\n", files[file].name);
+        exit(70);
+    }
+    l->n = 1;
+    l->at[0] = 0;
+    for (const char *p = src; p < end && (p = memchr(p, '\n', (size_t)(end - p))); p++)
+    {
+        l->at[l->n++] = (uint32_t)(p - src) + 1;
+    }
+    Lines *first = NULL;
+    if (!atomic_compare_exchange_strong_explicit(&made[file], &first, l, memory_order_acq_rel, memory_order_acquire))
+    {
+        free(l);
+        return first;
+    }
+    return l;
+}
+
 void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
 {
-    static uint32_t *starts[MAX_FILES], count[MAX_FILES]; // where each line starts, made once per file
-    const char *src = files[file].src;
-    uint32_t len = (uint32_t)files[file].len;
-    if (!starts[file])
+    const Lines *l = lines_of(file);
+    // (no jump depends on what is compared: the processor cannot guess it, half the times it is wrong)
+    const uint32_t *lo = l->at;
+    for (uint32_t n = l->n; n > 1;)
     {
-        uint32_t n = 1;
-        for (uint32_t i = 0; i < len; i++)
-        {
-            n += src[i] == '\n';
-        }
-        starts[file] = malloc(n * sizeof(uint32_t));
-        starts[file][0] = 0;
-        count[file] = 1;
-        for (uint32_t i = 0; i < len; i++)
-        {
-            if (src[i] == '\n')
-            {
-                starts[file][count[file]++] = i + 1;
-            }
-        }
+        uint32_t half = n / 2;
+        lo = lo[half] <= offset ? lo + half : lo;
+        n -= half;
     }
-    uint32_t lo = 0, hi = count[file];
-    while (hi - lo > 1)
-    {
-        uint32_t mid = lo + (hi - lo) / 2;
-        if (starts[file][mid] <= offset)
-        {
-            lo = mid;
-        }
-        else
-        {
-            hi = mid;
-        }
-    }
-    *line = lo + 1;
-    *col = offset - starts[file][lo] + 1;
+    *line = (uint32_t)(lo - l->at) + 1;
+    *col = offset - *lo + 1;
 }
 
 static void print_text(const Diag *d)

@@ -936,7 +936,7 @@ Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
     // `wire.send(3)` in a body is a path as much as one at the top level (v2 checks both alike): a
     // name of another domain, used, is public (std.md §10) and a dependency
     Mod *owner = s ? mod_at(ms, s->unit) : NULL;
-    if (owner && owner->domain != m->domain && !owner->provided && !owner->is_manifest)
+    if (owner && owner->domain != m->domain && !owner->provided && !owner->is_manifest && !ms->frozen)
     {
         s->flags |= SYM_F_PUBLIC;
         if (ms->audit)

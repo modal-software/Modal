@@ -99,14 +99,22 @@ static int run_in_vm(const MirProgram *prog)
     return (int)(r & 255);
 }
 
+// How many workers the engine runs: MODAL_JOBS, or one for each core.
+static Tear *tear_start(void)
+{
+    const char *jobs = getenv("MODAL_JOBS");
+    return tear_open(jobs ? (uint32_t)strtoul(jobs, NULL, 10) : 0);
+}
+
 // --audit: the program lowered (and optimized), then what it depends on and where it can stop.
 static int audit_run(Ck *checked, int fold)
 {
     MirProgram prog;
     LowerStats ls = {0};
     const char *why = NULL;
+    Tear *tear = tear_start();
     Typed *typed = typed_open(checked);
-    if (!typed || lower_program(typed, fold, &prog, &ls, &why))
+    if (!typed || lower_program(typed, fold, tear, &prog, &ls, &why))
     {
         fprintf(stderr, "modal3: unsupported: %s\n", why ? why : "a program the check did not keep");
         return 78;
@@ -120,13 +128,15 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     MirProgram prog;
     LowerStats ls = {0};
     const char *why = NULL;
+    Tear *tear = tear_start();
     Typed *typed = typed_open(checked);
-    if (!typed || lower_program(typed, fold, &prog, &ls, &why))
+    if (!typed || lower_program(typed, fold, tear, &prog, &ls, &why))
     {
         fprintf(stderr, "modal3: unsupported: %s\n",
                 why ? why : "a program the check did not keep");
         return 78;
     }
+    ptime_mark("lower");
     if (stats)
     {
         fprintf(stderr, "mir: %u functions reached, %u lowered, %u instructions\n", ls.reached,
@@ -138,7 +148,8 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     }
     if (!run)
     {
-        mir_emit_c_program(stdout, &prog);
+        mir_emit_c_program(stdout, &prog, tear);
+        ptime_mark("emit_c");
         return 0;
     }
     char dir[] = "/tmp/modal3-XXXXXX";
@@ -156,7 +167,7 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
         perror("modal3: cannot write the C file");
         return 70;
     }
-    mir_emit_c_program(out, &prog);
+    mir_emit_c_program(out, &prog, tear);
     fclose(out);
     (void)c_path;
     snprintf(cmd, sizeof(cmd), "${CC:-cc} -O1 -w -o '%s' '%s'", exe, src);

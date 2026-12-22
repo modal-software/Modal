@@ -56,9 +56,14 @@ typedef struct
     VEC(Sym *) syms; // syms.data[0] is unused: a ref of 0 is "none"
     uint32_t *slots; // open addressing over (kind, ref, len): 1 + a TypeId, 0 empty
     uint32_t cap;
+    // A fork (types_fork) reads the tables of the one it was made from. A type that is not there is
+    // made in tables of its own, copied from those the first time: its id means nothing outside.
+    uint8_t fork, own;
+    uint32_t shared_syms; // the ones before it are known by their tref
 } Types;
 
 void types_init(Types *ts); // into REGION_CHECK
+void types_fork(Types *ts); // ts is a copy: from here on nothing it does is written to the original
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref);
 TypeId type_find(const Types *ts, TypeKind kind, uint32_t ref); // read only: T_NONE if never made
 TypeId type_sym(Types *ts, TypeKind kind, Sym *s); // a struct, function or type, by its symbol
