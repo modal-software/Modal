@@ -10,9 +10,6 @@
 #define MAP_NORESERVE 0
 #endif
 
-// 4 GB of address space per region: a ceiling, not a cost.
-#define REGION_RESERVE ((size_t)4 << 30)
-
 _Thread_local Region regions[REGION__COUNT];
 
 // A thread's regions are reserved at once, by one mmap, the first time it needs any.
@@ -96,8 +93,24 @@ void region_slices(Region *r, size_t elem)
 
 void region_slice(Region *r, char *table, uint32_t n)
 {
+    region_part(r, table, slice_size, n);
+}
+
+size_t region_share(Region *r, uint32_t others)
+{
     region_base(r);
-    *r = (Region){.base = table + n * slice_size, .reserved = slice_size};
+    if (!others || r->used > REGION_RESERVE / 2)
+    {
+        return 0;
+    }
+    r->reserved = REGION_RESERVE / 2;
+    return REGION_RESERVE / 2 / others / 4096 * 4096;
+}
+
+void region_part(Region *r, char *base, size_t part, uint32_t n)
+{
+    region_base(r); // (its set is reserved)
+    *r = (Region){.base = base + n * part, .reserved = part};
 #ifdef MADV_NOHUGEPAGE
     madvise(r->base, REGION_HEAD, MADV_NOHUGEPAGE);
 #endif

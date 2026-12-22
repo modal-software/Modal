@@ -55,7 +55,7 @@ static inline uint32_t tok_idx(const Parser *p, const Token *t)
     return (uint32_t)(t - p->toks);
 }
 // The text being parsed: the lookahead helpers look at tokens alone and need it to read a name.
-extern const char *parse_src;
+extern _Thread_local const char *parse_src;
 static inline const char *text_of(const Token *t)
 {
     return parse_src + t->start;

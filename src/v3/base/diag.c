@@ -130,11 +130,26 @@ static void print_context(const Span *at, uint32_t line, uint32_t col)
             (int)(col - 1), "");
 }
 
+static _Thread_local int hush, hushed;
+
+int diag_hush(int on)
+{
+    int n = hushed;
+    hush = on;
+    hushed = 0;
+    return n;
+}
+
 void diag_report(const Diag *d)
 {
     int warning = diag_table[d->code].status == 0;
     if (warning && !diag_warnings)
     {
+        return;
+    }
+    if (hush)
+    {
+        hushed++;
         return;
     }
     if (d->at.end)

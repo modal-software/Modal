@@ -17,6 +17,7 @@
 #ifndef TEAR_H
 #define TEAR_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define TEAR_MAX_WORKERS 64
@@ -40,5 +41,56 @@ typedef struct
     uint64_t rounds, jobs, splits; // rounds that woke the others, jobs run, ranges taken from another
 } TearStats;
 TearStats tear_stats(const Tear *t);
+
+// ---- green tasks (green.c): work that waits -----------------------------------------------------
+//
+// A job of a round never waits: what it needs was there before. A task may: it has a stack of its
+// own, and when it needs what is not there yet it sleeps and its worker runs another. It is for a
+// graph whose edges are found on the way (a file names the files it needs), with reads of the disk.
+//
+//   1. what a task gives others is a cell: written once, then only read;
+//   2. a task that has begun goes on where it began: what it has of its worker (its memory, its
+//      thread-local values) is the same before and after a wait. Other tasks of that worker ran in
+//      between: nothing taken as from a stack (a mark to go back to) is held over a wait;
+//   3. the order tasks end in is anybody's. Who needs an order is a task that waits for each cell
+//      in that order: the first task does it, and it runs on the thread that called.
+//
+// The queue has a lock: a task is worth a file, not a function. TEAR_JITTER draws the next task.
+
+typedef struct TearGreen TearGreen;
+typedef void TearTask(TearGreen *g, void *ctx);
+
+typedef struct
+{
+    _Atomic uint32_t full;
+    struct Task *waiting;
+} TearCell; // all zero: empty
+
+typedef struct
+{
+    uint64_t tasks;   // that ran
+    uint64_t waits;   // times one slept for a cell
+    uint64_t blocks;  // calls that could block
+    uint32_t workers; // how many ran them
+} TearGreenStats;
+
+// Runs `first` and all it leads to, and comes back when none can go on. Returns how many are asleep
+// for a cell nobody is left to fill (0: all ended). The other workers are called only once the
+// tasks not begun cost more than `worth`, in the unit of tear_spawn's `cost`. Not to be called from
+// a job.
+uint32_t tear_green(Tear *t, TearTask *first, void *ctx, size_t worth, TearGreenStats *stats);
+
+// The rest is called from a task.
+void tear_spawn(TearGreen *g, TearTask *task, void *ctx, size_t cost);
+// Comes back when the cell is full.
+void tear_wait(TearGreen *g, TearCell *c);
+// Once: what was written before it is seen by who waited.
+void tear_fill(TearGreen *g, TearCell *c);
+// A call that may block is made by a thread of its own; the worker runs other tasks meanwhile.
+void tear_block(TearGreen *g, void (*call)(void *), void *arg);
+// Who runs this task: always the same.
+uint32_t tear_worker(const TearGreen *g);
+// The tasks not begun are of no use any more: they went ahead of what is over.
+void tear_drop(TearGreen *g);
 
 #endif

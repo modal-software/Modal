@@ -21,6 +21,9 @@ typedef struct
     size_t used;
 } RegionMark;
 
+// 4 GB of address space per region: a ceiling, not a cost.
+#define REGION_RESERVE ((size_t)4 << 30)
+
 // Phases own their regions: a phase's region is dropped (region_reset) when the phase ends.
 typedef enum
 {
@@ -48,6 +51,12 @@ void region_whole(Region *r);  // all of it is in use, as one table that starts 
 void region_slices(Region *r, size_t elem);
 void region_slice(Region *r, char *table, uint32_t n);
 #define REGION_SLICES 64
+// The upper half of what the region (the caller's, in use or not) has reserved is shared among
+// `others` threads: region_part makes r, one of theirs, part n (from 0) of it. Every address is
+// still in the region's REGION_RESERVE bytes. Returns the bytes of a part; 0: the lower half is not
+// enough for what is in the region already.
+size_t region_share(Region *r, uint32_t others);
+void region_part(Region *r, char *base, size_t part, uint32_t n);
 // A check: what is in it cannot be written (a write faults) until it is let go (on = 0). What is
 // added while it is frozen can: on = 2 freezes what is there now, on = 1 what was the last time.
 void region_freeze(Region *r, int on);

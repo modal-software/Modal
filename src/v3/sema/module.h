@@ -18,6 +18,15 @@
 typedef struct Mod Mod;
 typedef struct ModuleSet ModuleSet;
 
+// Where a file imports: the import, and the outermost node of the chain on it (`import("a").b.c`).
+typedef struct
+{
+    const Node *top;
+    Node *import;
+} ImportSite;
+typedef VEC(ImportSite) ImportSites;
+void import_sites(const Node *root, ImportSites *out); // in the order they are written
+
 struct Mod
 {
     Unit unit;
@@ -36,6 +45,7 @@ struct Mod
     uint8_t bound;    // a module its folder's mod.modal binds
     uint8_t provided; // made by the compiler (`import("target")`): part of no face
     int errors;
+    struct Ahead *ahead; // made ahead (front.h): its imports were found; NULL: they were not
     // What each `import` of the file leads to, in the order they were found (NULL: nothing, as
     // for the compiler's own namespaces). Import.aux is 1 + the index here.
     VEC(Mod *) imports;
@@ -82,6 +92,7 @@ typedef struct
 
 struct ModuleSet
 {
+    struct Front *front; // files made ahead, while the program is read (front.h); NULL: none
     VEC(EachMade *) each;
     VEC(Mod *) mods;
     uint8_t audit;           // --audit: record what each domain uses of another
@@ -130,6 +141,22 @@ void unit_name_of(const char *canon, const char **name, uint32_t *len);
 void domain_name_of(const char *canon, const char **name, uint32_t *len);
 // Reads a regular file into REGION_SOURCE (NUL after its end); identity through dev/ino.
 const char *source_read(const char *path, size_t *len, uint64_t *dev, uint64_t *ino);
+
+// What an import is written with: `import("./a/b")`, `import(b)`. Points into the source.
+typedef struct
+{
+    const char *name, *rel; // rel: without the "./" it starts with
+    int len, rel_len;
+    uint8_t relative; // it starts with ./ or ../
+    uint8_t has_ext;  // it ends with .modal
+    uint8_t bare;     // no folder in it: looked for in the folders above too
+    uint8_t compiler; // std, target: where they are is not looked for
+} ImportName;
+ImportName import_name(const char *src, const Token *arg);
+// Offers `try` each path the import could be, in order, from the file at `from`, until it gives
+// something: that, or NULL. The one place that knows the order.
+void *import_search(const char *from, const ImportName *in,
+                    void *(*try)(void *ctx, const char *path), void *ctx);
 
 static inline Mod *mod_at(const ModuleSet *ms, uint32_t id)
 {

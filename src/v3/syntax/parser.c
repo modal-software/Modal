@@ -4,7 +4,7 @@
 
 #include <string.h>
 
-const char *parse_src;
+_Thread_local const char *parse_src;
 
 int token_is(const Token *t, const char *word)
 {

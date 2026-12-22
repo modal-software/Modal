@@ -6,6 +6,7 @@
 #include "v3/mir/lower.h"
 #include "v3/sema/audit.h"
 #include "v3/sema/check.h"
+#include "v3/sema/front.h"
 #include "v3/sema/module.h"
 #include "v3/sema/typed.h"
 #include "v3/syntax/parser.h"
@@ -320,14 +321,11 @@ int main(int argc, char **argv)
         modules_init(&ms, sf);
         ptime_mark("init");
         ms.audit = mode == AUDIT;
-        if (!module_load(&ms, path))
+        if (!modules_read(&ms, path, tear_start()))
         {
             diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});
             return diag_status();
         }
-        ptime_mark("load");
-        modules_link(&ms);
-        ptime_mark("link");
         uint32_t out = 0;
         Ck *checked = NULL;
         if (mode != RESOLVE && !ms.errors)
