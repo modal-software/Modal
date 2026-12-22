@@ -199,6 +199,7 @@ struct Ck
     VEC(ResultSlot) results;   // resarr.c
     VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
     VEC(Spec *) specs;
+    uint32_t *spec_tab, spec_tab_cap; // by what each is made for: 1 + its index in specs, 0 empty
     const Spec *binding;
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
     uint32_t made_head;   // the ones before it have their fields checked

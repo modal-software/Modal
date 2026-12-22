@@ -31,6 +31,7 @@ struct GenericInfo
     const Node *fparam[GEN_PARAMS];
     uint32_t findex[GEN_PARAMS];
     uint8_t applies; // a parameter's type is a type function's struct (`xs: *vec(T)`)
+    uint32_t nmade;  // the specializations of it there are
 };
 
 struct Spec
@@ -41,6 +42,7 @@ struct Spec
     TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS]; // the length each `[]T` parameter was made for
     Sym *fns[GEN_PARAMS];    // the function each `function(...)` parameter was given
+    uint32_t hash;           // of all that
     uint32_t depth;          // specializations made inside one another down to this one
     uint8_t queued;
     uint8_t told;     // a false constant `assert` of its body was reported
@@ -676,29 +678,95 @@ static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
     sp->fn->next_overload = found ? spec_made(c, next, ng, types, lens, fns, at) : NULL;
 }
 
+// What a specialization is made for: one number of it, to look it up by.
+static uint32_t spec_hash(const Sym *fn, const GenericInfo *g, const TypeId *types,
+                          const uint32_t *lens, Sym *const *fns)
+{
+    uint64_t h = (uintptr_t)fn >> 4;
+    for (uint32_t i = 0; i < g->n + g->nvar; i++)
+    {
+        h = (h ^ types[i]) * 0x9E3779B97F4A7C15u;
+    }
+    for (uint32_t i = 0; i < g->nlen; i++)
+    {
+        h = (h ^ lens[i]) * 0x9E3779B97F4A7C15u;
+    }
+    for (uint32_t i = 0; i < g->nfn; i++)
+    {
+        h = (h ^ (uintptr_t)fns[i] >> 4) * 0x9E3779B97F4A7C15u;
+    }
+    return (uint32_t)(h >> 32 ^ h);
+}
+
+static int spec_is(const Spec *s, uint32_t hash, const Sym *fn, const GenericInfo *g,
+                   const TypeId *types, const uint32_t *lens, Sym *const *fns)
+{
+    return s->hash == hash && s->of == fn &&
+           !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
+           !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)) &&
+           !memcmp(s->fns, fns, g->nfn * sizeof(Sym *));
+}
+
+static Spec *spec_find(const Ck *c, uint32_t hash, const Sym *fn, const GenericInfo *g,
+                       const TypeId *types, const uint32_t *lens, Sym *const *fns)
+{
+    uint32_t mask = c->spec_tab_cap - 1;
+    for (uint32_t i = hash & mask; c->spec_tab_cap && c->spec_tab[i]; i = (i + 1) & mask)
+    {
+        Spec *s = c->specs.data[c->spec_tab[i] - 1];
+        if (spec_is(s, hash, fn, g, types, lens, fns))
+        {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void spec_tab_put(Ck *c, uint32_t index)
+{
+    uint32_t i = c->specs.data[index]->hash & (c->spec_tab_cap - 1);
+    while (c->spec_tab[i])
+    {
+        i = (i + 1) & (c->spec_tab_cap - 1);
+    }
+    c->spec_tab[i] = index + 1;
+}
+
+// One more in the list of the program: its number is its place there.
+static void spec_add(Ck *c, Spec *sp)
+{
+    GenericInfo *g = (GenericInfo *)sp->g;
+    if (g->applies && g->nmade && sp->home->in_std)
+    {
+        // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
+        // types (std/vec.modal:41), which it accepts without --eager (docs/v3.md, 3n)
+        ck_note_out(c, OUT_TYPEFNS);
+    }
+    g->nmade++;
+    VEC_PUSH(CHECK, &c->specs, sp);
+    sp->fn->spec = c->specs.len;
+    if (2 * c->specs.len > c->spec_tab_cap)
+    {
+        c->spec_tab_cap = c->spec_tab_cap ? 2 * c->spec_tab_cap : 64;
+        c->spec_tab = REGION_ZNEW(CHECK, uint32_t, c->spec_tab_cap);
+        for (uint32_t i = 0; i + 1 < c->specs.len; i++)
+        {
+            spec_tab_put(c, i);
+        }
+    }
+    spec_tab_put(c, c->specs.len - 1);
+}
+
 static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
                       Sym *const *fns, uint32_t at)
 {
-    for (uint32_t i = 0; i < c->specs.len; i++)
+    uint32_t hash = spec_hash(fn, g, types, lens, fns);
+    Spec *found = spec_find(c, hash, fn, g, types, lens, fns);
+    if (found)
     {
-        Spec *s = c->specs.data[i];
-        if (s->of == fn && !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
-            !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)) &&
-            !memcmp(s->fns, fns, g->nfn * sizeof(Sym *)))
-        {
-            return s->fn;
-        }
+        return found->fn;
     }
     ck_alone(c);
-    for (uint32_t i = 0; i < c->specs.len && g->applies; i++)
-    {
-        if (c->specs.data[i]->of == fn && home_of_fn(c, fn)->in_std)
-        {
-            // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
-            // types (std/vec.modal:41), which it accepts without --eager (docs/v3.md, 3n)
-            ck_note_out(c, OUT_TYPEFNS);
-        }
-    }
     const Spec *parent = c->binding;
     uint32_t depth = parent ? parent->depth + 1 : 0;
     if (depth >= SPEC_DEPTH_MAX)
@@ -713,6 +781,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->of = fn;
     sp->home = home_of_fn(c, fn);
     sp->g = g;
+    sp->hash = hash;
     sp->depth = depth;
     sp->call_mod = c->m;
     sp->call_tok = at;
@@ -725,11 +794,10 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     made->gen = 1;
     made->generic = 0; // (its bindings are its own)
     made->flags |= SYM_F_SPEC;
-    made->spec = c->specs.len + 1;
     made->next = NULL;
     sp->fn = made;
-    VEC_PUSH(CHECK, &c->specs, sp);
     sp->queued = 1;
+    spec_add(c, sp);
     spec_next_clause(c, sp, at);
     return made;
 }
