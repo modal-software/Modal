@@ -443,7 +443,7 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
     st->len = (uint32_t)len;
     st->hash = (uint32_t)sym_hash(st->name, st->len, 0);
     st->flags = 0;
-    st->members = scope_new(CHECK, st, 8);
+    st->members = scope_new(st, 8);
     uint32_t side = 0;
     for (Node *f = list; f; f = f->next)
     {

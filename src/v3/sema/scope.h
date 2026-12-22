@@ -68,14 +68,15 @@ struct Scope
     Sym **buckets;
     uint32_t mask;
     uint32_t count;
-    Region *region; // where it grows
 };
 
 uint64_t sym_hash(const void *data, size_t len, uint64_t seed);
 
 // A scope starts with a power of two at least nbuckets and grows (doubling) when it holds twice as
-// many symbols: methods attached from outside a struct are not counted by it.
-Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets);
+// many symbols: methods attached from outside a struct are not counted by it. What it is made of is
+// cut from REGION_CHECK of the thread that adds to it: one worker declares a file, another attaches
+// more to it.
+Scope *scope_new(Sym *owner, uint32_t nbuckets);
 Sym *scope_find(const Scope *s, const char *name, uint32_t len);
 void scope_insert(Scope *s, Sym *sym);
 

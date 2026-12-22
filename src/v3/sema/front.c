@@ -37,7 +37,8 @@ struct Front
     char *trees;
     size_t part;
     uint8_t sliced[TEAR_MAX_WORKERS];
-    pthread_mutex_t lock; // the table's
+    uint32_t taken, again; // files the first task asked for, and those it has to make again
+    pthread_mutex_t lock;  // the table's
     Ahead *line[LINES];
 };
 
@@ -229,6 +230,16 @@ static int room_for(Front *f, const Ahead *a)
     return a->len < (trees->reserved - trees->used) / TREE_BYTES;
 }
 
+static void declare(Ahead *a, Node *root)
+{
+    Unit u = {.path = a->path, .src = a->src, .toks = a->toks.data, .root = root};
+    const char *domain;
+    uint32_t domain_len;
+    unit_name_of(a->canon, &u.name, &u.name_len);
+    domain_name_of(a->canon, &domain, &domain_len);
+    resolve_unit(&a->r, &u, 0, NULL, 0, domain, domain_len); // (its file and number: resolve_place)
+}
+
 static void file_make(Front *f, Ahead *a)
 {
     file_read(f, a);
@@ -239,13 +250,15 @@ static void file_make(Front *f, Ahead *a)
         TokenList toks;
         scan(0, a->src, a->len, &toks);
         Node *root = parse(0, a->src, &toks);
-        if (!diag_hush(0))
+        int errors = diag_hush(1);
+        if (!errors)
         {
             a->toks = toks;
-            a->root = root;
             import_sites(root, &a->imports);
             go_for(f, a);
+            declare(a, root);
         }
+        a->root = errors + diag_hush(0) ? NULL : root;
     }
     tear_fill(f->g, &a->parsed);
 }
@@ -285,6 +298,8 @@ static void lookup(TearGreen *g, void *ctx)
 int front_tree(Front *f, Ahead *a)
 {
     tear_wait(f->g, &a->parsed);
+    f->taken++;
+    f->again += !a->root;
     return a->root != NULL;
 }
 
@@ -337,9 +352,10 @@ static void link_ahead(ModuleSet *ms, Ahead *entry, Tear *t)
     if (getenv("MODAL3_JOBS_STATS"))
     {
         fprintf(stderr,
-                "front: %llu tasks on %u workers, %llu waits, %llu calls that could block\n",
+                "front: %llu tasks on %u workers, %llu waits, %llu calls that could block, "
+                "%u files taken, %u of them made again\n",
                 (unsigned long long)st.tasks, st.workers, (unsigned long long)st.waits,
-                (unsigned long long)st.blocks);
+                (unsigned long long)st.blocks, f.taken, f.again);
     }
 }
 

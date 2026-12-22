@@ -48,6 +48,9 @@ typedef struct
 // number of errors reported.
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
                  const char *domain, uint32_t domain_len);
+// A file declared before its place in the set was known (front.c) takes it. Nothing else that
+// resolve_unit makes depends on it.
+void resolve_place(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit);
 
 // ---- shared by resolve.c and clause.c
 void resolve_error(Resolver *r, DiagCode code, uint32_t tok, const char *a0, const char *a1);

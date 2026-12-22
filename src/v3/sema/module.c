@@ -361,8 +361,8 @@ void modules_init(ModuleSet *ms, const char *std_dir)
     ms->std_nwant = 2;
 }
 
-// A unit from its text, read from disk or made by the compiler: scanned and parsed (or that is in
-// `ahead`), and declared.
+// A unit from its text, read from disk or made by the compiler: scanned, parsed and declared (or
+// that was done `ahead`).
 static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t canon_len,
                      const char *src, size_t len, uint64_t dev, uint64_t ino, Ahead *ahead)
 {
@@ -397,6 +397,8 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
         u->toks = ahead->toks.data;
         u->root = ahead->root;
         m->ahead = ahead;
+        m->r = ahead->r;
+        resolve_place(&m->r, u, m->file, ms, m->id);
     }
     else
     {
@@ -404,9 +406,9 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
         scan(m->file, src, len, &toks);
         u->toks = toks.data;
         u->root = parse(m->file, src, &toks);
+        const Domain *dom = &ms->domains.data[m->domain];
+        resolve_unit(&m->r, u, m->file, ms, m->id, dom->name, dom->name_len);
     }
-    const Domain *dom = &ms->domains.data[m->domain];
-    resolve_unit(&m->r, u, m->file, ms, m->id, dom->name, dom->name_len);
     m->errors = diag_count() - before;
     m->broken = m->errors > 0;
     return m;
@@ -1433,7 +1435,7 @@ static Sym *each_expand(ModuleSet *ms, Mod *m, Sym *s, uint32_t depth)
     {
         buckets *= 2;
     }
-    Scope *members = scope_new(CHECK, s, buckets);
+    Scope *members = scope_new(s, buckets);
     Node *head = NULL, **tail = &head;
     uint32_t i = 0;
     for (Node *f = st->decl->StructDecl.members; f; f = f->next)

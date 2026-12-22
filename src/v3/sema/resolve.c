@@ -314,7 +314,7 @@ static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
         return;
     }
     Sym *self = sym_new(r, SYM_STRUCT, 0, decl->tok, owner, decl);
-    self->members = scope_new(CHECK, self, bucket_count(decl->StructDecl.members, 8));
+    self->members = scope_new(self, bucket_count(decl->StructDecl.members, 8));
     scope_insert(scope, self);
     declare_members(r, self, decl);
 }
@@ -365,7 +365,7 @@ Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl)
 {
     uint32_t kept = r->syms.len;
     Sym *self = sym_new(r, SYM_STRUCT, 0, name_tok, NULL, decl);
-    self->members = scope_new(CHECK, self, bucket_count(decl->StructDecl.members, 8));
+    self->members = scope_new(self, bucket_count(decl->StructDecl.members, 8));
     declare_members(r, self, decl);
     r->syms.len = kept;
     return self;
@@ -376,12 +376,24 @@ void resolve_attach(Resolver *r, Sym *made, Node *method)
     declare_callable(r, made->members, made, method->tok, method, method->flags & AST_F_MUT, 1);
 }
 
+void resolve_place(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit)
+{
+    r->u = u;
+    r->file = file;
+    r->ms = ms;
+    r->unit = unit;
+    for (uint32_t i = 0; i < r->syms.len; i++)
+    {
+        r->syms.data[i]->unit = unit;
+    }
+}
+
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,
                  const char *domain, uint32_t domain_len)
 {
     *r = (Resolver){
         .u = u, .ms = ms, .unit = unit, .file = file, .domain = domain, .domain_len = domain_len};
-    r->scope = scope_new(CHECK, NULL, bucket_count(u->root->Module.decls, 16));
+    r->scope = scope_new(NULL, bucket_count(u->root->Module.decls, 16));
 
     // Pass 1: structs, so that `name(self: T)` can attach to a T declared further down.
     for (Node *d = u->root->Module.decls; d; d = d->next)

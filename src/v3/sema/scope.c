@@ -3,6 +3,8 @@
 
 #include <string.h>
 
+#define CHECK (&regions[REGION_CHECK])
+
 // 8 bytes at a time with multiply-mix steps; enough to spread names (not cryptographic).
 uint64_t sym_hash(const void *data, size_t len, uint64_t seed)
 {
@@ -25,18 +27,17 @@ uint64_t sym_hash(const void *data, size_t len, uint64_t seed)
     return h ^ (h >> 32);
 }
 
-Scope *scope_new(Region *r, Sym *owner, uint32_t nbuckets)
+Scope *scope_new(Sym *owner, uint32_t nbuckets)
 {
     uint32_t n = 1;
     while (n < nbuckets)
     {
         n <<= 1;
     }
-    Scope *s = REGION_NEW(r, Scope, 1);
+    Scope *s = REGION_NEW(CHECK, Scope, 1);
     s->owner = owner;
-    s->region = r;
     s->mask = n - 1;
-    s->buckets = REGION_ZNEW(r, Sym *, n);
+    s->buckets = REGION_ZNEW(CHECK, Sym *, n);
     return s;
 }
 
@@ -58,9 +59,8 @@ Sym *scope_find(const Scope *s, const char *name, uint32_t len)
 static void scope_grow(Scope *s)
 {
     uint32_t old_n = s->mask + 1, n = old_n * 2;
-    Region *r = s->region;
-    Sym **buckets = REGION_ZNEW(r, Sym *, n);
-    Sym **tails = REGION_ZNEW(r, Sym *, n);
+    Sym **buckets = REGION_ZNEW(CHECK, Sym *, n);
+    Sym **tails = REGION_ZNEW(CHECK, Sym *, n);
     for (uint32_t i = 0; i < old_n; i++)
     {
         for (Sym *x = s->buckets[i], *next; x; x = next)
