@@ -17,4 +17,9 @@ one() {
     echo "same"
 }
 export -f one
-find examples src/v3/tests/programs src/v2/tests -name '*.modal' | xargs -P 3 -I{} bash -c 'one {}' | sort | uniq -c
+all=$(find examples src/v3/tests/programs src/v2/tests -name '*.modal' | xargs -P 3 -I{} bash -c 'one {}' | sort)
+grep -v ^DIFF <<<"$all" | uniq -c
+bad=$(grep -c ^DIFF <<<"$all")
+echo "$bad different"
+grep ^DIFF <<<"$all" | head -20 # (the first ones: the count above is of all)
+[ "$bad" = 0 ]

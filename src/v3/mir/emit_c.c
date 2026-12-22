@@ -9,6 +9,7 @@
 // are its registers 1..nargs (emit_fn writes them itself).
 #include "v3/base/out.h"
 #include "v3/base/ptime.h"
+#include "v3/base/region.h"
 #include "v3/mir/mir.h"
 
 #include <stdlib.h>
@@ -1292,9 +1293,34 @@ static void emit_c_string(Out *out, const char *s)
 
 // ---- which functions grow the stack: those with a call that is not a tail call into their own
 // cycle of the call graph (Tarjan's components).
+//
+// The code of the functions is read once for this, by the jobs that make a digest of each; what is
+// asked of the call graph then reads only the digests, a few bytes for each function and call.
 typedef struct
 {
-    const MirProgram *p;
+    uint32_t to;
+    uint8_t tail; // it is a tail call
+} Call;
+
+typedef struct
+{
+    const Call *calls; // in the order of the code
+    const char *stack; // what it says when the stack is full (NULL: it has no check)
+    uint32_t ncalls, len, nframe;
+    uint32_t jumpbufs; // calls that are a boundary
+    uint8_t recursive; // it calls itself
+    uint8_t sinks;     // it writes through a put method
+} Digest;
+
+typedef struct
+{
+    uint32_t from, to;
+    uint8_t tail, cycle; // a tail call; inside a cycle of the call graph
+} CallEdge;
+
+typedef struct
+{
+    const Digest *d;
     uint32_t *index, *low, *comp, *stack, next, nstack, ncomp;
     uint8_t *on;
 } Scc;
@@ -1304,15 +1330,10 @@ static void scc_visit(Scc *s, uint32_t v)
     s->index[v] = s->low[v] = ++s->next;
     s->stack[s->nstack++] = v;
     s->on[v] = 1;
-    const MirFunc *f = &s->p->funcs[v];
-    for (uint32_t pc = 0; pc < f->len; pc++)
+    const Digest *d = &s->d[v];
+    for (uint32_t c = 0; c < d->ncalls; c++)
     {
-        uint16_t op = f->code[pc].op;
-        if (op != MIR_call && op != MIR_callg)
-        {
-            continue;
-        }
-        uint32_t t = (uint32_t)f->code[pc].k;
+        uint32_t t = d->calls[c].to;
         if (!s->index[t])
         {
             scc_visit(s, t);
@@ -1336,70 +1357,30 @@ static void scc_visit(Scc *s, uint32_t v)
     }
 }
 
-typedef struct
+static uint8_t *stack_growers(const Digest *d, uint32_t nfuncs, CallEdge **edges, uint32_t *nedges)
 {
-    uint32_t from, to;
-    uint8_t tail;
-    uint8_t cycle; // the callee is in the caller's call cycle
-} CallEdge;
-
-// The functions that check the stack, and how the others are told apart: `grows[v]` is 1 for a
-// function with a call (not a tail call) into its own cycle of the call graph; `*edges` are all its
-// calls (the caller frees them).
-static uint8_t *stack_growers(const MirProgram *p, CallEdge **edges, uint32_t *nedges)
-{
-    uint32_t n = p->nfuncs ? p->nfuncs : 1;
-    Scc s = {p, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
+    uint32_t n = nfuncs ? nfuncs : 1, ne = 0;
+    Scc s = {d, calloc(n, 4), calloc(n, 4), calloc(n, 4), calloc(n, 4), 0, 0, 0, calloc(n, 1)};
     uint8_t *grows = calloc(n, 1);
-    uint32_t ecap = 16;
-    *edges = malloc(ecap * sizeof(CallEdge));
-    *nedges = 0;
-    for (uint32_t v = 0; v < p->nfuncs; v++)
+    for (uint32_t v = 0; v < nfuncs; v++)
     {
+        ne += d[v].ncalls;
         if (!s.index[v])
         {
             scc_visit(&s, v);
         }
     }
-    for (uint32_t v = 0; v < p->nfuncs; v++)
+    *edges = malloc((ne + 1) * sizeof(CallEdge));
+    *nedges = ne;
+    CallEdge *e = *edges;
+    for (uint32_t v = 0; v < nfuncs; v++)
     {
-        const MirFunc *f = &p->funcs[v];
-        uint32_t npend = 0;
-        for (uint32_t pc = 0; pc < f->len; pc++)
+        for (uint32_t c = 0; c < d[v].ncalls; c++)
         {
-            const MirInst *i = &f->code[pc];
-            if (i->op == MIR_arg)
-            {
-                npend++;
-                continue;
-            }
-            if (i->op == MIR_sys || i->op == MIR_trap_str)
-            {
-                npend = 0;
-                continue;
-            }
-            if (i->op != MIR_call && i->op != MIR_callg)
-            {
-                continue;
-            }
-            int tail = 0; // (as emit_fn decides it)
-            uint32_t j = pc + 1;
-            if (i->op == MIR_call && i->b == 1 && npend == f->nargs && j < f->len &&
-                f->code[j].op == MIR_move && f->code[j].d == 0 && f->code[j].a == i->d)
-            {
-                j++;
-                tail =
-                    j == f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len);
-            }
-            npend = 0;
-            grows[v] |= !tail && s.comp[v] == s.comp[(uint32_t)i->k];
-            if (*nedges == ecap)
-            {
-                ecap *= 2;
-                *edges = realloc(*edges, ecap * sizeof(CallEdge));
-            }
-            (*edges)[(*nedges)++] = (CallEdge){v, (uint32_t)i->k, (uint8_t)tail,
-                                           (uint8_t)(s.comp[v] == s.comp[(uint32_t)i->k])};
+            const Call *k = &d[v].calls[c];
+            uint8_t cycle = s.comp[v] == s.comp[k->to];
+            grows[v] |= !k->tail && cycle;
+            *e++ = (CallEdge){v, k->to, k->tail, cycle};
         }
     }
     free(s.index);
@@ -1429,7 +1410,7 @@ typedef struct
     int hardware;   // some function has none: the guard and the handler are written
 } StackPlan;
 
-static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const CallEdge *edges,
+static StackPlan stack_plan_of(const MirProgram *p, const Digest *d, const uint8_t *grows, const CallEdge *edges,
                                uint32_t nedges)
 {
     uint32_t n = p->nfuncs ? p->nfuncs : 1;
@@ -1437,13 +1418,7 @@ static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const 
     uint64_t *own = calloc(n, sizeof(uint64_t)), *need = calloc(n, sizeof(uint64_t));
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
-        const MirFunc *f = &p->funcs[v];
-        uint64_t jb = 0;
-        for (uint32_t pc = 0; pc < f->len; pc++)
-        {
-            jb += f->code[pc].op == MIR_callg ? 512 : 0;
-        }
-        own[v] = 512 + 8 * (uint64_t)f->len + 2 * (uint64_t)f->nframe + jb;
+        own[v] = 512 + 8 * (uint64_t)d[v].len + 2 * (uint64_t)d[v].nframe + 512 * (uint64_t)d[v].jumpbufs;
         need[v] = own[v];
     }
     // callees first as far as the order allows; a loop of tail calls shares the largest among them
@@ -1471,7 +1446,7 @@ static StackPlan stack_plan_of(const MirProgram *p, const uint8_t *grows, const 
     }
     for (uint32_t v = 0; v < p->nfuncs && sp.hardware; v++)
     {
-        uint32_t fr = p->funcs[v].nframe;
+        uint32_t fr = d[v].nframe;
         sp.probe[v] = !sp.check[v] && fr >= STACK_PROBE_MIN ? (fr < STACK_PROBE_MAX ? fr : STACK_PROBE_MAX) : 0;
     }
     free(own);
@@ -1535,37 +1510,121 @@ static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32
 // signal on the end of the stack, on its own stack, finds the function by the code position (the
 // nearest address below it, in the section m_fn that holds the program's functions) and stops the
 // program as m_stack_low does. A position outside them (the runtime's) has no name.
-static void emit_stack_handler(Out *out, const MirProgram *p, const char *const *texts,
-                               const uint8_t *twin, const char *main_text, int fold_main)
+static void emit_stack_handler(Out *out, const char *main_text)
 {
     out_str(out, "\n#include <signal.h>\n#include <ucontext.h>\n"
-          "int main(void);\n"
-          "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n");
+                 "int main(void);\n"
+                 "static const struct { uintptr_t at; const char *text; } m_fns[] = {\n");
     if (main_text) // the entry and the init, inlined into main: its code position names them
     {
         out_str(out, "#ifdef __clang__\n    {(uintptr_t)&main, ");
         emit_c_string(out, main_text);
         out_str(out, "},\n#endif\n");
     }
-    for (uint32_t v = 0; v < p->nfuncs; v++)
+}
+
+// The line of function v in that table.
+static void handler_line(Out *out, const MirProgram *p, uint32_t v, const char *text, int twin, int fold_main)
+{
+    if (!text)
     {
-        if (texts[v])
+        return;
+    }
+    int folded = fold_main && (v == p->entry || v == p->init);
+    out_str(out, folded ? "#ifndef __clang__\n" : "");
+    out_fmt(out, "    {(uintptr_t)&f%u, ", v);
+    emit_c_string(out, text);
+    out_str(out, "},\n");
+    if (twin)
+    {
+        out_fmt(out, "    {(uintptr_t)&m2_f%u, ", v);
+        emit_c_string(out, text);
+        out_str(out, "},\n");
+    }
+    out_str(out, folded ? "#endif\n" : "");
+}
+
+#define TABLE_BLOCK 1024 // functions whose lines of a table are one job
+
+typedef struct
+{
+    const MirProgram *p;
+    Digest *d;
+    uint8_t *sunk; // by function: it is a put method (each byte only ever goes from 0 to 1)
+} DigestJobs;
+
+static void digest_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    DigestJobs *j = ctx;
+    (void)worker;
+    const MirFunc *f = &j->p->funcs[i];
+    Digest *d = &j->d[i];
+    Call kept[64], *calls = kept;
+    uint32_t cap = 64, npend = 0;
+    *d = (Digest){.len = f->len, .nframe = f->nframe};
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *in = &f->code[pc];
+        switch (in->op)
         {
-            int folded = fold_main && (v == p->entry || v == p->init);
-            out_str(out, folded ? "#ifndef __clang__\n" : "");
-            out_fmt(out, "    {(uintptr_t)&f%u, ", v);
-            emit_c_string(out, texts[v]);
-            out_str(out, "},\n");
-            if (twin[v])
+        case MIR_arg:
+            npend++;
+            break;
+        case MIR_sys:
+        case MIR_trap_str:
+            npend = 0;
+            break;
+        case MIR_stack:
+            d->stack = d->stack ? d->stack : j->p->msgs[in->k];
+            break;
+        case MIR_sk_ch:
+        case MIR_sk_uint:
+        case MIR_sk_int:
+        case MIR_sk_bool:
+        case MIR_sk_str:
+            d->sinks = 1;
+            __atomic_store_n(&j->sunk[in->k], 1, __ATOMIC_RELAXED);
+            break;
+        case MIR_call:
+        case MIR_callg:
+        {
+            int tail = 0; // (as emit_fn decides it)
+            uint32_t n = pc + 1;
+            if (in->op == MIR_call && in->b == 1 && npend == f->nargs && n < f->len &&
+                f->code[n].op == MIR_move && f->code[n].d == 0 && f->code[n].a == in->d)
             {
-                out_fmt(out, "    {(uintptr_t)&m2_f%u, ", v);
-                emit_c_string(out, texts[v]);
-                out_str(out, "},\n");
+                n++;
+                tail = n == f->len || (f->code[n].op == MIR_jump && (uint32_t)f->code[n].k == f->len);
             }
-            out_str(out, folded ? "#endif\n" : "");
+            npend = 0;
+            if (d->ncalls == cap)
+            {
+                Call *more = malloc(2 * (size_t)cap * sizeof(Call));
+                memcpy(more, calls, cap * sizeof(Call));
+                if (calls != kept)
+                {
+                    free(calls);
+                }
+                calls = more;
+                cap *= 2;
+            }
+            calls[d->ncalls++] = (Call){(uint32_t)in->k, (uint8_t)tail};
+            d->jumpbufs += in->op == MIR_callg;
+            d->recursive |= in->op == MIR_call && (uint32_t)in->k == i;
+            break;
+        }
+        default:
+            break;
         }
     }
-    out_str(out, stack_handler_text);
+    if (d->ncalls)
+    {
+        d->calls = memcpy(REGION_NEW(&regions[REGION_EMIT], Call, d->ncalls), calls, d->ncalls * sizeof(Call));
+    }
+    if (calls != kept)
+    {
+        free(calls);
+    }
 }
 
 // The functions as jobs: each worker writes the ones it runs to its own text, and `piece` says where
@@ -1582,6 +1641,8 @@ typedef struct
     const StackPlan *sp;
     const char *fn_attr;
     int fold_main;
+    const Digest *d;
+    const char *const *texts; // m_fns: what each function says (NULL: it is not there)
     uint8_t *twin; // (one byte for each function: a line of it is shared only where two ranges meet)
     Piece *piece;
     struct
@@ -1601,11 +1662,7 @@ static void emit_fn_job(void *ctx, uint32_t i, uint32_t worker)
     char name[24], twin_name[28];
     fmt_text(name, sizeof(name), "f%u", i);
     fmt_text(twin_name, sizeof(twin_name), "m2_f%u", i);
-    int recursive = 0;
-    for (uint32_t pc = 0; pc < f->len; pc++)
-    {
-        recursive |= f->code[pc].op == MIR_call && (uint32_t)f->code[pc].k == i;
-    }
+    int recursive = c->d[i].recursive;
     // (a function the C compiler may inline; the entry and the init stay out of line)
     char storage[96];
     int inl = !(i == p->entry || i == p->init);
@@ -1650,18 +1707,89 @@ static void emit_fn_job(void *ctx, uint32_t i, uint32_t worker)
     c->piece[i] = (Piece){worker, (uint32_t)(out->len - at), at};
 }
 
+// The tables with a line for each function: a job writes the lines of a block of them.
+static void prototypes_job(void *ctx, uint32_t b, uint32_t worker)
+{
+    EmitFns *c = ctx;
+    Out *out = &c->own[worker].out;
+    size_t at = out->len;
+    for (uint32_t i = b * TABLE_BLOCK; i < c->p->nfuncs && i < (b + 1) * TABLE_BLOCK; i++)
+    {
+        out_fmt(out, "static uint64_t f%u(", i);
+        emit_params(out, &c->p->funcs[i], 0);
+        out_str(out, ";\n");
+    }
+    c->piece[b] = (Piece){worker, (uint32_t)(out->len - at), at};
+}
+
+static void messages_job(void *ctx, uint32_t b, uint32_t worker)
+{
+    EmitFns *c = ctx;
+    Out *out = &c->own[worker].out;
+    size_t at = out->len;
+    for (uint32_t i = b * TABLE_BLOCK; i < c->p->nmsgs && i < (b + 1) * TABLE_BLOCK; i++)
+    {
+        emit_c_string(out, c->p->msgs[i]);
+        out_str(out, ",");
+    }
+    c->piece[b] = (Piece){worker, (uint32_t)(out->len - at), at};
+}
+
+static void handler_job(void *ctx, uint32_t b, uint32_t worker)
+{
+    EmitFns *c = ctx;
+    Out *out = &c->own[worker].out;
+    size_t at = out->len;
+    for (uint32_t i = b * TABLE_BLOCK; i < c->p->nfuncs && i < (b + 1) * TABLE_BLOCK; i++)
+    {
+        handler_line(out, c->p, i, c->texts[i], c->twin[i], c->fold_main);
+    }
+    c->piece[b] = (Piece){worker, (uint32_t)(out->len - at), at};
+}
+
+// Runs n jobs that write a piece each, and writes the pieces to the file in their order.
+static void write_pieces(FILE *file, Tear *tear, EmitFns *c, uint32_t n, uint32_t grain, TearJob *job)
+{
+    tear_run(tear, n, grain, job, c);
+    for (uint32_t i = 0; i < n;) // (pieces side by side in one text are written at once)
+    {
+        Piece k = c->piece[i];
+        size_t len = k.len;
+        for (i++; i < n && c->piece[i].worker == k.worker && c->piece[i].at == k.at + len; i++)
+        {
+            len += c->piece[i].len;
+        }
+        fwrite(c->own[k.worker].out.data + k.at, 1, len, file);
+    }
+    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    {
+        c->own[i].out.len = 0; // (the memory is written again by the next round)
+    }
+}
+
+static void out_flush(FILE *file, Out *out)
+{
+    fwrite(out->data, 1, out->len, file);
+    out->len = 0;
+}
+
 void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
 {
     Out text = {0}, *out = &text;
     out_str(out, "// Generated by modal3 from MIR. Do not edit.\n");
     out_str(out, runtime_text);
+    uint32_t nf = p->nfuncs ? p->nfuncs : 1;
+    Digest *digest = calloc(nf, sizeof(Digest));
+    uint8_t *sunk = calloc(nf, 1);
+    tear_run(tear, p->nfuncs, 64, digest_job, &(DigestJobs){p, digest, sunk});
+    ptime_mark("emit: digest");
+    EmitFns *fns = aligned_alloc(TEAR_LINE, sizeof(EmitFns));
+    *fns = (EmitFns){.p = p, .d = digest};
+    fns->piece = malloc(((nf > p->nmsgs ? nf : p->nmsgs) + 1) * sizeof(Piece));
     int guarded = 0;
     for (uint32_t i = 0; i < p->nfuncs && !guarded; i++)
     {
-        for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
-        {
-            guarded |= p->funcs[i].code[pc].op == MIR_callg;
-        }
+        guarded = digest[i].jumpbufs != 0;
     }
     out_str(out, sys_text);
     out_str(out, guarded ? trap_guard_text : trap_text);
@@ -1673,11 +1801,8 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     out_str(out, "};\n");
     out_fmt(out, "static uint8_t m_bss[%u];\n", p->bss_len ? p->bss_len : 1);
     out_str(out, "static const char *const m_msgs[] = {");
-    for (uint32_t i = 0; i < p->nmsgs; i++)
-    {
-        emit_c_string(out, p->msgs[i]);
-        out_str(out, ",");
-    }
+    out_flush(file, out);
+    write_pieces(file, tear, fns, (p->nmsgs + TABLE_BLOCK - 1) / TABLE_BLOCK, 1, messages_job);
     out_str(out, "0};\nstatic const uint8_t m_kinds[] = {");
     for (uint32_t i = 0; i < p->nmsgs; i++)
     {
@@ -1685,29 +1810,15 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     }
     out_str(out, "0};\n");
     out_str(out, stack_text);
-    for (uint32_t i = 0; i < p->nfuncs; i++)
-    {
-        out_fmt(out, "static uint64_t f%u(", i);
-        emit_params(out, &p->funcs[i], 0);
-        out_str(out, ";\n");
-    }
+    out_flush(file, out);
+    write_pieces(file, tear, fns, (p->nfuncs + TABLE_BLOCK - 1) / TABLE_BLOCK, 1, prototypes_job);
     out_ch(out, '\n');
     // the put methods the program's `out` is written through (m_put[k] is function k)
     {
-        uint8_t *sunk = calloc(p->nfuncs ? p->nfuncs : 1, 1);
         int any = 0;
         for (uint32_t i = 0; i < p->nfuncs; i++)
         {
-            for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
-            {
-                uint16_t op = p->funcs[i].code[pc].op;
-                if (op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int || op == MIR_sk_bool ||
-                    op == MIR_sk_str)
-                {
-                    sunk[p->funcs[i].code[pc].k] = 1;
-                    any = 1;
-                }
-            }
+            any |= digest[i].sinks;
         }
         for (uint32_t i = 0; i < p->nfuncs; i++) // (an adapter: bytes, not words)
         {
@@ -1731,8 +1842,8 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     emit_ops(out, 1);
     CallEdge *edges;
     uint32_t nedges;
-    uint8_t *grows = stack_growers(p, &edges, &nedges);
-    StackPlan sp = stack_plan_of(p, grows, edges, nedges);
+    uint8_t *grows = stack_growers(digest, p->nfuncs, &edges, &nedges);
+    StackPlan sp = stack_plan_of(p, digest, grows, edges, nedges);
     uint32_t *owner = sp.hardware ? stack_owners(p, edges, nedges) : NULL;
     free(edges);
     const char *fn_attr = sp.hardware ? "M_FN " : "";
@@ -1745,30 +1856,32 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
             continue;
         }
         fold_main &= p->funcs[i].nframe <= 4096;
-        for (uint32_t pc = 0; pc < p->funcs[i].len; pc++)
-        {
-            fold_main &= p->funcs[i].code[pc].op != MIR_callg &&
-                         !(p->funcs[i].code[pc].op == MIR_call && (uint32_t)p->funcs[i].code[pc].k == i);
-        }
+        fold_main &= !digest[i].jumpbufs && !digest[i].recursive;
     }
     fold_main &= sp.hardware != 0;
     uint8_t *twin = calloc(p->nfuncs ? p->nfuncs : 1, 1);
-    EmitFns *fns = aligned_alloc(TEAR_LINE, sizeof(EmitFns));
-    *fns = (EmitFns){.p = p, .sp = &sp, .fn_attr = fn_attr, .fold_main = fold_main, .twin = twin};
-    fns->piece = malloc((p->nfuncs + 1) * sizeof(Piece));
-    out_done(file, out);
-    ptime_mark("emit: head");
-    tear_run(tear, p->nfuncs, 16, emit_fn_job, fns);
+    fns->sp = &sp;
+    fns->fn_attr = fn_attr;
+    fns->fold_main = fold_main;
+    fns->twin = twin;
+    out_flush(file, out);
+    ptime_mark("emit: graph");
+    write_pieces(file, tear, fns, p->nfuncs, 16, emit_fn_job);
     ptime_mark("emit: functions");
-    for (uint32_t i = 0; i < p->nfuncs;) // (pieces side by side in one text are written at once)
+    if (sp.hardware)
     {
-        Piece k = fns->piece[i];
-        size_t len = k.len;
-        for (i++; i < p->nfuncs && fns->piece[i].worker == k.worker && fns->piece[i].at == k.at + len; i++)
+        const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
+        for (uint32_t i = 0; i < p->nfuncs; i++)
         {
-            len += fns->piece[i].len;
+            texts[i] = digest[owner[i]].stack;
         }
-        fwrite(fns->own[k.worker].out.data + k.at, 1, len, file);
+        const char *main_text = fold_main ? digest[owner[p->entry]].stack : NULL;
+        emit_stack_handler(out, main_text);
+        out_flush(file, out);
+        fns->texts = texts;
+        write_pieces(file, tear, fns, (p->nfuncs + TABLE_BLOCK - 1) / TABLE_BLOCK, 1, handler_job);
+        out_str(out, stack_handler_text);
+        free(texts);
     }
     for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
     {
@@ -1776,34 +1889,7 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     }
     free(fns->piece);
     free(fns);
-    ptime_mark("emit: write");
-    if (sp.hardware)
-    {
-        const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
-        for (uint32_t i = 0; i < p->nfuncs; i++)
-        {
-            const MirFunc *f = &p->funcs[owner[i]];
-            for (uint32_t pc = 0; pc < f->len; pc++)
-            {
-                if (f->code[pc].op == MIR_stack)
-                {
-                    texts[i] = p->msgs[f->code[pc].k];
-                    break;
-                }
-            }
-        }
-        const char *main_text = NULL;
-        if (fold_main)
-        {
-            const MirFunc *f = &p->funcs[owner[p->entry]];
-            for (uint32_t pc = 0; pc < f->len && !main_text; pc++)
-            {
-                main_text = f->code[pc].op == MIR_stack ? p->msgs[f->code[pc].k] : NULL;
-            }
-        }
-        emit_stack_handler(out, p, texts, twin, main_text, fold_main);
-        free(texts);
-    }
+    free(digest);
     free(twin);
     free(owner);
     free(grows);
