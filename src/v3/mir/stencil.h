@@ -3,6 +3,7 @@
 #ifndef MODAL_V3_STENCIL_H
 #define MODAL_V3_STENCIL_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 // What a relocation of a stencil refers to.
@@ -40,5 +41,21 @@ typedef struct
     uint32_t nrelocs;
     const MirReloc *relocs;
 } MirStencil;
+
+// One instruction's stencil, copied to `out` with its holes filled (stencil.c). NULL: the function's
+// end. The branches it takes to instruction k are left to who knows where that is: `jumps` says
+// where each field is. Returns its bytes, at most MIR_STENCIL_MAX; SIZE_MAX: it cannot.
+enum
+{
+    MIR_STENCIL_MAX = 128,
+    MIR_STENCIL_JUMPS = 2,
+};
+typedef struct
+{
+    uint32_t at;
+    int addend;
+} MirStencilJump;
+struct MirInst;
+size_t mir_stencil_put(const struct MirInst *i, uint8_t *out, MirStencilJump *jumps, uint32_t *njumps);
 
 #endif

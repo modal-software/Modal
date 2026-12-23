@@ -106,6 +106,7 @@ static Tear *tear_start(void)
     static Tear *tear;
     const char *jobs = getenv("MODAL_JOBS");
     tear = tear ? tear : tear_open(jobs ? (uint32_t)strtoul(jobs, NULL, 10) : 0);
+    ptime_workers(tear);
     return tear;
 }
 
@@ -148,6 +149,21 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     if (run == 2)
     {
         return run_in_vm(&prog);
+    }
+    if (run == 3)
+    {
+        MirCutStats cs = {0};
+        int status = 0;
+        if (mir_cut_run(&prog, tear, &status, &cs))
+        {
+            fprintf(stderr, "modal3: unsupported: machine code for this program on this machine\n");
+            return 78;
+        }
+        if (stats)
+        {
+            fprintf(stderr, "cut: %u functions, %zu bytes\n", cs.funcs, cs.bytes);
+        }
+        return status & 255;
     }
     if (!run)
     {
@@ -231,7 +247,8 @@ int main(int argc, char **argv)
         AUDIT,
         EMITC,
         RUN,
-        VMRUN
+        VMRUN,
+        CUT
     } mode = CHECK;
     int classify = 0, fold = 3, stats = 0;
     const char *path = NULL;
@@ -273,6 +290,10 @@ int main(int argc, char **argv)
         {
             mode = VMRUN;
         }
+        else if (strcmp(argv[i], "--cut") == 0) // (run now: machine code in memory, no C compiler)
+        {
+            mode = CUT;
+        }
         else if (strcmp(argv[i], "--no-fold") == 0)
         {
             fold = 0;
@@ -312,7 +333,7 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN || mode == CUT)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         ptime_mark("start");
@@ -341,9 +362,9 @@ int main(int argc, char **argv)
         {
             return audit_run(checked, fold);
         }
-        if ((mode == EMITC || mode == RUN || mode == VMRUN) && !diag_status())
+        if ((mode == EMITC || mode == RUN || mode == VMRUN || mode == CUT) && !diag_status())
         {
-            return emit_and_run(checked, path, mode == VMRUN ? 2 : mode == RUN, fold, stats);
+            return emit_and_run(checked, path, mode == CUT ? 3 : mode == VMRUN ? 2 : mode == RUN, fold, stats);
         }
         return diag_status();
     }

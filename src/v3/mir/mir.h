@@ -68,7 +68,7 @@ enum
     MIR_REC_ERROR = 255, // the kind of a record that holds a declared error, in place of the length
 };
 
-typedef struct
+typedef struct MirInst
 {
     uint16_t op;
     int32_t d, a, b; // registers
@@ -126,6 +126,9 @@ void mir_emit_c_prelude(FILE *out);
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name);
 // Is the call at `pc` of f a tail call (emit_c.c decides it: the rule the C backend uses)? --audit asks.
 int mir_call_is_tail(const MirFunc *f, uint32_t pc);
+// The same, for who asks for every call: is_target[pc] says what a branch goes to. *end: the
+// instruction after the tail call and the copy of its result.
+int mir_tail_at(const MirFunc *f, const uint8_t *is_target, uint32_t pc, uint32_t *end);
 
 // A whole program: its functions (by index), its data and the messages of its traps.
 typedef struct
@@ -185,6 +188,16 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
                  size_t stack_bytes);
 // Runs function fn; 0 when it ended (*result is register 0), 1 when it stopped (vm->stop says why).
 int mir_vm_run(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result);
+
+// The cut (cut.c): the program as machine code in memory, made by jobs of `tear`, and run there. No
+// other compiler and no file. *status is the program's. 0: it ran; 1: this machine is not covered
+// (nothing was written).
+typedef struct
+{
+    size_t bytes; // of machine code
+    uint32_t funcs;
+} MirCutStats;
+int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats);
 
 // Stencils (stencil.c): x86-64 machine code in executable memory.
 typedef struct MirCode MirCode;

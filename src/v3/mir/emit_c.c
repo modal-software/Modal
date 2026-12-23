@@ -111,6 +111,11 @@ static int call_is_tail(const MirFunc *f, const uint8_t *is_target, uint32_t pc,
            (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len && !is_target[j]);
 }
 
+int mir_tail_at(const MirFunc *f, const uint8_t *is_target, uint32_t pc, uint32_t *end)
+{
+    return call_is_tail(f, is_target, pc, 0, end);
+}
+
 // The same rule from outside (--audit): the call at `pc` is a tail call that does not grow the stack.
 int mir_call_is_tail(const MirFunc *f, uint32_t pc)
 {
