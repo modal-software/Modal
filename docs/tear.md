@@ -323,15 +323,19 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
   Ninguém mais pergunta no meio.
 - **União da checagem como soma e cópia**: 2,8 contra 3,8 ms com 4 operários, mas 5,7 contra 4,2 com 1
   (protótipo do estudo).
+- **Numerar o rebaixamento pelo lugar da declaração**: 4,0 contra 4,2 ms na etapa com 4 operários, 7,7 contra
+  6,4 com 1, e nada no total. Mudaria o C de todo programa.
+- **Somar os registros do rebaixamento em partes**, com os mesmos números: 0,3 ms a menos com 4 operários,
+  que não aparece no total. Vale medir de novo com mais núcleos.
 
 ## O que falta
 
-Com 4 operários, dos 149 ms do arquivo grande cerca de 20 ainda são em série. É o piso: com mais núcleos
+Com 4 operários, dos 149 ms do arquivo grande cerca de 18 ainda são em série. É o piso: com mais núcleos
 o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|
-| numerar e dar lugar às funções | 4,0 | numerar pelo lugar da declaração, em vez de percorrer o grafo |
+| numerar e dar lugar às funções | 2,6 | as duas formas medidas não compensam com 4 núcleos (acima) |
 | números depois da checagem | 3,7 | fazer como soma e cópia foi medido e não compensa |
 | adiantar corpos, std, ligar, lista dos corpos, ciclos do grafo, plano de pilha, resto | 11 | |
 

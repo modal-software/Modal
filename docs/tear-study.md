@@ -15,7 +15,7 @@ e `src/v2/tests`, menos `slow_ct`, que é longo demais.
 | ordem dos corpos | 6,5 | só quem desiste precisa dela | 1,1 a 2,2 |
 | declarar um arquivo grande | 8,3 | declarar em partes; com erro, refazer em ordem | 3,6 |
 | números depois da checagem | 3,0 | nem nome pelo conteúdo nem união como soma e cópia compensam (3 e 6) | 2,8 contra 3,8 na mesma medição |
-| numerar depois do rebaixamento | 4,2 | trocar o percurso por posição na declaração | não feito |
+| numerar depois do rebaixamento | 2,6 (o resto dos 4,2 já é paralelo) | trocar o percurso pela posição na declaração não compensa (3) | 4,0 contra 4,2 na etapa; nada no total |
 
 As duas primeiras, juntas, levaram o total de 162,5 para 154,5 ms (5%). O ganho das etapas é claro; o do
 total é pequeno e perto do ruído da máquina. Ele cresce com mais núcleos, porque é tempo em série.
@@ -100,7 +100,27 @@ soma e cópia, em cima desses números, está medida no item 6: não compensa.
 cadeia: não se divide. Numerar as alcançadas na ordem de declaração troca o percurso por uma soma
 acumulada, que se divide. O preço é o C gerado sair com as funções em outra ordem e com outros `f123`:
 o resultado do programa não deveria mudar, mas a referência do `jobs_diff.sh` teria de ser refeita uma vez.
-Também **não foi medido**.
+
+**Medido em 23/12/2026, sobre 6162913: não compensa.** Dos 4,2 ms, só 2,6 são em série: o percurso (1,2), a
+soma dos registros (0,7) e os textos e variáveis (0,7). O resto é a segunda rodada, que já é paralela. Menor
+tempo de cada etapa, em ms, no arquivo de 54.001 funções:
+
+| | operários | numerar e unir | ciclos e pilha | resumo e tabelas |
+|---|---|---|---|---|
+| hoje | 4 | 4,2 | 2,5 | 7,0 |
+| pelo lugar da declaração | 4 | 4,0 | 1,5 | 8,0 |
+| hoje | 1 | 6,4 | 3,0 | 18,8 |
+| pelo lugar da declaração | 1 | 7,7 | 2,1 | 22,4 |
+
+O percurso some, mas as funções passam a ser lidas fora da ordem em que estão na memória, e as etapas
+seguintes devolvem o ganho. Numa segunda medição deu o mesmo. O total do processo não muda além do ruído.
+
+**Manter os números e só somar os registros em partes** deixa o C igual byte a byte nos três programas
+medidos (não passou pelo `jobs_diff.sh`) e a parte em série cai de 2,6 para menos de 1,5 ms. Mas com 4
+operários o ganho da etapa é de 0,3 ms (4,0 para 3,75), e some no total. Fica de fora nesta máquina; é o
+primeiro a tentar de novo com mais núcleos.
+
+Os dois protótipos estão em `experiments/tear/`: `numerar-por-declaracao.patch` e `somar-registros.patch`.
 
 ## 4. Tratar erros custa tempo quadrático
 
@@ -209,6 +229,5 @@ como em `u64 g(u64 k)`».
 1. O fechamento do grafo (4): é defeito, e um programa grande que trata erros não compila.
 2. O resultado desconhecido aceito calado (7): é defeito; a regra espera o dono.
 3. A ordem dos corpos (1) e a declaração em partes (2).
-4. A numeração do rebaixamento (3), por mudar o C gerado de todos os programas. Não foi medida.
 
-A segunda rodada (5) e a união como soma e cópia (6) ficam de fora.
+A numeração do rebaixamento (3), a segunda rodada (5) e a união como soma e cópia (6) ficam de fora.
