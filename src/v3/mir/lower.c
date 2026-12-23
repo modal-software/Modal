@@ -6116,6 +6116,7 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
             log->vars[k].off = global_of(w, log->vars[k].sym)->off;
         }
     }
+    ptime_mark("lower: numbers");
     if (why)
     {
         unsupported(w, why);
@@ -6127,7 +6128,7 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     jobs->syms = REGION_NEW(PROG, Sym *, n + 1);
     tear_run(tear, n, 256, place_job, jobs);
     w->jobs = jobs;
-    ptime_mark("lower: union");
+    ptime_mark("lower: places");
     if (getenv("MODAL3_JOBS_STATS"))
     {
         fprintf(stderr, "lower: %u functions on %u workers, half of a list taken %llu times\n", all,

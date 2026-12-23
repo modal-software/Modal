@@ -7,6 +7,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tear/tear.h"
+#include "tear/watch.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -137,6 +138,7 @@ struct TearGreen
     uint32_t helpers, idle;
     pthread_t helper[HELPERS];
     TearGreenStats stats;
+    TearWatch *watch;
     Worker w[TEAR_MAX_WORKERS];
 };
 
@@ -298,7 +300,12 @@ static int loop(TearGreen *g, uint32_t id)
             continue;
         }
         pthread_mutex_unlock(&g->lock);
+        const uint64_t from = g->watch ? tear_now() : 0;
         go_on(w, k);
+        if (from)
+        {
+            g->watch->busy[id] += tear_now() - from;
+        }
         int ended = k->ended;
         if (ended)
         {
@@ -503,6 +510,9 @@ uint32_t tear_green(Tear *t, TearTask *first, void *ctx, size_t worth, TearGreen
         g->w[i].rng = (seed ? strtoull(seed, NULL, 10) : 0) * 1000003 + i;
     }
     push(&g->w[0].mine, task_make(first, ctx, 0)); // (the caller is worker 0)
+    tear_watch_in(t);
+    tear_watch_in(t); // (the round of the loops)
+    g->watch = tear_watch_of(t);
     if (loop(g, 0))
     {
         tear_run(t, tear_workers(t), 1, loop_job, g); // (each has one loop to run, and stays in it)
@@ -526,6 +536,15 @@ uint32_t tear_green(Tear *t, TearTask *first, void *ctx, size_t worth, TearGreen
     }
     uint32_t left =
         g->left; // (a task asleep for good keeps its stack: what it points to may be there)
+    tear_watch_out(t);
+    tear_watch_out(t);
+    if (g->watch)
+    {
+        g->watch->jobs -= g->together ? tear_workers(t) : 0; // (the loops were counted as jobs)
+        g->watch->tasks += g->stats.tasks;
+        g->watch->waits += g->stats.waits;
+        g->watch->blocks += g->stats.blocks;
+    }
     if (stats)
     {
         *stats = g->stats;

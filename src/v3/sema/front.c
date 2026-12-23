@@ -574,7 +574,6 @@ static void in_order(TearGreen *g, void *ctx)
     if (f->path)
     {
         f->first = module_load(f->ms, f->path);
-        ptime_mark("load");
     }
     else
     {
@@ -663,7 +662,7 @@ Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
     if (!alone && tear_workers(t) > 1 && stat(path, &st) == 0 && st.st_size >= 2 * piece)
     {
         Mod *big = read_ahead(ms, NULL, NULL, path, t, piece);
-        ptime_mark("link");
+        ptime_mark("load and link");
         return big;
     }
     Mod *m = module_load(ms, path);

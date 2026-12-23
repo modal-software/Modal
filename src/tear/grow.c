@@ -10,6 +10,7 @@
 #define _GNU_SOURCE
 #endif
 #include "tear/tear.h"
+#include "tear/watch.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -43,6 +44,7 @@ struct TearGrow
     void *ctx;
     uint32_t workers, grain, worth;
     int jitter;
+    TearWatch *watch;
     int called; // the others were called (only the caller, worker 0, asks)
     // written when a list ends
     _Alignas(TEAR_LINE) _Atomic uint32_t hungry;
@@ -292,7 +294,12 @@ static void loop(TearGrow *g, uint32_t id)
             {
                 PAUSE(); // (a test: the order things end in changes)
             }
+            const uint64_t from = g->watch ? tear_now() : 0;
             g->run(g, g->ctx, job, n, id);
+            if (from)
+            {
+                g->watch->busy[id] += tear_now() - from;
+            }
         }
     } while (eat(g, id));
 }
@@ -336,12 +343,17 @@ void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob
         pthread_mutex_init(&g->w[i].lock, NULL);
         g->w[i].rng = (seed ? strtoull(seed, NULL, 10) : 0) * 1000003 + i;
     }
+    tear_watch_in(t);
+    tear_watch_in(t); // (the round of the loops)
+    g->watch = tear_watch_of(t);
     tear_found(g, 0, &first, 1);
     loop(g, 0);
     if (g->called)
     {
         tear_join(t);
     }
+    tear_watch_out(t);
+    tear_watch_out(t);
     TearGrowStats st = {0};
     for (uint32_t i = 0; i < g->workers; i++)
     {
@@ -350,6 +362,11 @@ void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob
         st.workers += g->w[i].jobs != 0;
         free(g->w[i].job);
         pthread_mutex_destroy(&g->w[i].lock);
+    }
+    if (g->watch)
+    {
+        g->watch->jobs += st.jobs - (g->called ? g->workers : 0); // (the loops were counted as jobs)
+        g->watch->moved += st.thefts;
     }
     if (stats)
     {

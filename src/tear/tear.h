@@ -47,6 +47,19 @@ typedef struct
 } TearStats;
 TearStats tear_stats(const Tear *t);
 
+// Who worked, and for how long: for finding what still runs on one core. Off (as it starts) nothing
+// is timed. The numbers only go up: what a stretch of the host's work did is the difference of two
+// readings, taken by the thread that calls the engine and between two calls.
+typedef struct
+{
+    uint64_t busy[TEAR_MAX_WORKERS]; // ns each worker was in jobs and tasks, not waiting for one
+    uint64_t inside;                 // ns the caller was in the engine: the rest it worked alone
+    uint64_t jobs, moved;            // jobs run; times a worker took a part of another's
+    uint64_t tasks, waits, blocks;   // green: tasks that ran, times one slept, calls that could block
+} TearWatch;
+void tear_watch(Tear *t);
+TearWatch tear_watched(const Tear *t);
+
 // ---- jobs that find jobs (grow.c) ---------------------------------------------------------------
 //
 // These never wait either, and rules 1 and 2 hold for them. But how many they are is not known at

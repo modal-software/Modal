@@ -3,12 +3,14 @@
 #define _GNU_SOURCE
 #endif
 #include "tear/tear.h"
+#include "tear/watch.h"
 
 #include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifdef __linux__
@@ -31,7 +33,7 @@
 typedef struct
 {
     _Alignas(TEAR_LINE) _Atomic uint64_t range; // the jobs it owns: the first in the low 32 bits, the end in the high
-    uint64_t rng, jobs, splits; // (only its own worker writes these)
+    uint64_t rng, jobs, splits, busy; // (only its own worker writes these)
 } Slot;
 
 struct Tear
@@ -43,6 +45,9 @@ struct Tear
     void *ctx;
     uint64_t rounds, alone;
     int stop, jitter;
+    TearWatch *watch; // (NULL: off)
+    uint64_t since;   // when the caller came in
+    uint32_t depth;   // 2: this round is a loop of tear_grow or tear_green
     // written during a round: one line each
     _Alignas(TEAR_LINE) _Atomic uint32_t epoch;   // a round starts: it goes up
     _Alignas(TEAR_LINE) _Atomic uint32_t running; // the others still in the round
@@ -140,6 +145,7 @@ static int split(Tear *t, uint32_t id)
 static void work(Tear *t, uint32_t id)
 {
     Slot *s = &t->slot[id];
+    const int timed = t->watch && t->depth < 2;
     do
     {
         uint32_t first, n;
@@ -152,11 +158,16 @@ static void work(Tear *t, uint32_t id)
                     PAUSE();
                 }
             }
+            const uint64_t from = timed ? tear_now() : 0;
             for (uint32_t i = first; i < first + n; i++)
             {
                 t->job(t->ctx, i, id);
             }
             s->jobs += n;
+            if (timed)
+            {
+                s->busy += tear_now() - from;
+            }
         }
     } while (split(t, id));
 }
@@ -299,16 +310,72 @@ void tear_join(Tear *t)
 
 void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
 {
+    tear_watch_in(t);
     if (tear_call(t, n, grain, job, ctx))
     {
         tear_join(t);
+        tear_watch_out(t);
         return;
     }
+    const uint64_t from = t->watch && t->depth < 2 ? tear_now() : 0;
     for (uint32_t i = 0; i < n; i++)
     {
         job(ctx, i, 0);
     }
     t->alone += n;
+    if (from)
+    {
+        t->slot[0].busy += tear_now() - from;
+    }
+    tear_watch_out(t);
+}
+
+// ---- who worked (watch.h) -----------------------------------------------------------------------
+
+uint64_t tear_now(void)
+{
+    struct timespec s;
+    clock_gettime(CLOCK_MONOTONIC, &s);
+    return (uint64_t)s.tv_sec * 1000000000u + (uint64_t)s.tv_nsec;
+}
+
+TearWatch *tear_watch_of(Tear *t)
+{
+    return t->watch;
+}
+
+void tear_watch(Tear *t)
+{
+    t->watch = t->watch ? t->watch : calloc(1, sizeof(TearWatch));
+}
+
+void tear_watch_in(Tear *t)
+{
+    if (t->watch && !t->depth++)
+    {
+        t->since = tear_now();
+    }
+}
+
+void tear_watch_out(Tear *t)
+{
+    if (t->watch && !--t->depth)
+    {
+        t->watch->inside += tear_now() - t->since;
+    }
+}
+
+TearWatch tear_watched(const Tear *t)
+{
+    TearWatch w = t->watch ? *t->watch : (TearWatch){0};
+    w.jobs += t->alone;
+    for (uint32_t i = 0; i < t->workers; i++)
+    {
+        w.busy[i] += t->slot[i].busy;
+        w.jobs += t->slot[i].jobs;
+        w.moved += t->slot[i].splits;
+    }
+    return w;
 }
 
 TearStats tear_stats(const Tear *t)
@@ -334,5 +401,6 @@ void tear_close(Tear *t)
             pthread_join(t->thread[i], NULL);
         }
     }
+    free(t->watch);
     free(t);
 }
