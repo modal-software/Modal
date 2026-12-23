@@ -1,0 +1,373 @@
+diff --color -ru late/src/v3/sema/front.c decl/src/v3/sema/front.c
+--- src/v3/sema/front.c
++++ src/v3/sema/front.c
+@@ -407,6 +407,97 @@
+     return root;
+ }
+ 
++typedef struct
++{
++    Resolver *r;
++    ResolvePiece *p;
++    uint32_t n, i;
++    ResolveLeft *left;
++    TearCell done;
++} DeclTask;
++
++static void decl_piece(TearGreen *g, void *ctx)
++{
++    DeclTask *d = ctx;
++    resolve_piece(d->r, resolve_at(d->p, d->i));
++    tear_fill(g, &d->done);
++}
++
++static void decl_part(TearGreen *g, void *ctx)
++{
++    DeclTask *d = ctx;
++    resolve_part(d->r, d->p, d->n, d->i, &d->left[d->i]);
++    tear_fill(g, &d->done);
++}
++
++static int declare_parts(Front *f, Ahead *a, Node *root)
++{
++    static __thread uint64_t dummy;
++    (void)dummy;
++    uint32_t nd = 0, n = 0, step = getenv("STUDY_DECL") ? (uint32_t)atoi(getenv("STUDY_DECL")) : 1024;
++    if (!step || tear_workers(f->t) < 2)
++    {
++        return 0;
++    }
++    Node **at = REGION_NEW(CHECK, Node *, 65536);
++    for (Node *d = root->Module.decls; d; d = d->next, nd++)
++    {
++        if (nd % step == 0 && n < 65535)
++        {
++            at[n++] = d;
++        }
++    }
++    if (n < 2)
++    {
++        return 0;
++    }
++    at[n] = NULL;
++    Unit *u = REGION_NEW(CHECK, Unit, 1);
++    *u = (Unit){.path = a->path, .src = a->src, .toks = a->toks.data, .root = root};
++    const char *domain;
++    uint32_t domain_len;
++    unit_name_of(a->canon, &u->name, &u->name_len);
++    domain_name_of(a->canon, &domain, &domain_len);
++    ptime_mark("decl: list");
++    resolve_begin(&a->r, u, domain, domain_len, nd);
++    ResolvePiece *p = resolve_pieces(n);
++    DeclTask *t = REGION_ZNEW(CHECK, DeclTask, n + RESOLVE_PARTS), *q = t + n;
++    ResolveLeft *left = REGION_ZNEW(CHECK, ResolveLeft, RESOLVE_PARTS);
++    for (uint32_t i = 0; i < n; i++)
++    {
++        resolve_range(resolve_at(p, i), at[i], at[i + 1]);
++        t[i] = (DeclTask){.r = &a->r, .p = p, .n = n, .i = i};
++        tear_spawn(f->g, decl_piece, &t[i], step * 64);
++    }
++    for (uint32_t i = 0; i < n; i++)
++    {
++        tear_wait(f->g, &t[i].done);
++    }
++    ptime_mark("decl: pieces");
++    diag_hush(1);
++    resolve_middle(&a->r, p, n);
++    diag_hush(0);
++    for (uint32_t i = 0; i < RESOLVE_PARTS; i++)
++    {
++        q[i] = (DeclTask){.r = &a->r, .p = p, .n = n, .i = i, .left = left};
++        tear_spawn(f->g, decl_part, &q[i], (size_t)nd * 4);
++    }
++    for (uint32_t i = 0; i < RESOLVE_PARTS; i++)
++    {
++        tear_wait(f->g, &q[i].done);
++    }
++    ptime_mark("decl: parts");
++    diag_hush(1);
++    int ok = resolve_end(&a->r, p, n, left);
++    diag_hush(0);
++    ptime_mark("decl: end");
++    if (getenv("STUDY_SAY"))
++    {
++        fprintf(stderr, "decl parts: %u decls, %u pieces, ok %d\n", nd, n, ok);
++    }
++    return ok;
++}
++
+ static void declare(Ahead *a, Node *root)
+ {
+     Unit u = {.path = a->path, .src = a->src, .toks = a->toks.data, .root = root};
+@@ -433,9 +524,15 @@
+     if (root)
+     {
+         go_for(f, a);
++        ptime_mark("decl: before");
++        int parts = declare_parts(f, a, root);
+         diag_hush(1);
+-        declare(a, root);
++        if (!parts)
++        {
++            declare(a, root);
++        }
+         a->root = diag_hush(0) ? NULL : root;
++        ptime_mark("decl: all");
+     }
+     tear_fill(f->g, &a->parsed);
+ }
+diff --color -ru late/src/v3/sema/resolve.c decl/src/v3/sema/resolve.c
+--- src/v3/sema/resolve.c
++++ src/v3/sema/resolve.c
+@@ -456,3 +456,230 @@
+     clause_check(r);
+     return r->errors;
+ }
++
++// ---- STUDY: a big file declared by parts ---------------------------------------------------------
++//
++// Only a file with no error is finished here: with one, the caller has it made again in order.
++// 1. a piece makes the symbols of its declarations, each sent to the part of the table its name
++//    falls in; 2. a part is one job's: it takes the pieces in order, so a name's first definition is
++//    the first written; a name written again is left. 3. what is left (the second definition of a
++//    name, a method of a struct) is declared in order, as always.
++
++enum { PARTS = 16 };
++
++typedef struct { Sym *s; uint32_t k; } Made; // k: its place among the piece's
++struct ResolvePiece
++{
++    Node *from, *to;
++    VEC(Made) part[PARTS];
++    VEC(Made) left; // s NULL: k is the place of a declaration that has a home to find
++    VEC(Node *) homes;
++    VEC(Node *) structs;
++    uint32_t n, base, mut;
++    int bad;
++};
++
++static void piece_sym(Resolver *r, ResolvePiece *p, SymKind kind, uint8_t flags, uint32_t tok, Node *d)
++{
++    const Token *t = res_tok(r, tok);
++    Sym *s = REGION_ZNEW(CHECK, Sym, 1);
++    s->kind = (uint8_t)kind, s->flags = flags, s->unit = r->unit, s->tok = tok;
++    s->name = r->u->src + t->start, s->len = t->len;
++    s->hash = (uint32_t)sym_hash(s->name, s->len, 0);
++    s->decl = d;
++    VEC_PUSH(CHECK, &p->part[(s->hash & r->scope->mask) * (uint64_t)PARTS / (r->scope->mask + 1)], ((Made){s, p->n++}));
++}
++
++static int has_home(const Resolver *r, const Node *params)
++{
++    return params && is_self_name(r, params->tok) && params->Param.type;
++}
++
++void resolve_piece(Resolver *r, ResolvePiece *p)
++{
++    for (Node *d = p->from; d != p->to; d = d->next)
++    {
++        Node *items = NULL;
++        switch (d->kind)
++        {
++        case AST_StructDecl: VEC_PUSH(CHECK, &p->structs, d); break;
++        case AST_TypefnDecl: piece_sym(r, p, SYM_TYPEFN, 0, d->tok, d); break;
++        case AST_FieldDecl: piece_sym(r, p, SYM_CONST, (d->flags & AST_F_MUT) ? SYM_F_MUT : 0, d->tok, d); break;
++        case AST_TypeAlias: piece_sym(r, p, SYM_CONST, 0, d->tok, d); break;
++        case AST_MethodDecl:
++        case AST_Define:
++        {
++            Node *v = d->kind == AST_Define ? d->Define.value : NULL;
++            int fn = d->kind == AST_MethodDecl || (v && v->kind == AST_FnLit);
++            uint8_t mut = d->kind == AST_MethodDecl && d->flags & AST_F_MUT ? SYM_F_MUT : 0;
++            p->mut |= mut;
++            if (fn && has_home(r, callable_params(d)))
++            {
++                VEC_PUSH(CHECK, &p->left, ((Made){NULL, p->n++}));
++                VEC_PUSH(CHECK, &p->homes, d);
++            }
++            else
++            {
++                piece_sym(r, p, fn ? SYM_METHOD : v && ast_import_root(v) ? SYM_IMPORT : SYM_CONST, mut, d->tok, d);
++            }
++            break;
++        }
++        case AST_ValDecl: items = d->ValDecl.items; break;
++        case AST_ImportPick: items = d->ImportPick.items; break;
++        case AST_StructLit: p->bad = 1; break;
++        default: break;
++        }
++        for (; items; items = items->next)
++        {
++            Node *alias = items->ImportItem.alias;
++            piece_sym(r, p, SYM_IMPORT, 0, alias ? alias->tok : items->tok, items);
++        }
++    }
++}
++
++void resolve_begin(Resolver *r, const Unit *u, const char *domain, uint32_t domain_len, uint32_t ndecls)
++{
++    *r = (Resolver){.u = u, .file = RESOLVE_NO_FILE, .domain = domain, .domain_len = domain_len};
++    uint32_t b = 16;
++    while (b < ndecls)
++    {
++        b *= 2;
++    }
++    r->scope = scope_new(NULL, b);
++}
++
++// after every piece: the structs, and where each piece's symbols are numbered from
++void resolve_middle(Resolver *r, ResolvePiece *p, uint32_t n)
++{
++    for (uint32_t i = 0; i < n; i++)
++    {
++        for (uint32_t k = 0; k < p[i].structs.len; k++)
++        {
++            declare_struct(r, r->scope, NULL, p[i].structs.data[k]);
++        }
++    }
++    uint32_t at = r->syms.len;
++    for (uint32_t i = 0; i < n; i++)
++    {
++        p[i].base = at;
++        at += p[i].n;
++    }
++    Sym **all = REGION_NEW(CHECK, Sym *, at + 1);
++    memcpy(all, r->syms.data, r->syms.len * sizeof *all);
++    r->syms.data = all, r->syms.len = r->syms.cap = at;
++}
++
++void resolve_part(Resolver *r, ResolvePiece *p, uint32_t n, uint32_t part, ResolveLeft *left)
++{
++    Scope *sc = r->scope;
++    for (uint32_t i = 0; i < n; i++)
++    {
++        for (uint32_t k = 0; k < p[i].part[part].len; k++)
++        {
++            Sym *s = p[i].part[part].data[k].s;
++            s->id = p[i].base + p[i].part[part].data[k].k;
++            r->syms.data[s->id] = s;
++            Sym **b = &sc->buckets[s->hash & sc->mask], *x = *b;
++            while (x && !(x->hash == s->hash && x->len == s->len && !memcmp(x->name, s->name, s->len)))
++            {
++                x = x->next;
++            }
++            if (x)
++            {
++                VEC_PUSH(CHECK, left, ((ResolveAgain){s->id, s->decl}));
++                continue;
++            }
++            s->next = *b;
++            *b = s;
++            left->count++;
++        }
++    }
++}
++
++static int again_order(const void *a, const void *b)
++{
++    uint32_t x = ((const ResolveAgain *)a)->id, y = ((const ResolveAgain *)b)->id;
++    return x < y ? -1 : x > y;
++}
++
++// 0: it is to be done in order
++int resolve_end(Resolver *r, ResolvePiece *p, uint32_t n, ResolveLeft *left)
++{
++    ResolveLeft all = {0};
++    uint32_t mut = 0;
++    for (uint32_t i = 0; i < PARTS; i++)
++    {
++        r->scope->count += left[i].count;
++        for (uint32_t k = 0; k < left[i].len; k++)
++        {
++            VEC_PUSH(CHECK, &all, left[i].data[k]);
++        }
++    }
++    for (uint32_t i = 0; i < n; i++)
++    {
++        mut |= p[i].mut;
++        if (p[i].bad)
++        {
++            return 0;
++        }
++        for (uint32_t k = 0; k < p[i].left.len; k++)
++        {
++            VEC_PUSH(CHECK, &all, ((ResolveAgain){p[i].base + p[i].left.data[k].k, p[i].homes.data[k]}));
++        }
++    }
++    if (all.len)
++    {
++        qsort(all.data, all.len, sizeof(ResolveAgain), again_order);
++    }
++    uint32_t len = r->syms.len;
++    for (uint32_t i = 0; i < all.len; i++)
++    {
++        Node *d = all.data[i].decl;
++        uint32_t id = all.data[i].id;
++        int def = d->kind == AST_Define;
++        if (d->kind != AST_MethodDecl && !def)
++        {
++            return 0;
++        }
++        if (!def || (d->Define.value && d->Define.value->kind == AST_FnLit))
++        {
++            Home home = callable_home(r, callable_params(d));
++            if (!home.scope)
++            {
++                return 0; // an error, or the method of a type.each: rare
++            }
++            Sym *was = find_tok(r, home.scope, d->tok);
++            if (was && was->tok > d->tok && !home.owner)
++            {
++                return 0; // the one written first is this
++            }
++            r->syms.len = id; // (its number is kept)
++            Sym *old = r->syms.data[id];
++            declare_callable(r, home.scope, home.owner, d->tok, d, !def && d->flags & AST_F_MUT, home.owner != NULL);
++            (void)old;
++            if (r->errors || r->syms.len != id + 1)
++            {
++                return 0;
++            }
++            r->syms.len = len;
++        }
++        else
++        {
++            return 0;
++        }
++    }
++    if (mut || all.len || r->errors)
++    {
++        clause_check(r);
++    }
++    return !r->errors;
++}
++ResolvePiece *resolve_pieces(uint32_t n)
++{
++    return REGION_ZNEW(CHECK, ResolvePiece, n);
++}
++void resolve_range(ResolvePiece *p, Node *from, Node *to)
++{
++    p->from = from, p->to = to;
++}
++ResolvePiece *resolve_at(ResolvePiece *p, uint32_t i) { return p + i; }
+diff --color -ru late/src/v3/sema/resolve.h decl/src/v3/sema/resolve.h
+--- src/v3/sema/resolve.h
++++ src/v3/sema/resolve.h
+@@ -103,4 +103,17 @@
+ // clauses with patterns take disjoint values.
+ void clause_check(Resolver *r);
+ 
++typedef struct ResolvePiece ResolvePiece;
++typedef struct { uint32_t id; Node *decl; } ResolveAgain;
++typedef struct { ResolveAgain *data; uint32_t len, cap, count; } ResolveLeft;
++#define RESOLVE_PARTS 16
++ResolvePiece *resolve_pieces(uint32_t n);
++ResolvePiece *resolve_at(ResolvePiece *p, uint32_t i);
++void resolve_range(ResolvePiece *p, Node *from, Node *to);
++void resolve_piece(Resolver *r, ResolvePiece *p);
++void resolve_begin(Resolver *r, const Unit *u, const char *domain, uint32_t domain_len, uint32_t ndecls);
++void resolve_middle(Resolver *r, ResolvePiece *p, uint32_t n);
++void resolve_part(Resolver *r, ResolvePiece *p, uint32_t n, uint32_t part, ResolveLeft *left);
++int resolve_end(Resolver *r, ResolvePiece *p, uint32_t n, ResolveLeft *left);
++
+ #endif
