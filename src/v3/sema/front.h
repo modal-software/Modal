@@ -29,6 +29,7 @@ typedef struct Ahead
     uint64_t dev, ino;
     TokenList toks;
     Node *root;
+    uint8_t cut; // the tree was made in pieces (1), or whole after the pieces were of no use (2)
     ImportSites imports;
     Resolver r; // what it declares, but for its place in the set (resolve_place)
 } Ahead;

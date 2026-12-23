@@ -159,6 +159,9 @@ typedef struct
     uint32_t file;
     const char *src;
     int errors;
+    uint32_t count;
+    int sp, too_deep; // the brackets open
+    uint32_t open_stack[SCAN_MAX_NESTING];
 } Scan;
 
 static void scan_error(Scan *s, DiagCode code, const char *at, const char *end, const char *a0,
@@ -191,19 +194,13 @@ static TokenKind match_op(const char *c, size_t *len)
     return TOK_UNKNOWN;
 }
 
-int scan(uint32_t file, const char *src, size_t len, TokenList *out)
+// The tokens that begin in [c, end), a part of the source that begins a line. Returns where the
+// last one ends, with the blanks after it: at `end` or past it, or at a NUL, which ends a source.
+static const char *scan_range(Scan *s, const char *c, const char *end, Token *toks)
 {
-    if (!tables_ready)
-    {
-        tables_init();
-    }
-    // Every token but the EOF takes at least one byte: len + 1 slots can never overflow.
-    Token *toks = REGION_NEW(&regions[REGION_PARSE], Token, len + 2);
-    uint32_t count = 0;
-    uint32_t open_stack[SCAN_MAX_NESTING];
+    const char *src = s->src;
+    uint32_t count = 0, *open_stack = s->open_stack;
     int sp = 0, too_deep = 0;
-    Scan s = {file, src, 0};
-    const char *c = src;
     uint32_t nl = 1;
 
     for (;;)
@@ -238,7 +235,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
                 }
                 if (!*c)
                 {
-                    scan_error(&s, DIAG_UNTERMINATED_COMMENT, open, open + 2, 0, 0);
+                    scan_error(s, DIAG_UNTERMINATED_COMMENT, open, open + 2, 0, 0);
                 }
                 else
                 {
@@ -255,9 +252,8 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
         TokenKind kind = TOK_UNKNOWN;
         uint32_t match = 0;
 
-        if (!*c)
+        if (c >= end || !*c)
         {
-            toks[count++] = (Token){.start = (uint32_t)(start - src), .kind = TOK_EOF, .nl = 1};
             break;
         }
 
@@ -308,7 +304,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
             }
             else
             {
-                scan_error(&s, DIAG_UNTERMINATED_STRING, start, start + 1, 0, 0);
+                scan_error(s, DIAG_UNTERMINATED_STRING, start, start + 1, 0, 0);
             }
             kind = TOK_STRING;
         }
@@ -320,7 +316,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
             if (kind == TOK_UNKNOWN)
             {
                 char text[2] = {*start, 0};
-                scan_error(&s, DIAG_UNEXPECTED_CHAR, start, c, text, 0);
+                scan_error(s, DIAG_UNEXPECTED_CHAR, start, c, text, 0);
             }
             // Bracket matching happens here, once, so the parser can jump over any group in O(1).
             else if (kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE)
@@ -331,7 +327,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
                 }
                 else if (!too_deep)
                 {
-                    scan_error(&s, DIAG_NESTED_TOO_DEEP, start, c, "256", 0);
+                    scan_error(s, DIAG_NESTED_TOO_DEEP, start, c, "256", 0);
                     too_deep = 1; // said once; the unmatched closers would only repeat it
                 }
             }
@@ -346,7 +342,7 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
                 {
                     char open[2] = {*start == ')' ? '(' : *start == ']' ? '[' : '{', 0};
                     char close[2] = {*start, 0};
-                    scan_error(&s, DIAG_UNBALANCED, start, c, close, open);
+                    scan_error(s, DIAG_UNBALANCED, start, c, close, open);
                 }
             }
         }
@@ -360,16 +356,76 @@ int scan(uint32_t file, const char *src, size_t len, TokenList *out)
         };
         nl = 0;
     }
+    s->count = count, s->sp = sp, s->too_deep = too_deep;
+    return c;
+}
 
-    while (sp > 0 && !too_deep)
+int scan(uint32_t file, const char *src, size_t len, TokenList *out)
+{
+    if (!tables_ready)
     {
-        const Token *open = &toks[open_stack[--sp]];
+        tables_init();
+    }
+    // Every token but the EOF takes at least one byte: len + 1 slots can never overflow.
+    Token *toks = REGION_NEW(&regions[REGION_PARSE], Token, len + 2);
+    Scan s;
+    s.file = file, s.src = src, s.errors = 0;
+    const char *end = scan_range(&s, src, src + len, toks);
+    toks[s.count++] = (Token){.start = (uint32_t)(end - src), .kind = TOK_EOF, .nl = 1};
+
+    while (s.sp > 0 && !s.too_deep)
+    {
+        const Token *open = &toks[s.open_stack[--s.sp]];
         char o[2] = {src[open->start], 0}, close[2];
         closer_text(close, (TokenKind)open->kind);
         scan_error(&s, DIAG_NEVER_CLOSED, src + open->start, src + open->start + 1, o, close);
     }
 
     out->data = toks;
-    out->len = count;
+    out->len = s.count;
     return s.errors;
+}
+
+uint32_t scan_cuts(const char *src, uint32_t len, uint32_t step, uint32_t *at, uint32_t max)
+{
+    if (!tables_ready) // (before any piece is scanned: they are, by many at once)
+    {
+        tables_init();
+    }
+    uint32_t n = 0;
+    at[n++] = 0;
+    for (uint32_t c = step; n < max && c < len; c++)
+    {
+        if (src[c - 1] == '\n' && is_ident_start(src[c]))
+        {
+            at[n++] = c;
+            c += step - 1;
+        }
+    }
+    at[n] = len;
+    return n;
+}
+
+int scan_piece(const char *src, uint32_t from, uint32_t to, Token *toks, uint32_t *n)
+{
+    Scan s;
+    s.file = 0, s.src = src, s.errors = 0;
+    const char *end = scan_range(&s, src + from, src + to, toks);
+    *n = s.count;
+    return end == src + to && !s.sp && !s.errors;
+}
+
+void scan_place(const Token *toks, uint32_t n, Token *at, uint32_t before)
+{
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Token t = toks[i];
+        TokenKind k = (TokenKind)t.kind;
+        if (k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE || k == TOK_RPAREN ||
+            k == TOK_RBRACKET || k == TOK_RBRACE)
+        {
+            t.match += before;
+        }
+        at[i] = t;
+    }
 }

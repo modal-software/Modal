@@ -115,7 +115,12 @@ typedef struct
 uint32_t tear_green(Tear *t, TearTask *first, void *ctx, size_t worth, TearGreenStats *stats);
 
 // The rest is called from a task.
+//
+// tear_spawn: a task that somebody waits for, or will. tear_ahead: one that goes ahead, to make
+// what may be asked for later: it begins after all those that were asked for, or never (tear_drop).
+// So nobody is to wait for what it makes unless it was seen to begin.
 void tear_spawn(TearGreen *g, TearTask *task, void *ctx, size_t cost);
+void tear_ahead(TearGreen *g, TearTask *task, void *ctx, size_t cost);
 // Comes back when the cell is full.
 void tear_wait(TearGreen *g, TearCell *c);
 // Once: what was written before it is seen by who waited.
@@ -124,7 +129,7 @@ void tear_fill(TearGreen *g, TearCell *c);
 void tear_block(TearGreen *g, void (*call)(void *), void *arg);
 // Who runs this task: always the same.
 uint32_t tear_worker(const TearGreen *g);
-// The tasks not begun are of no use any more: they went ahead of what is over.
+// What was to be made ahead is of no use any more: the tasks of tear_ahead not begun never are.
 void tear_drop(TearGreen *g);
 
 #endif

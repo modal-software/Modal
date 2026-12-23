@@ -137,10 +137,10 @@ void list_truncate(List *list, uint32_t count)
     list->count = count;
 }
 
-static Node *parse_program(Parser *p)
+// The declarations that begin before the token `end`, from the current one on.
+static void parse_until(Parser *p, const Token *end, List *decls)
 {
-    List decls = {0};
-    while (p->current->kind != TOK_EOF)
+    while (p->current < end)
     {
         if (parser_match(p, TOK_SEMICOLON))
         {
@@ -154,7 +154,7 @@ static Node *parse_program(Parser *p)
             continue;
         }
 
-        parse_declaration(p, DECL_TOP, &decls);
+        parse_declaration(p, DECL_TOP, decls);
         if (p->panic)
         {
             parser_synchronize(p);
@@ -166,12 +166,22 @@ static Node *parse_program(Parser *p)
             parser_synchronize(p);
         }
     }
-    return new_Module(0, decls.head);
 }
 
 Node *parse(uint32_t file, const char *src, const TokenList *toks)
 {
     Parser p = {.file = file, .src = src, .toks = toks->data, .current = toks->data};
+    List decls = {0};
     parse_src = src;
-    return parse_program(&p);
+    parse_until(&p, &toks->data[toks->len - 1], &decls);
+    return new_Module(0, decls.head);
+}
+
+int parse_piece(const char *src, const Token *toks, uint32_t from, uint32_t to, List *decls)
+{
+    Parser p = {.src = src, .toks = toks, .current = toks + from};
+    p.previous = from ? toks + from - 1 : NULL;
+    parse_src = src;
+    parse_until(&p, toks + to, decls);
+    return p.current == toks + to;
 }

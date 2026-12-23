@@ -81,6 +81,18 @@ typedef struct
 // tokens end with one TOK_EOF. Lexical errors are reported (see diag.def) and counted.
 int scan(uint32_t file, const char *src, size_t len, TokenList *out);
 
+// A file scanned in pieces, by many cores (front.c). A piece begins at a line that begins with a
+// name: a guess, for that line may be inside a comment or a bracket. It was right if the piece
+// before it is whole.
+//
+// scan_cuts: where the pieces of about `step` bytes begin (at[0..n), at[n] the end); returns n.
+uint32_t scan_cuts(const char *src, uint32_t len, uint32_t step, uint32_t *at, uint32_t max);
+// scan_piece: the *n tokens of the bytes [from, to), into `toks` (room for one for each byte).
+// Returns 1 if it is whole: it ends exactly at `to`, with nothing open and nothing wrong.
+int scan_piece(const char *src, uint32_t from, uint32_t to, Token *toks, uint32_t *n);
+// scan_place: the tokens of a whole piece go to their place in the file's, after `before` others.
+void scan_place(const Token *toks, uint32_t n, Token *at, uint32_t before);
+
 // The text of a token.
 static inline const char *tok_text(const char *src, const Token *t)
 {

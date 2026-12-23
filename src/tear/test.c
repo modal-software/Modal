@@ -55,7 +55,8 @@ typedef struct
 static Found found[FOUND];
 static uint32_t found_n, found_shape;
 static _Atomic uint32_t found_ran;
-static int found_others, found_late; // others run too; the first waited for them in vain, or so
+static int found_others;        // others run too
+static _Atomic int found_wrong; // the first waited for them in vain; or many jobs came together
 
 static uint32_t leads_to(uint32_t i, uint32_t *to)
 {
@@ -84,6 +85,22 @@ static uint32_t leads_to(uint32_t i, uint32_t *to)
     return in;
 }
 
+// The first job of a STAR gives the others these, and goes on when they are done.
+static void give_and_wait(TearGrow *g, uint32_t worker, void **jobs, uint32_t n)
+{
+    uint32_t want = atomic_load(&found_ran) + n;
+    tear_found(g, worker, jobs, n);
+    time_t end = time(NULL) + 8;
+    while (found_others && atomic_load(&found_ran) < want && !found_wrong)
+    {
+        sched_yield();
+        if (time(NULL) > end)
+        {
+            found_wrong = 1;
+        }
+    }
+}
+
 static void found_one(TearGrow *g, Found *f, uint32_t worker)
 {
     uint32_t few[4], *to = found_shape == STAR && !f->i ? malloc(found_n * sizeof(uint32_t)) : few;
@@ -96,18 +113,18 @@ static void found_one(TearGrow *g, Found *f, uint32_t worker)
             jobs[fresh++] = &found[to[k]];
         }
     }
-    tear_found(g, worker, jobs, fresh);
-    free(jobs);
-    if (to != few)
+    if (to == few)
+    {
+        tear_found(g, worker, jobs, fresh);
+    }
+    else
     {
         free(to);
-        time_t end = time(NULL) + 8;
-        while (found_others && atomic_load(&found_ran) < fresh && !found_late)
-        {
-            sched_yield();
-            found_late = time(NULL) > end;
-        }
+        give_and_wait(g, worker, jobs, fresh / 2);
+        usleep(found_others ? 2000 : 0); // (they have nothing to do, and sleep)
+        give_and_wait(g, worker, jobs + fresh / 2, fresh - fresh / 2);
     }
+    free(jobs);
     uint64_t h = f->i;
     for (uint32_t k = f->i % 97 == 0 ? 2000 : 8; k; k--)
     {
@@ -121,7 +138,10 @@ static void found_one(TearGrow *g, Found *f, uint32_t worker)
 static void found_job(TearGrow *g, void *ctx, void *const *jobs, uint32_t n, uint32_t worker)
 {
     const uint32_t *grain = ctx;
-    found_late |= n > *grain; // (never given more than was asked for)
+    if (n > *grain)
+    {
+        found_wrong = 1;
+    }
     for (uint32_t i = 0; i < n; i++)
     {
         found_one(g, jobs[i], worker);
@@ -172,7 +192,7 @@ static int grow(int *runs)
                 TearGrowStats st;
                 uint32_t grain = w % 3 == 0 ? 1 : w % 3 == 1 ? 16 : TEAR_MAX_GRAIN;
                 tear_grow(t, &found[0], grain, 32, found_job, &grain, &st);
-                bad += st.jobs != want || found_ran != want || st.workers > w || found_late;
+                bad += st.jobs != want || found_ran != want || st.workers > w || found_wrong;
                 for (uint32_t i = 0; i < FOUND; i++)
                 {
                     bad += found[i].runs != found[i].reached;
@@ -278,9 +298,16 @@ static void two_forever(TearGreen *g, void *ctx)
     tear_spawn(g, forever, ctx, 1);
 }
 
-// Tasks that went ahead of what is over: one that began ends, one that did not never runs, and the
-// graph goes on after them.
-static Dep after;
+// Tasks that went ahead of what is over: one that began ends, with what it asked for; one that did
+// not never runs; and the graph goes on after them.
+static Dep after, part[NODES];
+
+static void one_part(TearGreen *g, void *ctx)
+{
+    Dep *d = ctx;
+    d->runs++;
+    tear_fill(g, &d->cell);
+}
 
 static void ahead(TearGreen *g, void *ctx)
 {
@@ -288,6 +315,11 @@ static void ahead(TearGreen *g, void *ctx)
     if (dep_block && d->i % dep_block == 0)
     {
         tear_block(g, slow, d);
+    }
+    if (d->i % 7 == 0)
+    {
+        tear_spawn(g, one_part, &part[d->i], 100);
+        tear_wait(g, &part[d->i].cell);
     }
     tear_fill(g, &d->cell);
     d->runs++;
@@ -298,7 +330,7 @@ static void drops(TearGreen *g, void *ctx)
     (void)ctx;
     for (uint32_t i = 0; i < NODES; i++)
     {
-        tear_spawn(g, ahead, &dep[i], 100);
+        tear_ahead(g, ahead, &dep[i], 100);
     }
     tear_wait(g, &dep[NODES / 10].cell);
     tear_drop(g);
@@ -318,16 +350,19 @@ static void dep_clear(void)
 static int dropped(Tear *t, uint32_t workers)
 {
     dep_clear();
-    after = (Dep){0};
+    memset(part, 0, sizeof part);
+    after = (Dep){.i = 25}; // (one that makes a call, when some do, and asks for no part)
     TearGreenStats st;
     int bad = tear_green(t, drops, NULL, 1000, &st) != 0;
-    uint32_t ran = 0;
+    uint32_t ran = 0, parts = 0;
     for (uint32_t i = 0; i < NODES; i++)
     {
         ran += dep[i].runs;
+        parts += part[i].runs;
         bad += dep[i].runs > 1 || dep[i].runs != dep[i].cell.full;
+        bad += part[i].runs != (i % 7 == 0 ? dep[i].runs : 0);
     }
-    bad += st.tasks != ran + 2 || after.runs != 1; // (and the first task, and the one after)
+    bad += st.tasks != ran + parts + 2 || after.runs != 1; // (2: the first task, and `after`)
     // one worker makes them in the order they were asked for, up to the one waited for
     bad += workers == 1 && !dep_block && !getenv("TEAR_JITTER") && ran != NODES / 10 + 1;
     return bad;

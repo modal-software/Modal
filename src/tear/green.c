@@ -106,6 +106,13 @@ typedef struct
 
 typedef struct
 {
+    Queue q;
+    uint32_t n;
+    size_t cost;
+} Line; // of tasks not begun: anyone's
+
+typedef struct
+{
     _Alignas(TEAR_LINE) Queue mine; // tasks of this worker that can go on
     Task *running;
     Stack *stacks; // of tasks that ended
@@ -122,10 +129,9 @@ struct TearGreen
     Tear *t;
     pthread_mutex_t lock;
     pthread_cond_t change, calls;
-    Queue ready;  // not begun: anyone's
-    size_t cost;  // of those
-    size_t worth; // more than this calls the others
-    uint32_t nready, active, left;
+    Line asked, ahead; // somebody waits for what they make; or they go ahead, and may be dropped
+    size_t worth;      // tasks not begun that cost more than this call the others
+    uint32_t active, left;
     int together, jitter, closing;
     Queue to_call;
     uint32_t helpers, idle;
@@ -243,6 +249,26 @@ static void go_on(Worker *w, Task *k)
     w->running = NULL;
 }
 
+// The next task to begin: what was asked for goes first. (A test: any may be the next.)
+static Task *begin_next(TearGreen *g, Worker *w)
+{
+    uint32_t n = g->asked.n + g->ahead.n, skip = 0;
+    if (!n)
+    {
+        return NULL;
+    }
+    if (g->jitter)
+    {
+        w->rng = w->rng * 6364136223846793005u + 1442695040888963407u;
+        skip = (uint32_t)(w->rng >> 33) % n;
+    }
+    Line *l = skip < g->asked.n ? &g->asked : &g->ahead;
+    Task *k = pop(&l->q, l == &g->ahead ? skip - g->asked.n : skip);
+    l->n--;
+    l->cost -= k->cost;
+    return k;
+}
+
 // The worker's loop. Returns 1 when the tasks not begun are worth calling the others.
 static int loop(TearGreen *g, uint32_t id)
 {
@@ -257,25 +283,15 @@ static int loop(TearGreen *g, uint32_t id)
     }
     while (g->active)
     {
-        if (!g->together && g->nready > 1 && g->cost > g->worth && tear_workers(g->t) > 1)
+        if (!g->together && g->asked.n + g->ahead.n > 1 &&
+            g->asked.cost + g->ahead.cost > g->worth && tear_workers(g->t) > 1)
         {
             g->together = 1;
             pthread_mutex_unlock(&g->lock);
             return 1;
         }
         Task *k = pop(&w->mine, 0);
-        if (!k && g->nready)
-        {
-            uint32_t skip = 0;
-            if (g->jitter)
-            {
-                w->rng = w->rng * 6364136223846793005u + 1442695040888963407u;
-                skip = (uint32_t)(w->rng >> 33) % g->nready;
-            }
-            k = pop(&g->ready, skip);
-            g->nready--;
-            g->cost -= k->cost;
-        }
+        k = k ? k : begin_next(g, w);
         if (!k)
         {
             pthread_cond_wait(&g->change, &g->lock);
@@ -322,13 +338,13 @@ static Task *task_make(TearTask *run, void *ctx, size_t cost)
     return k;
 }
 
-void tear_spawn(TearGreen *g, TearTask *run, void *ctx, size_t cost)
+static void add(TearGreen *g, Line *l, TearTask *run, void *ctx, size_t cost)
 {
     Task *k = task_make(run, ctx, cost);
     pthread_mutex_lock(&g->lock);
-    push(&g->ready, k);
-    g->nready++;
-    g->cost += cost;
+    push(&l->q, k);
+    l->n++;
+    l->cost += cost;
     g->active++;
     g->left++;
     g->stats.tasks++;
@@ -337,6 +353,16 @@ void tear_spawn(TearGreen *g, TearTask *run, void *ctx, size_t cost)
         pthread_cond_signal(&g->change); // (all who sleep on it can take it)
     }
     pthread_mutex_unlock(&g->lock);
+}
+
+void tear_spawn(TearGreen *g, TearTask *task, void *ctx, size_t cost)
+{
+    add(g, &g->asked, task, ctx, cost);
+}
+
+void tear_ahead(TearGreen *g, TearTask *task, void *ctx, size_t cost)
+{
+    add(g, &g->ahead, task, ctx, cost);
 }
 
 // Back in its worker's queue. (Its worker may be still leaving it: only that worker takes it from
@@ -439,13 +465,11 @@ void tear_block(TearGreen *g, void (*call)(void *), void *arg)
 void tear_drop(TearGreen *g)
 {
     pthread_mutex_lock(&g->lock);
-    Task *k = g->ready.head;
-    g->ready = (Queue){0};
-    g->active -= g->nready;
-    g->left -= g->nready;
-    g->stats.tasks -= g->nready;
-    g->nready = 0;
-    g->cost = 0;
+    Task *k = g->ahead.q.head;
+    g->active -= g->ahead.n;
+    g->left -= g->ahead.n;
+    g->stats.tasks -= g->ahead.n;
+    g->ahead = (Line){0};
     pthread_mutex_unlock(&g->lock);
     for (Task *next; k; k = next)
     {

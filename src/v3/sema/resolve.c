@@ -40,6 +40,10 @@ const char *resolve_text(const Resolver *r, uint32_t tok)
 
 const char *resolve_line(const Resolver *r, uint32_t tok)
 {
+    if (r->file == RESOLVE_NO_FILE)
+    {
+        return "?";
+    }
     uint32_t line, col;
     diag_position(r->file, res_tok(r, tok)->start, &line, &col);
     char *s = REGION_NEW(CHECK, char, 12);

@@ -27,17 +27,26 @@
 // The most a byte of source takes in tokens (12) and nodes, with room to spare: a file that could
 // pass what is left of its worker's part is left to who asks for it.
 #define TREE_BYTES 64
+// A file of two pieces or more is scanned and parsed by pieces of about this many bytes, or bigger
+// ones, if it would have more than PIECES of them. (TEAR_JITTER, a test, cuts every file, small.)
+#define PIECE ((uint32_t)64 << 10)
+#define PIECES 1024
 
 struct Front
 {
+    Tear *t;
     TearGreen *g;
     ModuleSet *ms;
-    const Ahead *entry;
+    const Ahead *entry; // the program's file, if the caller has loaded it; if not,
+    const char *path;   // where it is, for the first task to load it
+    Mod *first;         // its module
+    uint32_t piece;     // the bytes of a piece, or a little more
     // Each worker's trees are in its part of the caller's region: a node has a place in it.
     char *trees;
     size_t part;
     uint8_t sliced[TEAR_MAX_WORKERS];
     uint32_t taken, again; // files the first task asked for, and those it has to make again
+    uint32_t cut, miscut;  // of the taken: made in pieces, and those that were cut in vain
     pthread_mutex_t lock;  // the table's
     Ahead *line[LINES];
 };
@@ -212,12 +221,12 @@ static void go_for(Front *f, const Ahead *a)
         {
             Lookup *l = REGION_NEW(CHECK, Lookup, 1);
             *l = (Lookup){f, a->path, name};
-            tear_spawn(f->g, lookup, l, a->len);
+            tear_ahead(f->g, lookup, l, a->len);
         }
     }
 }
 
-static int room_for(Front *f, const Ahead *a)
+static int room_for(Front *f, size_t bytes)
 {
     uint32_t w = tear_worker(f->g);
     Region *trees = &regions[REGION_PARSE];
@@ -227,7 +236,175 @@ static int room_for(Front *f, const Ahead *a)
         region_part(trees, f->trees, f->part, w - 1);
         node_chunk_at = node_chunk_end = NULL;
     }
-    return a->len < (trees->reserved - trees->used) / TREE_BYTES;
+    return bytes < (trees->reserved - trees->used) / TREE_BYTES;
+}
+
+// ---- a big file, in pieces
+//
+// Its text is cut at lines where a declaration may begin, and each piece is scanned alone; its
+// tokens then go to their place among the file's, which is known once those before it are counted.
+// When all are there, each piece is parsed. Where to cut was a guess. It was right if each piece
+// ends exactly where the next begins: then the tree is the one `parse` makes. If one does not, or
+// something is wrong in it, no tree is made here.
+
+typedef struct Draft
+{
+    struct Draft *next;
+    Token toks[];
+} Draft;
+
+typedef struct
+{
+    Front *f;
+    const char *src;
+    Token *toks;                     // all of the file's
+    size_t room;                     // the bytes of a draft: it holds the tokens of any piece
+    Draft *drafts[TEAR_MAX_WORKERS]; // of each worker, not in use
+} Pieces;
+
+typedef struct
+{
+    Pieces *all;
+    uint32_t from, to; // its bytes
+    uint32_t first, n; // its tokens
+    int last, whole;
+    List decls;
+    ImportSites imports;
+    TearCell counted, placed, parsed;
+} Piece;
+
+static void piece_scan(TearGreen *g, void *ctx)
+{
+    Piece *p = ctx;
+    Pieces *all = p->all;
+    // (memory never touched before costs more than what is written there: a draft is used again)
+    Draft **mine = &all->drafts[tear_worker(g)], *d = *mine;
+    if (d)
+    {
+        *mine = d->next;
+    }
+    else
+    {
+        d = malloc(all->room);
+    }
+    diag_hush(1);
+    p->whole = d && scan_piece(all->src, p->from, p->to, d->toks, &p->n);
+    diag_hush(0);
+    if (p->from)
+    {
+        tear_wait(g, &p[-1].counted);
+        p->first = p[-1].first + p[-1].n;
+        p->whole &= p[-1].whole;
+    }
+    tear_fill(g, &p->counted);
+    if (p->whole)
+    {
+        scan_place(d->toks, p->n, all->toks + p->first, p->first);
+        if (p->last)
+        {
+            all->toks[p->first + p->n] = (Token){.start = p->to, .kind = TOK_EOF, .nl = 1};
+        }
+    }
+    if (d)
+    {
+        d->next = *mine;
+        *mine = d;
+    }
+    tear_fill(g, &p->placed);
+}
+
+static void piece_parse(TearGreen *g, void *ctx)
+{
+    Piece *p = ctx;
+    diag_hush(1);
+    p->whole = room_for(p->all->f, p->to - p->from) &&
+               parse_piece(p->all->src, p->all->toks, p->first, p->first + p->n, &p->decls);
+    p->whole &= !diag_hush(0);
+    for (const Node *d = p->whole ? p->decls.head : NULL; d; d = d->next)
+    {
+        import_sites(d, &p->imports);
+    }
+    tear_fill(g, &p->parsed);
+}
+
+static Node *tree_in_pieces(Front *f, Ahead *a)
+{
+    uint32_t len = (uint32_t)a->len, longest = 0;
+    uint32_t step = len / PIECES > f->piece ? len / PIECES + 1 : f->piece;
+    uint32_t *at = REGION_NEW(CHECK, uint32_t, PIECES + 1);
+    uint32_t n = scan_cuts(a->src, len, step, at, PIECES);
+    if (n < 2)
+    {
+        return NULL;
+    }
+    Piece *p = REGION_ZNEW(CHECK, Piece, n);
+    Pieces all = {.f = f, .src = a->src};
+    all.toks = REGION_NEW(&regions[REGION_PARSE], Token, (size_t)len + 1); // (one a byte, at most)
+    for (uint32_t i = 0; i < n; i++)
+    {
+        p[i] = (Piece){.all = &all, .from = at[i], .to = at[i + 1], .last = i + 1 == n};
+        longest = p[i].to - p[i].from > longest ? p[i].to - p[i].from : longest;
+    }
+    all.room = sizeof(Draft) + longest * sizeof(Token);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        tear_spawn(f->g, piece_scan, &p[i], p[i].to - p[i].from);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        tear_wait(f->g, &p[i].placed);
+    }
+    for (uint32_t w = 0; w < TEAR_MAX_WORKERS; w++)
+    {
+        for (Draft *d = all.drafts[w], *next; d; d = next)
+        {
+            next = d->next;
+            free(d);
+        }
+    }
+    if (!p[n - 1].whole) // (it is, if all are)
+    {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        tear_spawn(f->g, piece_parse, &p[i], p[i].to - p[i].from);
+    }
+    int whole = 1;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        tear_wait(f->g, &p[i].parsed);
+        whole &= p[i].whole;
+    }
+    List decls = {0};
+    for (uint32_t i = 0; whole && i < n; i++)
+    {
+        const List *l = &p[i].decls;
+        if (l->head)
+        {
+            *(decls.tail ? &decls.tail->next : &decls.head) = l->head;
+            decls.tail = l->tail;
+        }
+        for (uint32_t k = 0; k < p[i].imports.len; k++)
+        {
+            VEC_PUSH(CHECK, &a->imports, p[i].imports.data[k]);
+        }
+    }
+    a->toks = (TokenList){all.toks, p[n - 1].first + p[n - 1].n + 1};
+    return whole ? new_Module(0, decls.head) : NULL;
+}
+
+static Node *tree_whole(Ahead *a)
+{
+    diag_hush(1);
+    scan(0, a->src, a->len, &a->toks);
+    Node *root = parse(0, a->src, &a->toks);
+    if (diag_hush(0))
+    {
+        return NULL;
+    }
+    import_sites(root, &a->imports);
+    return root;
 }
 
 static void declare(Ahead *a, Node *root)
@@ -237,28 +414,28 @@ static void declare(Ahead *a, Node *root)
     uint32_t domain_len;
     unit_name_of(a->canon, &u.name, &u.name_len);
     domain_name_of(a->canon, &domain, &domain_len);
-    resolve_unit(&a->r, &u, 0, NULL, 0, domain, domain_len); // (its file and number: resolve_place)
+    // (its file and number: resolve_place)
+    resolve_unit(&a->r, &u, RESOLVE_NO_FILE, NULL, 0, domain, domain_len);
 }
 
 static void file_make(Front *f, Ahead *a)
 {
     file_read(f, a);
     tear_fill(f->g, &a->read);
-    if (a->src && room_for(f, a))
+    Node *root = NULL;
+    if (a->src && room_for(f, a->len))
     {
+        int cut = a->len >= 2 * f->piece && tear_workers(f->t) > 1;
+        root = cut ? tree_in_pieces(f, a) : NULL;
+        a->cut = (uint8_t)(root ? 1 : 2 * cut);
+        root = root ? root : tree_whole(a);
+    }
+    if (root)
+    {
+        go_for(f, a);
         diag_hush(1);
-        TokenList toks;
-        scan(0, a->src, a->len, &toks);
-        Node *root = parse(0, a->src, &toks);
-        int errors = diag_hush(1);
-        if (!errors)
-        {
-            a->toks = toks;
-            import_sites(root, &a->imports);
-            go_for(f, a);
-            declare(a, root);
-        }
-        a->root = errors + diag_hush(0) ? NULL : root;
+        declare(a, root);
+        a->root = diag_hush(0) ? NULL : root;
     }
     tear_fill(f->g, &a->parsed);
 }
@@ -300,6 +477,8 @@ int front_tree(Front *f, Ahead *a)
     tear_wait(f->g, &a->parsed);
     f->taken++;
     f->again += !a->root;
+    f->cut += a->cut == 1;
+    f->miscut += a->cut == 2;
     return a->root != NULL;
 }
 
@@ -307,8 +486,19 @@ static void in_order(TearGreen *g, void *ctx)
 {
     Front *f = ctx;
     f->g = g;
-    go_for(f, f->entry);
-    modules_link(f->ms);
+    if (f->path)
+    {
+        f->first = module_load(f->ms, f->path);
+        ptime_mark("load");
+    }
+    else
+    {
+        go_for(f, f->entry);
+    }
+    if (f->first)
+    {
+        modules_link(f->ms);
+    }
     tear_drop(g); // (what was to be made ahead of it)
 }
 
@@ -326,19 +516,36 @@ static int names_files(const Ahead *a)
     return 0;
 }
 
-static void link_ahead(ModuleSet *ms, Ahead *entry, Tear *t)
+// What is left of the program is made by tasks: what `first` leads to (it is loaded, and `entry` is
+// what of it the tasks ask for), or all of it, from the file at `path`. Returns its first module.
+static Mod *read_ahead(ModuleSet *ms, Mod *first, Ahead *entry, const char *path, Tear *t,
+                       uint32_t piece)
 {
     Region *trees = &regions[REGION_PARSE];
     uint32_t others = tear_workers(t) - 1;
-    Front f = {.ms = ms, .entry = entry, .part = region_share(trees, others)};
+    Front f = {.t = t,
+               .ms = ms,
+               .first = first,
+               .entry = entry,
+               .path = path,
+               .piece = piece,
+               .part = region_share(trees, others)};
     if (others && !f.part)
     {
-        modules_link(ms);
-        return;
+        first = first ? first : module_load(ms, path);
+        if (first)
+        {
+            modules_link(ms);
+        }
+        return first;
     }
     f.trees = trees->base + REGION_RESERVE / 2;
     pthread_mutex_init(&f.lock, NULL);
-    *line_of(&f, entry->canon, entry->canon_len) = entry; // (a file that names it finds it made)
+    if (entry)
+    {
+        // (a file that names it finds it made)
+        *line_of(&f, entry->canon, entry->canon_len) = entry;
+    }
     ms->front = &f;
     TearGreenStats st;
     uint32_t left = tear_green(t, in_order, &f, WORTH, &st);
@@ -353,14 +560,26 @@ static void link_ahead(ModuleSet *ms, Ahead *entry, Tear *t)
     {
         fprintf(stderr,
                 "front: %llu tasks on %u workers, %llu waits, %llu calls that could block, "
-                "%u files taken, %u of them made again\n",
+                "%u files taken, %u of them made again, %u made in pieces, %u cut in vain\n",
                 (unsigned long long)st.tasks, st.workers, (unsigned long long)st.waits,
-                (unsigned long long)st.blocks, f.taken, f.again);
+                (unsigned long long)st.blocks, f.taken, f.again, f.cut, f.miscut);
     }
+    return f.first;
 }
 
 Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
 {
+    // (TEAR_FREEZE: what is to be frozen is what the caller's regions hold, so it makes it all)
+    int alone = getenv("TEAR_FREEZE") != NULL;
+    const char *seed = getenv("TEAR_JITTER");
+    uint32_t piece = seed ? (uint32_t)16 << strtoul(seed, NULL, 10) % 6 : PIECE;
+    struct stat st;
+    if (!alone && tear_workers(t) > 1 && stat(path, &st) == 0 && st.st_size >= 2 * piece)
+    {
+        Mod *big = read_ahead(ms, NULL, NULL, path, t, piece);
+        ptime_mark("link");
+        return big;
+    }
     Mod *m = module_load(ms, path);
     ptime_mark("load");
     if (!m)
@@ -381,10 +600,9 @@ Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
                      .toks = {.data = (Token *)u->toks},
                      .len = strlen(u->src)};
     import_sites(u->root, &entry->imports);
-    // (TEAR_FREEZE: what is to be frozen is what the caller's regions hold, so it makes it all)
-    if (names_files(entry) && !getenv("TEAR_FREEZE"))
+    if (!alone && names_files(entry))
     {
-        link_ahead(ms, entry, t);
+        read_ahead(ms, m, entry, NULL, t, piece);
     }
     else
     {

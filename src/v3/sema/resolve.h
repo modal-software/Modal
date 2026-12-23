@@ -44,6 +44,7 @@ typedef struct
     uint32_t clauses_cap, clauses_used;
 } Resolver;
 
+#define RESOLVE_NO_FILE UINT32_MAX // declared before it has an id: nobody will see its messages
 // Declares the file `u` (diagnostics file id `file`) into the REGION_CHECK region; returns the
 // number of errors reported.
 int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit,

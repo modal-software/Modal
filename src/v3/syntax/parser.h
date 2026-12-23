@@ -48,6 +48,11 @@ typedef enum
 // Parses the file's tokens into a tree (the root is a Module). Errors are reported as they are
 // found; the tree is what parsed.
 Node *parse(uint32_t file, const char *src, const TokenList *toks);
+// The declarations of a piece of the file (token.h), the tokens [from, to) of all its tokens, onto
+// `decls`. The parser holds nothing from one declaration to the next, so this is what `parse` makes
+// of them if one begins at `from`, which it does if the piece before returns 1: its last one ends
+// exactly at its `to`.
+int parse_piece(const char *src, const Token *toks, uint32_t from, uint32_t to, List *decls);
 
 // ---- parser.c
 static inline uint32_t tok_idx(const Parser *p, const Token *t)

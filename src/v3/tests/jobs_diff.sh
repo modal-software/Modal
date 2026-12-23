@@ -1,7 +1,7 @@
 #!/bin/bash
 # jobs_diff.sh REF: the C and the contract (--sig) that v3 writes are the same with 1 worker, with 4
-# and with 4 whose order is drawn (TEAR_JITTER), and the same as what the binary REF writes, for every
-# program of the tree.
+# and with 4 whose order is drawn (TEAR_JITTER, which also has every file scanned and parsed in small
+# pieces), and the same as what the binary REF writes, for every program of the tree.
 # (from the root, after `make v3`; REF: a modal3 built before the change that is being checked)
 ref=${1:?a modal3 to compare with}
 export V3=${V3:-./modal3}
