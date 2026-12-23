@@ -266,12 +266,14 @@ struct Reached
     uint8_t walked; // (0: what stopped the walk of its body is in log.why)
     FnLog log;
     MirFunc mf;
+    Reads *reads; // what its job read of the rest of the program (NULL: nobody asked)
 };
 
 typedef struct Lw Lw;
 typedef struct
 {
     Lw *w;                      // the program's: read by the jobs, written after them
+    const char *facts;          // MODAL3_FACTS: what each job read and gave is written there
     _Atomic(Reached *) *bucket; // every function reached, by its symbol
     uint32_t mask;
     Reached **order; // by number, after the union
@@ -1364,7 +1366,7 @@ static Val site_val(Lw *w, const Node *call)
         to = m->unit.src + m->unit.toks[open->match].start + 1;
     }
     uint32_t line, col;
-    diag_position(m->file, t->start, &line, &col);
+    typed_position(w->t, m, t->start, &line, &col);
     size_t n = strlen(m->unit.path) + (size_t)(to - from) + 32;
     char *s = REGION_NEW(PROG, char, n);
     int k = snprintf(s, n, "%s:%u:%u: %.*s", m->unit.path, line, col, (int)(to - from), from);
@@ -1416,6 +1418,7 @@ static Reached *reached(const LowerJobs *j, Sym *s, int *fresh)
             made = REGION_ZNEW(PROG, Reached, 1);
             made->sym = s;
             made->id = UINT32_MAX;
+            made->reads = j->facts ? typed_reads_new() : NULL;
         }
         made->next = seen = first;
         if (atomic_compare_exchange_weak_explicit(at, &first, made, memory_order_release,
@@ -1707,7 +1710,7 @@ static Sym *out_put_method(Lw *w, TypeId t)
     {
         return NULL;
     }
-    for (Sym *m = scope_find(st->members, "put", 3); m;
+    for (Sym *m = typed_member(w->t, st, "put", 3); m;
          m = m->kind == SYM_METHOD ? m->next_overload : NULL)
     {
         if (m->kind == SYM_METHOD && count_nodes(typed_fn_params(w->t, m)) == 1)
@@ -2117,7 +2120,7 @@ static Place open_place(Lw *w, const Node *n, Sym *field)
     {
         uint32_t tl;
         const char *name = typed_text(w->t, w->f.m, n->tok, &tl);
-        Sym *g = scope_find(w->f.m->r.scope, name, tl);
+        Sym *g = typed_declared(w->t, w->f.m, name, tl);
         Sym *target = g ? typed_target(w->t, g) : NULL;
         if (!target || target->kind != SYM_CONST || target->owner)
         {
@@ -2618,7 +2621,7 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
         {
             field = typed_body_field(w->t, t);
         }
-        for (Sym *x = f->aux == 2 ? NULL : scope_find(st->members, name, tl); x; x = x->next)
+        for (Sym *x = f->aux == 2 ? NULL : typed_member(w->t, st, name, tl); x; x = x->next)
         {
             if (x->kind == SYM_FIELD && x->owner == st && x->len == tl &&
                 !memcmp(x->name, name, tl))
@@ -3138,7 +3141,7 @@ static Val lower_typeof_value(Lw *w, TypeId t, TypeId result)
         TypeId ty = d.type[i];
         uint32_t nf = desc_fields(w, ty), at = d.word[i] * 8;
         uint32_t size = typed_size(w->t, ty);
-        uint32_t words[4] = {konst(w, (int64_t)ty), konst(w, size ? size : 0),
+        uint32_t words[4] = {konst(w, typed_type_number(w->t, ty)), konst(w, size ? size : 0),
                              konst(w, typed_align(w->t, ty) ? typed_align(w->t, ty) : 1),
                              konst(w, nf)};
         for (uint32_t k = 0; k < 4; k++)
@@ -3172,7 +3175,7 @@ static Val lower_selector(Lw *w, const Node *n)
             if (is_word(w, n->tok, names[i]))
             {
                 uint32_t size = typed_size(w->t, described), align = typed_align(w->t, described);
-                int64_t v[4] = {(int64_t)described, size, align ? align : 1,
+                int64_t v[4] = {i ? 0 : typed_type_number(w->t, described), size, align ? align : 1,
                                 (int64_t)desc_fields(w, described)};
                 return konst_val(w, v[i], T_U64);
             }
@@ -3287,62 +3290,6 @@ static int arg_is_free(Lw *w, const Node *a, TypeId pt, int shared)
     return 1; // a number, a bool, an error: no address
 }
 
-// Does the body of `fn` write what its parameter `p` holds? A struct given by value is the function's
-// own, though its name is immutable (R82): `h.k = 1` writes the copy, and so does a method of it that
-// writes `self`. A parameter nobody writes may be passed as it is.
-typedef struct
-{
-    Lw *w;
-    const Mod *m;
-    uint32_t tok;
-    int found;
-} WriteScan;
-
-static const Node *root_of(const Node *n)
-{
-    while (n && (n->kind == AST_Selector || n->kind == AST_Index || n->kind == AST_ParenGroup))
-    {
-        n = n->kid[0];
-    }
-    return n;
-}
-
-static unsigned write_visit(const Node *n, unsigned depth, void *ctx)
-{
-    (void)depth;
-    WriteScan *a = ctx;
-    const Node *root = NULL;
-    if (n->kind == AST_Assign)
-    {
-        root = root_of(n->Assign.target);
-    }
-    else if (n->kind == AST_Call && n->Call.callee->kind == AST_Selector) // `h.add(1)`
-    {
-        root = root_of(n->Call.callee->Selector.target);
-    }
-    else if (n->kind == AST_UnaryOp) // `&h`: a reference to it
-    {
-        root = root_of(n->UnaryOp.operand);
-    }
-    if (root && root->kind == AST_Ident && same_tok(a->w, a->m, root->tok, a->tok))
-    {
-        a->found = 1;
-    }
-    return 0;
-}
-
-static int body_writes(Lw *w, const Sym *fn, uint32_t tok)
-{
-    const Node *f = typed_fn_node(fn);
-    if (!f->kid[1] || !f->kid[1]->Sig.body)
-    {
-        return 0;
-    }
-    WriteScan a = {w, typed_mod(w->t, fn->unit), tok, 0};
-    ast_walk(f->kid[1]->Sig.body, write_visit, &a);
-    return a.found;
-}
-
 // Is fn given a reference, by a parameter or by what a literal given to it captures?
 static int takes_reference(Lw *w, Sym *fn)
 {
@@ -3370,13 +3317,13 @@ static int takes_reference(Lw *w, Sym *fn)
 // (whoever called made that copy), so passing both on, as a loop over an array does, takes none.
 static int may_share(Lw *w, Sym *fn, const Node *p, const Var *held)
 {
-    if (body_writes(w, fn, p->tok))
+    if (typed_fn_writes(w->t, fn, p->tok))
     {
         return 0;
     }
     return !takes_reference(w, fn) ||
            (held->param && !held->own && w->f.sym && takes_reference(w, w->f.sym) &&
-            !body_writes(w, w->f.sym, held->tok));
+            !typed_fn_writes(w->t, w->f.sym, held->tok));
 }
 
 enum
@@ -3875,7 +3822,7 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         emit(w, MIR_load, desc, a.reg, 0, 8);
         emit(w, MIR_load, id, desc, 0, 0);
         TypeId to = typed_type(w->t, n);
-        uint32_t want = konst(w, (int64_t)type_ref(w->ts, to));
+        uint32_t want = konst(w, typed_type_number(w->t, (TypeId)type_ref(w->ts, to)));
         branch(w, MIR_br_ifz, op_val(w, MIR_eq, id, want, 0), 0, trap_label(w, 4, site_text(w, n->tok, "the *any holds another type")));
         emit(w, MIR_load, at, a.reg, 0, 0);
         return (Val){to, at, 0};
@@ -4798,31 +4745,22 @@ static void write_error(Lw *w, Val v, Sink sk)
         jump(w, &end);
         place(w, &next);
     }
-    const ModuleSet *ms = typed_set(w->t);
-    for (uint32_t u = 0; u < ms->mods.len; u++)
+    TypedErrors all = {0};
+    for (Sym *o; (o = typed_next_error(w->t, &all));) // (in the order they are written)
     {
-        const Resolver *r = &ms->mods.data[u]->r; // (in the order they are written)
-        for (uint32_t i = 0; i < r->syms.len; i++)
+        uint64_t id = error_number(w, o);
+        if (id <= 7) // a panic: above
         {
-            Sym *o = r->syms.data[i];
-            if (o->kind != SYM_CONST || o->owner || typed_value_type(w->t, o) != T_ERROR)
-            {
-                continue;
-            }
-            uint64_t id = error_number(w, o);
-            if (id <= 7) // a panic: above
-            {
-                continue;
-            }
-            char name[96];
-            snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
-            Label next;
-            label_init(&next);
-            branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0, &next);
-            write_text(w, name, sk);
-            jump(w, &end);
-            place(w, &next);
+            continue;
         }
+        char name[96];
+        snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
+        Label next;
+        label_init(&next);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0, &next);
+        write_text(w, name, sk);
+        jump(w, &end);
+        place(w, &next);
     }
     write_text(w, "error ", sk);
     emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
@@ -4928,7 +4866,7 @@ static void lower_print(Lw *w, const Node *call, int newline)
             ov = &w->f.vars.data[i];
         }
     }
-    Sym *declared = scope_find(w->f.m->r.scope, "out", 3);
+    Sym *declared = typed_declared(w->t, w->f.m, "out", 3);
     if (ov)
     {
         Sym *put = out_put_method(w, ov->type);
@@ -5971,6 +5909,7 @@ static void function_walk(ReachCtx *rc, Reached *f)
     begin_log(w);
     EMPTY(rc->calls);
     rc->put = NULL;
+    typed_reads((Typed *)w->t, f->reads);
     fn_add(w, f->sym); // (the first of its own list)
     reach_one(rc, f->sym);
     f->ncalls = rc->calls.len;
@@ -5991,6 +5930,7 @@ static void function_lower(Lw *w, Reached *f)
         return;
     }
     begin_log(w);
+    typed_reads((Typed *)w->t, f->reads); // (what it reads adds to what the walk read)
     fn_add(w, f->sym);
     for (uint32_t k = 0; k < f->ncalls; k++)
     {
@@ -6060,7 +6000,8 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, 
     }
 }
 
-// MODAL3_FACTS=FILE: a hash of what the job of each function gave, before the union, and whose it is.
+// MODAL3_FACTS=FILE: a hash of what the job of each function gave, before the union, the key of what it
+// read (reads.h), what the check answered of its body, and whose it is.
 // Nothing in it may say where the function is written or what number anything has: an edit elsewhere
 // must leave it as it was (docs/tear-arquitetura.md, tests/facts_diff.py).
 static uint64_t mix(uint64_t h, uint64_t v)
@@ -6124,8 +6065,10 @@ static void facts_write(const Lw *w, const LowerJobs *jobs, uint32_t n, const ch
         {
             site = memmem(log->texts[k].bytes, log->texts[k].len, path, strlen(path)) != NULL;
         }
-        fprintf(out, "%016llx %s %.*s%s%s\n", (unsigned long long)h, path, (int)f->sym->len, f->sym->name,
-                site ? " site" : "", log->reads_error ? " error" : "");
+        ReadsKey key = typed_reads_key(w->t, f->reads, f->sym);
+        fprintf(out, "%016llx %016llx %016llx %s %.*s%s%s\n", (unsigned long long)h, (unsigned long long)key.key,
+                (unsigned long long)key.answers, path, (int)f->sym->len, f->sym->name, site ? " site" : "",
+                log->reads_error ? " error" : "");
     }
     if (out)
     {
@@ -6229,10 +6172,9 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     {
         unsupported(w, why);
     }
-    const char *facts = getenv("MODAL3_FACTS");
-    if (facts)
+    if (jobs->facts)
     {
-        facts_write(w, jobs, n, facts);
+        facts_write(w, jobs, n, jobs->facts);
     }
     w->msgs.data = REGION_NEW(PROG, MirMsg, nmsgs + 1);
     w->kinds.data = REGION_NEW(PROG, uint8_t, nmsgs + 1);
@@ -6454,6 +6396,7 @@ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerSt
     w.f.m = entry;
     LowerJobs *jobs = REGION_ZNEW(PROG, LowerJobs, 1);
     jobs->w = &w;
+    jobs->facts = getenv("MODAL3_FACTS");
     uint32_t nsyms = 0;
     for (uint32_t i = 0; i < w.ms->mods.len; i++)
     {

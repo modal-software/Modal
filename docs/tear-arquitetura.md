@@ -116,6 +116,34 @@ de um erro, que vem da ordem em que todos são declarados. Esse número é algo 
 o anota (`FnLog.reads_error` já diz quem o lê). Com nome no lugar do número, as 59 deixariam de mudar, mas o
 C de todo programa com erro seria outro.
 
+**O que uma obra leu, anotado pela porta (regra 4), no rebaixamento.** Uma obra só recebe algo do resto do
+programa pela porta `typed_*` (`sema/typed.h`), e é a porta que anota o que entregou (`sema/reads.c`). Quem
+escreve a obra não declara nada, então não há como esquecer. Seis leituras passavam por fora e agora passam por
+ela: o corpo de quem é chamado (escreve no parâmetro?), quatro nomes procurados direto no escopo e a linha de um
+`site`. O juiz achou mais duas: o número de um tipo em `typeof(x).id` e a lista de todos os erros em `print(e)`.
+
+Cada declaração lida entra na chave pelo que ela **mostra aos outros**: como está escrita, fora o corpo; os
+tipos; o layout ou o valor; e o que a checagem achou do corpo (o que devolve quando ninguém escreveu, se sempre
+volta, que parâmetros escreve, o que captura). A chave de uma função é o próprio texto mais isso.
+
+`src/v3/tests/keys_diff.py` é o juiz (regra 5). Ele tira cada linha de cada programa, uma por vez, e sorteia
+outras edições. Compila tudo do zero e exige que a mesma chave dê o mesmo resultado:
+
+| 221 programas, 25.149 edições que compilam | Funções |
+|---|---|
+| compiladas | 173.328 |
+| refeitas pela chave | 12.983 |
+| que saíram mesmo diferentes | 9.390 |
+| mesma chave e resultado diferente | **0** |
+| que só a checagem sabe que mudaram | 19 |
+
+As 19 são o que falta anotar na checagem: um valor que passa por outra constante, e se uma falha devolve a arena.
+Em `reached`, com 54.001 funções, mudar o corpo de uma refaz 1; trocar o nome de um parâmetro refaz 2, ela e
+quem a chama. Sem ninguém pedir as notas, a compilação com 1 operário ficou 0,8% mais lenta (350,6 e 353,5 ms),
+e com 4 não deu diferença.
+
+**Nada é reaproveitado ainda.** Isto prova quando um resultado guardado vale; guardar e usar vem a seguir.
+
 E achar o que mudou é barato. `experiments/tear/o-que-mudou.c` corta o texto em declarações, resume cada uma e
 procura na tabela da vez anterior:
 
@@ -255,18 +283,34 @@ Cada passo se fecha com uma medida, e nenhum muda a linguagem.
 | 3 | `specs`: unir corpos e fechar o grafo em obras | menos de 15% do tempo com um núcleo só | |
 | 4 | Menos instruções no rebaixamento | 3 µs por função | |
 | 5 | Registradores por região no corte | até 3 vezes o tempo do `gcc -O1` nos laços | |
-| 6 | Guardar o resultado das obras | editar um corpo de `reached` em menos de 2 ms, com os bytes de uma compilação do zero | 2, dono |
-| 7 | Remendar o programa em memória | menos de 100 µs depois de achada a mudança | 6, dono |
+| 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |
+| 6b | O mesmo na checagem de um corpo | mesma chave, mesma checagem, erros incluídos | 2 |
+| 6c | Guardar e usar de novo, num processo que fica aberto | editar um corpo de `reached` em menos de 2 ms, com os bytes de uma compilação do zero | 6a, 6b, 3 |
+| 6d | Guardar em disco | só se medir que vale: hoje um programa comum compila do zero em 0,5 ms | 6c |
+| 7 | Remendar o programa em memória | menos de 100 µs depois de achada a mudança | 6c, dono |
 | 8 | Achar a estrutura do texto com instruções vetoriais | 5 ns por byte | |
 
 O passo 7 não reserva espaço vazio, que o EXP-15 descartou. A função que cresceu vai para o fim, e no lugar
 antigo fica um salto. Só vale para rodar enquanto se escreve; o executável entregue é sempre recompactado.
 
-## 8. À espera do dono
+**Por que um processo aberto antes do disco** (decidido por Claude, à espera de revisão). A meta é menos de 2 ms
+com 54 mil funções. Ler do disco e religar o resultado de todas deve gastar isso sozinho (é uma conta, não uma
+medida). Num processo aberto, o que não mudou não é nem tocado. O passo 3 entra como condição porque a união dos corpos e o
+grafo de chamadas ainda percorrem o programa inteiro a cada vez.
 
-- **Guardar o resultado das obras** (passo 6): troca o mecanismo do cache incremental do estudo.
+## 8. Decisões do dono
+
+Em 23/12/2026:
+
+- **Guardar o resultado das obras** (passo 6): sim. Troca o mecanismo do cache incremental do estudo.
+- **O corte como o modo de rodar**: sim. `--run` gera código de máquina na memória, `--backend c --run` vai pelo
+  C, e o que o corte não cobre vai pelo C sozinho.
+- **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7): inclinado a sim, pediu a
+  explicação. Nada mudou na linguagem.
+
+À espera:
+
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
 - **Stencil ou codificação direta.** O texto da compilação convergente põe a codificação direta como regra e o
   stencil como reserva; `docs/v3.md` §4 diz stencils. O corte seguiu `docs/v3.md`, e a escolha volta no passo 5.
-- **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7).

@@ -2,6 +2,7 @@
 #include "v3/sema/typed.h"
 
 #include "v3/sema/check_int.h"
+#include "v3/sema/reads.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -9,7 +10,66 @@
 struct Typed
 {
     Ck *c;
+    Reads *reads; // what is given out is noted here (NULL: nobody asked)
 };
+
+void typed_reads(Typed *t, Reads *r)
+{
+    t->reads = r;
+}
+
+ReadsKey typed_reads_key(const Typed *t, const Reads *r, Sym *fn)
+{
+    return reads_key(t->c, r, fn);
+}
+
+// What the door gives goes through one of these. What is said of the nodes of the job's own text
+// (own_*, told) is an answer of the check; what is said of another declaration is in the face of that
+// one, and only which one it is has to be noted.
+static Sym *sym_given(const Typed *t, Sym *s)
+{
+    if (t->reads)
+    {
+        reads_sym(t->reads, s, 0);
+    }
+    return s;
+}
+
+static TypeId type_given(const Typed *t, TypeId type)
+{
+    if (t->reads)
+    {
+        reads_type(t->reads, &t->c->ts, type, 0);
+    }
+    return type;
+}
+
+static Sym *own_sym(const Typed *t, Sym *s)
+{
+    if (t->reads)
+    {
+        reads_sym(t->reads, s, 1);
+    }
+    return s;
+}
+
+static TypeId own_type(const Typed *t, TypeId type)
+{
+    if (t->reads)
+    {
+        reads_type(t->reads, &t->c->ts, type, 1);
+    }
+    return type;
+}
+
+static uint64_t told(const Typed *t, uint64_t v)
+{
+    if (t->reads)
+    {
+        reads_answer(t->reads, v);
+    }
+    return v;
+}
 
 Typed *typed_open(Ck *c)
 {
@@ -17,6 +77,7 @@ Typed *typed_open(Ck *c)
     if (t)
     {
         t->c = c;
+        t->reads = NULL;
     }
     return t;
 }
@@ -24,6 +85,7 @@ Typed *typed_open(Ck *c)
 Typed *typed_fork(const Typed *t)
 {
     Typed *f = REGION_NEW(CHECK, Typed, 1);
+    f->reads = NULL;
     f->c = REGION_NEW(CHECK, Ck, 1);
     *f->c = *t->c;
     types_fork(&f->c->ts);
@@ -65,25 +127,25 @@ const Mod *typed_mod(const Typed *t, uint32_t unit)
 TypeId typed_type(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i ? i->type : T_NONE;
+    return own_type(t, i ? i->type : T_NONE);
 }
 
 int typed_rollback(const Typed *t, const Node *define)
 {
     const NodeInfo *i = ck_info(t->c, define, 0);
-    return i && i->rollback == 1;
+    return (int)told(t, i && i->rollback == 1);
 }
 
 Sym *typed_ref(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i ? i->ref : NULL;
+    return own_sym(t, i ? i->ref : NULL);
 }
 
 const Node *typed_made(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i && i->made ? i->made : n;
+    return told(t, i && i->made) ? i->made : n;
 }
 
 int typed_known(const Typed *t, const Node *n, int64_t *value)
@@ -92,8 +154,44 @@ int typed_known(const Typed *t, const Node *n, int64_t *value)
     if (i && i->known)
     {
         *value = i->value;
+        told(t, (uint64_t)i->value);
     }
-    return i && i->known;
+    return (int)told(t, i && i->known);
+}
+
+// A name looked up by its text: what is not there is an answer too, which a declaration elsewhere
+// may change.
+static Sym *found(const Typed *t, const Mod *m, const Sym *st, const char *name, uint32_t len)
+{
+    if (t->reads)
+    {
+        reads_name(t->reads, m, st, name, len);
+    }
+    return sym_given(t, scope_find(st ? st->members : m->r.scope, name, len));
+}
+
+Sym *typed_declared(const Typed *t, const Mod *m, const char *name, uint32_t len)
+{
+    return found(t, m, NULL, name, len);
+}
+
+Sym *typed_member(const Typed *t, const Sym *st, const char *name, uint32_t len)
+{
+    return found(t, NULL, st, name, len);
+}
+
+int typed_fn_writes(const Typed *t, const Sym *fn, uint32_t tok)
+{
+    return fn_writes_param(t->c, fn, tok);
+}
+
+void typed_position(const Typed *t, const Mod *m, uint32_t off, uint32_t *line, uint32_t *col)
+{
+    if (t->reads)
+    {
+        reads_place(t->reads);
+    }
+    diag_position(m->file, off, line, col);
 }
 
 const Node *typed_fn_node(const Sym *fn)
@@ -118,7 +216,7 @@ int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok,
         return 0;
     }
     *tok = t->c->captures.data[at - 1].tok;
-    *type = t->c->captures.data[at - 1].type;
+    *type = type_given(t, t->c->captures.data[at - 1].type);
     return 1;
 }
 
@@ -150,13 +248,15 @@ static int hidden_at(const Typed *t, const Sym *fn, uint32_t *index, TypedHidden
 
 int typed_hidden(const Typed *t, const Sym *fn, uint32_t index, TypedHidden *out)
 {
-    return hidden_at(t, fn, &index, out);
+    int found = hidden_at(t, fn, &index, out);
+    sym_given(t, found ? (Sym *)out->lit : NULL);
+    return found;
 }
 
 Sym *typed_param_function(const Typed *t, const Sym *fn, const Node *param)
 {
     const Spec *sp = spec_of(t->c, fn);
-    return sp ? spec_function_param(sp, mod_at(t->c->ms, fn->unit), param) : NULL;
+    return sym_given(t, sp ? spec_function_param(sp, mod_at(t->c->ms, fn->unit), param) : NULL);
 }
 
 int typed_fn_is_generic(const Typed *t, Sym *fn)
@@ -189,7 +289,7 @@ void typed_leave(const Typed *t, TypedMark mark)
 
 TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok)
 {
-    return bound_type(t->c, home, tok);
+    return own_type(t, bound_type(t->c, home, tok));
 }
 
 int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param)
@@ -200,7 +300,7 @@ int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param)
 
 TypeId typed_ret_type(const Typed *t, Sym *fn)
 {
-    return fn_ret_type(t->c, fn);
+    return type_given(t, fn_ret_type(t->c, fn));
 }
 
 int typed_fn_fails(Sym *fn)
@@ -228,6 +328,36 @@ uint64_t typed_error_id(const Typed *t, const Sym *s)
     return error_id(t->c, s);
 }
 
+Sym *typed_next_error(const Typed *t, TypedErrors *at)
+{
+    if (t->reads)
+    {
+        reads_errors(t->reads);
+    }
+    for (const ModuleSet *ms = t->c->ms; at->unit < ms->mods.len; at->unit++, at->sym = 0)
+    {
+        const Resolver *r = &mod_at(ms, at->unit)->r;
+        while (at->sym < r->syms.len)
+        {
+            Sym *s = r->syms.data[at->sym++];
+            if (s->kind == SYM_CONST && !s->owner && symbol_type(t->c, s) == T_ERROR)
+            {
+                return s; // (all of them are read: none is noted by itself)
+            }
+        }
+    }
+    return NULL;
+}
+
+int64_t typed_type_number(const Typed *t, TypeId type)
+{
+    if (t->reads)
+    {
+        reads_number(t->reads, type);
+    }
+    return type;
+}
+
 // A name that stands for a type in an arm's pattern (`u64`, `text`, a struct); its type, or 0.
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type)
 {
@@ -235,37 +365,38 @@ int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *typ
     t->c->m = (Mod *)home;
     int r = is_named_type(t->c, n, type);
     t->c->m = saved;
+    own_type(t, r ? *type : T_NONE);
     return r;
 }
 
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param)
 {
-    return sym_param_type(t->c, fn, param);
+    return type_given(t, sym_param_type(t->c, fn, param));
 }
 
 TypeId typed_value_type(const Typed *t, Sym *s)
 {
-    return symbol_type(t->c, s);
+    return type_given(t, symbol_type(t->c, s));
 }
 
 TypeId typed_resolve(const Typed *t, const Mod *home, const Node *type_node, Sym *owner)
 {
-    return resolve_type(t->c, (Mod *)home, type_node, owner, 0);
+    return own_type(t, resolve_type(t->c, (Mod *)home, type_node, owner, 0));
 }
 
 Sym *typed_target(const Typed *t, Sym *s)
 {
-    return resolve_target(t->c, s);
+    return sym_given(t, resolve_target(t->c, s));
 }
 
 Sym *typed_struct_of(const Typed *t, TypeId type)
 {
-    return struct_of(t->c, type);
+    return sym_given(t, struct_of(t->c, type));
 }
 
 TypeId typed_struct_type(const Typed *t, Sym *st)
 {
-    return type_sym(&t->c->ts, T_STRUCT, st);
+    return type_given(t, type_sym(&t->c->ts, T_STRUCT, st));
 }
 
 // `print := import("std").io.print`: a binding whose value is `import("std").<module>.<member>`.
@@ -319,7 +450,7 @@ TypeId typed_field_type(const Typed *t, Sym *st, uint32_t index)
     {
         if (m->kind == AST_FieldDecl && i++ == index)
         {
-            return member_type(t->c, st, m);
+            return type_given(t, member_type(t->c, st, m));
         }
     }
     return T_NONE;
@@ -380,9 +511,9 @@ int typed_exact(const Typed *t, const Mod *home, const Node *n, int64_t *value, 
     if (!exact_value(t->c, (Mod *)home, n, &e) || e < -(Exact)0x8000000000000000ull ||
         e > (Exact)UINT64_MAX)
     {
-        return 0;
+        return (int)told(t, 0);
     }
-    *value = (int64_t)(uint64_t)e;
+    *value = (int64_t)told(t, (uint64_t)e);
     if (above_i64)
     {
         *above_i64 = e > (Exact)INT64_MAX;
@@ -419,8 +550,9 @@ int typed_pattern(const Typed *t, const Mod *home, const Node *pat, TypeId type,
                                               : TP_TEXT;
         out->lo = p.lo;
         out->hi = p.hi;
+        told(t, out->kind), told(t, out->lo), told(t, out->hi);
     }
-    return ok;
+    return (int)told(t, (uint64_t)ok);
 }
 
 Sym *typed_next_clause(const Typed *t, Sym *fn)
@@ -437,7 +569,7 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
         {
             if (s->kind == SYM_METHOD && !fn_is_literal(s))
             {
-                return s;
+                return sym_given(t, s);
             }
         }
         return NULL;
@@ -454,7 +586,7 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
         }
         if (s->kind == SYM_METHOD && !pa && !pb)
         {
-            return s;
+            return sym_given(t, s);
         }
     }
     return NULL;
@@ -463,13 +595,13 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
 int typed_side(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i ? i->side : 0;
+    return (int)told(t, i ? i->side : 0);
 }
 
 int typed_opened(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i ? i->open : 0;
+    return (int)told(t, i ? i->open : 0);
 }
 
 int typed_is_union(const Typed *t, TypeId type)
@@ -499,12 +631,12 @@ int typed_union_index(const Typed *t, Sym *st, int side)
 Sym *typed_body(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);
-    return i ? i->body : NULL;
+    return own_sym(t, i ? i->body : NULL);
 }
 
 Sym *typed_body_field(const Typed *t, TypeId type)
 {
-    return body_field(t->c, type);
+    return sym_given(t, body_field(t->c, type));
 }
 
 size_t typed_fn_text(const Typed *t, Sym *fn, char *buf, size_t cap)

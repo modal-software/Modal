@@ -1,0 +1,31 @@
+-- What a function is told of another one's body (docs/tear-arquitetura.md §4): whether it writes the
+-- struct it was given (whoever calls it then hands a copy), whether it comes back, and what it gives
+-- when nobody wrote it. A line less in one of them changes the code of the ones that call it.
+print := import("std").io.print
+header: struct { u64 kind, u64 len, u64 sum }
+limit := 40
+
+bump(h: header): u64 {
+    h.kind = h.kind + 1
+    return h.kind + h.len
+}
+total(h: header): u64 {
+    return h.kind + h.len + h.sum
+}
+small(u64 v): u64 {
+    (v > limit).(true: return 0)
+    return v
+}
+twice := (k: u64): k * 2
+of(h: header): u64 {
+    x := bump(h)
+    y := total(h)
+    return x * 1000 + y
+}
+both(u64 a): u64 {
+    return of(header{ kind: a, len: 2, sum: 3 }) + small(a) + twice(a)
+}
+main(): u64 {
+    print(both(5), both(50))
+    return 0
+}

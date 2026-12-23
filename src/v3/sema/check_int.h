@@ -291,6 +291,7 @@ Sym *struct_of(Ck *c, TypeId t);       // the struct of a struct or a pointer to
 Sym *resolve_target(Ck *c, Sym *s);    // an import binding's target (or s itself)
 const Node *fn_node(const Sym *fn);    // the MethodDecl or FnLit of a callable
 Node *fn_params(Ck *c, const Sym *fn); // its parameters after `self`
+int fn_writes_param(Ck *c, const Sym *fn, uint32_t tok); // reads.c: typed_fn_writes
 int fn_is_generic(Ck *c, Sym *fn);     // a signature that names a type a call gives
 int fits(Ck *c, TypeId from, TypeId to);
 int is_any_ref(Ck *c, TypeId t); // `*any`: any reference is one

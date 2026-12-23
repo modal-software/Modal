@@ -16,6 +16,18 @@ Typed *typed_open(Ck *c);
 // they do: nothing is added to them. With TEAR_FREEZE in the environment the memory they are in is
 // read-only from typed_freeze(1) to typed_freeze(0), so a write is a fault at the line that makes it.
 Typed *typed_fork(const Typed *t);
+// Everything the door gives from here on is noted in r (reads.h); NULL: no more.
+typedef struct Reads Reads;
+Reads *typed_reads_new(void);
+void typed_reads(Typed *t, Reads *r);
+// After the round, when what the check knows is whole: `key` is of the text of fn and of what the
+// declarations in r show to others; `answers` is of what was answered about the nodes of fn, which is
+// what the check made of its body.
+typedef struct
+{
+    uint64_t key, answers;
+} ReadsKey;
+ReadsKey typed_reads_key(const Typed *t, const Reads *r, Sym *fn);
 void typed_freeze(int on);
 
 const Types *typed_types(const Typed *t);
@@ -58,6 +70,13 @@ int typed_fn_nil(Sym *fn);             // the result says `, nil`
 int typed_fn_returns(const Typed *t, const Sym *fn); // nothing it reaches stops, or fills the stack
 uint64_t typed_fork_message(const Typed *t); // how much of a failed branch's message a fork keeps (UINT64_MAX: all)
 uint64_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name: unique, never 0
+// Every error the program declares, one after the other (NULL: there are no more): what `print(e)`
+// chooses a name from.
+typedef struct
+{
+    uint32_t unit, sym;
+} TypedErrors;
+Sym *typed_next_error(const Typed *t, TypedErrors *at);
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
 // A name read where a side of a union is open (an arm of a match on it): 1 + the side; its field
@@ -74,6 +93,15 @@ int typed_union_index(const Typed *t, Sym *st, int side); // side -1: the word; 
 // ---- declarations
 const Node *typed_fn_node(const Sym *fn);             // the MethodDecl or FnLit
 Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
+// Does the body of fn write what its parameter named by `tok` holds? A struct given by value is the
+// function's own, though its name is immutable (R82): `h.k = 1` writes the copy, and so does a method
+// of it that writes `self`. A parameter nobody writes may be passed as it is.
+int typed_fn_writes(const Typed *t, const Sym *fn, uint32_t tok);
+// A name looked up by its text, in a module or in a struct (NULL: it is not there).
+Sym *typed_declared(const Typed *t, const Mod *m, const char *name, uint32_t len);
+Sym *typed_member(const Typed *t, const Sym *st, const char *name, uint32_t len);
+// Where a byte of a unit is, in lines: what a `site` says of a call.
+void typed_position(const Typed *t, const Mod *m, uint32_t off, uint32_t *line, uint32_t *col);
 // The index-th local of the function around that the literal `lit` reads (a parameter of its own,
 // after the declared ones): its name's token and type. 0: no more.
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type);
@@ -140,6 +168,9 @@ int typed_const(const Typed *t, const Sym *s, TypedConst *out); // 0: not comput
 // ---- layout and constants
 uint32_t typed_size(const Typed *t, TypeId type); // 0: no layout
 uint32_t typed_align(const Typed *t, TypeId type);
+// The number of a type as the program holds it (`typeof(x).id`): the order they were made in, so a type
+// made elsewhere may change it.
+int64_t typed_type_number(const Typed *t, TypeId type);
 uint32_t typed_nfields(const Typed *t, Sym *st);
 TypeId typed_field_type(const Typed *t, Sym *st, uint32_t index);
 int typed_field_index(const Typed *t, Sym *st, const Sym *field); // -1: not a field of it

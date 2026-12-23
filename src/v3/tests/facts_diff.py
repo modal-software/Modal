@@ -6,7 +6,7 @@
 # Two kinds of function may change, and say so: one that has its own place in a text of the program
 # (`site`) when lines move, and one that has the number of an error when something is declared above it.
 # (from the root, after `make v3`)
-import collections, os, pathlib, subprocess, sys, tempfile
+import collections, os, pathlib, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 v3 = os.path.abspath(os.environ.get('V3', './modal3'))
@@ -23,7 +23,8 @@ def facts(path):
     with tempfile.NamedTemporaryFile(suffix='.facts') as f:
         subprocess.run([v3, '--emit-c', path], env=dict(env, MODAL3_FACTS=f.name), stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=30)
-        return collections.Counter(open(f.name, errors='replace').read().split('\n')[:-1])
+        # (the hash of what it gave, and whose it is: what it read is keys_diff.py's)
+        return collections.Counter(re.sub(r'^(\w+) \w+ \w+', r'\1', l) for l in open(f.name, errors='replace').read().split('\n')[:-1])
 
 
 def check(path):
