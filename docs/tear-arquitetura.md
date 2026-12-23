@@ -318,11 +318,13 @@ compiladores para manter iguais.
    No pior caso, uma função que todos usam, ainda é o programa inteiro.
 3. **Números que não andam.** Tipos, funções e tokens guardam o número enquanto o processo está aberto, e o que
    sai de uso deixa um buraco. A ordem do programa fica numa tabela à parte, para a saída ser igual à do zero.
-4. **Memória por produto.** Hoje a memória é por etapa e some inteira. Um processo aberto precisa soltar o conteúdo
-   antigo de um corpo. Proposta: deixar acumular e compilar do zero quando o lixo passar de metade.
+4. **Memória por produto, com dono e hora de soltar.** Hoje a memória é por etapa e some inteira. Num processo
+   aberto, cada produto tem o seu bloco, e quem põe o novo no lugar solta o antigo ali mesmo, numa linha que se lê
+   no código. **Regra do dono (23/12/2026): nenhum controle implícito de memória**, nem no compilador nem na
+   linguagem. Nada de coletor, contagem de lixo ou limpeza que começa sozinha.
 
 Nada desta lista está feito, e o ganho dela não foi medido. A ordem é a do passo 6c: o item 3 primeiro (6c.1), depois
-2 (6c.3). O item 1 só é preciso quando uma assinatura muda, e o 4 quando o processo ficar aberto por muito tempo.
+2 (6c.3). O item 1 só é preciso quando uma assinatura muda, e o 4 entra junto com o primeiro produto trocado (6c.2).
 
 ### O controle da v2, um a um
 
@@ -429,7 +431,7 @@ com 54 mil funções. Ler do disco e religar o resultado de todas deve gastar is
 medida). Num processo aberto, o que não mudou não é nem tocado. O passo 3 entra como condição porque a união dos corpos e o
 grafo de chamadas ainda percorrem o programa inteiro a cada vez.
 
-### O passo 6c, desenhado (à espera de revisão)
+### O passo 6c, aprovado em 23/12/2026
 
 O que se sabe antes de começar:
 
@@ -470,6 +472,10 @@ Em 23/12/2026:
 - **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7): exige-se o tipo, na forma que
   já existe (`u64 fat(u64 k): ...`), sem sintaxe nova. Avaliar os valores fica só para sugerir o tipo na mensagem.
   Feito na v3.
+
+- **Memória**: nenhum controle implícito por agora. Toda memória tem dono e um ponto escrito em que é solta.
+- **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
+  perguntou, o grafo por grupos e os números que não andam.
 
 À espera:
 
