@@ -292,8 +292,8 @@ void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods)
     {
         if (u->all[i].circle)
         {
-            u->all[i].fn->vtype = T_EXTERN; // (until its body says one)
-            u->all[i].fn->vstate = 2;
+            u->all[i].fn->vtype = T_EXTERN; // (for whoever asks, before its body is checked and after)
+            u->all[i].fn->vstate = 3;
         }
     }
 }

@@ -31,6 +31,7 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
         return;
     }
     ck_alone(c);
+    checked_said(c, code, tok, (const char *const[]){a0, a1, a2, a3});
     if (!diag_is_warning(code))
     {
         // after 20 the rest are counted but not printed (v2's MAX_REPORTED): a mistake repeated
@@ -282,8 +283,9 @@ static Sym *domain_function(Ck *c, uint32_t tok) // a function of the domain's m
 }
 
 // Is the name brought in by a `.*` import of the file?
-static int wildcard_provides(Ck *c, uint32_t tok)
+int wildcard_provides(Ck *c, uint32_t tok)
 {
+    reads_beyond(tok, 0);
     for (const Node *d = c->m->unit.root->Module.decls; d; d = d->next)
     {
         const Node *w = d->kind == AST_ImportAll ? d
@@ -363,6 +365,23 @@ NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type)
     return wildcard_provides(c, tok) ? NAME_WILDCARD : NAME_MISSING;
 }
 
+// The first member of that name of a struct of this file, in order of declaration.
+const Sym *member_named(const Ck *c, uint32_t tok)
+{
+    reads_beyond(tok, 1);
+    const Mod *m = c->m;
+    const Token *t = ck_tok(m, tok);
+    for (uint32_t i = 0; i < m->r.syms.len; i++)
+    {
+        const Sym *s = m->r.syms.data[i];
+        if (s->owner && s->len == t->len && !memcmp(s->name, m->unit.src + t->start, t->len))
+        {
+            return s;
+        }
+    }
+    return NULL;
+}
+
 // If some struct of this file has a member with this name, says how to reach it.
 static void report_missing(Ck *c, uint32_t tok, int is_call)
 {
@@ -372,15 +391,9 @@ static void report_missing(Ck *c, uint32_t tok, int is_call)
         ck_error(c, DIAG_SELF_NOT_DECLARED, tok, NULL, NULL, NULL, NULL);
         return;
     }
-    const Token *t = ck_tok(m, tok);
-    // the first member of that name in this file, in order of declaration
-    for (uint32_t i = 0; i < m->r.syms.len; i++)
+    const Sym *s = member_named(c, tok);
+    if (s)
     {
-        const Sym *s = m->r.syms.data[i];
-        if (!s->owner || s->len != t->len || memcmp(s->name, m->unit.src + t->start, t->len) != 0)
-        {
-            continue;
-        }
         ck_error(
             c, s->owner == c->owner && c->has_self ? DIAG_MEMBER_NEEDS_SELF : DIAG_MEMBER_NOT_FREE,
             tok, ck_text(m, tok), fn_name(s->owner), NULL, NULL);
@@ -579,6 +592,7 @@ static const char *place_of(Ck *c, Sym *s) // `file:line`
     Mod *home = mod_at(c->ms, s->unit);
     uint32_t line, col;
     diag_position(home->file, ck_tok(home, s->tok)->start, &line, &col);
+    reads_place_of(s);
     char *r = REGION_NEW(CHECK, char, 600);
     snprintf(r, 600, "%s:%u", home->unit.path, line);
     return r;
@@ -3188,7 +3202,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
     {
         // `(k: u64): k * limit`: its result's type is the expression's, once its body is checked
         TypeId made = check_expr(c, body);
-        if (sym)
+        if (sym && sym->vstate != 3) // (nobody is told the one of a circle: it would depend on who asks when)
         {
             TypeId t = made == T_INT_LIT ? T_INT : made == T_NONE ? T_VOID : made;
             if (c->job)
@@ -4112,6 +4126,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
         typefn_drain(c); // the structs type functions made: their fields, once
     }
     ptime_mark("drain");
+    checks_say(c);
     // Here every body is checked and the facts a body decides on its own are settled (moves, memory
     // that ends, what may be written, forks). What v2 settles over the call graph after its bodies
     // is settled here, once: the graph of calls the bodies noted (effects.c) serves the passes

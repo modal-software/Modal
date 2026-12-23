@@ -12,6 +12,7 @@
 #define MODAL_V3_READS_H
 
 #include "v3/sema/check_int.h"
+#include "v3/sema/typed.h"
 
 // `own`: it is what the check says of a node of the job's own text, and goes in the answers too
 void reads_sym(Reads *r, const Sym *s, int own);          // a declaration was given (NULL: none was)
@@ -22,6 +23,7 @@ void reads_name(Reads *r, const Mod *m, const Sym *st, const char *name, uint32_
 void reads_number(Reads *r, TypeId t);                    // the number of a type was, as it is
 void reads_errors(Reads *r);                              // every error the program declares was
 void reads_place(Reads *r);                               // where the job's own text is in its file was
+
 
 ReadsKey reads_key(Ck *c, const Reads *r, Sym *fn);
 

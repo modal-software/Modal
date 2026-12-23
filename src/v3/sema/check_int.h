@@ -242,6 +242,7 @@ struct Ck
     uint32_t depth;
     Tear *tear;           // who runs the jobs
     struct Bodies *bodies; // the rounds of bodies (jobs.c)
+    int note_checks;       // MODAL3_CHECKS: what each body read and gave is asked for (reads.c)
     struct BodyWork *job; // this is the fork of a worker, checking a body as a job (jobs.c); NULL: alone
 };
 
@@ -438,6 +439,13 @@ void fnlit_read_outer(Ck *c, uint32_t tok, int at);   // a local of the function
 void fnlit_call_waiting(Ck *c, Sym *lit, Node *args); // the first call types a pattern-only literal
 void fnlit_enter(Ck *c, Sym *lit);                    // check_callable of a literal begins ...
 void fnlit_leave(Ck *c);                              // ... and ends
+// reads.c: a message of the body this thread checks says a line: of its own text, of where s is written
+void reads_own_place(void);
+void reads_beyond(uint32_t tok, int member); // a name nothing declares: is it a member of some struct, may `.*` bring it
+int wildcard_provides(Ck *c, uint32_t tok);
+const Sym *member_named(const Ck *c, uint32_t tok);
+void reads_found(const Sym *s); // what the check found of s was asked for
+void reads_place_of(const Sym *s);
 int fn_is_literal(const Sym *fn);
 
 // ---- functions made once per type (generic.c)

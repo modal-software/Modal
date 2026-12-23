@@ -875,6 +875,7 @@ TypeId check_match(Ck *c, Node *m)
             char *line = REGION_NEW(CHECK, char, 12);
             uint32_t ln, col;
             diag_position(c->m->file, all->start, &ln, &col);
+            reads_own_place();
             snprintf(line, 12, "%u", ln);
             ck_error(c, DIAG_ARM_NEVER_RUNS_ALL, arm->tok, line,
                      all->kind == TOK_ELSE ? "`else:`" : "`_` in each place", NULL, NULL);

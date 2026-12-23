@@ -50,7 +50,8 @@ struct Sym
     Sym *next;          // in its bucket
     Sym *next_overload; // the next definition of the same name (of one `T name(...)`)
     // what the check learns (types.h): 1 + the index of a struct in the type table (0: none yet);
-    // the type of a module-level value (vstate 0: not read yet, 1: being read, 2: read)
+    // the type of a module-level value (vstate 0: not read yet, 1: being read, 2: read), or of the
+    // result of a function when nobody wrote it (2: found, 3: it depends on itself, see unwritten.c)
     uint32_t tref;
     uint32_t vtype;
     uint8_t vstate;
@@ -79,6 +80,11 @@ int sym_order(const void *a, const void *b); // qsort of a Sym * array by the or
 // cut from REGION_CHECK of the thread that adds to it: one worker declares a file, another attaches
 // more to it.
 Scope *scope_new(Sym *owner, uint32_t nbuckets);
+// A body reaches the rest of the program by the names in it, and every name is looked up here: while the
+// thread has a list, what was asked and what was found is noted in it (reads.c).
+struct Reads;
+extern _Thread_local struct Reads *scope_asked;
+void scope_told(struct Reads *r, const Scope *in, const char *name, uint32_t len, const Sym *found);
 Sym *scope_find(const Scope *s, const char *name, uint32_t len);
 Sym *scope_same(const Scope *s, const Sym *sym); // the one that has the name of `sym`
 void scope_insert(Scope *s, Sym *sym);

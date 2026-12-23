@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# keys_diff.py [-n EDITS] [-s SEED] [FILE...]: a result that was kept may be used again when what its job
+# keys_diff.py [--check] [-n EDITS] [-s SEED] [FILE...]: a result that was kept may be used again when what its job
 # read is the same. Every program of the tree loses each of its lines in turn (the first 150), and is edited
 # at random EDITS times (a token becomes another of the file, two lines change places, a line comes twice or
 # goes, a function comes at the top), and compiled from nothing each
@@ -10,6 +10,8 @@
 #   with the same key and other answers, it is the check that read something the lowering did not: those
 #     are counted, and are what the check has to note (docs/tear-arquitetura.md, step 6).
 # It also says how many functions an edit makes again by the key, and how many came out different.
+# With --check it is the job that checks a body, not the one that lowers a function (MODAL3_CHECKS): what it
+# gave is what is known of each node and every message, so an edit that is refused counts as well.
 # (from the root, after `make v3`)
 import argparse, os, pathlib, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +20,7 @@ a = argparse.ArgumentParser()
 a.add_argument('-n', type=int, default=25)
 a.add_argument('-s', type=int, default=1)
 a.add_argument('-v', action='store_true')
+a.add_argument('--check', action='store_true')
 a.add_argument('files', nargs='*')
 a = a.parse_args()
 v3 = os.path.abspath(os.environ.get('V3', './modal3'))
@@ -58,7 +61,8 @@ def edited(text, rng):
 def facts(path):
     with tempfile.NamedTemporaryFile(suffix='.facts') as f:
         try:
-            subprocess.run([v3, '--emit-c', path], env=dict(env, MODAL3_FACTS=f.name), stdout=subprocess.DEVNULL,
+            subprocess.run([v3, '--check' if a.check else '--emit-c', path],
+                           env=dict(env, **{'MODAL3_CHECKS' if a.check else 'MODAL3_FACTS': f.name}), stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=5)
         except subprocess.TimeoutExpired:
             return []  # (an edit may ask the compiler for a very long run)
@@ -114,7 +118,7 @@ with ThreadPoolExecutor(4) as pool:
 ran, total, again, other = (sum(r[i] for r in done) for i in range(1, 5))
 wrong = [(r[0], w) for r in done for w in r[5]]
 unsaid = [(r[0], w) for r in done for w in r[6]]
-print(f'{len(done)} programs, {ran} edits that compile, {total} functions: {again} made again by the key, '
+print(f'{len(done)} programs, {ran} edits {"checked" if a.check else "that compile"}, {total} {"bodies" if a.check else "functions"}: {again} made again by the key, '
       f'{other} came out different')
 print(f'{len(wrong)} the same by the key and different; {len(unsaid)} that only the check knows are different')
 for title, l in ('READ AND NOT NOTED', wrong), ('of the check', unsaid if a.v else []):

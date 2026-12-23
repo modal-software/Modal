@@ -75,6 +75,7 @@ typedef struct
     Sym *in;            // the struct it is a member of, when it is a body by itself (NULL: a declaration of the file)
     uint32_t turn;      // among the functions whose result nobody wrote (0: it is not one)
     uint8_t implicit_self;
+    Checked *checked;   // what it read and gave (NULL: nobody asks)
 } Body;
 
 typedef struct Bodies
@@ -320,14 +321,39 @@ static uint32_t info_next(const Bodies *j)
     return (uint32_t)((NodeInfo *)(r->base + r->used) - j->infos);
 }
 
-static void body_check(Ck *c, const Body *b)
+static void body_check(Ck *c, Body *b)
 {
+    if (c->note_checks)
+    {
+        b->checked = checked_start(c, b->m, b->spec ? spec_sym(c, b->spec - 1)->decl : b->decl, b->spec);
+    }
     if (b->spec)
     {
         spec_check(c, b->spec);
-        return;
     }
-    check_body(c, b->decl, b->in);
+    else
+    {
+        check_body(c, b->decl, b->in);
+    }
+    checked_end();
+}
+
+static VEC(Checked *) checks; // in the order of the union
+
+static void checks_keep(const Ck *c, const Body *b)
+{
+    if (c->note_checks)
+    {
+        VEC_PUSH(CHECK, &checks, b->checked);
+    }
+}
+
+void checks_say(Ck *c)
+{
+    if (c->note_checks)
+    {
+        checked_write(c, checks.data, checks.len, getenv("MODAL3_CHECKS"));
+    }
 }
 
 static void body_job(void *ctx, uint32_t i, uint32_t worker)
@@ -342,6 +368,7 @@ static void body_job(void *ctx, uint32_t i, uint32_t worker)
     RegionMark infos = region_mark(&regions[REGION_INFO]);
     if (setjmp(w->give_up))
     {
+        checked_end(); // (a job checks nothing in the middle of another body)
         for (uint32_t k = 0; k < w->placed.len; k++)
         {
             c->node_at[w->placed.data[k]] = 0; // nothing is known of its nodes
@@ -490,6 +517,7 @@ static void bodies_union(Bodies *j, Body *body, uint32_t n)
         if (i < n && body[i].log)
         {
             body_join(j, &body[i]);
+            checks_keep(c, &body[i]);
             continue;
         }
         tear_run(c->tear, i - j->first, 256, types_job, j); // (the ones before the one that comes alone)
@@ -498,6 +526,7 @@ static void bodies_union(Bodies *j, Body *body, uint32_t n)
         {
             begin_unit(c, body[i].m);
             body_check(c, &body[i]);
+            checks_keep(c, &body[i]);
             j->alone++;
         }
     }
@@ -680,6 +709,7 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
     j->infos = c->infos;
     facts_ahead(j, mods, nmods);
     ptime_mark("bodies: ahead");
+    c->note_checks = getenv("MODAL3_CHECKS") != NULL;
     bodies_round(j, list.data, list.len);
     if (!listed)
     {
@@ -701,7 +731,9 @@ void specs_check(Ck *c, uint32_t from, uint32_t to)
         begin_unit(c, spec_home(c, i + 1));
         if (few)
         {
-            spec_check(c, i + 1);
+            Body b = {.m = c->m, .spec = i + 1};
+            body_check(c, &b);
+            checks_keep(c, &b);
             continue;
         }
         list[i - from] = (Body){.m = c->m, .spec = i + 1, .implicit_self = (uint8_t)c->implicit_self};

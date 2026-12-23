@@ -416,11 +416,12 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     if (f->kind == AST_FnLit && (f->flags & AST_F_ONELINE) && !(sig && sig->Sig.ret))
     {
         // `(k: u64): k * limit`: the expression's type, once its body is checked
-        if (fn->vstate != 2)
+        reads_found(fn);
+        if (fn->vstate < 2)
         {
             ck_alone(c); // (it may be: another job's)
         }
-        return fn->vstate == 2 ? fn->vtype : T_NONE;
+        return fn->vstate >= 2 ? fn->vtype : T_NONE; // (3: it depends on itself, unwritten.c)
     }
     const Spec *saved = c->binding;
     if (!fn_is_literal(fn))

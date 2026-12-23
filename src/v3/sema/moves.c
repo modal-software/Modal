@@ -22,6 +22,7 @@ void mv_used(Ck *c, const Node *id, Local *l)
     const char *name = ck_text(c->m, id->tok);
     uint32_t line, col;
     diag_position(c->m->file, ck_tok(c->m, l->moved - 1)->start, &line, &col);
+    reads_own_place();
     char *to = REGION_NEW(CHECK, char, 160), *ln = REGION_NEW(CHECK, char, 16);
     snprintf(ln, 16, "%u", line);
     if (l->moved_how == MV_ELEM)

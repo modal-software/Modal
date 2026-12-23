@@ -1327,6 +1327,7 @@ void spec_constant_assert(Ck *c, const Node *call, const Sym *fn)
     }
     uint32_t line, col;
     diag_position(c->m->file, ck_tok(c->m, call->Call.callee->tok)->start, &line, &col);
+    reads_own_place();
     char *place = REGION_NEW(CHECK, char, 600), *what = REGION_NEW(CHECK, char, 200);
     snprintf(place, 600, "%s:%u", c->m->unit.path, line);
     snprintf(what, 200, "%.*s", text, from);
