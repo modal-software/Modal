@@ -97,6 +97,7 @@ não há mais parede entre alcançar e rebaixar.
 | Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
 | Alcance e rebaixamento | uma função | o que ela chama, MIR, textos, variáveis, mensagens | numeração por distância a `main`, posições no programa |
 | Escrita do C | uma função, um bloco de tabela | o seu pedaço de texto | gravar os pedaços em ordem |
+| Código de máquina (`--cut`) | uma função | os seus bytes e as chamadas a preencher | somar os tamanhos; copiar e preencher é outra rodada |
 
 Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma função literal ou a struct de
 uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**. A união junta
@@ -224,7 +225,15 @@ rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias me
   achou uma escrita na árvore que ele não viu.
 
 `MODAL3_JOBS_STATS=1` diz quantos arquivos foram aproveitados, refeitos, feitos em pedaços e cortados à
-toa. `MODAL3_PTIME=1` diz o tempo de cada etapa.
+toa. `MODAL3_PTIME=1` diz, para cada etapa, o tempo, quantos núcleos trabalharam em média, quanto tempo um
+trabalhou sozinho, e o que o motor fez nela: obras, obras que mudaram de operário, tarefas verdes, esperas e
+bloqueios. `src/v3/tools/control.py ARQUIVO...` junta isso numa tabela, com o melhor de várias rodadas. O motor
+só mede quando pedem (`tear_watch`); sem isso, são 0,02% de instruções a mais.
+
+- `src/v3/tests/cut_run_diff.sh`: um programa rodado pelo corte dá a mesma saída, o mesmo erro e o mesmo status
+  que pelo compilador C, com 1 e 4 operários e em duas ordens sorteadas.
+  Ele compara backends do mesmo binário: um erro nos dois lados só aparece em `jobs_diff.sh REF`.
+- `src/v3/tests/facts_diff.py`: o que a obra de uma função dá não muda quando a edição é em outro lugar.
 
 ## Processador
 
@@ -331,7 +340,8 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 ## O que falta
 
 Com 4 operários, dos 149 ms do arquivo grande cerca de 18 ainda são em série. É o piso: com mais núcleos
-o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`.
+o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`, e o
+desenho do compilador inteiro em volta do motor, em `docs/tear-arquitetura.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|

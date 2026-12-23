@@ -58,3 +58,4 @@ mudança) ao lado de `modal3`. `circle.modal` é o controle: ali só o modo J ac
 | Corpos checados em 4 processos | mesmas mensagens em 355 de 356 programas; `map_fold` depende de outro corpo |
 | Checar em 1, 2 e 4 processos (`reached`) | 247, 138 e 123 ms; em CPU, 203 ms contra cerca de 62 por processo |
 | Resolver todos os fatos (`reached`, 54.002 funções) | 44 ms em um núcleo |
+| Achar o que mudou num arquivo (`o-que-mudou.c`, `reached`, 54.003 declarações) | 1,40 ms com 1 operário, 0,50 com 4 |
