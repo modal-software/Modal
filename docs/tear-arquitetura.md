@@ -377,6 +377,37 @@ com 54 mil funções. Ler do disco e religar o resultado de todas deve gastar is
 medida). Num processo aberto, o que não mudou não é nem tocado. O passo 3 entra como condição porque a união dos corpos e o
 grafo de chamadas ainda percorrem o programa inteiro a cada vez.
 
+### O passo 6c, desenhado (à espera de revisão)
+
+O que se sabe antes de começar:
+
+| Pergunta | Medida |
+|---|---|
+| Achar o que mudou num arquivo de 3,4 MB | 0,58 ms com um núcleo: lê de novo e compara com o que está na memória |
+| Corpos checados de novo por edição | 1,4 em média (25.289 em 18.119 edições) |
+| Funções rebaixadas de novo por edição | 0,6 em média (3.568 em 5.637 edições) |
+| O que hoje percorre o programa inteiro em `reached`, mesmo sem nada mudar | lista e união dos corpos, números, lugares: mais de 10 ms |
+
+Refazer é barato. O caro é tudo o que percorre as 54 mil funções, e a causa principal é o número do token: um
+token a mais desloca o de todas as declarações seguintes. Proposta:
+
+- **O texto novo vai para o fim.** A declaração mudada é escrita depois do fim do texto e dos tokens, e o que
+  não mudou guarda o seu número. Uma tabela pequena diz em que ordem os trechos aparecem no arquivo; só a
+  linha e a coluna de uma mensagem precisam dela.
+- **Primeiro, só edições dentro de um corpo.** Mudar uma assinatura, um struct ou uma declaração do arquivo
+  recompila do zero (111 ms em `reached`), até as perguntas da seção 3 mostrarem que não é preciso.
+- **O grafo só se fecha de novo se mudou o que os outros leem do corpo**: se para, se falha, o que escreve, que
+  vistas guarda.
+
+| | Parte | Fecha quando |
+|---|---|---|
+| 6c.1 | Trecho novo no fim, com a tabela de ordem | as mensagens saem iguais às do zero, linha e coluna incluídas, em toda edição sorteada |
+| 6c.2 | Checar só o corpo mudado, com as mensagens guardadas por corpo | igual ao zero, e menos de 1 ms em `reached` |
+| 6c.3 | Trocar no grafo só a parte desse corpo | igual ao zero, também quando o efeito do corpo muda |
+| 6c.4 | Rebaixar e codificar só o que mudou | os mesmos bytes por função, fora o lugar; tudo em menos de 2 ms |
+
+O juiz é o de sempre: um processo aberto recebe a edição, outro compila do zero, e os dois têm de responder igual.
+
 ## 8. Decisões do dono
 
 Em 23/12/2026:
