@@ -4782,33 +4782,27 @@ static void write_error(Lw *w, Val v, Sink sk)
     const ModuleSet *ms = typed_set(w->t);
     for (uint32_t u = 0; u < ms->mods.len; u++)
     {
-        const Scope *sc = ms->mods.data[u]->r.scope;
-        for (uint32_t b = 0; sc && sc->buckets && b <= sc->mask; b++)
+        const Resolver *r = &ms->mods.data[u]->r; // (in the order they are written)
+        for (uint32_t i = 0; i < r->syms.len; i++)
         {
-            for (Sym *s = sc->buckets[b]; s; s = s->next)
+            Sym *o = r->syms.data[i];
+            if (o->kind != SYM_CONST || o->owner || typed_value_type(w->t, o) != T_ERROR)
             {
-                for (Sym *o = s; o; o = o->next_overload)
-                {
-                    if (o->kind != SYM_CONST || o->owner || typed_value_type(w->t, o) != T_ERROR)
-                    {
-                        continue;
-                    }
-                    uint64_t id = typed_error_id(w->t, o);
-                    if (id <= 7) // a panic: above
-                    {
-                        continue;
-                    }
-                    char name[96];
-                    snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
-                    Label next;
-                    label_init(&next);
-                    branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0,
-                           &next);
-                    write_text(w, name, sk);
-                    jump(w, &end);
-                    place(w, &next);
-                }
+                continue;
             }
+            uint64_t id = typed_error_id(w->t, o);
+            if (id <= 7) // a panic: above
+            {
+                continue;
+            }
+            char name[96];
+            snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
+            Label next;
+            label_init(&next);
+            branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0, &next);
+            write_text(w, name, sk);
+            jump(w, &end);
+            place(w, &next);
         }
     }
     write_text(w, "error ", sk);
