@@ -14,9 +14,9 @@
 
 typedef struct
 {
-    uint32_t funcs;   // functions lowered (those main reaches)
+    uint32_t funcs;   // functions of the program: those main reaches, and the init function
     uint32_t insts;   // MIR instructions of the whole program, at the end
-    uint32_t reached; // functions the reach pass found before lowering
+    uint32_t reached; // functions main reaches
     Sym *const *syms; // the function of each index of the program (NULL: the init function); --audit reads it
 } LowerStats;
 

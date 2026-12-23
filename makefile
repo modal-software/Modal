@@ -62,7 +62,7 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 
 # v3 (docs/v3.md): the compiler rewritten in C, built beside v2 as ./modal3 until it replaces it.
 # tools/ and tests/ have their own main; mir/stencils_v3.c is generated stencil source for clang.
-TEAR_SRCS = ./src/tear/tear.c ./src/tear/green.c
+TEAR_SRCS = ./src/tear/tear.c ./src/tear/grow.c ./src/tear/green.c
 V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c)) $(TEAR_SRCS)
 V3_HDRS = $(wildcard ./src/tear/*.h ./src/v3/*/*.h ./src/v3/defs/*.def)
 V3_CFLAGS = -Wall -Wextra -Werror -O2 -g -std=c17 -I src -D_GNU_SOURCE

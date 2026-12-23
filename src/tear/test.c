@@ -5,10 +5,12 @@
 #endif
 #include "tear/tear.h"
 
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct
@@ -29,6 +31,164 @@ static void job(void *ctx, uint32_t i, uint32_t worker)
     }
     c->ran[i]++;
     c->out[i] = h;
+}
+
+// ---- jobs that find jobs ------------------------------------------------------------------------
+//
+// Node i leads to some others, and many lead to the same one: each that the first leads to runs
+// once, and no other does.
+enum
+{
+    FOUND = 20000,
+    MEET = 0, // branches that meet again
+    CHAIN,    // each leads to the next
+    STAR      // the first leads to all, and ends after them: a long job, that keeps nobody waiting
+};
+
+typedef struct
+{
+    _Atomic uint32_t asked;
+    uint32_t i, runs, reached; // (reached: by a walk of one thread)
+    uint64_t value;
+} Found;
+
+static Found found[FOUND];
+static uint32_t found_n, found_shape;
+static _Atomic uint32_t found_ran;
+static int found_others, found_late; // others run too; the first waited for them in vain, or so
+
+static uint32_t leads_to(uint32_t i, uint32_t *to)
+{
+    uint32_t n = 0;
+    if (found_shape == MEET)
+    {
+        to[n++] = 2 * i + 1;
+        to[n++] = 2 * i + 2;
+        to[n++] = i % 3 ? i / 2 : i * 5 + 7;
+        to[n++] = i % 11 ? i : (i * 31 + 5) % found_n;
+    }
+    else if (found_shape == CHAIN)
+    {
+        to[n++] = i + 1;
+    }
+    for (uint32_t k = 1; found_shape == STAR && i == 0 && k < found_n; k++)
+    {
+        to[n++] = k;
+    }
+    uint32_t in = 0;
+    for (uint32_t k = 0; k < n; k++)
+    {
+        to[in] = to[k];
+        in += to[k] < found_n && to[k] % 13 != 12; // (some are never led to)
+    }
+    return in;
+}
+
+static void found_one(TearGrow *g, Found *f, uint32_t worker)
+{
+    uint32_t few[4], *to = found_shape == STAR && !f->i ? malloc(found_n * sizeof(uint32_t)) : few;
+    uint32_t n = leads_to(f->i, to), fresh = 0;
+    void **jobs = calloc(n + 1, sizeof(void *));
+    for (uint32_t k = 0; k < n; k++)
+    {
+        if (!atomic_exchange(&found[to[k]].asked, 1))
+        {
+            jobs[fresh++] = &found[to[k]];
+        }
+    }
+    tear_found(g, worker, jobs, fresh);
+    free(jobs);
+    if (to != few)
+    {
+        free(to);
+        time_t end = time(NULL) + 8;
+        while (found_others && atomic_load(&found_ran) < fresh && !found_late)
+        {
+            sched_yield();
+            found_late = time(NULL) > end;
+        }
+    }
+    uint64_t h = f->i;
+    for (uint32_t k = f->i % 97 == 0 ? 2000 : 8; k; k--)
+    {
+        h = (h ^ h >> 29) * 0xBF58476D1CE4E5B9ull;
+    }
+    f->runs++;
+    f->value = h;
+    atomic_fetch_add(&found_ran, 1);
+}
+
+static void found_job(TearGrow *g, void *ctx, void *const *jobs, uint32_t n, uint32_t worker)
+{
+    const uint32_t *grain = ctx;
+    found_late |= n > *grain; // (never given more than was asked for)
+    for (uint32_t i = 0; i < n; i++)
+    {
+        found_one(g, jobs[i], worker);
+    }
+}
+
+static uint32_t walk_found(void)
+{
+    static uint32_t line[FOUND], to[FOUND];
+    uint32_t end = 1;
+    line[0] = 0;
+    found[0].reached = 1;
+    for (uint32_t at = 0; at < end; at++)
+    {
+        for (uint32_t k = 0, n = leads_to(line[at], to); k < n; k++)
+        {
+            if (!found[to[k]].reached)
+            {
+                found[to[k]].reached = 1;
+                line[end++] = to[k];
+            }
+        }
+    }
+    return end;
+}
+
+static int grow(int *runs)
+{
+    static const uint32_t sizes[] = {1, 2, 3, 40, 1000, FOUND};
+    int bad = 0;
+    for (uint32_t w = 1; w <= 9; w++)
+    {
+        Tear *t = tear_open(w);
+        for (found_shape = MEET; found_shape <= STAR; found_shape++)
+        {
+            for (uint32_t s = 0; s < sizeof(sizes) / sizeof(*sizes); s++, ++*runs)
+            {
+                found_n = sizes[s];
+                memset(found, 0, sizeof found);
+                for (uint32_t i = 0; i < FOUND; i++)
+                {
+                    found[i].i = i;
+                }
+                found[0].asked = 1;
+                found_ran = 0;
+                found_others = w > 1 && found_n > 40;
+                uint32_t want = walk_found();
+                TearGrowStats st;
+                uint32_t grain = w % 3 == 0 ? 1 : w % 3 == 1 ? 16 : TEAR_MAX_GRAIN;
+                tear_grow(t, &found[0], grain, 32, found_job, &grain, &st);
+                bad += st.jobs != want || found_ran != want || st.workers > w || found_late;
+                for (uint32_t i = 0; i < FOUND; i++)
+                {
+                    bad += found[i].runs != found[i].reached;
+                }
+            }
+        }
+        tear_close(t);
+    }
+    Tear *t = tear_open(4); // what is not worth it makes no thread
+    found_shape = CHAIN;
+    memset(found, 0, sizeof found);
+    uint32_t grain = 16;
+    tear_grow(t, &found[0], grain, 32, found_job, &grain, NULL);
+    bad += !getenv("TEAR_JITTER") && tear_stats(t).rounds != 0;
+    tear_close(t);
+    return bad;
 }
 
 // ---- green tasks: a graph found on the way ------------------------------------------------------
@@ -241,10 +401,11 @@ int main(void)
     tear_run(t, 64, 64, job, &c);
     bad += !getenv("TEAR_JITTER") && tear_stats(t).rounds != 0; // (jitter splits even these)
     tear_close(t);
-    int graphs = 0, green_bad = green(&graphs);
-    printf("tear: %d rounds, %d wrong; %d graphs of green tasks, %d wrong\n", runs, bad, graphs,
-           green_bad);
-    bad += green_bad;
+    int grown = 0, grow_bad = grow(&grown), graphs = 0, green_bad = green(&graphs);
+    printf("tear: %d rounds, %d wrong; %d graphs of jobs, %d wrong; "
+           "%d graphs of green tasks, %d wrong\n",
+           runs, bad, grown, grow_bad, graphs, green_bad);
+    bad += grow_bad + green_bad;
     free(c.ran);
     free(c.out);
     return bad != 0;

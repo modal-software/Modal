@@ -253,7 +253,7 @@ static void start_threads(Tear *t)
     t->started = 1;
 }
 
-void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
+int tear_call(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
 {
     grain = grain && !t->jitter ? grain : 1; // (a test: even three jobs are split)
     if (n > grain && t->workers > 1 && !t->started)
@@ -262,12 +262,7 @@ void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
     }
     if (n <= grain || t->workers < 2)
     {
-        for (uint32_t i = 0; i < n; i++)
-        {
-            job(ctx, i, 0);
-        }
-        t->alone += n;
-        return;
+        return 0;
     }
     t->job = job;
     t->ctx = ctx;
@@ -281,6 +276,11 @@ void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
     atomic_store_explicit(&t->running, t->workers - 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&t->epoch, 1, memory_order_release);
     wake_all(&t->epoch);
+    return 1;
+}
+
+void tear_join(Tear *t)
+{
     work(t, 0);
     uint32_t spins = SPINS, left;
     while ((left = atomic_load_explicit(&t->running, memory_order_acquire)))
@@ -295,6 +295,20 @@ void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
             sleep_while(&t->running, left);
         }
     }
+}
+
+void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
+{
+    if (tear_call(t, n, grain, job, ctx))
+    {
+        tear_join(t);
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        job(ctx, i, 0);
+    }
+    t->alone += n;
 }
 
 TearStats tear_stats(const Tear *t)

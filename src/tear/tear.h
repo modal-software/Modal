@@ -35,12 +35,46 @@ uint32_t tear_workers(const Tear *t);
 // Runs jobs 0..n-1 and comes back when all are done. `grain` is how many jobs are worth a trip to
 // shared memory; n <= grain runs here, in order, with nobody woken. Not to be called from a job.
 void tear_run(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx);
+// The same in two halves, for who has work of its own to do meanwhile: tear_call wakes the others
+// and comes back at once (0: there is nobody to wake, or it is not worth it: no job was run);
+// tear_join helps them and waits.
+int tear_call(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx);
+void tear_join(Tear *t);
 
 typedef struct
 {
     uint64_t rounds, jobs, splits; // rounds that woke the others, jobs run, ranges taken from another
 } TearStats;
 TearStats tear_stats(const Tear *t);
+
+// ---- jobs that find jobs (grow.c) ---------------------------------------------------------------
+//
+// These never wait either, and rules 1 and 2 hold for them. But how many they are is not known at
+// first: one leads to others (a function names those it calls), and each may lead to more.
+//
+//   1. two jobs may find the same one: it is added by who claims it first, in a table of the
+//      caller's (an exchange), so it runs once;
+//   2. the order they are found and run in is anybody's, so none has a number while they run. The
+//      numbers are given after, walking from the first through what each one found.
+
+typedef struct TearGrow TearGrow;
+#define TEAR_MAX_GRAIN 64
+// It is given n of the worker's jobs together: it may take each step for all before the next one.
+typedef void TearGrowJob(TearGrow *g, void *ctx, void *const *jobs, uint32_t n, uint32_t worker);
+
+typedef struct
+{
+    uint64_t jobs, thefts; // jobs run, times a worker took half of another's list
+    uint32_t workers;      // how many ran any
+} TearGrowStats;
+
+// Runs `first` and all it leads to, up to `grain` at a time, and comes back when all are done. The
+// other workers are called once more than `worth` jobs are found and not run. Not to be called from
+// a job.
+void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob *run, void *ctx,
+               TearGrowStats *stats);
+// From a job: these are to be run too (the array is not kept).
+void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n);
 
 // ---- green tasks (green.c): work that waits -----------------------------------------------------
 //
