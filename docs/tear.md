@@ -21,6 +21,7 @@ Consequência: a saída tem os mesmos bytes com qualquer número de operários e
 
 | Etapa | Obra | O que é da obra | União, em série |
 |---|---|---|---|
+| Leitura e análise | um arquivo (tarefa verde) | texto, tokens, árvore | declarar, na ordem dos `import` |
 | Ordem dos corpos | uma declaração | a lista do que ela chama | percurso em profundidade |
 | Função feita por tipo? | uma função | a resposta no símbolo dela | as que são, uma a uma |
 | Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
@@ -49,6 +50,18 @@ ordem da próxima rodada é a ordem em que a união adotou.
   tipo de um valor), então a união junta os dois na ordem em que nasceram.
 - A árvore de uma função genérica é de todas as especializações dela. Quem checa uma e precisa
   escrever na árvore desiste. Num corpo comum a escrita vai para um diário, que a desistência desfaz.
+
+### Obras que esperam
+
+Ler um arquivo é esperar o disco, e uma obra comum que espera prende um núcleo. Para isso há as tarefas
+verdes (`src/tear/green.c`): cada uma tem a sua pilha, e quem espera dá lugar a outra. Na v3 elas leem e
+analisam os arquivos adiante; a declaração continua na ordem dos `import`.
+
+### O que é de cada um fica perto dele
+
+As capturas de um literal eram achadas relendo a lista de todas as capturas do programa. Com 6.000
+literais isso era metade do tempo do rebaixamento. Agora cada literal tem a corrente das suas, e o
+rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias medidas).
 
 ## Como se prova
 
@@ -125,7 +138,7 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 
 ## O que falta
 
-- **Leitura e análise dos arquivos** e a ligação dos módulos continuam em série.
+- **A ligação dos módulos** continua em série.
 - **Em `reached`, com 4 operários, cerca de um quarto do tempo ainda é em série**, e mais da metade
   dele é ler o arquivo. O grafo de chamadas e o plano de pilha são em série, mas somam 3 ms.
 - **Funções literais, uniões de resultado e structs de funções de tipo**: podem seguir a regra 4, como as

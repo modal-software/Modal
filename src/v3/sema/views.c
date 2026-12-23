@@ -51,7 +51,6 @@ static int vw_carries(Ck *c, TypeId t)
             return 1;
         }
         fact_keep(c, st, FACT_CARRIES, 1); // (one that holds itself by value: an error of its own)
-        Mod *home = mod_at(c->ms, st->unit);
         int carries = 0, known = 1;
         for (const Node *m = st->decl->StructDecl.members; m && !carries; m = m->next)
         {
@@ -59,7 +58,7 @@ static int vw_carries(Ck *c, TypeId t)
             {
                 continue;
             }
-            TypeId ft = resolve_type(c, home, m->FieldDecl.type, st, 0);
+            TypeId ft = member_type(c, st, m);
             TypeKind k = type_kind(ts, ft);
             known &= k != T_NONE;
             carries = k == T_NONE || k == T_EXTERN || k == T_FUNC || vw_carries(c, ft);
@@ -91,14 +90,13 @@ int holds_array(Ck *c, TypeId t)
     {
         return 0;
     }
-    Mod *home = mod_at(c->ms, st->unit);
     for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
     {
         if (m->kind != AST_FieldDecl)
         {
             continue;
         }
-        TypeId ft = resolve_type(c, home, m->FieldDecl.type, st, 0);
+        TypeId ft = member_type(c, st, m);
         if (type_kind(ts, ft) == T_ARRAY ||
             (type_kind(ts, ft) == T_STRUCT && type_symbol(ts, ft) != st && holds_array(c, ft)))
         {

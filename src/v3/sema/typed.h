@@ -108,6 +108,8 @@ void typed_leave(const Typed *t, TypedMark mark);
 TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok);
 int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param);
 TypeId typed_ret_type(const Typed *t, Sym *fn);
+// A function as a value reads: `function span.width(): i32`. 0: a generic, which has no one signature.
+size_t typed_fn_text(const Typed *t, Sym *fn, char *buf, size_t cap);
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);
 TypeId typed_value_type(const Typed *t, Sym *s); // a field or a module-level value
 TypeId typed_resolve(const Typed *t, const Mod *home, const Node *type_node, Sym *owner);

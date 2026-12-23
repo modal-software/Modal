@@ -3,6 +3,7 @@
 
 #include "v3/sema/check_int.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 struct Typed
@@ -313,7 +314,7 @@ TypeId typed_field_type(const Typed *t, Sym *st, uint32_t index)
     {
         if (m->kind == AST_FieldDecl && i++ == index)
         {
-            return resolve_type(t->c, mod_at(t->c->ms, st->unit), m->FieldDecl.type, st, 0);
+            return member_type(t->c, st, m);
         }
     }
     return T_NONE;
@@ -499,4 +500,28 @@ Sym *typed_body(const Typed *t, const Node *n)
 Sym *typed_body_field(const Typed *t, TypeId type)
 {
     return body_field(t->c, type);
+}
+
+size_t typed_fn_text(const Typed *t, Sym *fn, char *buf, size_t cap)
+{
+    if (typed_fn_is_generic(t, fn))
+    {
+        return 0;
+    }
+    char type[128];
+    size_t n = (size_t)snprintf(buf, cap, "function %.*s%s%.*s(", fn->owner ? (int)fn->owner->len : 0,
+                                fn->owner ? fn->owner->name : "", fn->owner ? "." : "", (int)fn->len, fn->name);
+    const Node *params = typed_fn_params(t, fn);
+    for (const Node *p = params; p && n < cap; p = p->next)
+    {
+        n += (size_t)snprintf(buf + n, cap - n, "%s%s", p == params ? "" : ", ",
+                              type_str(&t->c->ts, typed_param_type(t, fn, p), type, sizeof(type)));
+    }
+    TypeId ret = typed_ret_type(t, fn);
+    if (n < cap)
+    {
+        n += ret == T_VOID || ret == T_NIL ? (size_t)snprintf(buf + n, cap - n, ")")
+                           : (size_t)snprintf(buf + n, cap - n, "): %s", type_str(&t->c->ts, ret, type, sizeof(type)));
+    }
+    return n < cap ? n : 0;
 }

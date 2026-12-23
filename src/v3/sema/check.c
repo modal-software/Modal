@@ -1063,7 +1063,9 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         if (k == NAME_SYMBOL || k == NAME_MEMBER)
         {
             Sym *target = resolve_target(c, s);
-            t = is_alias(c, s)                         ? alias_type(c, s)
+            TypeId bound = bound_type(c, c->m, arg->tok); // `sizeof(T)`: what T is in this one
+            t = bound != T_NONE                        ? bound
+                : is_alias(c, s)                       ? alias_type(c, s)
                 : target && target->kind == SYM_STRUCT ? type_sym(&c->ts, T_STRUCT, target)
                                                        : check_expr(c, arg);
         }
@@ -1176,6 +1178,7 @@ static TypeId check_load(Ck *c, Node *call, uint32_t at)
         TypeId vt;
         NameKind k = find_name(c, tn->tok, &s, &vt);
         t = prim_type(c->m, tn->tok);
+        t = t == T_NONE ? bound_type(c, c->m, tn->tok) : t; // `load(T, p, 0)`: what T is in this one
         if (t == T_NONE && (k == NAME_SYMBOL || k == NAME_MEMBER))
         {
             Sym *target = resolve_target(c, s);

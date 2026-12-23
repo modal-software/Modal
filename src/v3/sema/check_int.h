@@ -328,7 +328,9 @@ uint64_t error_id(Ck *c, const Sym *s); // the number of an error's name: unique
 // ---- slices, a struct's body, `==` of structs, the types that own memory (slices.c)
 int type_owns(Ck *c,
               TypeId t); // R54: a struct holding a writable slice, or one that does, or an array
+#define SYM_ID_UNION 0x800000u // from here on: the unions results made, and their fields (unions.c)
 Sym *field_of_decl(Ck *c, Sym *st, const Node *decl);
+TypeId member_type(Ck *c, Sym *st, const Node *decl);
 Sym *body_field(Ck *c, TypeId t); // the nameless field of a struct (or of what a pointer points to)
 TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the fact kept on parent
 void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared);
