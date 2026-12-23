@@ -487,6 +487,7 @@ Em 23/12/2026:
   já existe (`u64 fat(u64 k): ...`), sem sintaxe nova. Avaliar os valores fica só para sugerir o tipo na mensagem.
   Feito na v3.
 
+- **Código em inglês**: nomes, comentários e arquivos. Nada de português no código.
 - **Memória**: nenhum controle implícito por agora. Toda memória tem dono e um ponto escrito em que é solta.
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
