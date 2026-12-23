@@ -26,6 +26,8 @@ a separação é conferida por comando, e a pasta pode virar outro repositório 
 5. **Uma obra começa sem nada da anterior.** Quais obras um operário faz, e em que ordem, muda a cada
    execução. O que ele guarda entre duas só pode ser memória a reusar, nunca um valor, nem quando a
    anterior parou no meio.
+6. **Uma obra não pergunta o que depende das outras: anota a pergunta.** Quem responde é a etapa
+   seguinte, uma vez, com tudo pronto. Perguntar no meio custa caro e dá uma resposta que muda com a ordem.
 
 Duas obras podem querer a mesma coisa. Há dois jeitos, e a v3 usa os dois:
 
@@ -66,6 +68,7 @@ flowchart LR
         corpos["checar cada corpo"] --> uniao["dar números aos que terminaram<br/>EM SÉRIE"]
         uniao --> sozinhos["checar os que desistiram<br/>EM SÉRIE"]
         sozinhos -. "especializações criadas" .-> corpos
+        sozinhos --> respostas["fechar o grafo de chamadas<br/>e responder o que os corpos anotaram<br/>EM SÉRIE"]
     end
     subgraph B["Fundo: obras que acham obras, e rodada"]
         alcance["alcançar uma função<br/>e rebaixá-la"] -. "funções achadas" .-> alcance
@@ -74,7 +77,7 @@ flowchart LR
         grafo --> escrever["escrever o C de cada função"]
     end
     ligar ==> corpos
-    sozinhos ==> alcance
+    respostas ==> alcance
 ```
 
 Cada caixa EM SÉRIE e cada seta grossa é uma parede: todos os núcleos esperam por ela. Dentro da frente
@@ -99,12 +102,9 @@ Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma funç�
 uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**. A união junta
 primeiro todos os que terminaram, na ordem do arquivo, e depois checa os que desistiram, um a um. A
 desistência depende só do que estava congelado, então são sempre os mesmos corpos.
-`MODAL3_JOBS_WHY=1` diz a linha de cada uma. Em `examples` e nos programas de teste são 283 de 2.169
-corpos (13%): 145 para relatar um erro, 40 para criar uma função literal, 27 uma união de resultado e
+`MODAL3_JOBS_WHY=1` diz a linha de cada uma. Em `examples` e nos programas de teste são 263 de 2.273
+corpos (12%): 146 para relatar um erro, 43 para criar uma função literal, 27 uma união de resultado e
 18 a struct de uma função de tipo.
-
-Perguntar ao grafo de chamadas o que outra função pode fazer também é desistir (`fx_close`): o grafo
-de uma obra só tem o corpo dela. Sem isso, `b, f := add(1, 2)` era tido como capaz de falhar.
 
 **Só quem desistiu precisa de ordem**, porque só ele pergunta o que os outros fazem. Se dois ou mais
 desistem no mesmo arquivo, cada um vem depois dos que chama. Achar essa ordem é ler as chamadas do
@@ -112,9 +112,29 @@ arquivo inteiro, e custava 6,4 dos 160 ms mesmo quando ninguém desistia. Duas c
 
 - Com `--sig` e `--audit` a ordem das chamadas vale para todos os corpos: o que eles criam é listado na
   ordem em que nasce, e a v2 lista nessa.
-- Entre funções que se chamam em círculo, quem desistiu sabe mais do que antes. Duas funções iguais podiam
-  ter o aviso «sempre nil» numa e não na outra, conforme a que vinha primeiro; agora têm nas duas. Em 2.100
-  programas sorteados com círculos, os que a v2 e a v3 aceitavam deram o mesmo C.
+- Entre funções que se chamam em círculo, quem desistiu conhece mais tipos de resultado do que antes. Em
+  2.100 programas sorteados com círculos, os que a v2 e a v3 aceitavam deram o mesmo C.
+
+### Perguntas ao grafo de chamadas
+
+`x, e := f()` pergunta duas coisas: `e` pode vir diferente de nil? E, se ninguém lê `e`, a função que chama
+pode parar o programa? As duas dependem de tudo o que `f` alcança. O corpo anota a pergunta (`fx_nil`), e
+`fx_finish` fecha o grafo uma vez, depois do último corpo, e responde a todas. A segunda vira um sinal na
+chamada: se algo volta de `f`, quem chama ganha `panic.unhandled`, e o fecho leva isso adiante como
+qualquer outro pânico.
+
+Antes a resposta saía no meio da checagem, como na v2. Eram quatro defeitos com a mesma causa:
+
+- **Custo.** Cada pergunta fechava o grafo inteiro de novo: tempo e memória cresciam com o quadrado do
+  programa, e um com 8.000 funções que tratam o erro de outra não compilava.
+- **Aviso que faltava.** Se `f` usa uma função feita por tipo, que só é checada no fim, «sempre nil» não
+  saía, e a função que chama ficava com um `panic.unhandled` que nunca acontece.
+- **Aviso falso.** Uma função literal pergunta por `g`, e `g` chama a função de fora, que ainda não foi
+  checada até a divisão dela: «`g` não falha nem entra em pânico». A v2 tem este também.
+- **Corpos largados.** Quem perguntava desistia e era feito de novo, em série.
+
+Os avisos agora saem depois dos erros dos corpos, junto com os de `if e { … }`, que já eram respondidos
+no fim.
 
 ### Arquivo grande em pedaços
 
@@ -184,6 +204,13 @@ rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias me
   testes: o `out` de uma função ficava para a seguinte do mesmo lote, e o programa podia sair com uma
   função a mais, conforme a ordem. Os programas do repositório são pequenos demais para um lote misturar
   funções tão diferentes. Este vê o defeito em 6 de 300 programas.
+- `src/v3/tests/errors_diff.py`: o que pode voltar de cada função, contra um modelo escrito em Python. A
+  v2 não serve de juiz sozinha, porque a resposta dela muda com a ordem; ela só é ouvida nos programas sem
+  recursão, sem função feita por tipo e de um arquivo só. São sorteados arquivos que se importam em
+  círculo, recursões, saltos, literais e erros que ninguém lê. A versão anterior erra em 177 de 300
+  programas. Catorze falhas plantadas, dez vistas; das outras, três só importam em programa com erro, e a
+  última é a guarda que cala os corpos da std. Além disso, um binário de teste refez cada fecho por força
+  bruta: 1.628 fechos, 36.467 funções, todos iguais.
 - **Falhas plantadas.** Doze no corte: as oito que mudam a saída são vistas por um dos dois testes acima, e
   as outras quatro só fazem o arquivo ser refeito inteiro. No motor, `make tear` vê todas as plantadas em
   `grow.c` e em `tear_drop`, menos uma, que é corrida e quem vê é o ThreadSanitizer.
@@ -289,6 +316,13 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 - **Uma função por vez** no alcance com rebaixamento, sem lotes: perdia 3,5% com 1 operário.
 - **Pedir a memória antes** (prefetch) na numeração: de −0,2 a +0,5 ms, ruído.
 - **Páginas de 4 KB** para a lista final de tokens: nenhum ganho no total.
+- **Perguntar só à parte do grafo que a pergunta alcança**, guardando o que já é definitivo. O tempo deixa
+  de ser quadrático, mas a resposta continua a depender da ordem, e quem pergunta continua a desistir: 22 ms
+  em 4.000 funções, contra 13 com a pergunta anotada.
+- **Segunda rodada para os corpos que perguntaram ao grafo**: 30,2 contra 34,7 ms no protótipo do estudo.
+  Ninguém mais pergunta no meio.
+- **União da checagem como soma e cópia**: 2,8 contra 3,8 ms com 4 operários, mas 5,7 contra 4,2 com 1
+  (protótipo do estudo).
 
 ## O que falta
 
@@ -298,7 +332,7 @@ o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/t
 | Em série | ms | O que fazer |
 |---|---|---|
 | numerar e dar lugar às funções | 4,0 | numerar pelo lugar da declaração, em vez de percorrer o grafo |
-| números depois da checagem | 3,7 | a obra já escreve o número final; a união vira soma e cópia |
+| números depois da checagem | 3,7 | fazer como soma e cópia foi medido e não compensa |
 | adiantar corpos, std, ligar, lista dos corpos, ciclos do grafo, plano de pilha, resto | 11 | |
 
 - **Funções literais, uniões de resultado e structs de funções de tipo** ainda fazem o corpo desistir.

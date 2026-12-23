@@ -546,6 +546,7 @@ enum
     EE_PANICS = 2, // its panics go up too (the call is not a boundary)
     EE_CALLS = 4,  // a call (every one: what the callee uses, it uses)
     EE_GROWS = 8,  // not the caller's last act: in a recursion, the stack grows (panic.stack)
+    EE_UNREAD = 16 // nobody reads the error it gives: one that comes back stops the program
 };
 enum
 {
@@ -607,7 +608,10 @@ int fx_returns(const Ck *c, const Sym *fn);  // it always comes back: no panic g
 const char *fx_names_of(int fx);             // "prints, error" or "none"
 const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
 
-// `if e { ... }` on the error of `f`'s call: checked against f's set when the last body is checked.
+// Asked by a body and answered when the last one is checked. `n, e := f()`, where f says it cannot
+// fail: is e always nil? (`tok`: e; unread: nobody reads it, so one that comes stops the program.)
+void fx_nil(Ck *c, uint32_t tok, Sym *callee, int unread);
+// `if e { ... }` on the error of `f`'s call: do its arms take all that can come back?
 void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
 void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);
 int fx_domain_limit(Ck *c, uint32_t domain); // what its limit in build.modal allows (FX_ bits), -1: none

@@ -5,6 +5,9 @@
 // the errors of a function (here), what it writes through its parameters (forks.c) and what its
 // result views (views_finish.c). The graph is built once and kept in the Fx of the checker.
 //
+// A body reads none of it: what it would see depends on which others were checked before. What it
+// asks (fx_nil, fx_match) it notes too, and fx_finish answers.
+//
 // A function is a number (Sym.fx - 1), made when it is first named. Edges and returned errors are
 // kept in the order they were noted, and read as lists by function (a counting sort), so the walk
 // of a function's errors finds them in the order of the text, as the messages show them.
@@ -26,6 +29,7 @@ enum
     FXC_STD = 2,      // ... and one of those is std's
     FXC_ANY = 4,
     FXC_GLOBALS = 8, // it, or a function it reaches, uses a mutable module variable
+    FXC_FAILS = 16,  // an error comes up from it: one of its own, or of a function it calls
 };
 
 typedef struct
@@ -58,6 +62,14 @@ typedef struct
     uint64_t taken[32];
 } FxMatch;
 
+// `n, e := f()`: is e always nil?
+typedef struct
+{
+    Mod *m;
+    uint32_t tok; // e
+    Sym *callee;
+} FxNil;
+
 typedef struct
 {
     const Node *define;
@@ -88,6 +100,7 @@ struct Fx
     VEC(FxEdge) edges;
     VEC(FxId) ids;
     VEC(FxMatch) matches;
+    VEC(FxNil) nils;
     VEC(FxLate) late;
     VEC(FxArena) arenas;
     VEC(FxWhere) where;
@@ -270,9 +283,10 @@ struct FxLog
     const FxEdge *edges;
     const FxId *ids;
     const FxMatch *matches;
+    const FxNil *nils;
     const FxArena *arenas;
     const FxWhere *where;
-    uint32_t nfns, nedges, nids, nmatches, narenas, nwhere;
+    uint32_t nfns, nedges, nids, nmatches, nnils, narenas, nwhere;
 };
 
 const FxLog *fx_take(Ck *c)
@@ -280,11 +294,13 @@ const FxLog *fx_take(Ck *c)
     const Fx *x = fx_of(c);
     FxLog *l = REGION_NEW(CHECK, FxLog, 1);
     *l = (FxLog){.nfns = x->fns.len, .nedges = x->edges.len, .nids = x->ids.len,
-                 .nmatches = x->matches.len, .narenas = x->arenas.len, .nwhere = x->where.len};
+                 .nmatches = x->matches.len, .nnils = x->nils.len, .narenas = x->arenas.len,
+                 .nwhere = x->where.len};
     l->fns = VEC_COPY(CHECK, &x->fns);
     l->edges = VEC_COPY(CHECK, &x->edges);
     l->ids = VEC_COPY(CHECK, &x->ids);
     l->matches = VEC_COPY(CHECK, &x->matches);
+    l->nils = VEC_COPY(CHECK, &x->nils);
     l->arenas = VEC_COPY(CHECK, &x->arenas);
     l->where = VEC_COPY(CHECK, &x->where);
     return l;
@@ -297,7 +313,8 @@ void fx_drop(Ck *c)
     {
         memset(x->slot, 0, x->slots * sizeof(uint32_t));
     }
-    x->fns.len = x->edges.len = x->ids.len = x->matches.len = x->arenas.len = x->where.len = 0;
+    x->fns.len = x->edges.len = x->ids.len = x->where.len = 0;
+    x->matches.len = x->nils.len = x->arenas.len = 0;
 }
 
 uint32_t *fx_join(Ck *c, const FxLog *l)
@@ -333,6 +350,11 @@ uint32_t *fx_join(Ck *c, const FxLog *l)
     {
         VEC_PUSH(CHECK, &x->matches, l->matches[i]);
         x->matches.data[x->matches.len - 1].callee = spec_now(c, l->matches[i].callee);
+    }
+    for (uint32_t i = 0; i < l->nnils; i++)
+    {
+        const FxNil *q = &l->nils[i];
+        VEC_PUSH(CHECK, &x->nils, ((FxNil){q->m, q->tok, spec_now(c, q->callee)}));
     }
     for (uint32_t i = 0; i < l->narenas; i++)
     {
@@ -517,8 +539,9 @@ int fx_tail_jumps(Ck *c, const Node *call, Sym *fn)
 // ---- the closure -------------------------------------------------------------------------------
 
 // val[f] |= val[g] for every call of f to g whose flags meet mask: what a function does, its
-// callees do for it. A worklist over the callers; a recursion settles in one pass over its cycle.
-static void close_over(const Fx *x, unsigned mask, uint8_t *val)
+// callees do for it. When it is an error that nobody reads that comes back from g, f gets `unread`.
+// A worklist over the callers; a recursion settles in one pass over its cycle.
+static void close_over(const Fx *x, unsigned mask, uint8_t unread, uint8_t *val)
 {
     uint32_t qcap = x->n + 1, *queue = REGION_NEW(CHECK, uint32_t, qcap), head = 0, tail = 0;
     uint8_t *queued = REGION_ZNEW(CHECK, uint8_t, x->n + 1);
@@ -537,9 +560,10 @@ static void close_over(const Fx *x, unsigned mask, uint8_t *val)
         for (uint32_t r = x->radj[g]; r < x->radj[g + 1]; r++)
         {
             uint32_t f = x->from[r];
-            if ((x->rfl[r] & mask) && (val[f] | val[g]) != val[f])
+            uint8_t up = (uint8_t)((x->rfl[r] & mask ? val[g] : 0) | (x->rfl[r] & EE_UNREAD ? unread : 0));
+            if ((val[f] | up) != val[f])
             {
-                val[f] |= val[g];
+                val[f] |= up;
                 if (!queued[f])
                 {
                     queued[f] = 1;
@@ -610,18 +634,27 @@ static void components(Fx *x)
     }
 }
 
+// Can an error or a panic come back from f?
+static int comes_back(const Fx *x, uint32_t f)
+{
+    return x->panics[f] || (x->val[f] & (FXC_FAILS | FXC_NOTWHOLE));
+}
+
 // The calls as lists by caller and by callee, the returned errors by function, and the closure of
 // every fact over the calls: the panics that come up to a function, the errors it holds that are
 // not known, and whether every function it reaches was checked. Linear in functions and calls;
 // made again only when facts were noted since.
 static void fx_close(Ck *c)
 {
-    ck_alone(c); // (a job's graph is of its body alone: what another one can do is not in it)
     Fx *x = fx_of(c);
     if (x->closed == x->facts)
     {
         return;
     }
+    enum
+    {
+        UNREAD = 1u << (PANIC_UNHANDLED - 1)
+    };
     uint32_t n = x->n = x->fns.len, ne = x->edges.len, ni = x->ids.len;
     x->adj = REGION_ZNEW(CHECK, uint32_t, n + 2);
     x->radj = REGION_ZNEW(CHECK, uint32_t, n + 2);
@@ -675,13 +708,25 @@ static void fx_close(Ck *c)
             x->val[f] |= FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0);
         }
     }
-    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, x->val);
+    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, 0, x->val);
     x->kfx = REGION_ZNEW(CHECK, uint8_t, n + 1);
     for (uint32_t f = 0; f < n; f++)
     {
         x->kfx[f] = x->fns.data[f].own;
     }
-    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, x->kfx);
+    close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, 0, x->kfx);
+    uint8_t *errors = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        errors[f] = (x->fns.data[f].flags & EF_ANY) ? FXC_ANY | FXC_FAILS
+                    : x->idx[f] != x->idx[f + 1]    ? FXC_FAILS
+                                                    : 0;
+    }
+    close_over(x, EE_ERRORS, 0, errors);
+    for (uint32_t f = 0; f < n; f++)
+    {
+        x->val[f] |= errors[f];
+    }
     components(x);
     for (uint32_t f = 0; f < n; f++) // a recursion with a call that stays a call can fill the stack
     {
@@ -693,19 +738,13 @@ static void fx_close(Ck *c)
             {
                 x->panics[f] |= (uint8_t)(1u << (PANIC_STACK - 1));
             }
+            if ((x->fl[e] & EE_UNREAD) && comes_back(x, g))
+            {
+                x->panics[f] |= UNREAD;
+            }
         }
     }
-    close_over(x, EE_PANICS, x->panics);
-    uint8_t *any = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    for (uint32_t f = 0; f < n; f++)
-    {
-        any[f] = (x->fns.data[f].flags & EF_ANY) ? FXC_ANY : 0;
-    }
-    close_over(x, EE_ERRORS, any);
-    for (uint32_t f = 0; f < n; f++)
-    {
-        x->val[f] |= any[f];
-    }
+    close_over(x, EE_PANICS, UNREAD, x->panics);
     x->closed = x->facts;
 }
 
@@ -792,6 +831,45 @@ void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken
         em.taken[em.ntaken++] = taken[k];
     }
     VEC_PUSH(CHECK, &x->matches, em);
+}
+
+// ---- `n, e := f()`, where f says it cannot fail: is e always nil? -----------------------------
+
+void fx_nil(Ck *c, uint32_t tok, Sym *callee, int unread)
+{
+    if (!c->quiet)
+    {
+        VEC_PUSH(CHECK, &fx_of(c)->nils, ((FxNil){c->m, tok, callee}));
+    }
+    fn_number(c, callee); // (outside a function there is no call in the graph)
+    fx_edge(c, callee, unread ? EE_UNREAD : 0);
+}
+
+static void nils_finish(Ck *c)
+{
+    Fx *x = fx_of(c);
+    if (x->nils.len)
+    {
+        fx_close(c);
+    }
+    Mod *saved = c->m;
+    for (uint32_t k = 0; k < x->nils.len; k++)
+    {
+        const FxNil *q = &x->nils.data[k];
+        uint32_t f = q->callee->fx - 1;
+        if (!comes_back(x, f))
+        {
+            c->m = q->m;
+            ck_error(c, DIAG_DEFINE_ALWAYS_NIL, q->tok, ck_text(q->m, q->tok),
+                     ck_text_n(q->callee->name, q->callee->len), NULL, NULL);
+        }
+        if (x->val[f] & FXC_STD)
+        {
+            ck_note_out(c, OUT_ERROR_SETS); // a function of std, whose body is not checked here
+        }
+    }
+    c->m = saved;
+    x->nils.len = 0;
 }
 
 static const char *const panic_names[] = {"division",  "index",  "assert", "anytype",
@@ -1042,6 +1120,7 @@ static void limits_finish(Ck *c)
 void fx_finish(Ck *c)
 {
     arenas_finish(c);
+    nils_finish(c);
     errors_finish(c);
     forks_finish(c);
     views_finish(c);
@@ -1108,6 +1187,17 @@ const char *fx_names_of(int fx)
     return buf;
 }
 
+// Can f stop the program itself: a panic of its own, or an error that comes back to it unread?
+static int stops_itself(const Fx *x, uint32_t f)
+{
+    int stops = x->fns.data[f].panics != 0;
+    for (uint32_t e = x->adj[f]; e < x->adj[f + 1] && !stops; e++)
+    {
+        stops = (x->fl[e] & EE_UNREAD) && comes_back(x, x->to[e]);
+    }
+    return stops;
+}
+
 // The function nearest fn (breadth first over the calls) that has effect fx itself, and the callee of
 // fn the chain goes through (-1: fn has it itself).
 static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through)
@@ -1116,7 +1206,7 @@ static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through
     // effects every call
     unsigned mask = fx == FX_STOPS ? EE_PANICS : fx == FX_ERROR ? EE_ERRORS : EE_CALLS | EE_ERRORS | EE_PANICS;
 #define OWN(h)                                                                                     \
-    (fx == FX_STOPS   ? x->fns.data[h].panics != 0                                                \
+    (fx == FX_STOPS   ? stops_itself(x, h)                                                         \
      : fx == FX_ERROR ? (x->idx[(h) + 1] > x->idx[h] || (x->fns.data[h].flags & EF_ANY))            \
                       : (x->fns.data[h].own & fx) != 0)
     *through = -1;

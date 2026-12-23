@@ -189,23 +189,12 @@ TypeId define_with_error(Ck *c, Node *n, TypeId type)
     {
         arena_note(c, n, value, callee, type);
     }
-    int nothing = 0; // what the call can raise, when it is known already
-    if (callee && value->kind == AST_Call && !fn_fails(callee))
+    int unread = !error_mentioned_later(c, n->Define.second->tok);
+    if (callee && callee->kind == SYM_METHOD && value->kind == AST_Call && !fn_fails(callee))
     {
-        FxSet set;
-        fx_error_set(c, callee, &set);
-        nothing = set.whole && !set.panics && !set.n && !set.any;
-        if (!set.whole && set.std_unseen)
-        {
-            ck_note_out(c, OUT_ERROR_SETS); // a function of std, whose body is not checked here
-        }
+        fx_nil(c, n->Define.second->tok, callee, unread);
     }
-    if (nothing)
-    {
-        ck_error(c, DIAG_DEFINE_ALWAYS_NIL, n->Define.second->tok, second,
-                 ck_text_n(callee->name, callee->len), NULL, NULL);
-    }
-    else if (!error_mentioned_later(c, n->Define.second->tok))
+    else if (unread)
     {
         fx_panic(c, PANIC_UNHANDLED); // an error that reaches it stops the program
     }
