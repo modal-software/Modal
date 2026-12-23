@@ -13,7 +13,7 @@ bad=0 ran=0
 for p in "$tmp"/*.modal; do
     e=${p%.modal}
     [ -f "$e.saida" ] || { echo "README.md: program $(basename "$e") says no output"; bad=1; continue; }
-    for how in "./modal --run" "./modal --backend native --run" "./modal3 --run"; do
+    for how in "./modal --run" "./modal --backend native --run" "./modal3 --run" "./modal3 --backend c --run"; do
         ran=$((ran + 1))
         $how "$p" > "$e.out" 2>&1 || { echo "README.md: program $(basename "$e") failed ($how)"; bad=1; }
         cmp -s "$e.out" "$e.saida" || { echo "README.md: program $(basename "$e") prints something else ($how)"; diff "$e.saida" "$e.out"; bad=1; }

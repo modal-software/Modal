@@ -6,11 +6,11 @@
 # A file is "covered" when `modal3 --check --classify` says nothing it holds is left out
 # (docs/v3.md §7) and the check accepts it. It is "runnable" when v2 accepts it and runs it
 # (`./modal --backend c --run`: no `error [` on its error output). For each covered runnable file
-# the standard output and the exit status of `modal3 --run` are compared with v2's. A program
+# the standard output and the exit status of `modal3 --backend c --run` are compared with v2's. A program
 # that stops (a division by zero, an index out of range) has the status v2 gives it, the output
 # written before it, and (this is also compared) the message with its place.
 #
-# "unsupported" is a construct the lowering does not cover yet: `modal3 --run` says so with a
+# "unsupported" is a construct the lowering does not cover yet: `modal3` says so with a
 # line `modal3: unsupported: <construct>` on its error output and writes nothing; it counts
 # apart, by construct, and is never a difference.
 #
@@ -63,7 +63,7 @@ run_set() {
         grep -a -q '^error \[' "$tmp/o2.err" && continue
         case "$KNOWN_SPLIT" in *" $f "*) known=$((known + 1)); continue;; esac
         n=$((n + 1))
-        timeout 60 "$V3" --run $V3FLAGS "$f" >"$tmp/o3.out" 2>"$tmp/o3.err"; s3=$?
+        timeout 60 "$V3" --backend c --run $V3FLAGS "$f" >"$tmp/o3.out" 2>"$tmp/o3.err"; s3=$?
         why=$(grep -a -m1 '^modal3: unsupported: ' "$tmp/o3.err")
         if [ -n "$why" ]; then
             unsup+=("${why#modal3: unsupported: }")

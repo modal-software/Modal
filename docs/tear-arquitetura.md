@@ -9,7 +9,7 @@ controle que a fila dá. Medido em um Ryzen 3 3200G, 4 núcleos, com `reached.mo
 
 - **Controle.** Quase tudo entre o texto e o código já é obra do motor: 3,55 de 4 núcleos em uso, 10% do
   tempo com um núcleo só. Não é assim em toda ponta (seção 1).
-- **O maior buraco era o compilador C**: 13,4 s de `gcc -O1` depois de 0,15 s de v3. `modal3 --cut` gera o
+- **O maior buraco era o compilador C**: 13,4 s de `gcc -O1` depois de 0,15 s de v3. `modal3 --run` gera o
   código de máquina em obras, na memória: 9,6 ms para as 54.002 funções. O `hello` inteiro, do texto à
   saída, leva 0,52 ms, contra 58.
 - **Um bilhão de linhas em microssegundos não existe** nesta máquina nem em outra parecida: só ler o texto
@@ -19,7 +19,7 @@ controle que a fila dá. Medido em um Ryzen 3 3200G, 4 núcleos, com `reached.mo
 
 ## 1. Onde o motor manda e onde não manda
 
-`python3 src/v3/tools/control.py --flag=--cut ARQUIVO` faz esta tabela para qualquer programa. "Núcleos" é
+`python3 src/v3/tools/control.py --flag=--run ARQUIVO` faz esta tabela para qualquer programa. "Núcleos" é
 a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam.
 
 | Etapa | ms | Núcleos | Só um, ms | Forma |
@@ -42,7 +42,7 @@ a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam.
 | comptime | dentro do corpo que pede | não | uma avaliação longa prende o seu operário |
 | fecho do grafo de chamadas, ciclos, plano de pilha | não | não | 5,2 ms em `specs` |
 | MIR, C, código de máquina | sim | não precisam | |
-| compilador C (`--run`) | não | não | fica fora do motor; `--cut` o dispensa |
+| compilador C (`--backend c --run`) | não | não | fica fora do motor; `--run` o dispensa |
 | `--audit`, `--sig` | não | não | escritos em série, na ordem |
 | o programa que roda | não | não | é o G5 do estudo, decisão do dono |
 
@@ -99,7 +99,7 @@ um entrava em milhares de resultados e não mudava o que nenhum deles faz.
 variáveis, os textos e as mensagens; o número do programa só entra na união. Faltava o lugar. Uma mensagem de
 parada agora guarda o arquivo e a distância em bytes até o começo da função, e a linha só é contada por quem lê a
 mensagem (`MirMsg`, em `mir.h`). Não montar textos que quase nunca são lidos também poupa tempo: no `reached`,
-com 1 operário, 9% dos ciclos com `--cut` e 7% com `--emit-c`. O C gerado é o mesmo. (As tabelas das seções 1 e
+com 1 operário, 9% dos ciclos com `--run` e 7% com `--emit-c`. O C gerado é o mesmo. (As tabelas das seções 1 e
 2 são de antes disso.)
 
 `MODAL3_FACTS=ARQUIVO` escreve o resumo do que a obra de cada função deu, e `src/v3/tests/facts_diff.py` edita
@@ -182,7 +182,8 @@ que a ordem é fixa e o depurador anda em linha reta.
 
 ## 5. O corte, feito
 
-`modal3 --cut ARQUIVO` (`src/v3/mir/cut.c`). Sem compilador C, montador, ligador nem arquivo.
+`modal3 --run ARQUIVO` (`src/v3/mir/cut.c`). Sem compilador C, montador, ligador nem arquivo. `--backend c --run`
+compila pelo C, para um programa que roda por muito tempo. Onde o corte não cobre (arm64), `--run` vai pelo C sozinho.
 
 1. Uma obra por função: cada instrução é o seu stencil de `mir.def`; o que precisa do programa (chamada,
    endereço, saída, parada) é escrito à mão. As chamadas ficam anotadas.
@@ -197,7 +198,7 @@ que a ordem é fixa e o depurador anda em linha reta.
 
 **O preço é o código gerado.** Todo registro é uma posição na memória.
 
-| Programa | `--cut` | `gcc -O1` | `gcc -O2` |
+| Programa | `--run` | `gcc -O1` | `gcc -O2` |
 |---|---|---|---|
 | Collatz até 300 mil | 500 ms | 58 (8,6 vezes) | 51 (9,8) |
 | laço sobre 100 mil `u32`, 200 vezes | 334 ms | 54 (6,2) | 22 (15,4) |
@@ -220,7 +221,7 @@ qualidade do `-O0` do LLVM de 8 a 24 vezes mais rápido que ele, em um passe só
   estava fora da amostra. Uma não era falha. A última (cópia de 2 bytes) não era vista por programa nenhum, e
   agora é, por `copy_sizes.modal`.
 
-**Limites.** Só x86-64. Rodado em Linux; o código prevê macOS, onde nunca foi compilado. Em arm64 ele recusa com uma mensagem. Não
+**Limites.** Só x86-64. Rodado em Linux; o código prevê macOS, onde nunca foi compilado. Em arm64 o programa vai pelo C. Não
 grava executável. Uma função de mais de 1 GB de quadro é recusada.
 
 ## 6. O que outros fazem
@@ -266,7 +267,6 @@ antigo fica um salto. Só vale para rodar enquanto se escreve; o executável ent
 - **Guardar o resultado das obras** (passo 6): troca o mecanismo do cache incremental do estudo.
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
-- **`--cut` como o modo de rodar** enquanto se escreve, no lugar de `--run`.
 - **Stencil ou codificação direta.** O texto da compilação convergente põe a codificação direta como regra e o
   stencil como reserva; `docs/v3.md` §4 diz stencils. O corte seguiu `docs/v3.md`, e a escolha volta no passo 5.
 - **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7).

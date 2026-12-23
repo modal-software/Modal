@@ -97,7 +97,7 @@ não há mais parede entre alcançar e rebaixar.
 | Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
 | Alcance e rebaixamento | uma função | o que ela chama, MIR, textos, variáveis, mensagens | numeração por distância a `main`, posições no programa |
 | Escrita do C | uma função, um bloco de tabela | o seu pedaço de texto | gravar os pedaços em ordem |
-| Código de máquina (`--cut`) | uma função | os seus bytes e as chamadas a preencher | somar os tamanhos; copiar e preencher é outra rodada |
+| Código de máquina (`--run`) | uma função | os seus bytes e as chamadas a preencher | somar os tamanhos; copiar e preencher é outra rodada |
 
 Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma função literal ou a struct de
 uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**. A união junta

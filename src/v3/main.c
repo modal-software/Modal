@@ -134,7 +134,16 @@ static int audit_run(Ck *checked, int fold)
     return 0;
 }
 
-static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int stats)
+// What is done with a program that was checked.
+typedef enum
+{
+    MAKE_C,     // --emit-c: its C, to the standard output
+    RUN_NATIVE, // --run: machine code in memory (cut.c), or the C compiler where that is not covered
+    RUN_C,      // --run --backend c: by the C compiler, for a program that runs for long
+    RUN_VM,     // --vm: by the interpreter
+} Make;
+
+static int emit_and_run(Ck *checked, Make how, int fold, int stats)
 {
     MirProgram prog;
     LowerStats ls = {0};
@@ -153,26 +162,21 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
         fprintf(stderr, "mir: %u functions reached, %u lowered, %u instructions\n", ls.reached,
                 ls.funcs, ls.insts);
     }
-    if (run == 2)
+    if (how == RUN_VM)
     {
         return run_in_vm(&prog);
     }
-    if (run == 3)
+    MirCutStats cs = {0};
+    int result = 0;
+    if (how == RUN_NATIVE && !mir_cut_run(&prog, tear, &result, &cs))
     {
-        MirCutStats cs = {0};
-        int status = 0;
-        if (mir_cut_run(&prog, tear, &status, &cs))
-        {
-            fprintf(stderr, "modal3: unsupported: machine code for this program on this machine\n");
-            return 78;
-        }
         if (stats)
         {
             fprintf(stderr, "cut: %u functions, %zu bytes\n", cs.funcs, cs.bytes);
         }
-        return status & 255;
+        return result & 255;
     }
-    if (!run)
+    if (how == MAKE_C)
     {
         mir_emit_c_program(stdout, &prog, tear);
         ptime_mark("emit_c");
@@ -195,7 +199,6 @@ static int emit_and_run(Ck *checked, const char *c_path, int run, int fold, int 
     }
     mir_emit_c_program(out, &prog, tear);
     fclose(out);
-    (void)c_path;
     snprintf(cmd, sizeof(cmd), "${CC:-cc} -O1 -w -o '%s' '%s'", exe, src);
     int status = system(cmd);
     int code;
@@ -254,10 +257,9 @@ int main(int argc, char **argv)
         AUDIT,
         EMITC,
         RUN,
-        VMRUN,
-        CUT
+        VMRUN
     } mode = CHECK;
-    int classify = 0, fold = 3, stats = 0;
+    int classify = 0, fold = 3, stats = 0, by_c = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
     {
@@ -297,9 +299,10 @@ int main(int argc, char **argv)
         {
             mode = VMRUN;
         }
-        else if (strcmp(argv[i], "--cut") == 0) // (run now: machine code in memory, no C compiler)
+        else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc &&
+                 (strcmp(argv[i + 1], "c") == 0 || strcmp(argv[i + 1], "native") == 0)) // (of --run)
         {
-            mode = CUT;
+            by_c = argv[++i][0] == 'c';
         }
         else if (strcmp(argv[i], "--no-fold") == 0)
         {
@@ -340,7 +343,7 @@ int main(int argc, char **argv)
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN || mode == CUT)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         ptime_mark("start");
@@ -369,9 +372,10 @@ int main(int argc, char **argv)
         {
             return audit_run(checked, fold);
         }
-        if ((mode == EMITC || mode == RUN || mode == VMRUN || mode == CUT) && !diag_status())
+        if ((mode == EMITC || mode == RUN || mode == VMRUN) && !diag_status())
         {
-            return emit_and_run(checked, path, mode == CUT ? 3 : mode == VMRUN ? 2 : mode == RUN, fold, stats);
+            Make how = mode == EMITC ? MAKE_C : mode == VMRUN ? RUN_VM : by_c ? RUN_C : RUN_NATIVE;
+            return emit_and_run(checked, how, fold, stats);
         }
         return diag_status();
     }

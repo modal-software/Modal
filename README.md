@@ -38,7 +38,8 @@ make v3         # ./modal3 (v3)
 ./modal --backend native -o prog arquivo.modal      # um executável, sem montador nem ligador
 ./modal --target arm64-linux -o prog arquivo.modal  # para outra máquina
 ./modal --sig arquivo.modal                         # o contrato deduzido de cada função
-./modal3 --run arquivo.modal                        # o mesmo programa pela v3
+./modal3 --run arquivo.modal                        # pela v3: código de máquina na memória
+./modal3 --backend c --run arquivo.modal            # pela v3 e pelo cc: demora a montar, roda mais rápido
 ```
 
 `./modal --help` lista o resto. A biblioteca padrão é achada ao lado do executável; `MODAL_STD` aponta
@@ -46,8 +47,8 @@ para outra.
 
 ## A linguagem em seis programas
 
-Todos os programas desta página são extraídos e rodados por `make readme`, na v2 em C, na v2 nativa e na
-v3, e a saída é comparada com a que está escrita aqui.
+Todos os programas desta página são extraídos e rodados por `make readme`, na v2 e na v3, em C e em
+código de máquina, e a saída é comparada com a que está escrita aqui.
 
 **1. A posição decide.** O tipo antes do nome diz que o valor muda; depois do nome, que não muda. Fora de
 função, quem calcula é o compilador.
