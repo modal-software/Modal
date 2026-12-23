@@ -333,7 +333,8 @@ several modalities to working with it. fixed-width arrays, 0 to k with T[..], gr
   - Calls whose arguments are all constant are computed while optimizing (native backends).
 - **Not supported in code generation yet,** though the checker accepts them, so the error
   comes late: function values passed or returned (`f := double`, `f(1)` and `a := f(x)`, `a()`
-  work: std.md §13), closures, `==` on strings, pointers and structs.
+  work: std.md §13), closures that leave the function that made them, and, on native and in v3, `==` on
+  references (`==` on strings and structs works on every backend).
 - **`T_EXTERN`:** an indexing expression, a dotted type path (`pkg.T`) and unknown `std`
   members are typed as "anything", so mistakes there are found only by the backend.
 - **Diagnostics:** a syntax error in a deferred body can repeat as "expected '{'" at another

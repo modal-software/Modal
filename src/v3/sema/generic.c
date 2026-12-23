@@ -31,6 +31,7 @@ struct GenericInfo
     const Node *fparam[GEN_PARAMS];
     uint32_t findex[GEN_PARAMS];
     uint8_t applies; // a parameter's type is a type function's struct (`xs: *vec(T)`)
+    uint32_t nmade;  // the specializations of it there are
 };
 
 struct Spec
@@ -41,8 +42,9 @@ struct Spec
     TypeId types[GEN_PARAMS]; // the `T: type` parameters', then the type variables'
     uint32_t lens[GEN_PARAMS]; // the length each `[]T` parameter was made for
     Sym *fns[GEN_PARAMS];    // the function each `function(...)` parameter was given
+    uint32_t hash;           // of all that
+    uint32_t types_before;   // (made in a job) the types its body had made by then: joined before it
     uint32_t depth;          // specializations made inside one another down to this one
-    uint8_t queued;
     uint8_t told;     // a false constant `assert` of its body was reported
     Mod *call_mod;    // the call that made it: where that report is shown
     uint32_t call_tok;
@@ -82,7 +84,18 @@ uint32_t spec_clause(const Ck *c, uint32_t i)
 
 const Spec *spec_of(const Ck *c, const Sym *fn)
 {
-    return fn && fn->spec ? c->specs.data[fn->spec - 1] : NULL;
+    return fn && fn->spec ? spec_by_id(c, fn->spec) : NULL;
+}
+
+const Spec *spec_by_id(const Ck *c, uint32_t id)
+{
+    uint32_t i = id - 1;
+    return i < c->specs.len ? c->specs.data[i] : c->own_specs.data[i - c->specs.len];
+}
+
+Mod *spec_home(const Ck *c, uint32_t id)
+{
+    return spec_by_id(c, id)->home;
 }
 
 // The type of `xs: []T` in a specialization: an array of the length it was made for.
@@ -139,6 +152,16 @@ Sym *spec_function_param(const Spec *sp, const Mod *home, const Node *param)
         }
     }
     return NULL;
+}
+
+uint32_t spec_nfunctions(const Spec *sp)
+{
+    return sp->g->nfn;
+}
+
+Sym *spec_function(const Spec *sp, uint32_t i)
+{
+    return sp->fns[i];
 }
 
 // `xs.len` of `xs: []T` in a specialization: the length it was made for (context.md §64). Read
@@ -337,6 +360,8 @@ int is_std_type(Ck *c, TypeId t)
 }
 
 static GenericInfo *generic_find(Ck *c, Sym *fn);
+static GenericInfo *generic_describe(Ck *c, Sym *fn);
+static GenericInfo *generic_own(Ck *c, Sym *fn);
 
 // Does another parameter, or the result, take the name of the type parameter p as a type? A type
 // only the body uses is a value of std's `type`, the descriptor the call gives.
@@ -358,11 +383,28 @@ GenericInfo *generic_of(Ck *c, Sym *fn)
     {
         return fn->gen >= 2 ? c->generics.data[fn->gen - 2] : NULL;
     }
-    ck_alone(c);
     const Spec *saved = c->binding;
     c->binding = NULL; // (the function as written)
-    GenericInfo *g = generic_find(c, fn);
+    GenericInfo *g = c->job ? generic_own(c, fn) : generic_find(c, fn);
     c->binding = saved;
+    return g;
+}
+
+// In a job: what the signature says is read again by each body that is the first to ask (it is the
+// signature's alone, so it is the same), and kept for the rest of it; the union asks for everybody.
+static GenericInfo *generic_own(Ck *c, Sym *fn)
+{
+    for (uint32_t i = 0; i < c->own_generics.len; i++)
+    {
+        if (c->own_generics.data[i].fn == fn)
+        {
+            return c->own_generics.data[i].g;
+        }
+    }
+    uint32_t at = c->own_generics.len;
+    VEC_PUSH(CHECK, &c->own_generics, ((OwnGeneric){fn, NULL}));
+    GenericInfo *g = generic_describe(c, fn);
+    c->own_generics.data[at].g = g;
     return g;
 }
 
@@ -373,6 +415,10 @@ void generic_ahead(Ck *c, Sym *fn)
     {
         const Spec *saved = c->binding;
         c->binding = NULL;
+        if (c->job && generic_describe(c, fn))
+        {
+            ck_alone(c); // (it goes in the program's list)
+        }
         generic_find(c, fn);
         c->binding = saved;
     }
@@ -390,6 +436,18 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
         return c->generics.data[fn->gen - 2];
     }
     fn->gen = 1;
+    GenericInfo *g = generic_describe(c, fn);
+    if (g)
+    {
+        VEC_PUSH(CHECK, &c->generics, g);
+        fn->gen = 1 + c->generics.len; // 2 + its index
+    }
+    return g;
+}
+
+// What of its signature a call decides. NULL: nothing, or a kind not made here yet.
+static GenericInfo *generic_describe(Ck *c, Sym *fn)
+{
     if (fn->kind != SYM_METHOD || !fn->decl || fn_is_literal(fn) || fn->spec)
     {
         return NULL;
@@ -506,9 +564,6 @@ static GenericInfo *generic_find(Ck *c, Sym *fn)
             return NULL;
         }
     }
-    ck_alone(c); // (the list is everybody's)
-    VEC_PUSH(CHECK, &c->generics, g);
-    fn->gen = 1 + c->generics.len; // 2 + its index
     return g;
 }
 
@@ -555,7 +610,7 @@ TypeId sym_param_type(Ck *c, Sym *fn, const Node *param)
     else if (fn->home_spec != c->spec_id) // a literal given to a specialization: what it knows is
     {                                       // kept where its body is written
         c->spec_id = fn->home_spec;
-        c->binding = fn->home_spec ? c->specs.data[fn->home_spec - 1] : NULL;
+        c->binding = fn->home_spec ? spec_by_id(c, fn->home_spec) : NULL;
     }
     TypeId t = param_type(c, home_of_fn(c, fn), param, fn->owner, 0);
     c->binding = saved;
@@ -676,27 +731,104 @@ static void spec_next_clause(Ck *c, Spec *sp, uint32_t at)
     sp->fn->next_overload = found ? spec_made(c, next, ng, types, lens, fns, at) : NULL;
 }
 
+// What a specialization is made for: one number of it, to look it up by.
+static uint32_t spec_hash(const Sym *fn, const GenericInfo *g, const TypeId *types,
+                          const uint32_t *lens, Sym *const *fns)
+{
+    uint64_t h = (uintptr_t)fn >> 4;
+    for (uint32_t i = 0; i < g->n + g->nvar; i++)
+    {
+        h = (h ^ types[i]) * 0x9E3779B97F4A7C15u;
+    }
+    for (uint32_t i = 0; i < g->nlen; i++)
+    {
+        h = (h ^ lens[i]) * 0x9E3779B97F4A7C15u;
+    }
+    for (uint32_t i = 0; i < g->nfn; i++)
+    {
+        h = (h ^ (uintptr_t)fns[i] >> 4) * 0x9E3779B97F4A7C15u;
+    }
+    return (uint32_t)(h >> 32 ^ h);
+}
+
+static int spec_is(const Spec *s, uint32_t hash, const Sym *fn, const GenericInfo *g,
+                   const TypeId *types, const uint32_t *lens, Sym *const *fns)
+{
+    return s->hash == hash && s->of == fn &&
+           !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
+           !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)) &&
+           !memcmp(s->fns, fns, g->nfn * sizeof(Sym *));
+}
+
+static Spec *spec_find(const Ck *c, uint32_t hash, const Sym *fn, const GenericInfo *g,
+                       const TypeId *types, const uint32_t *lens, Sym *const *fns)
+{
+    uint32_t mask = c->spec_tab_cap - 1;
+    for (uint32_t i = hash & mask; c->spec_tab_cap && c->spec_tab[i]; i = (i + 1) & mask)
+    {
+        Spec *s = c->specs.data[c->spec_tab[i] - 1];
+        if (spec_is(s, hash, fn, g, types, lens, fns))
+        {
+            return s;
+        }
+    }
+    return NULL;
+}
+
+static void spec_tab_put(Ck *c, uint32_t index)
+{
+    uint32_t i = c->specs.data[index]->hash & (c->spec_tab_cap - 1);
+    while (c->spec_tab[i])
+    {
+        i = (i + 1) & (c->spec_tab_cap - 1);
+    }
+    c->spec_tab[i] = index + 1;
+}
+
+// One more specialization of what g describes.
+static void spec_count(Ck *c, const Spec *sp)
+{
+    GenericInfo *g = (GenericInfo *)sp->g;
+    if (g->applies && g->nmade && sp->home->in_std)
+    {
+        // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
+        // types (std/vec.modal:41), which it accepts without --eager (docs/v3.md, 3n)
+        ck_note_out(c, OUT_TYPEFNS);
+    }
+    g->nmade++;
+}
+
+// One more in the list of the program: its number is its place there.
+static void spec_add(Ck *c, Spec *sp)
+{
+    VEC_PUSH(CHECK, &c->specs, sp);
+    sp->fn->spec = c->specs.len;
+    if (2 * c->specs.len > c->spec_tab_cap)
+    {
+        c->spec_tab_cap = c->spec_tab_cap ? 2 * c->spec_tab_cap : 64;
+        c->spec_tab = REGION_ZNEW(CHECK, uint32_t, c->spec_tab_cap);
+        for (uint32_t i = 0; i + 1 < c->specs.len; i++)
+        {
+            spec_tab_put(c, i);
+        }
+    }
+    spec_tab_put(c, c->specs.len - 1);
+}
+
 static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const uint32_t *lens,
                       Sym *const *fns, uint32_t at)
 {
-    for (uint32_t i = 0; i < c->specs.len; i++)
+    uint32_t hash = spec_hash(fn, g, types, lens, fns);
+    Spec *found = spec_find(c, hash, fn, g, types, lens, fns);
+    if (found)
     {
-        Spec *s = c->specs.data[i];
-        if (s->of == fn && !memcmp(s->types, types, (g->n + g->nvar) * sizeof(TypeId)) &&
-            !memcmp(s->lens, lens, g->nlen * sizeof(uint32_t)) &&
-            !memcmp(s->fns, fns, g->nfn * sizeof(Sym *)))
-        {
-            return s->fn;
-        }
+        return found->fn;
     }
-    ck_alone(c);
-    for (uint32_t i = 0; i < c->specs.len && g->applies; i++)
+    for (uint32_t i = 0; i < c->own_specs.len; i++)
     {
-        if (c->specs.data[i]->of == fn && home_of_fn(c, fn)->in_std)
+        if (spec_is(c->own_specs.data[i], hash, fn, g, types, lens, fns))
         {
-            // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
-            // types (std/vec.modal:41), which it accepts without --eager (docs/v3.md, 3n)
-            ck_note_out(c, OUT_TYPEFNS);
+            return c->own_specs.data[i]->fn;
         }
     }
     const Spec *parent = c->binding;
@@ -713,6 +845,7 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     sp->of = fn;
     sp->home = home_of_fn(c, fn);
     sp->g = g;
+    sp->hash = hash;
     sp->depth = depth;
     sp->call_mod = c->m;
     sp->call_tok = at;
@@ -724,12 +857,21 @@ static Sym *spec_made(Ck *c, Sym *fn, GenericInfo *g, const TypeId *types, const
     made->fx = 0;
     made->gen = 1;
     made->generic = 0; // (its bindings are its own)
+    made->tref = 0;
     made->flags |= SYM_F_SPEC;
-    made->spec = c->specs.len + 1;
     made->next = NULL;
     sp->fn = made;
-    VEC_PUSH(CHECK, &c->specs, sp);
-    sp->queued = 1;
+    if (c->job) // (its body's own, with a number of its own, until the union)
+    {
+        sp->types_before = c->ts.types.len - c->ts.shared_types;
+        VEC_PUSH(CHECK, &c->own_specs, sp);
+        made->spec = c->specs.len + c->own_specs.len;
+    }
+    else
+    {
+        spec_add(c, sp);
+        spec_count(c, sp);
+    }
     spec_next_clause(c, sp, at);
     return made;
 }
@@ -1034,20 +1176,78 @@ Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at)
     return ok ? spec_made(c, fn, g, types, lens, fns, at) : NULL;
 }
 
-// Each specialization made, checked once, where its generic is written, after the last body (and
-// the ones made while these are checked).
+Sym *spec_now(const Ck *c, Sym *s)
+{
+    return s && s->spec ? c->specs.data[s->spec - 1]->fn : s;
+}
+
+// In the order the body asked for them: one that a body before it asked for too is that one from
+// here on, by its number (spec_now); another is the program's next.
+void specs_join(Ck *c, Spec *const *own, uint32_t n, const OwnGeneric *asked, uint32_t nasked,
+                TypesJoin *types)
+{
+    for (uint32_t k = 0; k < n; k++)
+    {
+        Spec *sp = own[k];
+        const GenericInfo *g = sp->g;
+        types_join_to(&c->ts, types, sp->types_before);
+        for (uint32_t i = 0; i < g->n + g->nvar; i++)
+        {
+            sp->types[i] = types_joined(types, sp->types[i]);
+        }
+        for (uint32_t i = 0; i < g->nfn; i++)
+        {
+            sp->fns[i] = spec_now(c, sp->fns[i]);
+        }
+        sp->hash = spec_hash(sp->of, g, sp->types, sp->lens, sp->fns);
+        const Spec *found = spec_find(c, sp->hash, sp->of, g, sp->types, sp->lens, sp->fns);
+        if (!found)
+        {
+            spec_add(c, sp);
+            continue;
+        }
+        sp->fn->spec = found->fn->spec;
+        for (uint32_t i = 0; i < types->log->nsyms; i++) // (a type of the body is the function's)
+        {
+            types->syms[i] = types->syms[i] == sp->fn ? found->fn : types->syms[i];
+        }
+    }
+    types_join_to(&c->ts, types, types->log->ntypes);
+    for (uint32_t i = 0; i < nasked; i++)
+    {
+        generic_of(c, asked[i].fn);
+    }
+    for (uint32_t k = 0; k < n; k++)
+    {
+        Spec *sp = own[k];
+        if (c->specs.data[sp->fn->spec - 1] == sp)
+        {
+            sp->g = generic_of(c, sp->of);
+            sp->fn->next_overload = spec_now(c, sp->fn->next_overload);
+            spec_count(c, sp);
+        }
+    }
+}
+
+void spec_check(Ck *c, uint32_t id)
+{
+    const Spec *sp = spec_by_id(c, id);
+    c->spec_id = id;
+    c->binding = sp;
+    check_callable(c, sp->of->decl, sp->of->owner, sp->fn);
+    c->binding = NULL;
+    c->spec_id = 0;
+}
+
+// Each specialization made, checked once, where its generic is written, after the last body: the
+// ones there are are a round, and the ones made while they are checked are the next.
 void specs_drain(Ck *c)
 {
-    for (; c->spec_head < c->specs.len; c->spec_head++)
+    while (c->spec_head < c->specs.len)
     {
-        Spec *sp = c->specs.data[c->spec_head];
-        begin_unit(c, sp->home);
-        c->spec_id = c->spec_head + 1;
-        c->binding = sp;
-        Node *decl = sp->of->decl;
-        check_callable(c, decl, sp->of->owner, sp->fn);
-        c->binding = NULL;
-        c->spec_id = 0;
+        uint32_t from = c->spec_head;
+        c->spec_head = c->specs.len;
+        specs_check(c, from, c->spec_head);
     }
 }
 
@@ -1110,6 +1310,7 @@ void spec_constant_assert(Ck *c, const Node *call, const Sym *fn)
     {
         return;
     }
+    ck_alone(c); // (it is reported: nothing of it is written before)
     ((Spec *)sp)->told = 1;
     const Token *open = ck_tok(c->m, call->Call.callee->tok + 1);
     const Token *close = open->kind == TOK_LPAREN && open->match ? ck_tok(c->m, open->match) : NULL;

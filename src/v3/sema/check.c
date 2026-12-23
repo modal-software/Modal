@@ -140,9 +140,9 @@ static void spec_put(Ck *c, const Node *n, uint32_t spec, uint32_t at)
     c->spec_at[spec_slot(c, n, spec)] = (SpecInfo){n, spec, at};
 }
 
-void ck_info_beside(Ck *c, const Node *n, uint32_t at)
+void ck_info_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at)
 {
-    spec_put(c, n, 0, at);
+    spec_put(c, n, spec, at);
 }
 
 static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
@@ -152,6 +152,15 @@ static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
     {
         return &c->infos[c->spec_at[i].at];
     }
+    if (c->job) // what the bodies of the rounds before left is in the program's table
+    {
+        const Ck *p = job_program(c);
+        uint32_t k = p->spec_cap ? spec_slot(p, n, spec) : 0;
+        if (p->spec_cap && p->spec_at[k].node)
+        {
+            return &c->infos[p->spec_at[k].at];
+        }
+    }
     if (!add)
     {
         return NULL;
@@ -160,7 +169,7 @@ static NodeInfo *spec_info(Ck *c, const Node *n, uint32_t spec, int add)
     spec_put(c, n, spec, at);
     if (c->job)
     {
-        job_beside(c, n, at);
+        job_beside(c, n, spec, at);
     }
     return &c->infos[at];
 }
@@ -1054,7 +1063,9 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
         if (k == NAME_SYMBOL || k == NAME_MEMBER)
         {
             Sym *target = resolve_target(c, s);
-            t = is_alias(c, s)                         ? alias_type(c, s)
+            TypeId bound = bound_type(c, c->m, arg->tok); // `sizeof(T)`: what T is in this one
+            t = bound != T_NONE                        ? bound
+                : is_alias(c, s)                       ? alias_type(c, s)
                 : target && target->kind == SYM_STRUCT ? type_sym(&c->ts, T_STRUCT, target)
                                                        : check_expr(c, arg);
         }
@@ -1167,6 +1178,7 @@ static TypeId check_load(Ck *c, Node *call, uint32_t at)
         TypeId vt;
         NameKind k = find_name(c, tn->tok, &s, &vt);
         t = prim_type(c->m, tn->tok);
+        t = t == T_NONE ? bound_type(c, c->m, tn->tok) : t; // `load(T, p, 0)`: what T is in this one
         if (t == T_NONE && (k == NAME_SYMBOL || k == NAME_MEMBER))
         {
             Sym *target = resolve_target(c, s);
@@ -2017,7 +2029,8 @@ static void fork_method(Ck *c, Node *value, uint32_t lit_tok)
     Sym *m = st ? scope_find(st->members, c->m->unit.src + t->start, t->len) : NULL;
     if (m && m->kind == SYM_METHOD)
     {
-        ck_alone(c); // (the tree is written)
+        job_writes(c, &value->Call.callee, sizeof value->Call.callee);
+        job_writes(c, &value->Call.args, sizeof value->Call.args);
         Node *sel = node_make(AST_Selector, fn->tok, recv, NULL);
         value->Call.callee = sel; // `grow(bytes)` becomes `bytes.grow()`
         value->Call.args = NULL;

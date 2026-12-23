@@ -1,0 +1,29 @@
+-- A result's union with a type variable for a side, made for several types. v2 runs it, but refuses it
+-- with --eager, which the check is compared with: what it prints is written beside it.
+print := import("std").io.print
+T := import("std").T
+text: []u8
+bad: error
+point: struct { i64 x, i64 y }
+
+keep(v: T, k: u64): T, text, error {
+    if k { 0: return v, 1: return bad, _: return "kept" }
+}
+either(v: T, k: u64): T, text { if k { 0: return v, _: return "other" } }
+name(e: error): []u8 { return e.(nil: "ok", bad: "bad", _: "another") }
+
+main(): u8 {
+    a, ea := keep(i32(-5), 0)
+    b, eb := keep(point{ x: 1, y: 2 }, 2)
+    c, ec := keep(point{ x: 8, y: 2 }, 0)
+    d, ed := keep(true, 1)
+    print(name(ea), name(eb), name(ec), name(ed))
+    if a { i32: print(a), text: print(a) }
+    if b { point: print(b.x), text: print(b) }
+    if c { point: print(c.x), text: print(c) }
+    e := either(true, 0)
+    if e { bool: print(e), text: print(e) }
+    f := either(u8(7), 1)
+    if f { u8: print(f), text: print(f) }
+    return 0
+}

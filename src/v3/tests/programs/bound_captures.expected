@@ -1,0 +1,4 @@
+4 101 function add(u64): u64
+bound 4
+bound 0
+8 ok 0 error

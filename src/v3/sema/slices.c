@@ -24,27 +24,26 @@ int type_owns(Ck *c, TypeId t)
         return 0;
     }
     Sym *st = type_symbol(ts, t);
-    if (st->owns)
+    uint8_t known = fact_known(c, st, FACT_OWNS);
+    if (known)
     {
-        return st->owns == 3;
+        return known == 3;
     }
     if (!st->decl)
     {
         return 0;
     }
-    ck_alone(c);
-    st->owns = 1; // (a struct holding itself by value is reported elsewhere)
-    Mod *home = mod_at(c->ms, st->unit);
+    fact_keep(c, st, FACT_OWNS, 1); // (a struct holding itself by value is reported elsewhere)
     int owns = 0;
     for (const Node *m = st->decl->StructDecl.members; m && !owns; m = m->next)
     {
         if (m->kind == AST_FieldDecl && !(m->flags & AST_F_PLACED))
         {
-            TypeId ft = resolve_type(c, home, m->FieldDecl.type, st, 0);
+            TypeId ft = member_type(c, st, m);
             owns = type_kind(ts, ft) == T_DYN_MUT || type_owns(c, ft);
         }
     }
-    st->owns = owns ? 3 : 2;
+    fact_keep(c, st, FACT_OWNS, owns ? 3 : 2);
     return owns;
 }
 
@@ -63,6 +62,17 @@ Sym *field_of_decl(Ck *c, Sym *st, const Node *decl)
         }
     }
     return NULL;
+}
+
+// The type of a struct's member. A side of a result's union was made with its type: read again, the
+// `T` of `f(v: T): T, text` would be a name that says nothing outside of the one it was made in.
+TypeId member_type(Ck *c, Sym *st, const Node *decl)
+{
+    if (st->id >= SYM_ID_UNION && decl->FieldDecl.type->kind != AST_Side)
+    {
+        return field_of_decl(c, st, decl)->vtype;
+    }
+    return resolve_type(c, mod_at(c->ms, st->unit), decl->FieldDecl.type, st, 0);
 }
 
 // A struct's nameless field, its body: of t, a struct or a reference to one. NULL if none.
@@ -231,7 +241,7 @@ TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
         {
             continue;
         }
-        TypeId ft = resolve_type(c, home, m->FieldDecl.type, st, 0);
+        TypeId ft = member_type(c, st, m);
         char inner[200] = "";
         int owns = type_owns(c, ft);
         TypeId bad = owns ? ft : struct_eq_refusal(c, ft, inner, sizeof(inner), owner);

@@ -1,0 +1,23 @@
+-- What v2 gets wrong of a call bound to a name (its C does not build; native reads 0 for a capture): a
+-- literal's captures are as they were at the binding, and an error goes up where the call is made.
+print := import("std").io.print
+fail: error
+
+risky(k: u64): u64, error { if k { 0: return fail, _: return k } }
+tries(k: u64): u64, error {
+    r := risky(k)
+    print("bound", k)
+    return r() + r()
+}
+
+main(): u8 {
+    u64 x = 3
+    add := (y: u64): y + x
+    a := add(1)
+    x = 100
+    print(a(), add(1), a)
+    v, why := tries(4)
+    w, no := tries(0)
+    print(v, why.(nil: "ok", _: "error"), w, no.(nil: "ok", _: "error"))
+    return 0
+}

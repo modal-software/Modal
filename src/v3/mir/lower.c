@@ -104,6 +104,20 @@ typedef struct
     PhiUse *uses;     // the phis that read it
 } RegInfo;
 
+// What a call is given: a register, and the type of the value in memory the callee takes as its own
+// (T_NONE: a number, or memory it only reads).
+typedef struct
+{
+    uint32_t reg;
+    TypeId copy;
+} Given;
+
+typedef struct // `a := f(x)`, then `a()`: f's arguments, as they were at the binding
+{
+    uint32_t n;
+    Given given[];
+} Kept;
+
 typedef struct
 {
     uint32_t tok;
@@ -114,6 +128,9 @@ typedef struct
     uint8_t own;   // its memory is in this function's frame
     uint8_t param; // a parameter (what it is or points to is the caller's)
     Sym *fn;       // a name bound to a function literal (`add := (x: u8): x + 1`): the literal
+    const Sym *cap_of; // a capture: the literal that reads it
+    uint8_t passed;    // only passed on to that literal: its name is of no use here
+    const Kept *kept;  // a call bound to the name: what `a()` gives fn
 } Var;
 
 typedef struct
@@ -147,6 +164,15 @@ struct Trap
     Trap *next;
 };
 
+// The branch of a fork being lowered, when it may stop: where the first failure is kept, and where a
+// failure of this branch goes, for the next one to run.
+typedef struct
+{
+    uint32_t rec; // the register with the address of the record (mir.def, callf)
+    int fails;    // an error can be what it keeps
+    Label done;
+} Branch;
+
 // What a function gives back: a value, or the value beside a word (`T, error`: 0 or the error;
 // `T, nil`: 0 or 1) in a block the caller owns: the value, then the word at `eoff`.
 typedef struct
@@ -174,6 +200,7 @@ typedef struct
     int dead; // what follows cannot run: nothing is emitted
     Label end;
     Trap *traps;
+    Branch *branch; // of a fork, when it may stop (NULL: none)
     Shape sh;              // what this function gives back
     const Node *handled;   // the call whose error the construct around it takes (no going up)
     const Node *guard;     // the call that is a boundary: a stop below comes back as its error
@@ -280,6 +307,7 @@ struct Lw
     // the compiler's own run (lower_comptime): the program is one expression and what it reaches
     int ct;
     const Mod *ct_home;
+    uint64_t fork_text; // how many bytes of a failed branch's message a fork keeps
 };
 
 // ---- stopping at what is not covered ------------------------------------------------------------
@@ -1189,12 +1217,33 @@ static Var *var_find(Lw *w, uint32_t tok)
 {
     for (int i = (int)w->f.vars.len - 1; i >= 0; i--)
     {
-        if (same_tok(w, w->f.m, w->f.vars.data[i].tok, tok))
+        if (!w->f.vars.data[i].passed && same_tok(w, w->f.m, w->f.vars.data[i].tok, tok))
         {
             return &w->f.vars.data[i];
         }
     }
     return NULL;
+}
+
+// The value here of what a literal captures: what this function was given to pass on, or (where the
+// literal is written) the local of that name.
+static Var *var_hidden(Lw *w, const TypedHidden *h)
+{
+    for (uint32_t i = 0; i < w->f.vars.len; i++)
+    {
+        Var *v = &w->f.vars.data[i];
+        if (v->cap_of == h->lit && v->tok == h->tok)
+        {
+            return v;
+        }
+    }
+    return h->lit->unit == w->f.m->id ? var_find(w, h->tok) : NULL;
+}
+
+// A parameter its function was made for (a type, a function): known while compiling, not passed.
+static int param_is_known(const Lw *w, const Sym *fn, const Node *p)
+{
+    return typed_param_is_type(w->t, fn, p) || typed_param_function(w->t, fn, p) != NULL;
 }
 
 static int is_word(Lw *w, uint32_t tok, const char *word)
@@ -1205,7 +1254,7 @@ static int is_word(Lw *w, uint32_t tok, const char *word)
 static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, int mut)
 {
     VEC_PUSH(LOWER, &w->f.vars,
-             ((Var){tok, type, reg, (uint8_t)mem, (uint8_t)mut, (uint8_t)mem, 0, NULL}));
+             ((Var){.tok = tok, .type = type, .reg = reg, .mem = (uint8_t)mem, .mut = (uint8_t)mut, .own = (uint8_t)mem}));
     if (mut)
     {
         reg_mut(w, reg);
@@ -1467,6 +1516,7 @@ typedef enum
     CALL_SYSCALL, // std.sys.call
     CALL_ANYCAST, // `point(a)` of an *any
     CALL_TYPEOF, // `typeof(x)`: x's descriptor
+    CALL_LOAD,   // `load(T, p, offset)`: the T that many bytes past p
     CALL_TRAP,   // `trap(...)` and `panic(...)`: strings to the error output, then a stop
     CALL_OTHER
 } CallKind;
@@ -1478,6 +1528,7 @@ typedef struct
     const Node *recv; // the value a method is called on (NULL: a function)
     TypeId to;        // a conversion: the type
     int on_type;      // `rec.fill(x)`: called on a struct's name, its `self` is the zero value
+    const Kept *kept; // `a()` of `a := f(x)`: its arguments
 } Callee;
 
 static TypeId int_type_named(Lw *w, uint32_t tok)
@@ -1513,7 +1564,7 @@ static Callee callee_of(Lw *w, const Node *call)
     call = typed_made(w->t, call); // `xs.push(v)`: push(&xs, v)
     const Node *c = call->Call.callee;
     int argc = count_nodes(call->Call.args);
-    Callee r = {CALL_OTHER, NULL, NULL, T_NONE, 0};
+    Callee r = {CALL_OTHER, NULL, NULL, T_NONE, 0, NULL};
     if (c->kind == AST_Ident)
     {
         if (w->f.m->unit.toks[c->tok].kind == TOK_WRITE)
@@ -1525,14 +1576,15 @@ static Callee callee_of(Lw *w, const Node *call)
         if (!s)
         {
             Var *held = var_find(w, c->tok);
-            if (held) // a local: a call to the literal it names, or nothing this stage covers
+            Sym *lit = typed_ref(w->t, call); // (the reach pass holds no locals)
+            if (held) // a local: a call to the function it names, or nothing this stage covers
             {
-                r.fn = held->fn;
-                r.kind = held->fn ? CALL_FN : CALL_OTHER;
+                r.fn = held->fn && !(held->fn->flags & SYM_F_LITERAL) && lit ? lit : held->fn;
+                r.kind = r.fn ? CALL_FN : CALL_OTHER;
+                r.kept = held->kept;
                 return r;
             }
-            Sym *lit = typed_ref(w->t, call); // (the reach pass holds no locals)
-            if (lit && (lit->flags & SYM_F_LITERAL))
+            if (lit && lit->kind == SYM_METHOD)
             {
                 r.fn = lit;
                 r.kind = CALL_FN;
@@ -1550,6 +1602,10 @@ static Callee callee_of(Lw *w, const Node *call)
             else if (is_word(w, c->tok, "typeof"))
             {
                 r.kind = CALL_TYPEOF;
+            }
+            else if (is_word(w, c->tok, "load"))
+            {
+                r.kind = CALL_LOAD;
             }
             return r;
         }
@@ -1578,6 +1634,12 @@ static Callee callee_of(Lw *w, const Node *call)
             is_any_ptr(w, typed_type(w->t, call->Call.args)))
         {
             r.kind = CALL_ANYCAST;
+            return r;
+        }
+        if (argc == 1 && (!target || target->kind != SYM_METHOD) &&
+            typed_named_type(w->t, w->f.m, c, &r.to) && type_is_int(r.to))
+        {
+            r.kind = CALL_CONVERT; // `id(n)`, with `id: u64`
             return r;
         }
         if (target && target->kind == SYM_METHOD && target->len == 6 &&
@@ -1655,12 +1717,8 @@ static Shape shape_of(Lw *w, Sym *fn)
     {
         sh.ret = T_VOID; // `nil f()`: nothing is given
     }
-    if (typed_is_union(w->t, sh.ret)) // nil is one of its sides
+    if (typed_is_union(w->t, sh.ret)) // nil is one of its sides, an error is the word after it
     {
-        if (sh.fails)
-        {
-            unsupported(w, "a union that can also fail");
-        }
         sh.nil = 0;
     }
     sh.two = (sh.fails || sh.nil) && sh.ret != T_ERROR && sh.ret != T_NONE && sh.ret != T_EXTERN;
@@ -1688,6 +1746,18 @@ static void propagate(Lw *w, uint32_t e)
     Label ok;
     label_init(&ok);
     branch(w, MIR_br_ifz, e, 0, &ok);
+    if (f->branch) // of a fork: kept, when it is the first, and the next branch runs
+    {
+        uint32_t held = reg_new(w);
+        emit(w, MIR_load, held, f->branch->rec, 0, 0);
+        branch(w, MIR_br_if, held, 0, &f->branch->done);
+        emit(w, MIR_store, 0, f->branch->rec, konst(w, MIR_REC_ERROR), 0);
+        emit(w, MIR_store, 0, f->branch->rec, e, 16);
+        f->branch->fails = 1;
+        jump(w, &f->branch->done);
+        place(w, &ok);
+        return;
+    }
     if (f->sh.two && f->sh.fails)
     {
         emit(w, MIR_zero, 0, f->sret, 0, f->sh.eoff);
@@ -1818,8 +1888,15 @@ static void reach_one(ReachCtx *rc, Sym *s)
     }
     w->f.m = typed_mod(w->t, s->unit);
     TypedMark mark = typed_enter(w->t, s);
+    memset(&w->f.vars, 0, sizeof(w->f.vars));
     for (const Node *p = typed_fn_params(w->t, s); p; p = p->next)
     {
+        Sym *given = typed_param_function(w->t, s, p); // `f(x)` in its body is a call to it
+        if (given)
+        {
+            var_push(w, p->tok, T_NONE, 0, 0, 0)->fn = given;
+            continue;
+        }
         if (p->Param.type && is_word(w, p->tok, "out"))
         {
             Sym *put = out_put_method(w, typed_param_type(w->t, s, p));
@@ -1827,6 +1904,7 @@ static void reach_one(ReachCtx *rc, Sym *s)
         }
     }
     ast_walk(f->kid[1], reach_visit, rc);
+    memset(&w->f.vars, 0, sizeof(w->f.vars));
     typed_leave(w->t, mark);
 }
 
@@ -2039,6 +2117,10 @@ static Val var_value(Lw *w, const Var *v)
     return (Val){v->type, use(w, v->reg), 0};
 }
 
+static int is_descriptor(Lw *w, TypeId t);
+static int typed_param_name_is_type(Lw *w, const Node *id, TypeId *type);
+static Val lower_typeof_value(Lw *w, TypeId t, TypeId result);
+
 static Val lower_ident(Lw *w, const Node *n, TypeId want)
 {
     if (typed_opened(w->t, n))
@@ -2062,6 +2144,12 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
     if (is_word(w, n->tok, "nil"))
     {
         return konst_val(w, 0, T_NIL);
+    }
+    TypeId named;
+    if (is_descriptor(w, want) && (typed_param_name_is_type(w, n, &named) ||
+                                   typed_named_type(w->t, w->f.m, n, &named)))
+    {
+        return lower_typeof_value(w, named, want); // `size_of(u32)`: the type as a value
     }
     Sym *s = typed_ref(w->t, n);
     if (!s)
@@ -2384,13 +2472,118 @@ static Val zero_value(Lw *w, TypeId t)
     return (Val){t, slot, 1};
 }
 
+// May what a branch of a fork computes stop or fail? (An answer of "no" is exact, "yes" may not be.)
+typedef struct
+{
+    Lw *w;
+    int found;
+} MayStop;
+
+static unsigned may_stop_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    MayStop *m = ctx;
+    switch (n->kind)
+    {
+    case AST_Call:
+    {
+        Callee c = callee_of(m->w, n);
+        m->found |= c.kind == CALL_FN ? !typed_fn_returns(m->w->t, c.fn) || typed_fn_fails(c.fn)
+                                      : c.kind != CALL_CONVERT && c.kind != CALL_PRINT && c.kind != CALL_WRITE;
+        break;
+    }
+    case AST_BinOp:
+        m->found |= tok_kind(m->w, n->tok) == TOK_SLASH;
+        break;
+    case AST_Index:
+    case AST_Match:
+        m->found = 1;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+// A fork with branches that may stop (study G2 to G4, R88): every branch runs, in the order written,
+// and the first failure in the text goes on after the last one, as it would have gone without the fork:
+// a stop with its text, or an error. It is kept meanwhile in a record of the frame.
+static uint32_t fork_open(Lw *w)
+{
+    if (!w->fork_text || w->fork_text > 65536)
+    {
+        unsupported(w, "a fork that keeps no text of a failure, or all of it (`fork_message`)");
+    }
+    uint32_t rec = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, MIR_REC_TEXT + (uint32_t)w->fork_text, 8));
+    emit(w, MIR_store, 0, rec, konst(w, 0), 0);
+    emit(w, MIR_store, 0, rec, konst(w, (int64_t)w->fork_text), 8);
+    emit(w, MIR_store, 0, rec, konst(w, 0), 16);
+    return rec;
+}
+
+// The end of the branch b: the stops written in it are kept here, and what follows runs either way.
+static void branch_end(Lw *w, Branch *b, Trap *around)
+{
+    Fn *f = &w->f;
+    if (!f->dead)
+    {
+        jump(w, &b->done);
+    }
+    for (Trap *t = f->traps; t; t = t->next)
+    {
+        place(w, &t->l);
+        emit(w, MIR_hold, 0, b->rec, 0, t->msg);
+        jump(w, &b->done);
+    }
+    f->traps = around;
+    place(w, &b->done);
+}
+
+static void fork_close(Lw *w, uint32_t rec, int fails)
+{
+    Fn *f = &w->f;
+    Label ok;
+    label_init(&ok);
+    uint32_t kind = reg_new(w);
+    emit(w, MIR_load, kind, rec, 0, 0);
+    branch(w, MIR_br_ifz, kind, 0, &ok);
+    if (fails)
+    {
+        Label stop;
+        label_init(&stop);
+        branch(w, MIR_br_ifz, op_val(w, MIR_eq, kind, konst(w, MIR_REC_ERROR), 0), 0, &stop);
+        uint32_t e = reg_new(w);
+        emit(w, MIR_load, e, rec, 0, 16);
+        propagate(w, e);
+        place(w, &stop);
+    }
+    if (f->branch) // this fork is in the branch of another: what it keeps is handed over
+    {
+        uint32_t held = reg_new(w);
+        emit(w, MIR_load, held, f->branch->rec, 0, 0);
+        branch(w, MIR_br_if, held, 0, &f->branch->done);
+        copy_mem(w, f->branch->rec, rec, MIR_REC_TEXT + (uint32_t)w->fork_text);
+        jump(w, &f->branch->done);
+    }
+    else
+    {
+        emit(w, MIR_raise, 0, rec, 0, 0);
+        f->dead = 1;
+    }
+    place(w, &ok);
+}
+
 static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
 {
     Sym *st = type_kind(w->ts, t) == T_STRUCT ? typed_struct_of(w->t, t) : NULL;
-    if (!st || n->aux == 1 || n->aux == 2)
+    if (!st)
     {
         unsupported(w, "a struct literal of this kind");
     }
+    // a fork (`v.T{ a: f, b: g }`): its branches run in the order written, which is what every
+    // executor must give (study G6)
+    int fork = n->aux == 1 || n->aux == 2, fails = 0;
+    uint32_t rec = 0;
     uint32_t slot = slot_addr(w, t);
     emit(w, MIR_zero, 0, slot, 0, size_of(w, t));
     for (const Node *f = n->StructLit.inits; f; f = f->next)
@@ -2419,8 +2612,32 @@ static Val lower_struct_lit(Lw *w, const Node *n, TypeId t)
         }
         uint32_t off = typed_field_offset(w->t, st, (uint32_t)idx);
         TypeId ft = typed_field_type(w->t, st, (uint32_t)idx);
+        MayStop m = {w, 0};
+        if (fork)
+        {
+            ast_walk(f->FieldInit.value, may_stop_visit, &m);
+        }
+        Branch b = {.rec = rec}, *around = w->f.branch;
+        Trap *traps = w->f.traps;
+        if (m.found)
+        {
+            b.rec = rec = rec ? rec : fork_open(w);
+            label_init(&b.done);
+            w->f.branch = &b;
+            w->f.traps = NULL;
+        }
         Val v = lower_expr(w, f->FieldInit.value, ft);
         place_store(w, place_mem(slot, off, ft), v);
+        if (m.found)
+        {
+            w->f.branch = around;
+            branch_end(w, &b, traps);
+            fails |= b.fails;
+        }
+    }
+    if (rec)
+    {
+        fork_close(w, rec, fails);
     }
     return (Val){t, slot, 1};
 }
@@ -2798,6 +3015,13 @@ static int is_any_ptr(Lw *w, TypeId t)
     return st && st->name && st->len == 3 && !memcmp(st->name, "any", 3) && typed_mod(w->t, st->unit)->in_std;
 }
 
+// Is `t` std's `type`: the descriptor of a type, given as a value (`size_of(u32)`)?
+static int is_descriptor(Lw *w, TypeId t)
+{
+    Sym *st = type_kind(w->ts, t) == T_STRUCT || type_kind(w->ts, t) == T_PTR ? typed_struct_of(w->t, t) : NULL;
+    return st && st->name && st->len == 4 && !memcmp(st->name, "type", 4) && typed_mod(w->t, st->unit)->in_std;
+}
+
 // Is `n` (parens skipped) a `typeof(x)` of a type known while compiling? Then `*t` is that type: x's
 // type, or the type x names. (An *any's is read at run time: not here.)
 static int typeof_static(Lw *w, const Node *n, TypeId *t)
@@ -3085,25 +3309,186 @@ static unsigned write_visit(const Node *n, unsigned depth, void *ctx)
     return 0;
 }
 
-static int param_written(Lw *w, Sym *fn, const Node *p)
+static int body_writes(Lw *w, const Sym *fn, uint32_t tok)
 {
-    // a reference given beside it may reach the same struct (`both(a, &a)`): a copy is taken
-    for (const Node *q = typed_fn_params(w->t, fn); q; q = q->next)
-    {
-        if (q != p && !typed_param_is_type(w->t, fn, q) &&
-            type_kind(w->ts, typed_param_type(w->t, fn, q)) == T_PTR)
-        {
-            return 1;
-        }
-    }
     const Node *f = typed_fn_node(fn);
     if (!f->kid[1] || !f->kid[1]->Sig.body)
     {
         return 0;
     }
-    WriteScan a = {w, typed_mod(w->t, fn->unit), p->tok, 0};
+    WriteScan a = {w, typed_mod(w->t, fn->unit), tok, 0};
     ast_walk(f->kid[1]->Sig.body, write_visit, &a);
     return a.found;
+}
+
+// Is fn given a reference, by a parameter or by what a literal given to it captures?
+static int takes_reference(Lw *w, Sym *fn)
+{
+    for (const Node *q = typed_fn_params(w->t, fn); q; q = q->next)
+    {
+        if (!param_is_known(w, fn, q) && type_kind(w->ts, typed_param_type(w->t, fn, q)) == T_PTR)
+        {
+            return 1;
+        }
+    }
+    TypedHidden h;
+    for (uint32_t k = 0; typed_hidden(w->t, fn, k, &h); k++)
+    {
+        if (type_kind(w->ts, h.type) == T_PTR)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// May `held`, an immutable value in memory, be passed to fn's parameter `p` as it is? Not when fn
+// writes it, nor when a reference given beside it may reach the same memory (`both(a, &a)`): fn
+// takes a copy. A parameter this function was given beside a reference is apart from it already
+// (whoever called made that copy), so passing both on, as a loop over an array does, takes none.
+static int may_share(Lw *w, Sym *fn, const Node *p, const Var *held)
+{
+    if (body_writes(w, fn, p->tok))
+    {
+        return 0;
+    }
+    return !takes_reference(w, fn) ||
+           (held->param && !held->own && w->f.sym && takes_reference(w, w->f.sym) &&
+            !body_writes(w, w->f.sym, held->tok));
+}
+
+enum
+{
+    MAX_GIVEN = 60
+};
+
+static Given give(Lw *w, Val v, TypeId pt, int as_is)
+{
+    return (Given){as_argument(w, v, pt, as_is), as_is || !is_mem(w, pt) || is_slice(w, pt) ? T_NONE : pt};
+}
+
+// What `call` gives the function of `c`, in the order it takes it: the receiver, the arguments and
+// the captures. *free_args stays set while nothing given points into this function's frame.
+static uint32_t call_gives(Lw *w, const Node *call, Callee c, Given *given, int *free_args)
+{
+    Sym *fn = c.fn;
+    uint32_t n = 0;
+    if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
+    {
+        given[n++] = (Given){zero_value(w, typed_struct_type(w->t, fn->owner)).reg, T_NONE};
+        *free_args = 0;
+    }
+    else if (c.recv) // the method's `self`: the address of the struct it is called on
+    {
+        TypeId rt = typed_type(w->t, c.recv);
+        const Node *rn = c.recv;
+        while (rn->kind == AST_ParenGroup)
+        {
+            rn = rn->ParenGroup.expr;
+        }
+        Var *rv = rn->kind == AST_Ident ? var_find(w, rn->tok) : NULL;
+        *free_args &= rv && !rv->own && (type_kind(w->ts, rt) != T_PTR || (rv->param && !rv->mut));
+        if (type_kind(w->ts, rt) == T_PTR)
+        {
+            given[n++] = (Given){lower_expr(w, c.recv, T_NONE).reg, T_NONE};
+        }
+        else
+        {
+            given[n++] = (Given){place_addr(w, lower_place(w, c.recv)), T_NONE};
+        }
+    }
+    const Node *params = typed_fn_params(w->t, fn);
+    const Node *a = call->Call.args;
+    int arity = count_nodes(params), contexts = 0;
+    for (const Node *p = params; p; p = p->next)
+    {
+        contexts += (p->flags & AST_F_CONTEXT) != 0;
+    }
+    int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
+    for (const Node *p = params; p; p = p->next)
+    {
+        if (param_is_known(w, fn, p)) // `T: type`, `f: function(T)` of a specialization
+        {
+            a = a ? a->next : a;
+            continue;
+        }
+        if (!p->Param.type && !(fn->flags & SYM_F_LITERAL))
+        {
+            unsupported(w, "a parameter with no type");
+        }
+        TypeId pt = typed_param_type(w->t, fn, p);
+        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
+        {
+            unsupported(w, "a parameter type this stage does not cover");
+        }
+        Val v;
+        int shared =
+            0; // an immutable value that this function owns, given to a parameter nobody writes
+        if (a && !(p->flags & (AST_F_CONTEXT | AST_F_MUT)) && is_mem(w, pt) && !is_slice(w, pt))
+        {
+            const Node *x = a;
+            while (x->kind == AST_ParenGroup)
+            {
+                x = x->ParenGroup.expr;
+            }
+            Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
+            shared = held && held->mem && !held->mut && held->type == pt &&
+                     may_share(w, fn, p, held);
+        }
+        if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
+        {
+            Var *held = var_find(w, p->tok);
+            if (!held && pt == T_STR && typed_tok_is(w->t, typed_mod(w->t, fn->unit), p->tok, "site"))
+            {
+                v = site_val(w, call); // the compiler knows where this call is
+                *free_args &= 0;
+            }
+            else if (!held)
+            {
+                unsupported(w, "a context the caller does not hold");
+            }
+            else
+            {
+                v = var_value(w, held);
+                *free_args &= held->param && !held->own;
+            }
+        }
+        else if (a)
+        {
+            *free_args &= arg_is_free(w, a, pt, shared);
+            v = lower_expr(w, a, pt);
+            a = a->next;
+        }
+        else // a default: written in the callee's file
+        {
+            const Mod *caller = w->f.m;
+            w->f.m = typed_mod(w->t, fn->unit);
+            *free_args &= !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR;
+            v = lower_expr(w, p->Param.deflt, pt);
+            w->f.m = caller;
+        }
+        if (n >= 60)
+        {
+            unsupported(w, "a call with more than 60 values");
+        }
+        given[n++] = give(w, v, pt, (p->flags & AST_F_CONTEXT) != 0 || shared);
+    }
+    // the captures of a literal, and of the literals given to fn: the locals they read, with the
+    // values they have at this call
+    TypedHidden h;
+    for (uint32_t k = 0; typed_hidden(w->t, fn, k, &h); k++)
+    {
+        Var *held = var_hidden(w, &h);
+        if (!held || n >= 60)
+        {
+            unsupported(w, "a capture this stage does not cover");
+        }
+        int on = held->passed && fn != h.lit; // passed on as it came: only the literal takes a copy
+        *free_args &= on || (!is_mem(w, h.type) && (type_kind(w->ts, h.type) != T_PTR ||
+                                                   (held->param && !held->mut && !held->own)));
+        given[n++] = on ? (Given){held->reg, T_NONE} : give(w, var_value(w, held), h.type, 0);
+    }
+    return n;
 }
 
 static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
@@ -3123,6 +3508,9 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         unsupported(w, "a result this stage does not cover");
     }
     int guarded = w->f.guard == written;
+    // in a branch of a fork: a stop below ends the branch, and is kept
+    int kept = !guarded && w->f.branch && !typed_fn_returns(w->t, fn);
+    uint32_t stopped = 0;
     int free_args = !guarded; // nothing given points into this function's frame
     uint32_t args[64], n = 0, block = 0, gslot = 0;
     Val result = void_val();
@@ -3154,118 +3542,13 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
         gslot = op_val(w, MIR_addi, w->f.fp, 0, off);
         emit(w, MIR_store, 0, gslot, konst(w, 0), 0);
     }
-    if (c.recv && c.on_type) // `rec.fill(x)`: self is a new zeroed struct
+    Given given[MAX_GIVEN];
+    uint32_t ngiven = c.kept ? c.kept->n : call_gives(w, call, c, given, &free_args);
+    free_args &= !c.kept;
+    for (uint32_t i = 0; i < ngiven; i++)
     {
-        args[n++] = zero_value(w, typed_struct_type(w->t, fn->owner)).reg;
-        free_args = 0;
-    }
-    else if (c.recv) // the method's `self`: the address of the struct it is called on
-    {
-        TypeId rt = typed_type(w->t, c.recv);
-        const Node *rn = c.recv;
-        while (rn->kind == AST_ParenGroup)
-        {
-            rn = rn->ParenGroup.expr;
-        }
-        Var *rv = rn->kind == AST_Ident ? var_find(w, rn->tok) : NULL;
-        free_args &= rv && !rv->own && (type_kind(w->ts, rt) != T_PTR || (rv->param && !rv->mut));
-        if (type_kind(w->ts, rt) == T_PTR)
-        {
-            args[n++] = lower_expr(w, c.recv, T_NONE).reg;
-        }
-        else
-        {
-            args[n++] = place_addr(w, lower_place(w, c.recv));
-        }
-    }
-    const Node *params = typed_fn_params(w->t, fn);
-    const Node *a = call->Call.args;
-    int arity = count_nodes(params), contexts = 0;
-    for (const Node *p = params; p; p = p->next)
-    {
-        contexts += (p->flags & AST_F_CONTEXT) != 0;
-    }
-    int fills = contexts && count_nodes(a) < arity; // the call leaves its contexts out
-    for (const Node *p = params; p; p = p->next)
-    {
-        if (typed_param_is_type(w->t, fn, p)) // `T: type` of a specialization: known, not passed
-        {
-            a = a ? a->next : a;
-            continue;
-        }
-        if (!p->Param.type && !(fn->flags & SYM_F_LITERAL))
-        {
-            unsupported(w, "a parameter with no type");
-        }
-        TypeId pt = typed_param_type(w->t, fn, p);
-        if (pt == T_NONE || pt == T_EXTERN || type_kind(w->ts, pt) == T_FUNC)
-        {
-            unsupported(w, "a parameter type this stage does not cover");
-        }
-        Val v;
-        int shared =
-            0; // an immutable value that this function owns, given to a parameter nobody writes
-        if (a && !(p->flags & (AST_F_CONTEXT | AST_F_MUT)) && is_mem(w, pt) && !is_slice(w, pt))
-        {
-            const Node *x = a;
-            while (x->kind == AST_ParenGroup)
-            {
-                x = x->ParenGroup.expr;
-            }
-            Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
-            shared = held && held->mem && !held->mut && held->type == pt &&
-                     !param_written(w, fn, p);
-        }
-        if ((p->flags & AST_F_CONTEXT) && fills) // the caller's own value of that name
-        {
-            Var *held = var_find(w, p->tok);
-            if (!held && pt == T_STR && typed_tok_is(w->t, typed_mod(w->t, fn->unit), p->tok, "site"))
-            {
-                v = site_val(w, call); // the compiler knows where this call is
-                free_args &= 0;
-            }
-            else if (!held)
-            {
-                unsupported(w, "a context the caller does not hold");
-            }
-            else
-            {
-                v = var_value(w, held);
-                free_args &= held->param && !held->own;
-            }
-        }
-        else if (a)
-        {
-            free_args &= arg_is_free(w, a, pt, shared);
-            v = lower_expr(w, a, pt);
-            a = a->next;
-        }
-        else // a default: written in the callee's file
-        {
-            const Mod *caller = w->f.m;
-            w->f.m = typed_mod(w->t, fn->unit);
-            free_args &= !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR;
-            v = lower_expr(w, p->Param.deflt, pt);
-            w->f.m = caller;
-        }
-        if (n >= 60)
-        {
-            unsupported(w, "a call with more than 60 values");
-        }
-        args[n++] = as_argument(w, v, pt, (p->flags & AST_F_CONTEXT) != 0 || shared);
-    }
-    // a literal's captures: the locals it reads, with the values they have at this call
-    uint32_t ctok;
-    TypeId cty;
-    for (uint32_t k = 0; (fn->flags & SYM_F_LITERAL) && typed_capture(w->t, fn, k, &ctok, &cty); k++)
-    {
-        Var *held = var_find(w, ctok);
-        if (!held || n >= 60)
-        {
-            unsupported(w, "a capture this stage does not cover");
-        }
-        free_args &= !is_mem(w, cty) && (type_kind(w->ts, cty) != T_PTR || (held->param && !held->mut && !held->own));
-        args[n++] = as_argument(w, var_value(w, held), cty, 0);
+        Given g = c.kept ? c.kept->given[i] : given[i];
+        args[n++] = c.kept && g.copy != T_NONE ? owned_copy(w, (Val){g.copy, g.reg, 0}) : g.reg;
     }
     for (uint32_t i = 0; i < n; i++)
     {
@@ -3277,7 +3560,16 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
     }
     uint32_t d = reg_new(w);
     w->f.last_d = d;
-    if (guarded)
+    if (kept)
+    {
+        stopped = op_val(w, MIR_addi, w->f.fp, 0, frame_alloc(w, 8, 8));
+        emit(w, MIR_store, 0, stopped, konst(w, 0), 0);
+        emit(w, MIR_callf, d, stopped, w->f.branch->rec, id);
+        uint32_t kind = reg_new(w);
+        emit(w, MIR_load, kind, stopped, 0, 0);
+        branch(w, MIR_br_if, kind, 0, &w->f.branch->done);
+    }
+    else if (guarded)
     {
         emit(w, MIR_callg, d, sh.two ? op_val(w, MIR_addi, block, 0, sh.eoff) : gslot, 0, id);
     }
@@ -3338,16 +3630,60 @@ static Val lower_convert(Lw *w, const Node *call, Callee c)
     return (Val){c.to, fit_to(w, v.reg, c.to), 0};
 }
 
+enum { TRAP_PARTS = 8 };
+
+// A stop whose text has nd parts that only the run knows, each between two the compiler does (seg).
+static void stop_str(Lw *w, int kind, const char *const *seg, const Val *dyn, uint32_t nd)
+{
+    uint32_t regs[2 * TRAP_PARTS];
+    for (uint32_t i = 0; i < nd; i++)
+    {
+        regs[2 * i] = reg_new(w);
+        regs[2 * i + 1] = reg_new(w);
+        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
+        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
+    }
+    for (uint32_t i = 0; i < 2 * nd; i++)
+    {
+        emit(w, MIR_arg, 0, regs[i], 0, i);
+    }
+    uint32_t msg = w->msgs.len;
+    for (uint32_t i = 0; i <= nd; i++)
+    {
+        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
+        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)kind);
+    }
+    if (w->f.branch)
+    {
+        emit(w, MIR_hold_str, 0, w->f.branch->rec, 0, msg);
+        jump(w, &w->f.branch->done);
+        return;
+    }
+    emit(w, MIR_trap_str, 0, 0, 0, msg);
+    w->f.dead = 1;
+}
+
 // `assert(cond)` run by the compiler: a false condition is a stop that says where and which call
 // (std's assert is `true: {}, false: trap(site, " is false\n")`; its body is not checked here).
 static Val lower_assert(Lw *w, const Node *call)
 {
     const Node *cond = call->Call.args;
-    if (!cond || cond->next)
+    if (!cond || (cond->next && cond->next->next))
     {
-        unsupported(w, "assert with more or fewer than one argument");
+        unsupported(w, "assert with more than a condition and its text");
     }
     Val v = lower_expr(w, cond, T_BOOL);
+    if (cond->next) // the `site` given by hand: a text only the run knows
+    {
+        Val text = lower_expr(w, cond->next, T_STR);
+        Label ok;
+        label_init(&ok);
+        branch(w, MIR_br_if, v.reg, 0, &ok);
+        const char *const seg[2] = {"", " is false\n"};
+        stop_str(w, 3, seg, &text, 1);
+        place(w, &ok);
+        return void_val();
+    }
     const Mod *m = w->f.m;
     const Token *t = &m->unit.toks[call->Call.callee->tok];
     const char *src = m->unit.src + t->start;
@@ -3374,9 +3710,8 @@ static Val lower_assert(Lw *w, const Node *call)
 // before it and after it.
 static Val lower_trap(Lw *w, const Node *call)
 {
-    enum { PARTS = 8 };
-    char *seg[PARTS + 1];
-    Val dyn[PARTS];
+    char *seg[TRAP_PARTS + 1];
+    Val dyn[TRAP_PARTS];
     uint32_t nd = 0;
     size_t cap = 1;
     for (const Node *a = call->Call.args; a; a = a->next)
@@ -3402,7 +3737,7 @@ static Val lower_trap(Lw *w, const Node *call)
             seg[nd][at] = 0;
             continue;
         }
-        if (nd >= PARTS)
+        if (nd >= TRAP_PARTS)
         {
             unsupported(w, "trap or panic with more than eight texts the compiler does not know");
         }
@@ -3421,26 +3756,7 @@ static Val lower_trap(Lw *w, const Node *call)
         jump(w, trap_label(w, 6, seg[0]));
         return void_val();
     }
-    uint32_t regs[2 * PARTS];
-    for (uint32_t i = 0; i < nd; i++)
-    {
-        regs[2 * i] = reg_new(w);
-        regs[2 * i + 1] = reg_new(w);
-        emit(w, MIR_load, regs[2 * i], dyn[i].reg, 0, 0);
-        emit(w, MIR_load, regs[2 * i + 1], dyn[i].reg, 0, 8);
-    }
-    for (uint32_t i = 0; i < 2 * nd; i++)
-    {
-        emit(w, MIR_arg, 0, regs[i], 0, i);
-    }
-    uint32_t msg = w->msgs.len;
-    for (uint32_t i = 0; i <= nd; i++)
-    {
-        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
-        VEC_PUSH(LOG(w), &w->kinds, (uint8_t)6);
-    }
-    emit(w, MIR_trap_str, 0, 0, 0, msg);
-    w->f.dead = 1;
+    stop_str(w, 6, (const char *const *)seg, dyn, nd);
     return void_val();
 }
 
@@ -3521,6 +3837,13 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
             return (Val){typed_type(w->t, n), desc, 0};
         }
         return lower_typeof_value(w, t, typed_type(w->t, n));
+    case CALL_LOAD:
+    {
+        const Node *p = n->Call.args->next; // (the type is the check's: the call's own)
+        Val from = lower_expr(w, p, T_NONE);
+        Val off = lower_expr(w, p->next, T_U64);
+        return place_load(w, place_mem(op_val(w, MIR_add, from.reg, off.reg, 0), 0, typed_type(w->t, n)));
+    }
     case CALL_ANYCAST:
     {
         // `point(a)`: the *point an *any holds; the program stops if it holds another type
@@ -3830,6 +4153,11 @@ static void lower_result(Lw *w, const Node *expr)
     while (x->kind == AST_ParenGroup)
     {
         x = x->ParenGroup.expr;
+    }
+    if (x->kind == AST_Match && typed_made(w->t, x) != x) // `return xs.(fold(...))`: the call it is
+    {
+        lower_result(w, typed_made(w->t, x));
+        return;
     }
     if (x->kind == AST_Match && is_error_stage(w, x) && !f->sh.two)
     {
@@ -4214,7 +4542,7 @@ static Val lower_match_in(Lw *w, const Node *n, TypeId want, int statement, int 
     {
         for (const Node *p = typed_fn_params(w->t, w->f.sym); p && ns < 16; p = p->next)
         {
-            if (typed_param_is_type(w->t, w->f.sym, p)) // `T: type`: only `_` matches it
+            if (param_is_known(w, w->f.sym, p)) // `T: type`: only `_` matches it
             {
                 subs[ns++] = (Subject){0, T_NONE};
                 continue;
@@ -4506,6 +4834,22 @@ static void write_value(Lw *w, const Node *a, Sink sk)
     }
     else
     {
+        const Node *x = a;
+        while (x->kind == AST_ParenGroup)
+        {
+            x = x->ParenGroup.expr;
+        }
+        Var *held = x->kind == AST_Ident ? var_find(w, x->tok) : NULL;
+        if (held && type_kind(w->ts, held->type) == T_FUNC) // the function a name holds, as it reads
+        {
+            char text[512];
+            if (!typed_fn_text(w->t, type_symbol(w->ts, held->type), text, sizeof(text)))
+            {
+                unsupported(w, "printing this function");
+            }
+            write_text(w, text, sk);
+            return;
+        }
         v = lower_expr(w, a, T_NONE);
     }
     TypeId t = v.type;
@@ -4816,7 +5160,28 @@ static void lower_define(Lw *w, const Node *n)
     }
     if (type_kind(w->ts, t) == T_FUNC)
     {
-        unsupported(w, "a call bound to a name");
+        Kept *kept = NULL;
+        if (lv->kind == AST_Call) // `a := f(x)`, then `a()`: f's arguments are computed here
+        {
+            Callee c = callee_of(w, lv);
+            if (c.kind != CALL_FN)
+            {
+                unsupported(w, "this call bound to a name");
+            }
+            Given given[MAX_GIVEN];
+            int unused = 1;
+            uint32_t count = call_gives(w, typed_made(w->t, lv), c, given, &unused);
+            kept = region_alloc(LOWER, sizeof(*kept) + count * sizeof(Given), _Alignof(Kept));
+            kept->n = count;
+            for (uint32_t i = 0; i < count; i++)
+            {
+                kept->given[i] = (Given){use(w, given[i].reg), given[i].copy}; // (as it is now)
+            }
+        }
+        Var *v = var_push(w, n->tok, t, 0, 0, 0);
+        v->fn = type_symbol(w->ts, t);
+        v->kept = kept;
+        return;
     }
     if (t == T_NONE || t == T_EXTERN || t == T_VOID || t == T_NIL)
     {
@@ -5297,7 +5662,7 @@ static void pattern_tests(Lw *w, Sym *sym, const Node *params, Label *miss)
                    (sym->owner != NULL && (typed_fn_node(sym)->flags & AST_F_SELF) ? 1 : 0);
     for (const Node *p = params; p; p = p->next, reg++)
     {
-        if (typed_param_is_type(w->t, sym, p))
+        if (param_is_known(w, sym, p))
         {
             reg--; // (not passed)
             continue;
@@ -5366,18 +5731,15 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
     int is_sret = is_mem(w, ret) || sh.two;
     const Node *params = typed_fn_params(w->t, sym);
     uint32_t ncaps = 0;
+    TypedHidden h;
+    while (typed_hidden(w->t, sym, ncaps, &h))
     {
-        uint32_t ctok;
-        TypeId cty;
-        while ((sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, ncaps, &ctok, &cty))
-        {
-            ncaps++;
-        }
+        ncaps++;
     }
     int ntypes = 0;
     for (const Node *p = params; p; p = p->next)
     {
-        ntypes += typed_param_is_type(w->t, sym, p);
+        ntypes += param_is_known(w, sym, p);
     }
     uint32_t nargs = (uint32_t)(is_sret + has_recv + count_nodes(params) - ntypes + ncaps);
     if (nargs > 60)
@@ -5414,6 +5776,12 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
         {
             continue;
         }
+        Sym *given = typed_param_function(w->t, sym, p);
+        if (given)
+        {
+            var_push(w, p->tok, T_NONE, 0, 0, 0)->fn = given;
+            continue;
+        }
         if (!p->Param.type && !(sym->flags & SYM_F_LITERAL))
         {
             unsupported(w, "a parameter with no type");
@@ -5432,13 +5800,13 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
         pv->own = 0;
         pv->param = 1;
     }
-    uint32_t ctok;
-    TypeId cty;
-    for (uint32_t k = 0; (sym->flags & SYM_F_LITERAL) && typed_capture(w->t, sym, k, &ctok, &cty); k++)
+    for (uint32_t k = 0; typed_hidden(w->t, sym, k, &h); k++)
     {
-        Var *cv = var_push(w, ctok, cty, next++, is_mem(w, cty), 0); // a parameter after the declared
+        Var *cv = var_push(w, h.tok, h.type, next++, is_mem(w, h.type), 0); // after the declared
         cv->own = 0;
         cv->param = 1;
+        cv->cap_of = h.lit;
+        cv->passed = h.lit != sym;
     }
     Label miss;
     label_init(&miss);
@@ -5529,8 +5897,9 @@ enum
 };
 static const uint8_t names[MIR__COUNT] = {
     [MIR_data] = NAMES_TEXT,    [MIR_bss] = NAMES_VAR,    [MIR_trap] = NAMES_MSG,
-    [MIR_trap_str] = NAMES_MSG, [MIR_stack] = NAMES_MSG,  [MIR_call] = NAMES_FN,
-    [MIR_callg] = NAMES_FN,     [MIR_sk_ch] = NAMES_FN,   [MIR_sk_uint] = NAMES_FN,
+    [MIR_trap_str] = NAMES_MSG, [MIR_hold] = NAMES_MSG,   [MIR_hold_str] = NAMES_MSG,
+    [MIR_stack] = NAMES_MSG,    [MIR_call] = NAMES_FN,    [MIR_callg] = NAMES_FN,
+    [MIR_callf] = NAMES_FN,     [MIR_sk_ch] = NAMES_FN,   [MIR_sk_uint] = NAMES_FN,
     [MIR_sk_int] = NAMES_FN,    [MIR_sk_bool] = NAMES_FN, [MIR_sk_str] = NAMES_FN,
 };
 
@@ -5544,6 +5913,7 @@ static void worker_begin(LowerJobs *j, uint32_t worker)
     w->ts = typed_types(w->t);
     w->ms = typed_set(w->t);
     w->fold = j->w->fold;
+    w->fork_text = j->w->fork_text;
     w->local = 1;
 }
 
@@ -5861,6 +6231,7 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
     w->ts = typed_types(t);
     w->ms = typed_set(t);
     w->fold = 3;
+    w->fork_text = typed_fork_message(w->t);
     w->ct = 1;
     w->ct_home = home;
     if (setjmp(w->bail))
@@ -5932,6 +6303,7 @@ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerSt
     w.ts = typed_types(t);
     w.ms = typed_set(t);
     w.fold = fold;
+    w.fork_text = typed_fork_message(w.t);
     if (setjmp(w.bail))
     {
         *why = w.why;

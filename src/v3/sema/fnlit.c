@@ -19,7 +19,8 @@ static Sym *literal_new(Ck *c, Node *n, uint32_t name_tok)
     const Token *t = ck_tok(c->m, name_tok);
     s->kind = SYM_METHOD;
     s->flags = SYM_F_LITERAL;
-    s->id = 0x400000u + c->nliterals++;
+    s->id = LITERAL_ID + c->nliterals++;
+    VEC_PUSH(CHECK, &c->capture_of, 0u);
     s->unit = c->m->id;
     s->tok = name_tok;
     s->name = c->m->unit.src + t->start;
@@ -33,13 +34,15 @@ static Sym *literal_new(Ck *c, Node *n, uint32_t name_tok)
 
 static void note_capture(Ck *c, Sym *lit, uint32_t tok, const Local *l)
 {
-    for (uint32_t i = 0; i < c->captures.len; i++)
+    uint32_t *link = &c->capture_of.data[lit->id - LITERAL_ID];
+    while (*link)
     {
-        const FnCapture *k = &c->captures.data[i];
-        if (k->lit == lit && same_text(c->m, k->tok, tok))
+        FnCapture *k = &c->captures.data[*link - 1];
+        if (same_text(c->m, k->tok, tok))
         {
             return;
         }
+        link = &k->next;
     }
     TypeId ty = l->type;
     int one = type_is_int(ty) || ty == T_BOOL || ty == T_STR || ty == T_ERROR ||
@@ -49,7 +52,8 @@ static void note_capture(Ck *c, Sym *lit, uint32_t tok, const Local *l)
         ck_error(c, DIAG_LITERAL_CAPTURE_KIND, tok, ck_text(c->m, tok), ck_type(c, ty), NULL, NULL);
         return;
     }
-    VEC_PUSH(CHECK, &c->captures, ((FnCapture){lit, tok, ty == T_INT_LIT ? T_INT : ty}));
+    *link = c->captures.len + 1; // (before the push: it may move the list)
+    VEC_PUSH(CHECK, &c->captures, ((FnCapture){lit, tok, ty == T_INT_LIT ? T_INT : ty, 0}));
 }
 
 // The local at `at`, of the function around the literal being checked, is read: every literal

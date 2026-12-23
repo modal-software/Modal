@@ -1,0 +1,44 @@
+-- A result that is a union and can also fail: the union, then the word of its error. Nil is a side.
+print := import("std").io.print
+panic := import("std").panic
+text: []u8
+bad: error
+worse: error
+point: struct { i64 x, i64 y }
+
+three(k: u64): u64, text, error {
+    if k { 0: return bad, 1: return "one", 2: return worse, _: return k * 10 }
+}
+four(k: u64): u64, point, nil, error {
+    if k { 0: return nil, 1: return bad, 2: return point{ x: -3, y: 4 }, _: return k / (k - 3) }
+}
+passes(k: u64): u64, text, error { return three(k) }                    -- its caller's own result
+climbs(k: u64): u64, error {                                                  -- the error goes up by itself
+    v := three(k)
+    if v { u64: return v, text: return v.len }
+}
+name(e: error): []u8 { return e.(nil: "ok", bad: "bad", worse: "worse", panic.division: "division", _: "another") }
+
+nil tell(k: u64) {
+    v, e := passes(k)
+    if e {
+        nil: { if v { u64: print("number", v), text: print("text", v) } }
+        _: print("error", name(e))
+    }
+}
+nil tell_four(k: u64) {
+    v, e := four(k)
+    if e {
+        nil: { if v { u64: print("number", v), point: print("point", v.x, v.y), nil: print("nothing") } }
+        _: print("error", name(e))
+    }
+}
+
+main(): u8 {
+    for k: 0..3 { tell(k) }
+    for k: 0..4 { tell_four(k) }
+    a, ea := climbs(1)
+    b, eb := climbs(2)
+    print(a, name(ea), b, name(eb))
+    return 0
+}

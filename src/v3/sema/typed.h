@@ -55,6 +55,8 @@ int typed_side(const Typed *t, const Node *n);
 // ---- results that can fail
 int typed_fn_fails(Sym *fn);           // the result says `, error`
 int typed_fn_nil(Sym *fn);             // the result says `, nil`
+int typed_fn_returns(const Typed *t, const Sym *fn); // nothing it reaches stops, or fills the stack
+uint64_t typed_fork_message(const Typed *t); // how much of a failed branch's message a fork keeps (UINT64_MAX: all)
 uint64_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name: unique, never 0
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
@@ -75,6 +77,19 @@ Node *typed_fn_params(const Typed *t, const Sym *fn); // after `self`
 // The index-th local of the function around that the literal `lit` reads (a parameter of its own,
 // after the declared ones): its name's token and type. 0: no more.
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type);
+// What every call of `fn` passes after its written arguments: the captures of fn itself (a literal),
+// then those of each function fn was made for (`map(xs, x: x + base)`: map's specialization takes
+// `base` too, and gives it to the literal). The index-th, or 0.
+typedef struct
+{
+    const Sym *lit; // the literal that reads it
+    uint32_t tok;   // its name there
+    TypeId type;
+} TypedHidden;
+int typed_hidden(const Typed *t, const Sym *fn, uint32_t index, TypedHidden *out);
+// The function a parameter `f: function(...)` of a specialization stands for (NULL: no such
+// parameter). It is known while compiling, so it is not passed.
+Sym *typed_param_function(const Typed *t, const Sym *fn, const Node *param);
 int typed_fn_is_generic(const Typed *t, Sym *fn); // a generic as written (not its specializations)
 // Reading the body of a specialization: the facts of its nodes are kept under it. typed_enter
 // makes `fn` the one read (a function that is not a specialization: the nodes as written) and
@@ -83,6 +98,7 @@ typedef struct
 {
     uint32_t spec_id;
     const void *binding;
+    int in_body;
 } TypedMark;
 TypedMark typed_enter(const Typed *t, const Sym *fn);
 void typed_leave(const Typed *t, TypedMark mark);
@@ -92,6 +108,8 @@ void typed_leave(const Typed *t, TypedMark mark);
 TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok);
 int typed_param_is_type(const Typed *t, const Sym *fn, const Node *param);
 TypeId typed_ret_type(const Typed *t, Sym *fn);
+// A function as a value reads: `function span.width(): i32`. 0: a generic, which has no one signature.
+size_t typed_fn_text(const Typed *t, Sym *fn, char *buf, size_t cap);
 TypeId typed_param_type(const Typed *t, Sym *fn, const Node *param);
 TypeId typed_value_type(const Typed *t, Sym *s); // a field or a module-level value
 TypeId typed_resolve(const Typed *t, const Mod *home, const Node *type_node, Sym *owner);

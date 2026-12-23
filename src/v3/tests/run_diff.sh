@@ -14,6 +14,9 @@
 # line `modal3: unsupported: <construct>` on its error output and writes nothing; it counts
 # apart, by construct, and is never a difference.
 #
+# A program of src/v3/tests/programs with a `.expected` beside it is one v2 cannot be asked about (its
+# first lines say why): it must be covered, run, exit 0 and print that.
+#
 # Prints "N covered runnable: S same, D different, U unsupported (by construct)" for the examples,
 # and the same for src/v3/tests/programs (written for this gate: the constructs the examples that
 # are covered do not reach); exits 1 if either D is not 0.
@@ -40,13 +43,23 @@ KNOWN_SPLIT=" "
 
 # run_set LABEL FILE...: compares each covered runnable file, prints one line and the differences
 run_set() {
-    local label=$1 f cat s2 s3 why same=0 n=0 diffs=() unsup=() by known=0
+    local label=$1 f own cat s2 s3 why same=0 n=0 diffs=() unsup=() by known=0
     shift
     for f in "$@"; do
-        cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
-        [ "$cat" != "-" ] && continue
-        timeout 60 "$V3" --check "$f" >/dev/null 2>&1 || continue
-        timeout 60 "$V2" --backend c --run "$f" >"$tmp/o2.out" 2>"$tmp/o2.err"; s2=$?
+        case "$f" in
+        *src/v3/tests/programs/*) own=${f%.modal}.expected ;;
+        *) own= ;;
+        esac
+        if [ -z "$own" ] || [ ! -f "$own" ]; then
+            cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
+            [ "$cat" != "-" ] && continue
+            timeout 60 "$V3" --check "$f" >/dev/null 2>&1 || continue
+        fi
+        if [ -n "$own" ] && [ -f "$own" ]; then
+            cp "$own" "$tmp/o2.out"; : >"$tmp/o2.err"; s2=0
+        else
+            timeout 60 "$V2" --backend c --run "$f" >"$tmp/o2.out" 2>"$tmp/o2.err"; s2=$?
+        fi
         grep -a -q '^error \[' "$tmp/o2.err" && continue
         case "$KNOWN_SPLIT" in *" $f "*) known=$((known + 1)); continue;; esac
         n=$((n + 1))

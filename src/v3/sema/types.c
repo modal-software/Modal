@@ -143,38 +143,42 @@ void types_drop(Types *ts)
     ts->syms.len = ts->shared_syms;
 }
 
-const TypeId *types_join(Types *ts, const TypesLog *log, uint32_t types0, uint32_t syms0)
+void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0)
 {
-    if (!log->ntypes && !log->nsyms)
+    *j = (TypesJoin){.log = log, .types0 = types0, .syms0 = syms0, .same = 1};
+    if (log->ntypes)
     {
-        return NULL;
+        j->map = REGION_NEW(CHECK, TypeId, log->ntypes);
     }
-    TypeId *map = REGION_NEW(CHECK, TypeId, log->ntypes + 1);
-    for (uint32_t i = 0; i < log->nsyms; i++)
+    j->syms = (Sym **)log->syms;
+}
+
+void types_join_to(Types *ts, TypesJoin *j, uint32_t n)
+{
+    for (; j->done < n; j->done++)
     {
-        if (!log->syms[i]->tref)
-        {
-            VEC_PUSH(CHECK, &ts->syms, log->syms[i]);
-            log->syms[i]->tref = ts->syms.len - 1;
-        }
-    }
-    int same = 1;
-    for (uint32_t i = 0; i < log->ntypes; i++)
-    {
-        const Type *t = &log->types[i];
+        const Type *t = &j->log->types[j->done];
         uint32_t ref = t->ref;
         if (t->kind == T_STRUCT || t->kind == T_FUNC || t->kind == T_TYPE)
         {
-            ref = ref >= syms0 ? log->syms[ref - syms0]->tref : ref;
+            if (ref >= j->syms0)
+            {
+                Sym *s = j->syms[ref - j->syms0];
+                if (!s->tref)
+                {
+                    VEC_PUSH(CHECK, &ts->syms, s);
+                    s->tref = ts->syms.len - 1;
+                }
+                ref = s->tref;
+            }
         }
         else
         {
-            ref = ref >= types0 ? map[ref - types0] : ref;
+            ref = types_joined(j, ref);
         }
-        map[i] = intern(ts, (TypeKind)t->kind, ref, t->len);
-        same &= map[i] == types0 + i;
+        j->map[j->done] = intern(ts, (TypeKind)t->kind, ref, t->len);
+        j->same &= j->map[j->done] == j->types0 + j->done;
     }
-    return same ? NULL : map;
 }
 
 TypeId type_make(Types *ts, TypeKind kind, uint32_t ref)

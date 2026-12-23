@@ -3,6 +3,7 @@
 
 #include "v3/sema/check_int.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 
 struct Typed
@@ -107,18 +108,55 @@ Node *typed_fn_params(const Typed *t, const Sym *fn)
 
 int typed_capture(const Typed *t, const Sym *lit, uint32_t index, uint32_t *tok, TypeId *type)
 {
-    uint32_t k = 0;
-    for (uint32_t i = 0; i < t->c->captures.len; i++)
+    uint32_t at = t->c->capture_of.data[lit->id - LITERAL_ID];
+    for (; at && index; index--)
     {
-        const FnCapture *c = &t->c->captures.data[i];
-        if (c->lit == lit && k++ == index)
+        at = t->c->captures.data[at - 1].next;
+    }
+    if (!at)
+    {
+        return 0;
+    }
+    *tok = t->c->captures.data[at - 1].tok;
+    *type = t->c->captures.data[at - 1].type;
+    return 1;
+}
+
+static int hidden_at(const Typed *t, const Sym *fn, uint32_t *index, TypedHidden *out)
+{
+    if (fn->flags & SYM_F_CAPTURES)
+    {
+        uint32_t k = 0;
+        for (; typed_capture(t, fn, k, &out->tok, &out->type); k++)
         {
-            *tok = c->tok;
-            *type = c->type;
+            if (k == *index)
+            {
+                out->lit = fn;
+                return 1;
+            }
+        }
+        *index -= k;
+    }
+    const Spec *sp = spec_of(t->c, fn);
+    for (uint32_t i = 0; sp && i < spec_nfunctions(sp); i++)
+    {
+        if (hidden_at(t, spec_function(sp, i), index, out))
+        {
             return 1;
         }
     }
     return 0;
+}
+
+int typed_hidden(const Typed *t, const Sym *fn, uint32_t index, TypedHidden *out)
+{
+    return hidden_at(t, fn, &index, out);
+}
+
+Sym *typed_param_function(const Typed *t, const Sym *fn, const Node *param)
+{
+    const Spec *sp = spec_of(t->c, fn);
+    return sp ? spec_function_param(sp, mod_at(t->c->ms, fn->unit), param) : NULL;
 }
 
 int typed_fn_is_generic(const Typed *t, Sym *fn)
@@ -128,10 +166,12 @@ int typed_fn_is_generic(const Typed *t, Sym *fn)
 
 TypedMark typed_enter(const Typed *t, const Sym *fn)
 {
-    TypedMark m = {t->c->spec_id, t->c->binding};
-    const Spec *sp = spec_of(t->c, fn);
-    t->c->spec_id = sp ? fn->spec : 0;
-    t->c->binding = sp;
+    TypedMark m = {t->c->spec_id, t->c->binding, t->c->in_body};
+    // (a literal's facts are those of the specialization it is written in)
+    uint32_t id = fn_is_literal(fn) ? fn->home_spec : fn->spec;
+    t->c->spec_id = id;
+    t->c->binding = id ? spec_by_id(t->c, id) : NULL;
+    t->c->in_body = 1; // (`[xs.len]U out`: the length it was made for)
     return m;
 }
 
@@ -139,6 +179,7 @@ void typed_leave(const Typed *t, TypedMark mark)
 {
     t->c->spec_id = mark.spec_id;
     t->c->binding = mark.binding;
+    t->c->in_body = mark.in_body;
 }
 
 TypeId typed_bound(const Typed *t, const Mod *home, uint32_t tok)
@@ -165,6 +206,16 @@ int typed_fn_fails(Sym *fn)
 int typed_fn_nil(Sym *fn)
 {
     return fn_nil(fn);
+}
+
+uint64_t typed_fork_message(const Typed *t)
+{
+    return ct_fork_message(t->c);
+}
+
+int typed_fn_returns(const Typed *t, const Sym *fn)
+{
+    return fx_returns(t->c, fn);
 }
 
 uint64_t typed_error_id(const Typed *t, const Sym *s)
@@ -263,7 +314,7 @@ TypeId typed_field_type(const Typed *t, Sym *st, uint32_t index)
     {
         if (m->kind == AST_FieldDecl && i++ == index)
         {
-            return resolve_type(t->c, mod_at(t->c->ms, st->unit), m->FieldDecl.type, st, 0);
+            return member_type(t->c, st, m);
         }
     }
     return T_NONE;
@@ -372,7 +423,12 @@ Sym *typed_next_clause(const Typed *t, Sym *fn)
     Ck *c = t->c;
     if (spec_of(c, fn)) // the check makes none for the next clause: it is the generic, which the
     {                   // lowering refuses
-        for (Sym *s = fn->next_overload; s; s = s->next_overload)
+        int patterns = 0; // (with none nothing goes on: what follows is another overload)
+        for (const Node *p = fn_params(c, fn); p; p = p->next)
+        {
+            patterns |= (p->flags & AST_F_PATTERN) != 0;
+        }
+        for (Sym *s = patterns ? fn->next_overload : NULL; s; s = s->next_overload)
         {
             if (s->kind == SYM_METHOD && !fn_is_literal(s))
             {
@@ -444,4 +500,28 @@ Sym *typed_body(const Typed *t, const Node *n)
 Sym *typed_body_field(const Typed *t, TypeId type)
 {
     return body_field(t->c, type);
+}
+
+size_t typed_fn_text(const Typed *t, Sym *fn, char *buf, size_t cap)
+{
+    if (typed_fn_is_generic(t, fn))
+    {
+        return 0;
+    }
+    char type[128];
+    size_t n = (size_t)snprintf(buf, cap, "function %.*s%s%.*s(", fn->owner ? (int)fn->owner->len : 0,
+                                fn->owner ? fn->owner->name : "", fn->owner ? "." : "", (int)fn->len, fn->name);
+    const Node *params = typed_fn_params(t, fn);
+    for (const Node *p = params; p && n < cap; p = p->next)
+    {
+        n += (size_t)snprintf(buf + n, cap - n, "%s%s", p == params ? "" : ", ",
+                              type_str(&t->c->ts, typed_param_type(t, fn, p), type, sizeof(type)));
+    }
+    TypeId ret = typed_ret_type(t, fn);
+    if (n < cap)
+    {
+        n += ret == T_VOID || ret == T_NIL ? (size_t)snprintf(buf + n, cap - n, ")")
+                           : (size_t)snprintf(buf + n, cap - n, "): %s", type_str(&t->c->ts, ret, type, sizeof(type)));
+    }
+    return n < cap ? n : 0;
 }

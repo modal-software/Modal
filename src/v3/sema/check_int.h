@@ -88,8 +88,26 @@ typedef struct
 } SpecInfo;
 
 // Functions made once per type (generic.c, docs/comptime.md §3.2)
-typedef struct GenericInfo GenericInfo;
 typedef struct Spec Spec;
+typedef struct GenericInfo GenericInfo;
+typedef struct
+{
+    Sym *fn;
+    GenericInfo *g;
+} OwnGeneric;
+
+// What a struct's declaration says of it, kept in its symbol the first time it is asked (Sym.owns,
+// Sym.carries). A job keeps what it is the first to ask, and the union writes it in the symbol.
+typedef enum
+{
+    FACT_OWNS,
+    FACT_CARRIES,
+} Fact;
+typedef struct
+{
+    Sym *st;
+    uint8_t fact, value;
+} OwnFact;
 
 // A struct a type function made for one set of types (typefn.c)
 typedef struct TypeMade TypeMade;
@@ -101,7 +119,9 @@ typedef struct
     Sym *lit;
     uint32_t tok;
     TypeId type;
+    uint32_t next; // 1 + the literal's next one (0: the last)
 } FnCapture;
+#define LITERAL_ID 0x400000u // the id of the first literal: the others follow
 
 // A literal whose parameter is a pattern alone (`(0..10) { ... }`) is typed by its first call and
 // checked then, seeing the locals that were there where it is written.
@@ -190,6 +210,7 @@ struct Ck
     Sym *lits[16];
     uint32_t lit_base[16]; // the first local of each (what is below it is the function around)
     VEC(FnCapture) captures;
+    VEC(uint32_t) capture_of; // of each literal, by its number: 1 + its first capture (0: none)
     VEC(PendingLit) pending;
     uint32_t nliterals;
     // functions made once per type: what is known of each generic, each specialization made, the
@@ -199,6 +220,12 @@ struct Ck
     VEC(ResultSlot) results;   // resarr.c
     VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
     VEC(Spec *) specs;
+    uint32_t *spec_tab, spec_tab_cap; // by what each is made for: 1 + its index in specs, 0 empty
+    // in a job: the ones its body is the first to ask for, numbered after the program's, and the
+    // functions its body is the first to ask about (generic.c)
+    VEC(Spec *) own_specs;
+    VEC(OwnGeneric) own_generics;
+    VEC(OwnFact) own_facts;
     const Spec *binding;
     VEC(TypeMade *) made; // the structs type functions made, each once for its types
     uint32_t made_head;   // the ones before it have their fields checked
@@ -212,6 +239,7 @@ struct Ck
     // domain configuration read once per module
     uint32_t depth;
     Tear *tear;           // who runs the jobs
+    struct Bodies *bodies; // the rounds of bodies (jobs.c)
     struct BodyWork *job; // this is the fork of a worker, checking a body as a job (jobs.c); NULL: alone
 };
 
@@ -300,7 +328,9 @@ uint64_t error_id(Ck *c, const Sym *s); // the number of an error's name: unique
 // ---- slices, a struct's body, `==` of structs, the types that own memory (slices.c)
 int type_owns(Ck *c,
               TypeId t); // R54: a struct holding a writable slice, or one that does, or an array
+#define SYM_ID_UNION 0x800000u // from here on: the unions results made, and their fields (unions.c)
 Sym *field_of_decl(Ck *c, Sym *st, const Node *decl);
+TypeId member_type(Ck *c, Sym *st, const Node *decl);
 Sym *body_field(Ck *c, TypeId t); // the nameless field of a struct (or of what a pointer points to)
 TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the fact kept on parent
 void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared);
@@ -414,6 +444,8 @@ int spec_bound_len(Ck *c, const Mod *home, const Node *target, uint64_t *out);
 uint32_t spec_clause(const Ck *c, uint32_t i);
 Sym *spec_sym(const Ck *c, uint32_t i); // the i-th specialization made, in the order they were
 Sym *specialize(Ck *c, Sym *fn, GenericInfo *g, Node *args, uint32_t at); // for this call's types
+uint32_t spec_nfunctions(const Spec *sp); // the functions it was made for
+Sym *spec_function(const Spec *sp, uint32_t i);
 int fn_takes_captures(Ck *c, const Sym *fn); // it, or a function it was made for, reads locals around it
 int spec_type_param(const Spec *sp, const Node *param); // the parameter is a type the call gave
 Sym *spec_function_param(const Spec *sp, const Mod *home, const Node *param); // `f: function(T)`: the one given
@@ -459,19 +491,34 @@ int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed);
 // ---- the bodies as jobs (jobs.c)
 // What comes next writes, or asks, what is not settled while the jobs run: a job gives its body up
 // here (it does not return), and the body is checked again in its turn, alone.
-void ck_alone(Ck *c);
+#define ck_alone(c) ck_alone_at(c, __FILE__, __LINE__) // (MODAL3_JOBS_WHY says which line)
+void ck_alone_at(Ck *c, const char *file, int line);
+uint8_t fact_known(const Ck *c, const Sym *st, Fact fact); // 0: not asked yet
+void fact_keep(Ck *c, Sym *st, Fact fact, uint8_t value);
 void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods); // units in order, callees' first
-void job_writes(Ck *c, uint16_t *at); // the tree of the body is about to be written here: put back if it is given up
+// The tree is about to be written at `at`, `size` bytes (8 at most): put back if the body is given
+// up. A body is its job's, tree and all; the tree of a function made once per type is of all that
+// are made of it, so a job that checks one of those gives it up here.
+void job_writes(Ck *c, void *at, size_t size);
 void job_result(Ck *c, Sym *fn, TypeId t);
 void job_placed(Ck *c, uint32_t place);
-void job_beside(Ck *c, const Node *n, uint32_t at);
+void job_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at);
+const Ck *job_program(const Ck *c); // the check a job's is a fork of
+void specs_check(Ck *c, uint32_t from, uint32_t to); // the bodies of these specializations
 // check.c
 void ck_info_start(Ck *c);
-void ck_info_beside(Ck *c, const Node *n, uint32_t at); // infos[at] is n's, a node a worker made
+void ck_info_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at); // infos[at] is n's, in that specialization
 void check_body(Ck *c, Node *decl);
 int has_body(const Node *decl);
 uint32_t body_order(Ck *c, Node ***out);
 void generic_ahead(Ck *c, Sym *fn); // generic.c: is fn made once per type? found, and kept in it
+const Spec *spec_by_id(const Ck *c, uint32_t id); // 1 + its index
+Mod *spec_home(const Ck *c, uint32_t id);
+void spec_check(Ck *c, uint32_t id); // its body, as a job or alone
+// the specializations a job's body asked for first, joined to the program's with the body's types:
+// from here on spec_now(c, s) is the program's own for one of them (or s itself)
+void specs_join(Ck *c, Spec *const *own, uint32_t n, const OwnGeneric *asked, uint32_t nasked, TypesJoin *types);
+Sym *spec_now(const Ck *c, Sym *s);
 // a job's facts of the call graph: taken, let go, joined (num: the numbers of its functions)
 typedef struct FxLog FxLog;
 const FxLog *fx_take(Ck *c);
@@ -554,6 +601,8 @@ enum
 void fx_note(Ck *c, int fx, uint32_t tok);   // the function being checked has it, first met here
 int fx_kinds(Ck *c, Sym *fn);                // its kind effects and its callees', -1: not checked here
 int fx_effects(Ck *c, Sym *fn);              // ... and the errors and panics that come back
+uint64_t ct_fork_message(Ck *c);             // build.modal's `fork_message` (UINT64_MAX: "all")
+int fx_returns(const Ck *c, const Sym *fn);  // it always comes back: no panic goes up from it
 const char *fx_names_of(int fx);             // "prints, error" or "none"
 const char *fx_reason(Ck *c, Sym *fn, int fx); // "prints, util.modal:8"
 

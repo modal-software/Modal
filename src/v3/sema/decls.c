@@ -429,7 +429,7 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
     }
     else if (fn->home_spec != c->spec_id) // (a literal's result is read where it is written)
     {
-        c->binding = fn->home_spec ? c->specs.data[fn->home_spec - 1] : NULL;
+        c->binding = fn->home_spec ? spec_by_id(c, fn->home_spec) : NULL;
     }
     c->resolving_signature++;
     Sym *saved_result = c->result_of;
@@ -448,7 +448,7 @@ TypeId value_type(Ck *c, Sym *s)
     Mod *home = home_of(c, s);
     if (decl->kind == AST_FieldDecl)
     {
-        if (s->vstate == 2 && s->id >= 0x800000u) // a side of a result's union: made with its type
+        if (s->vstate == 2 && s->id >= SYM_ID_UNION) // a side of a result's union: made with its type
         {
             return s->vtype;
         }
@@ -586,7 +586,7 @@ static TypeId lay_field_type(void *ctx, Sym *st, uint32_t i)
     {
         if (m->kind == AST_FieldDecl && i-- == 0)
         {
-            return resolve_type(c, home_of(c, st), m->FieldDecl.type, st, 0);
+            return member_type(c, st, m);
         }
     }
     return T_NONE;

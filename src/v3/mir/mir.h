@@ -57,6 +57,17 @@ typedef struct
 
 extern const MirInfo mir_info[MIR__COUNT]; // from the table (mir.c)
 
+// Is it a call of a function of the program (in k)?
+static inline int mir_is_call(int op)
+{
+    return op == MIR_call || op == MIR_callg || op == MIR_callf;
+}
+enum
+{
+    MIR_REC_TEXT = 24, // where the text of a fork's record starts (after the kind, the room, the length)
+    MIR_REC_ERROR = 255, // the kind of a record that holds a declared error, in place of the length
+};
+
 typedef struct
 {
     uint16_t op;
@@ -159,8 +170,9 @@ typedef struct
     uint64_t steps;
     uint32_t at_fn;    // the function it stopped in
     uint32_t trap_msg; // MVM_TRAP: the message
+    uint32_t trap_kind; // ... and what kind of stop it is
     int trap_dyn;      // MVM_TRAP: the text is trap_text (it has a part only the run knows)
-    char trap_text[560];
+    char trap_text[1040];
     uint32_t depth;
     // the program's memory: data, then the module variables, then the value stack
     uint8_t *mem, *data, *bss, *stack, *sp;

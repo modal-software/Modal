@@ -8,7 +8,7 @@ a separação é conferida por comando, e a pasta pode virar outro repositório 
 
 | Forma | Quando serve | Espera? | Unidade na v3 |
 |---|---|---|---|
-| **Rodada** (`tear_run`) | as obras são conhecidas antes de começar | nunca | um corpo, uma função |
+| **Rodada** (`tear_run`) | as obras são conhecidas antes de começar | nunca | um corpo, uma especialização |
 | **Obras que acham obras** (`tear_grow`) | uma obra leva a outras, e o total só se sabe no fim | nunca | uma função |
 | **Tarefas verdes** (`tear_green`) | o trabalho depende do que ainda não chegou, ou do disco | sim, sem parar o núcleo | um arquivo, um pedaço de arquivo |
 
@@ -19,9 +19,16 @@ a separação é conferida por comando, e a pasta pode virar outro repositório 
 2. **O que é de todos fica congelado durante a rodada.** Nenhuma obra espera outra, então não há trava.
 3. **Número que depende da ordem é dado depois, na ordem das obras.** Durante a rodada cada obra usa
    números próprios. A união traduz.
+4. **O que uma obra cria é dela até a união.** Um tipo, uma especialização, um fato sobre uma
+   declaração: a obra cria o seu e usa. A união, na ordem das obras, adota o que é novo e troca o que já
+   existia pelo que ficou.
 
-Quando duas obras acham a mesma, quem marca primeiro numa tabela a acrescenta: ela roda uma vez só. A
-numeração é feita no fim, andando a partir da primeira pelo que cada uma achou.
+Duas obras podem querer a mesma coisa. Há dois jeitos, e a v3 usa os dois:
+
+- **Marcar primeiro.** Quem marca antes numa tabela acrescenta a obra, e ela roda uma vez só. Serve
+  quando a coisa já tem nome antes da rodada: uma função alcançada é o seu símbolo.
+- **Criar repetido.** Cada uma cria a sua, e a união fica com a da obra que vem antes. Serve quando o
+  nome nasce na própria obra: um tipo, uma especialização.
 
 ### Regras das tarefas verdes
 
@@ -51,9 +58,10 @@ flowchart LR
         varrer -. "imports achados" .-> ler
         declarar --> ligar["ligar em ordem<br/>EM SÉRIE"]
     end
-    subgraph M["Meio: rodada"]
+    subgraph M["Meio: rodadas"]
         ordem["ordem dos corpos<br/>EM SÉRIE no fim"] --> corpos["checar cada corpo"]
         corpos --> uniao["dar números<br/>EM SÉRIE"]
+        uniao -. "especializações criadas" .-> corpos
     end
     subgraph B["Fundo: obras que acham obras, e rodada"]
         alcance["alcançar uma função<br/>e rebaixá-la"] -. "funções achadas" .-> alcance
@@ -78,14 +86,16 @@ não há mais parede entre alcançar e rebaixar.
 | Declaração | tarefa: um arquivo | seus símbolos e seu escopo | o domínio do módulo |
 | Ordem dos corpos | uma declaração | a lista do que ela chama | percurso em profundidade |
 | Função feita por tipo? | uma função | a resposta no símbolo dela | as que são, uma a uma |
-| Checagem | um corpo | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
+| Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
 | Alcance e rebaixamento | uma função | o que ela chama, MIR, textos, variáveis, mensagens | numeração por distância a `main`, posições no programa |
 | Escrita do C | uma função, um bloco de tabela | o seu pedaço de texto | gravar os pedaços em ordem |
 
-Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma função para um tipo,
-carregar um arquivo da std, saber o que outro corpo devolve) **desiste**, e a união o checa na sua vez.
-A desistência depende só do que estava congelado, então são sempre os mesmos corpos. Em `examples` e
-nos programas de teste são cerca de 15% dos corpos (321 de 2.091).
+Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma função literal ou a struct de
+uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**, e a união o
+checa na sua vez. A desistência depende só do que estava congelado, então são sempre os mesmos corpos.
+`MODAL3_JOBS_WHY=1` diz a linha de cada uma. Em `examples` e nos programas de teste são 283 de 2.169
+corpos (13%): 145 para relatar um erro, 40 para criar uma função literal, 27 uma união de resultado e
+18 a struct de uma função de tipo.
 
 Perguntar ao grafo de chamadas o que outra função pode fazer também é desistir (`fx_close`): o grafo
 de uma obra só tem o corpo dela. Sem isso, `b, f := add(1, 2)` era tido como capaz de falhar.
@@ -103,10 +113,31 @@ falha: 859 de 878 arquivos deram certo mesmo com pedaços de 32 bytes.
 As funções vão em lotes de 16: primeiro se anda por todas, depois se rebaixam todas. Uma de cada vez
 trocava o código e os dados do cache a cada passo, e custava 3,5% com 1 operário.
 
+### Especializações em rodadas
+
+A especialização de uma função é uma obra que nasce dentro de outra. As criadas numa rodada são as
+obras da rodada seguinte, até não nascer nenhuma. É a árvore do HVM em ondas, sem fila compartilhada: a
+ordem da próxima rodada é a ordem em que a união adotou.
+
+- A chave de uma especialização é a função, os tipos, os tamanhos e as funções dadas. Duas obras que
+  pedem a mesma criam duas, e a união fica com a do corpo que vem antes.
+- Tipos e especializações se citam (`[3]u16` só existe num corpo; uma função feita por tipo pode ser o
+  tipo de um valor), então a união junta os dois na ordem em que nasceram.
+- A árvore de uma função genérica é de todas as especializações dela. Quem checa uma e precisa
+  escrever na árvore desiste. Num corpo comum a escrita vai para um diário, que a desistência desfaz.
+
+### O que é de cada um fica perto dele
+
+As capturas de um literal eram achadas relendo a lista de todas as capturas do programa. Com 6.000
+literais isso era metade do tempo do rebaixamento. Agora cada literal tem a corrente das suas, e o
+rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias medidas).
+
 ## Como se prova
 
 - `src/v3/tests/jobs_diff.sh REF`: o C gerado e o contrato (`--sig`) são iguais aos de um binário de
   referência com 1 operário, com 4 e com 4 em ordem sorteada.
+- `src/v3/tests/jobs/`: programas em que a v3 só é comparada consigo mesma (o C que a v2 gera para eles
+  não compila).
 - `TEAR_JITTER=N`: sorteia a ordem das obras e das tarefas, e corta **todo** arquivo em pedaços de 16 a
   512 bytes.
 - `src/v3/tests/cut_diff.py REF`: arquivos feitos para enganar o corte, com código válido dentro de
@@ -137,6 +168,10 @@ desvio mal previsto. O que saiu disso:
 - nome procurado com hash, tamanho e posição na própria entrada (antes, quatro ponteiros em cadeia);
 - um resumo por função no lugar de seis leituras do código inteiro;
 - cada operário escreve em memória e linhas de cache próprias;
+- especialização achada por tabela, e não relendo a lista inteira (era 55% das faltas de cache de um
+  programa com muitas);
+- plano de pilha numa passada só, de quem é chamado para quem chama. Antes relia todas as chamadas a
+  cada nível de profundidade, o que é quadrático numa cadeia;
 - **memória nunca tocada custa mais que o que se escreve nela.** O sistema zera cada página no primeiro
   uso, e vários núcleos zerando a mesma página de 2 MB não andam mais rápido que um. Os pedaços de um
   arquivo só renderam quando cada operário passou a reusar um rascunho só dele;
@@ -147,38 +182,46 @@ desvio mal previsto. O que saiu disso:
 
 22/12/2026, Ryzen 3 3200G (4 núcleos), `--emit-c`, tempo total do processo em ms. As versões rodam em
 turnos e fica o menor tempo de cada uma, porque os outros programas da máquina só somam. A saída é a
-mesma em todas.
+mesma em todas. O motor e as especializações foram feitos em duas branches, medidas também em separado.
 
-**Um arquivo só, de 3,4 MB, com 54.001 funções** (143 execuções com 4 operários, 35 com 1 e com 2):
+| Programa | Operários | Antes (`a9ed0fa`) | Só o motor (`ac21ff1`) | Só especializações e pilha (`e06a522`) | Juntos |
+|---|---|---|---|---|---|
+| um arquivo de 3,4 MB, 54.001 funções | 4 | 193 | 160 | 192 | 157 |
+| | 1 | 459 | 456 | 461 | 461 |
+| 600 módulos | 4 | 170 | 122 | 127 | 125 |
+| `specs`: 20.141 corpos, 4.000 especializações | 4 | 173 | 168 | 87 | 77 |
+| | 1 | 195 | 195 | 160 | 161 |
+| `chain20k`: 20 mil funções em cadeia | 4 | 208 | 236 | 70 | 104 |
+| | 1 | 268 | 272 | 138 | 141 |
 
-| | 1 operário | 2 | 4 |
-|---|---|---|---|
-| checagem, rebaixamento e escrita em obras (`a9ed0fa`) | 454 | 287 | 195 |
-| mais arquivos lidos adiante (`14c9be6`) | 457 | 288 | 197 |
-| mais alcance junto com rebaixamento, e arquivo em pedaços | 466 | 259 | 163 |
-
-**600 módulos** (49 execuções):
-
-| | 1 operário | 4 |
-|---|---|---|
-| checagem, rebaixamento e escrita em obras (`a9ed0fa`) | 353 | 171 |
-| mais arquivos lidos adiante (`14c9be6`) | 352 | 125 |
-| mais alcance junto com rebaixamento, e arquivo em pedaços | 359 | 124 |
-
-- As tarefas verdes ajudam quem tem muitos arquivos (27% com 4 operários). Os pedaços e o alcance junto
-  com o rebaixamento ajudam quem tem um arquivo grande (17%). Uma coisa quase não muda o caso da outra.
-- **Com 1 operário fica 2% mais lento.** São 1,9% mais instruções para achar as funções numa tabela que
-  todos podem usar, contra um milhão de faltas de cache a menos.
+- Os arquivos lidos adiante ajudam quem tem muitos arquivos. Os pedaços e o alcance junto com o
+  rebaixamento ajudam quem tem um arquivo grande. Quase não se somam, porque são casos diferentes.
+- Com 1 operário a diferença fica em 1%, que é o ruído desta medida.
+- **A cadeia piora quando se alcança e se rebaixa numa etapa só** (de 70 para 104): cada função só é
+  achada pela anterior, então cada obra tem uma função.
 - O disco estava em cache em todas as medidas. Com o disco frio não foi medido.
 
 Antes disso, na mesma máquina e com o mesmo programa de 54.001 funções (mediana de 11, outra hora do
-dia, não comparar com as tabelas acima):
+dia, não comparar com a tabela acima):
 
 | | 1 operário | 2 | 3 | 4 | memória |
 |---|---|---|---|---|---|
 | v3 em série, só com as buscas corrigidas (`dafb42f`) | 783 | | | | 382 MB |
 | alcance, rebaixamento e escrita em obras (`430ec0f`) | 584 | | | 344 | 160 MB |
 | mais a checagem em obras (`2d3f69d`) | 608 | 384 | 347 | 302 | 178 MB |
+
+### Especializações e cadeias
+
+Com 1 operário, contado pelo processador (mediana de 7; não depende da carga da máquina), antes
+(`a9ed0fa`) e depois:
+
+| programa | ciclos | instruções | faltas de cache |
+|---|---|---|---|
+| `specs`: 20.141 corpos, 4.000 especializações | 760 → 617 M | 1.248 → 945 M | 11,9 → 2,6 M |
+| `chain20k`: 20 mil funções em cadeia | 1.145 → 616 M | 3.192 → 1.181 M | 2,3 → 1,1 M |
+| `reached`: 54.001 funções comuns | 1.989 → 1.958 M | 2.889 → 2.811 M | 7,3 → 6,8 M |
+
+Em `specs`, os 20.000 corpos que desistiam são zero.
 
 ### GPU
 
@@ -204,23 +247,45 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 
 ## O que falta
 
-Com 4 operários, dos 160 ms do arquivo grande cerca de 42 ainda são em série. É o piso: com mais núcleos
-o tempo não desce abaixo disso.
+Com 4 operários, dos 157 ms do arquivo grande cerca de 32 ainda são em série. É o piso: com mais núcleos
+o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|
-| grafo de chamadas e plano de pilha | 11 | as componentes do grafo em obras; o plano numa passada já existe em `claude/tear-nucleo` |
-| declarar um arquivo grande | 9 | declarar por pedaço e unir os escopos |
-| ordem dos corpos | 6,4 | não exigir ordem: um corpo espera, em tarefa verde, só o que usa |
-| numerar e dar lugar | 4,0 | numerar enquanto as obras rodam |
-| números depois da checagem | 3,0 | nomes pelo conteúdo, que não dependem de ordem |
-| adiantar corpos, std, ler, ligar, resto | 8,5 | |
+| declarar um arquivo grande | 8 | declarar em partes; com erro, refazer em ordem |
+| ordem dos corpos | 6,5 | só quem desiste precisa dela |
+| numerar e dar lugar às funções | 4,0 | numerar pelo lugar da declaração, em vez de percorrer o grafo |
+| números depois da checagem | 3,7 | a obra já escreve o número final; a união vira soma e cópia |
+| adiantar corpos, std, ligar, ciclos do grafo, plano de pilha, resto | 10 | |
 
-- **Muitas especializações**: cada corpo que cria uma função para um tipo desiste. `claude/tear-nucleo` faz
-  essas em rodadas; as duas branches ainda não foram juntadas.
+- **Funções literais, uniões de resultado e structs de funções de tipo** ainda fazem o corpo desistir.
+  Podem seguir a regra 4, como as especializações.
+
+## O que outros fazem
+
+Lido em 22/12/2026, para saber o que é nosso e o que não é.
+
+- **Vx** ([arXiv 2611.32217](https://arxiv.org/html/2611.32217), §2.2, §4.9) é o mais parecido: checa os
+  corpos em paralelo sobre uma tabela congelada, sem trava, com união em ordem fixa e os mesmos bytes.
+  Relata de 3,9 a 5,9 vezes em 48 núcleos. **Congelar e unir em ordem não é novidade do Tear.** A
+  diferença: lá o modo é opcional, e o texto diz que a checagem das declarações, a união das
+  especializações e o back-end são em série. Aqui o rebaixamento e a escrita do C também são obras.
+- **rustc** ([objetivos de 2026](https://rust-lang.github.io/rust-project-goals/2026/parallel-front-end.html),
+  [guia](https://rustc-dev-guide.rust-lang.org/parallel-rustc.html)): consultas sob demanda, em que uma
+  thread espera a que já faz a mesma pergunta. Teve impasses e ainda trata diferenças entre o modo
+  paralelo e o em série. É o preço de esperar no meio de uma obra; aqui ela desiste.
+- **LVars** ([POPL 2014](https://www.cl.cam.ac.uk/~nk480/lvish-popl.pdf)): memória compartilhada que só
+  cresce, com resultado que não depende da ordem. É a base teórica para, um dia, uma obra ver o que
+  outra criou na mesma rodada. A regra 4 chega ao mesmo resultado sem escrever em nada compartilhado,
+  ao custo de criar repetido.
 
 ## Proposto, à espera do dono
 
-- Usar o Tear como executor do garfo da linguagem. O estudo (G5) desenha green threads com um
+- **Guardar o resultado de uma obra.** Uma obra só lê o que está congelado e devolve um registro. Se ele
+  for guardado com o que ela leu, recompilar é repetir só as obras cujo lido mudou, e a união não
+  muda. Junta o cache incremental do estudo ao motor, mas muda o mecanismo dele.
+- **Especializações sem rodadas.** Elas esperam a união de cada rodada porque os seus nomes são números
+  dados nela. Com nomes tirados do conteúdo, podem ser obras que acham obras, como o alcance.
+- **Usar o Tear como executor do garfo da linguagem.** O estudo (G5) desenha green threads com um
   operário e uma ponte na std. O motor agora tem tarefas verdes, mas com vários operários e em cima de
   pthreads: é outro mecanismo, então não foi começado.

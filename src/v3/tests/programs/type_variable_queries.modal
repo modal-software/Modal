@@ -1,0 +1,37 @@
+-- What a type variable is asked: its size, its alignment, its fields and its descriptor are those of the
+-- type this one was made for, not of std's `type`.
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+assert := import("std").assert
+vec := import("std").vec
+file := import("std").io.file
+point: struct { u64 a, u64 b, u8 c }
+
+through(b: *[]T): u64 { return sizeof(T) }
+slice(b: []T): u64 { return sizeof(T) + 0 }
+value(b: T): u64 { return sizeof(T) }
+aligned(b: []T): u64 { return alignof(T) }
+fields(b: T): u64 { return fieldsof(T) }
+described(b: T): u64 { return typeof(T).size }
+first(p: *T): T { return load(T, p, 0) }
+bytes_only(b: []T): u64 {
+    assert(sizeof(T) == 1)
+    return b.len * sizeof(T)
+}
+
+main(): u8 {
+    [8]u8 b = {}
+    [3]u32 w = {}
+    point p = {}
+    print(through(&b), through(&w), slice(b), slice(w), value(b[0]), value(p))
+    print(aligned(b), aligned(w), fields(p), described(p), described(w[0]), bytes_only(b))
+    n, e := file.read("/there/is/no/such/file", &b)
+    print(n, e.(nil: "ok", file.missing: "missing", _: "another"))
+    vec(point) xs = {}
+    for i: 0..99 { xs.(push: point{ a: i, b: i * 2, c: 7 }) }
+    print(xs.len, xs[99].a, xs[99].b, xs[50].c)
+    u32 k = 70000
+    print(first(&k), first(&p).b)
+    return 0
+}

@@ -76,6 +76,10 @@ endif
 
 v3: modal3
 
+# the programs of README.md, run by v2 (C and native) and by v3: each prints what the page says
+readme: modal modal3
+	bash ./src/v3/tests/readme.sh
+
 # The engine v3 runs on (src/tear) is a project of its own: it includes nothing of the compiler.
 # `make tear` builds it and its test alone, and fails if it comes to need anything else.
 tear:
