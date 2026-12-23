@@ -1,6 +1,6 @@
 # Tear: estudo da ordem
 
-Três perguntas de quem implementa o motor, respondidas com medida. Tudo foi feito em cópias; nada de
+Perguntas de quem implementa o motor, respondidas com medida. Tudo foi feito em cópias; nada de
 `src/` mudou. Os protótipos estão em `experiments/tear/*.patch` e são para ler e medir, não para aplicar
 como estão.
 
@@ -14,7 +14,7 @@ e `src/v2/tests`, menos `slow_ct`, que é longo demais.
 |---|---|---|---|
 | ordem dos corpos | 6,5 | só quem desiste precisa dela | 1,1 a 2,2 |
 | declarar um arquivo grande | 8,3 | declarar em partes; com erro, refazer em ordem | 3,6 |
-| números depois da checagem | 3,0 | nome pelo conteúdo não ajuda: o custo não é o nome | não feito |
+| números depois da checagem | 3,0 | nem nome pelo conteúdo nem união como soma e cópia compensam (3 e 6) | 2,8 contra 3,8 na mesma medição |
 | numerar depois do rebaixamento | 4,2 | trocar o percurso por posição na declaração | não feito |
 
 As duas primeiras, juntas, levaram o total de 162,5 para 154,5 ms (5%). O ganho das etapas é claro; o do
@@ -93,9 +93,8 @@ conhecidos antes da rodada e não dependem de quem roda primeiro. Dando os núme
 contrato ficaram iguais nos 371 programas. Perde-se a ordem de duas listas do `--audit` (2 programas), que
 teria de ser refeita na hora de imprimir.
 
-Só numerar antes não economiza: feito em série, custa 1,0 ms e devolve mais ou menos isso. O ganho vem de a
-obra já escrever o número final, e a união virar uma soma de tamanhos e uma cópia em obras. Isso é
-desenho, **não foi medido**.
+Só numerar antes não economiza: feito em série, custa 1,0 ms e devolve mais ou menos isso. A união como
+soma e cópia, em cima desses números, está medida no item 6: não compensa.
 
 **No rebaixamento**, o percurso que numera por distância a `main` leva cerca de 1,5 dos 4,2 ms, e é uma
 cadeia: não se divide. Numerar as alcançadas na ordem de declaração troca o percurso por uma soma
@@ -103,9 +102,113 @@ acumulada, que se divide. O preço é o C gerado sair com as funções em outra 
 o resultado do programa não deveria mudar, mas a referência do `jobs_diff.sh` teria de ser refeita uma vez.
 Também **não foi medido**.
 
+## 4. Tratar erros custa tempo quadrático
+
+Achado ao medir a pergunta 5, em `cad9257`. **É um defeito, e vem antes do resto.**
+
+Um corpo que trata o erro de uma chamada (`x, e := f()`, e depois usa `e`) pergunta ao grafo o que `f` pode
+dar. `fx_close` então fecha o grafo **inteiro** de novo, porque o corpo anterior acrescentou fatos, e a
+memória de cada fechamento não é devolvida.
+
+Tempo da união e dos corpos checados sozinhos, em ms (N funções tratam o erro de outra que não falha):
+
+| N | 1.000 | 2.000 | 4.000 | 8.000 |
+|---|---|---|---|---|
+| `cad9257` | 30 | 124 | 515 | para: «a region passed its 4294967296 bytes» |
+| protótipo | 5 | 10 | 13 | 25 |
+
+A v2 também é quadrática (0,19 s, 0,56 s e 2,2 s no total, com 2.000, 4.000 e 8.000), mas termina.
+
+**Desenho.** Fechar só o que a pergunta alcança, e guardar o que já é definitivo. Uma função é definitiva
+quando o seu corpo acabou e o de todas as que ela alcança também: nada mais muda nela. Cada função e cada
+chamada é andada uma vez, por mais que perguntem. O percurso é o de Tarjan, a partir da função perguntada; numa
+recursão os fatos dão voltas até nenhum ser novo. Quem alcança um corpo ainda não checado, ou o que está
+sendo checado, não é guardado e é andado de novo.
+
+Prova: cada resposta foi comparada com a do fechamento completo. 3.952 perguntas nos programas da árvore e
+23.743 em 400 grafos sorteados com recursões: todas iguais. Tirando de propósito a proteção do corpo ainda
+aberto, 29 ficam diferentes, então o teste enxerga. `--sig` e C dos 400 iguais aos de `cad9257`.
+
+**Falta**: um anel em que cada função trata o erro da seguinte continua quadrático (4.000 funções: 290 ms contra
+902), porque nada ali é definitivo antes do fim.
+
+Protótipo: `perguntar-ao-grafo.patch`, sobre `cad9257`, com a comparação ligada por `STUDY_VERIFY=1`.
+Programas: `graph_ask.py`.
+
+## 5. Uma segunda rodada só com quem perguntou algo de outro corpo
+
+**Funciona, mas quase não paga. Primeiro o item 4.**
+
+Depois da união, a resposta existe e não muda mais, então esses corpos podem ir juntos. Só vão os que
+desistiram por perguntar; quem desistiu por outro motivo, como relatar um erro, desistiria de novo.
+
+| 4.000 funções que perguntam, 4 operários | item 4 | item 4 e segunda rodada |
+|---|---|---|
+| perguntam se a outra pode falhar, e ela pode: total | 34,7 | 30,2 |
+| perguntam o tipo do resultado: total | 31,3 | 27,9 |
+| perguntam, e a resposta dá um aviso: total | 57,7 | 63,8 |
+
+Nos programas da árvore, os checados sozinhos caem só de 289 para 269. C e erros ficaram iguais em todos, com
+1 e 4 operários, ordem sorteada e `TEAR_FREEZE`; `--sig` e `--audit` mudam só a ordem de listagem, como no
+item 1. Se for feita, só acima de uns 64 corpos.
+
+## 6. A união da checagem como soma e cópia
+
+**Não compensa. O meu palpite do item 3 estava errado.**
+
+Protótipo: cada função recebe o número pelo lugar da declaração, na rodada que já passa por todas; os corpos
+somam tamanhos em blocos de 256; cada bloco copia as suas chamadas e escritas para o lugar final; só o que é
+raro vai em série. A saída é a mesma.
+
+| 54.001 funções | em série | soma e cópia |
+|---|---|---|
+| 4 operários | 3,8 | 2,8 |
+| 1 operário | 4,2 | 5,7 |
+
+O que custa é buscar na memória o registro de cada corpo e o símbolo de cada função, e isso não some ao
+dividir. Ganha 1 ms com 4 operários, perde 1,5 com 1, e acrescenta umas 200 linhas. Para baixar daí seria
+preciso a obra escrever direto no lugar final, sem registro. Não foi tentado.
+
+## 7. O tipo de um resultado que ninguém escreveu, em círculo
+
+**É semântica da linguagem: quem decide é o dono.**
+
+`b := (k: u64): expressão` tem o tipo da expressão. Se ela chama alguém que chama `b`, o tipo pode depender
+dele mesmo.
+
+| Programa | v2 | v3 |
+|---|---|---|
+| `b` sem tipo chama `a`, com tipo; `b` escrita antes | recusa | aceita |
+| o mesmo, com `a` escrita antes | **aceita** | aceita |
+| `g` sem tipo chama a si mesma | recusa, com mensagem confusa | aceita |
+| `p` e `q`, as duas sem tipo, uma chama a outra | recusa, com mensagem confusa | aceita |
+| `u8 f(k) { return g(k) }`, com `g` dando u64 | recusa pelo motivo errado | **aceita, e está errado** |
+
+As duas primeiras linhas são o mesmo programa com duas funções trocadas de lugar: **hoje a v2 também depende da
+ordem**. Nos programas da árvore há 3 funções com nome e sem tipo escrito, nenhuma em círculo, e 54 literais.
+Nenhuma das opções muda um deles.
+
+| Opção | Aceita | A favor | Contra |
+|---|---|---|---|
+| **A. Quem fecha o círculo escreve o tipo** (recomendada) | a chama b e b chama a, se uma das duas tem tipo escrito | não depende da ordem; o erro diz o que escrever; é o que a v2 já quis fazer | `n := (k: u64): if k { 0: 1, _: n(k - 1) * 2 }` pede `u64 n(u64 k)` |
+| B. Deduzir pelos ramos que não voltam ao círculo | também a recursão e o círculo todo sem tipo | escreve-se menos | é preciso resolver o círculo inteiro junto; `0: 1` não diz qual inteiro; o erro aparece longe da causa |
+| C. Vale o primeiro ramo escrito | a recursão, se o primeiro ramo não volta | simples para uma função só | trocar dois ramos de lugar muda o que compila; não resolve o círculo entre duas |
+| D. Sempre escrever o tipo | nada sem tipo | a mais simples | tira da linguagem uma forma que existe, e os literais dependem dela |
+
+**Como A fica no motor.** Só há dependência quando o corpo de uma função sem tipo pergunta o resultado de outra
+sem tipo; o tipo escrito é lido da declaração, sem esperar corpo nenhum. Então: checam-se primeiro as sem tipo, cada
+uma depois das sem tipo que ela pergunta. Se uma volta a si mesma, é o erro, dito uma vez, na primeira do
+círculo pela ordem do arquivo. Sugestão de texto: «o tipo do resultado de 'g' depende dele mesmo: escreva-o,
+como em `u64 g(u64 k)`».
+
+**Seja qual for a escolha, um defeito não espera**: em `fn_ret_type`, resultado ainda desconhecido vira
+`T_NONE`, que as checagens seguintes aceitam caladas. Depois da rodada isso tem de ser erro.
+
 ## Ordem sugerida
 
-1. A ordem dos corpos: poucas linhas em `jobs.c`, e a prova está pronta.
-2. A declaração em partes.
-3. A união da checagem como soma e cópia, com o número pelo lugar.
-4. A numeração do rebaixamento, por mudar o C gerado de todos os programas.
+1. O fechamento do grafo (4): é defeito, e um programa grande que trata erros não compila.
+2. O resultado desconhecido aceito calado (7): é defeito; a regra espera o dono.
+3. A ordem dos corpos (1) e a declaração em partes (2).
+4. A numeração do rebaixamento (3), por mudar o C gerado de todos os programas. Não foi medida.
+
+A segunda rodada (5) e a união como soma e cópia (6) ficam de fora.
