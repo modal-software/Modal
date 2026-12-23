@@ -1004,13 +1004,9 @@ static const char *base_name(const Mod *m)
 
 static int line_of(const Mod *m, uint32_t tok)
 {
-    int line = 1;
-    const char *s = m->unit.src, *e = s + ck_tok(m, tok)->start;
-    for (; s < e; s++)
-    {
-        line += *s == '\n';
-    }
-    return line;
+    uint32_t line, col;
+    diag_position(m->file, ck_tok(m, tok)->start, &line, &col);
+    return (int)line;
 }
 
 static const char *fmt(const char *f, ...) __attribute__((format(printf, 1, 2)));

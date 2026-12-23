@@ -23,6 +23,8 @@ static struct
     const char *name;
     const char *src;
     size_t len;
+    const TextSpan *spans; // (NULL: all of it, as it is)
+    uint32_t nspans;
 } files[MAX_FILES];
 static uint32_t nfiles;
 
@@ -41,6 +43,27 @@ uint32_t diag_add_file(const char *name, const char *src, size_t len)
     files[nfiles].src = src;
     files[nfiles].len = len;
     return nfiles++;
+}
+
+void diag_edited(uint32_t file, const char *src, size_t len, const TextSpan *spans, uint32_t n)
+{
+    files[file].src = src, files[file].len = len;
+    files[file].spans = spans, files[file].nspans = n;
+}
+
+uint32_t diag_place(uint32_t file, uint32_t offset)
+{
+    uint32_t before = 0;
+    for (uint32_t k = 0; k < files[file].nspans; k++)
+    {
+        const TextSpan *s = &files[file].spans[k];
+        if (offset >= s->from && offset < s->to)
+        {
+            return before + offset - s->from;
+        }
+        before += s->to - s->from;
+    }
+    return files[file].nspans ? before : offset;
 }
 
 // Where each line of a file starts, made the first time a place in it is asked for. Two threads may
@@ -86,9 +109,9 @@ static const Lines *lines_of(uint32_t file)
     return l;
 }
 
-void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
+// The place in l->at of the line an offset is in.
+static uint32_t line_in(const Lines *l, uint32_t offset)
 {
-    const Lines *l = lines_of(file);
     // (no jump depends on what is compared: the processor cannot guess it, half the times it is wrong)
     const uint32_t *lo = l->at;
     for (uint32_t n = l->n; n > 1;)
@@ -97,8 +120,27 @@ void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col
         lo = lo[half] <= offset ? lo + half : lo;
         n -= half;
     }
-    *line = (uint32_t)(lo - l->at) + 1;
-    *col = offset - *lo + 1;
+    return (uint32_t)(lo - l->at);
+}
+
+void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
+{
+    const Lines *l = lines_of(file);
+    uint32_t at = line_in(l, offset);
+    *line = at + 1;
+    *col = offset - l->at[at] + 1;
+    uint32_t before = 0;
+    for (uint32_t k = 0; k < files[file].nspans; k++)
+    {
+        const TextSpan *s = &files[file].spans[k];
+        uint32_t first = line_in(l, s->from);
+        if (offset >= s->from && offset < s->to)
+        {
+            *line = before + at - first + 1;
+            return;
+        }
+        before += line_in(l, s->to) - first;
+    }
 }
 
 const char *diag_where(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)

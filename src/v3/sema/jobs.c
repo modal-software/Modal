@@ -574,13 +574,19 @@ static void bodies_union(Bodies *j, Body *body, uint32_t n)
 }
 
 // The one of a declaration in a list that is in the order of its file.
+static uint32_t decl_place(const Mod *m, const Node *decl)
+{
+    return diag_place(m->file, ck_tok(m, decl->tok)->start);
+}
+
 static const Body *body_of(const Body *list, uint32_t n, const Node *decl)
 {
+    uint32_t place = n ? decl_place(list->m, decl) : 0;
     uint32_t from = 0;
     for (uint32_t to = n; from < to;)
     {
         uint32_t mid = from + (to - from) / 2;
-        if (list[mid].decl->tok < decl->tok)
+        if (decl_place(list[mid].m, list[mid].decl) < place)
         {
             from = mid + 1;
         }

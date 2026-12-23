@@ -455,10 +455,24 @@ token a mais desloca o de todas as declarações seguintes. Proposta:
 
 | | Parte | Fecha quando |
 |---|---|---|
-| 6c.1 | Trecho novo no fim, com a tabela de ordem | as mensagens saem iguais às do zero, linha e coluna incluídas, em toda edição sorteada |
+| 6c.1 | Trecho novo no fim, com a tabela de ordem | **feito**: 0 diferenças em 14.526 edições encaixadas (abaixo) |
 | 6c.2 | Checar só o corpo mudado, com as mensagens guardadas por corpo | igual ao zero, e menos de 1 ms em `reached` |
 | 6c.3 | Trocar no grafo só a parte desse corpo | igual ao zero, também quando o efeito do corpo muda |
 | 6c.4 | Rebaixar e codificar só o que mudou | os mesmos bytes por função, fora o lugar; tudo em menos de 2 ms |
+
+**6c.1, feito** (`sema/edit.c`). O corte é numa declaração que começa a linha, com nada aberto antes dela, e o pedaço
+leva também a declaração anterior, porque o fim de uma pode depender do que vem depois. Se o pedaço não se lê sozinho, o
+arquivo é lido inteiro. `MODAL3_FROM=ANTIGO` lê o texto antigo e o transforma no novo, e `src/v3/tests/edit_diff.py`
+exige que `--check`, `--sig`, `--audit` e `--emit-c` saiam iguais aos do texto lido do zero:
+
+| 379 programas, 2 sorteios, ida e volta | |
+|---|---|
+| edições encaixadas no lugar | 14.526 |
+| arquivo lido inteiro (o pedaço não se lê sozinho) | 3.666 |
+| diferentes | **0** |
+
+Três falhas plantadas foram vistas. O que ainda não há: o processo aberto, mais de uma edição seguida no mesmo texto,
+e edição em arquivo importado. Por isso ainda não há ganho de tempo.
 
 O juiz é o de sempre: um processo aberto recebe a edição, outro compila do zero, e os dois têm de responder igual.
 

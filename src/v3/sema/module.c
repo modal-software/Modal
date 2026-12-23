@@ -3,6 +3,7 @@
 // REGION_SOURCE); nothing is global: the state is the ModuleSet.
 #define _XOPEN_SOURCE 700
 #include "v3/sema/module.h"
+#include "v3/sema/edit.h"
 #include "v3/sema/front.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
@@ -361,6 +362,39 @@ void modules_init(ModuleSet *ms, const char *std_dir)
     ms->std_nwant = 2;
 }
 
+// A check of edit.c (edit_diff.py): with MODAL3_FROM=FILE the program's file is read as FILE says, and
+// then made into what it is. MODAL3_FROM_SAY=FILE is told if it could.
+static int read_as_edit(Unit *u, uint32_t file, const char *now, size_t len)
+{
+    const char *path = getenv("MODAL3_FROM"), *say = getenv("MODAL3_FROM_SAY");
+    size_t was;
+    uint64_t dev, ino;
+    const char *src = path ? source_read(path, &was, &dev, &ino) : NULL;
+    if (!src)
+    {
+        return 0;
+    }
+    TokenList toks;
+    Unit old = *u;
+    old.src = src;
+    diag_hush(1);
+    scan(file, src, was, &toks);
+    old.toks = toks.data, old.ntoks = toks.len;
+    old.root = parse(file, src, &toks);
+    int done = !diag_hush(0) && unit_edit(&old, file, now, len);
+    if (done)
+    {
+        *u = old;
+    }
+    FILE *f = say ? fopen(say, "w") : NULL;
+    if (f)
+    {
+        fprintf(f, "%s\n", done ? "edited" : "whole");
+        fclose(f);
+    }
+    return done;
+}
+
 // A unit from its text, read from disk or made by the compiler: scanned, parsed and declared (or
 // that was done `ahead`).
 static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t canon_len,
@@ -403,11 +437,14 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
     }
     else
     {
-        TokenList toks;
-        scan(m->file, src, len, &toks);
-        u->toks = toks.data;
-        u->ntoks = toks.len;
-        u->root = parse(m->file, src, &toks);
+        if (m->id || !read_as_edit(u, m->file, src, len))
+        {
+            TokenList toks;
+            scan(m->file, src, len, &toks);
+            u->toks = toks.data;
+            u->ntoks = toks.len;
+            u->root = parse(m->file, src, &toks);
+        }
         const Domain *dom = &ms->domains.data[m->domain];
         resolve_unit(&m->r, u, m->file, ms, m->id, dom->name, dom->name_len);
     }

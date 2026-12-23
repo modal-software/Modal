@@ -187,6 +187,11 @@ Node *ast_import_root(Node *expr);
 typedef unsigned (*AstVisit)(const Node *n, unsigned depth, void *ctx);
 void ast_walk(const Node *root, AstVisit visit, void *ctx);
 
+typedef struct
+{
+    uint32_t from, to;
+} TokenSpan;
+
 // One file: its text, its tokens and the tree of them.
 typedef struct
 {
@@ -197,6 +202,8 @@ typedef struct
     const Token *toks;
     uint32_t ntoks; // with the EOF at the end
     Node *root;
+    const TokenSpan *live; // of an edited file (edit.h): the tokens that are in it, in its order (NULL: all)
+    uint32_t nlive;
 } Unit;
 
 // Prints the tree as `modal --ast` does for one file (the `== ast:` header, the tree, a blank

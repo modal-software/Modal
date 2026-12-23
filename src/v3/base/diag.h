@@ -34,6 +34,15 @@ typedef struct
 // outlive the compilation (the text is in REGION_SOURCE).
 uint32_t diag_add_file(const char *name, const char *src, size_t len);
 
+// The text of a file is now these parts of `src`, one after the other. Each begins a line, and each but the
+// last ends one. An offset goes on being one in `src`.
+typedef struct
+{
+    uint32_t from, to;
+} TextSpan;
+void diag_edited(uint32_t file, const char *src, size_t len, const TextSpan *spans, uint32_t n);
+uint32_t diag_place(uint32_t file, uint32_t offset); // where that is in the text as it reads now
+
 // Print the diagnostic and remember its status for diag_status. With a span, the header is
 // `error [file:line:column]: text` followed by the source line and a caret under the start: the
 // line and column are computed here, from the span, and nowhere else.

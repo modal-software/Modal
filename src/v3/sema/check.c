@@ -13,6 +13,7 @@
 // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
 #include "v3/base/ptime.h"
 #include "v3/sema/flow.h"
+#include "v3/sema/edit.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -3599,7 +3600,7 @@ static void calls_job(void *ctx, uint32_t i, uint32_t worker)
         return;
     }
     const char *src = o->m->unit.src;
-    uint32_t end = i + 1 < o->n ? o->decls[i + 1]->tok : UINT32_MAX;
+    uint32_t end = unit_upto(&o->m->unit, o->decls[i]->tok, i + 1 < o->n ? o->decls[i + 1] : NULL);
     uint32_t kept[32], n = 0, cap = 32, *to = kept;
     const Token *t = ck_tok(o->m, o->decls[i]->tok + 1);
     for (uint32_t at = o->decls[i]->tok + 1; at < end && t->kind != TOK_EOF; at++, t++)
@@ -3900,7 +3901,12 @@ static StdReach *std_reach(Ck *c, uint32_t n)
     for (uint32_t i = 0; i < n; i++)
     {
         Mod *m = mod_at(ms, i);
-        npiece += m->broken || m->in_std || !m->unit.root ? 0 : (m->unit.ntoks + STD_PIECE - 1) / STD_PIECE;
+        TokenSpan all = {0, m->unit.ntoks};
+        const TokenSpan *live = m->unit.live ? m->unit.live : &all;
+        for (uint32_t k = 0; !m->broken && !m->in_std && m->unit.root && k < (m->unit.live ? m->unit.nlive : 1); k++)
+        {
+            npiece += (live[k].to - live[k].from + STD_PIECE - 1) / STD_PIECE;
+        }
     }
     r->pieces = REGION_NEW(CHECK, StdPiece, npiece + 1);
     r->hits = REGION_ZNEW(CHECK, uint64_t, (size_t)(npiece + 1) * words); // (and one for std's)
@@ -3915,10 +3921,15 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         }
         if (!m->in_std)
         {
-            for (uint32_t at = 0; at < m->unit.ntoks; at += STD_PIECE)
+            TokenSpan all = {0, m->unit.ntoks};
+            const TokenSpan *live = m->unit.live ? m->unit.live : &all;
+            for (uint32_t k = 0; k < (m->unit.live ? m->unit.nlive : 1); k++)
             {
-                uint32_t left = m->unit.ntoks - at;
-                r->pieces[npiece++] = (StdPiece){m, at, at + (left < STD_PIECE ? left : STD_PIECE)};
+                for (uint32_t at = live[k].from; at < live[k].to; at += STD_PIECE)
+                {
+                    uint32_t left = live[k].to - at;
+                    r->pieces[npiece++] = (StdPiece){m, at, at + (left < STD_PIECE ? left : STD_PIECE)};
+                }
             }
             continue;
         }

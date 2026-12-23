@@ -348,6 +348,11 @@ static void report(Ck *c, const VwEsc *e)
     c->m = saved;
 }
 
+static uint32_t place(const Mod *m, uint32_t tok)
+{
+    return diag_place(m->file, ck_tok(m, tok)->start);
+}
+
 static int esc_order(const void *pa, const void *pb)
 {
     const VwEsc *x = *(const VwEsc *const *)pa, *y = *(const VwEsc *const *)pb;
@@ -355,12 +360,12 @@ static int esc_order(const void *pa, const void *pb)
     {
         return x->m->id < y->m->id ? -1 : 1;
     }
-    uint32_t xa = ck_tok(x->m, x->at)->start, ya = ck_tok(y->m, y->at)->start;
+    uint32_t xa = place(x->m, x->at), ya = place(y->m, y->at);
     if (xa != ya)
     {
         return xa < ya ? -1 : 1;
     }
-    uint32_t xr = ck_tok(x->m, x->arr)->start, yr = ck_tok(y->m, y->arr)->start;
+    uint32_t xr = place(x->m, x->arr), yr = place(y->m, y->arr);
     if (xr != yr)
     {
         return xr < yr ? -1 : 1;
