@@ -28,7 +28,11 @@ static inline char *out_room(Out *o, size_t n) // at least n bytes at the end, t
 
 static inline void out_bytes(Out *o, const char *s, size_t n)
 {
-    memcpy(out_room(o, n), s, n);
+    char *at = out_room(o, n);
+    if (n) // (with nothing to write there may be no memory to write to)
+    {
+        memcpy(at, s, n);
+    }
     o->len += n;
 }
 
