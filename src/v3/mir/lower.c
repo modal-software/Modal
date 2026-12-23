@@ -1286,6 +1286,29 @@ static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, in
 
 // ---- constants ----------------------------------------------------------------------------------
 
+typedef struct
+{
+    const Mod *m;
+    int found;
+} Fraction;
+
+static unsigned fraction_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    Fraction *f = ctx;
+    const Token *t = n->kind == AST_NumberLit ? tok_at(f->m->unit.toks, n->tok) : NULL;
+    f->found |= t && memchr(f->m->unit.src + t->start, '.', t->len) != NULL;
+    return 0;
+}
+
+// A constant whose value is not an integer of 64 bits.
+static _Noreturn void not_exact(Lw *w, const Node *n)
+{
+    Fraction f = {w->f.m, 0};
+    ast_walk(n, fraction_visit, &f);
+    unsupported(w, f.found ? "a fractional number" : "an unsized constant over 64 bits");
+}
+
 static Val konst_val(Lw *w, int64_t v, TypeId t)
 {
     return (Val){t, konst(w, v), 0};
@@ -1298,7 +1321,7 @@ static Val const_expr(Lw *w, const Node *n, TypeId want)
     int above = 0;
     if (!typed_exact(w->t, w->f.m, n, &v, &above))
     {
-        unsupported(w, "an unsized constant over 64 bits");
+        not_exact(w, n);
     }
     TypeId t = want;
     if (!type_is_int(t) || t == T_INT_LIT)
@@ -2934,7 +2957,7 @@ static Val lower_binary(Lw *w, const Node *n, TypeId want)
         if (!typed_exact(w->t, w->f.m, ln, &a, &above_a) ||
             !typed_exact(w->t, w->f.m, rn, &b, &above_b))
         {
-            unsupported(w, "an unsized constant over 64 bits");
+            not_exact(w, n);
         }
         __int128 x = above_a ? (__int128)(uint64_t)a : (__int128)a;
         __int128 y = above_b ? (__int128)(uint64_t)b : (__int128)b;

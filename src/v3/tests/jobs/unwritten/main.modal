@@ -1,0 +1,10 @@
+-- Functions whose result nobody wrote, in files that import each other: what one gives is known only
+-- after the one it names, whichever file each is in. Nothing here goes round: 'scaled' names 'grown',
+-- which names 'step', and that is the end of it.
+print := import("std").io.print
+util := import("./util")
+
+step := (k: u64): k + 1
+grown := (k: u64): step(k) * 10
+
+main() { print(util.scaled(2), util.far(1)) }

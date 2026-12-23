@@ -305,8 +305,9 @@ Em 23/12/2026:
 - **Guardar o resultado das obras** (passo 6): sim. Troca o mecanismo do cache incremental do estudo.
 - **O corte como o modo de rodar**: sim. `--run` gera código de máquina na memória, `--backend c --run` vai pelo
   C, e o que o corte não cobre vai pelo C sozinho.
-- **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7): inclinado a sim, pediu a
-  explicação. Nada mudou na linguagem.
+- **O tipo de um resultado que ninguém escreveu, em círculo** (`tear-study.md` §7): exige-se o tipo, na forma que
+  já existe (`u64 fat(u64 k): ...`), sem sintaxe nova. Avaliar os valores fica só para sugerir o tipo na mensagem.
+  Feito na v3.
 
 À espera:
 

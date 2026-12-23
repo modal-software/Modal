@@ -72,6 +72,8 @@ typedef struct
     const BodyLog *log; // NULL: given up
     const TypeId *map;  // its types' numbers in the program (NULL: the ones it gave them)
     uint32_t spec;      // it is the body of this specialization (0: of its declaration)
+    Sym *in;            // the struct it is a member of, when it is a body by itself (NULL: a declaration of the file)
+    uint32_t turn;      // among the functions whose result nobody wrote (0: it is not one)
     uint8_t implicit_self;
 } Body;
 
@@ -325,7 +327,7 @@ static void body_check(Ck *c, const Body *b)
         spec_check(c, b->spec);
         return;
     }
-    check_body(c, b->decl);
+    check_body(c, b->decl, b->in);
 }
 
 static void body_job(void *ctx, uint32_t i, uint32_t worker)
@@ -550,6 +552,60 @@ static void callees_first(Ck *c, Body *list, uint32_t n)
     }
 }
 
+static int by_turn(const void *a, const void *b)
+{
+    uint32_t x = ((const Body *)a)->turn, y = ((const Body *)b)->turn;
+    return (x > y) - (x < y);
+}
+
+// A body asks what a function gives, when nobody wrote it, after that one is checked: so they come before
+// all the others, each after those it names. (The order of the calls does not do: it goes through the
+// functions whose type is written, which wait for nobody, and through files that import each other.)
+// Returns how many they are.
+static uint32_t unwritten_first(Body *body, uint32_t n)
+{
+    uint32_t first = 0, rest = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        rest += body[i].turn != 0;
+    }
+    if (!rest)
+    {
+        return 0;
+    }
+    RegionMark mark = region_mark(&regions[REGION_LOWER]);
+    const Body *was = memcpy(REGION_NEW(&regions[REGION_LOWER], Body, n), body, n * sizeof(Body));
+    uint32_t all = rest;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        body[was[i].turn ? first++ : rest++] = was[i];
+    }
+    qsort(body, all, sizeof(Body), by_turn);
+    region_release(&regions[REGION_LOWER], mark);
+    return all;
+}
+
+// The methods of a struct whose result nobody wrote are bodies by themselves: one may be asked of before
+// another member of the same struct can be checked.
+typedef VEC(Body) BodyList;
+static void list_members(const Ck *c, BodyList *list, Body b, const Node *st)
+{
+    for (Node *m = st->StructDecl.members; m; m = m->next)
+    {
+        b.decl = m;
+        b.in = unwritten_fn(c, m, &b.turn);
+        if (b.in)
+        {
+            b.in = b.in->owner;
+            VEC_PUSH(&regions[REGION_EMIT], list, b);
+        }
+        else if (m->kind == AST_StructDecl)
+        {
+            list_members(c, list, b, m);
+        }
+    }
+}
+
 // Those that are finished come first: nobody asks anything of them but what they left. Only the
 // ones given up ask what others were found to do, and follow the order of the calls.
 static void finished_first(Ck *c, Body *body, uint32_t n)
@@ -579,7 +635,8 @@ static void finished_first(Ck *c, Body *body, uint32_t n)
     }
     memcpy(&body[done], alone, left * sizeof(Body));
     region_release(&regions[REGION_LOWER], mark);
-    callees_first(c, &body[done], left);
+    uint32_t first = unwritten_first(&body[done], left);
+    callees_first(c, &body[done + first], left - first);
 }
 
 static void stats_say(const Bodies *j, const char *what)
@@ -594,7 +651,7 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
 {
     Region *table = &regions[REGION_EMIT];
     Bodies *j = bodies_of(c);
-    VEC(Body) list = {0};
+    BodyList list = {0};
     for (uint32_t k = 0; k < nmods; k++)
     {
         begin_unit(c, mods[k]);
@@ -602,15 +659,21 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
         {
             if (has_body(d))
             {
-                VEC_PUSH(
-                    table, &list,
-                    ((Body){.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self}));
+                Body b = {.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self};
+                unwritten_fn(c, d, &b.turn);
+                VEC_PUSH(table, &list, b);
+                if (c->unwritten && d->kind == AST_StructDecl)
+                {
+                    b.turn = 0;
+                    list_members(c, &list, b, d);
+                }
             }
         }
     }
     if (listed)
     {
-        callees_first(c, list.data, list.len);
+        uint32_t first = unwritten_first(list.data, list.len);
+        callees_first(c, list.data + first, list.len - first);
     }
     ptime_mark("bodies: list");
     ck_info_start(c);

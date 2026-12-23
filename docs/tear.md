@@ -353,10 +353,8 @@ desenho do compilador inteiro em volta do motor, em `docs/tear-arquitetura.md`.
 
 - **Funções literais, uniões de resultado e structs de funções de tipo** ainda fazem o corpo desistir.
   Podem seguir a regra 4, como as especializações.
-- **Função de uma linha sem tipo escrito, chamada em círculo** (`b := (k: u64): a(k - 1)`, com `a` chamando
-  `b`). O tipo do que ela devolve só existe depois de ela ser checada. Quem pergunta antes disso recebe
-  «nada» na v2, que recusa o programa, e silêncio na v3, que aceita até devolver `u64` como `u8`. O que se
-  aceita depende da ordem de checagem. Falta uma regra que não dependa: é semântica, decisão do dono.
+- **Função de uma linha sem tipo escrito, chamada em círculo**: resolvido em 23/12/2026. O dono decidiu que quem
+  fecha o círculo escreve o tipo, e o que se aceita não depende mais da ordem (`docs/tear-study.md` §7).
 
 ## O que outros fazem
 

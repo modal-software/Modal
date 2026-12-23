@@ -191,7 +191,8 @@ preciso a obra escrever direto no lugar final, sem registro. Não foi tentado.
 
 ## 7. O tipo de um resultado que ninguém escreveu, em círculo
 
-**É semântica da linguagem: quem decide é o dono.**
+**Decidido pelo dono em 23/12/2026: a opção A. Quem fecha o círculo escreve o tipo, na forma que já existe,
+`u64 fat(u64 k): ...`. Nenhuma sintaxe nova.** Feito na v3 (`sema/unwritten.c`); a v2 fica como está.
 
 `b := (k: u64): expressão` tem o tipo da expressão. Se ela chama alguém que chama `b`, o tipo pode depender
 dele mesmo.
@@ -215,19 +216,54 @@ Nenhuma das opções muda um deles.
 | C. Vale o primeiro ramo escrito | a recursão, se o primeiro ramo não volta | simples para uma função só | trocar dois ramos de lugar muda o que compila; não resolve o círculo entre duas |
 | D. Sempre escrever o tipo | nada sem tipo | a mais simples | tira da linguagem uma forma que existe, e os literais dependem dela |
 
-**Como A fica no motor.** Só há dependência quando o corpo de uma função sem tipo pergunta o resultado de outra
-sem tipo; o tipo escrito é lido da declaração, sem esperar corpo nenhum. Então: checam-se primeiro as sem tipo, cada
-uma depois das sem tipo que ela pergunta. Se uma volta a si mesma, é o erro, dito uma vez, na primeira do
-círculo pela ordem do arquivo. Sugestão de texto: «o tipo do resultado de 'g' depende dele mesmo: escreva-o,
-como em `u64 g(u64 k)`».
+**Como A ficou no motor.** A regra é do que está escrito, não do que os corpos fazem: antes dos corpos, uma obra
+por função sem tipo anota quais outras sem tipo ela nomeia, e quem volta a si mesma está num círculo. Por isso
+não depende da ordem das funções, dos arquivos nem dos operários. Depois:
 
-**Seja qual for a escolha, um defeito não espera**: em `fn_ret_type`, resultado ainda desconhecido vira
-`T_NONE`, que as checagens seguintes aceitam caladas. Depois da rodada isso tem de ser erro.
+- as funções sem tipo são checadas antes das outras, cada uma depois das que ela nomeia;
+- os corpos de um círculo são checados com «qualquer coisa» no lugar do tipo desconhecido, sem erros em cascata;
+- há um erro por círculo, no primeiro lugar em que dá para sugerir um tipo.
+
+Num método, `self.more(k)` diz qual função é, e `made().more(k)` não diz, porque falta o tipo do que vem antes do
+ponto. Esse caso entra na ordem, mas não conta como círculo; se a ordem não bastar, o erro sai na própria
+chamada («o que 'more' dá não é conhecido aqui»). O `T_NONE` aceito calado acabou.
+
+**O que passou a compilar**, e antes era recusado pelas duas versões: funções sem tipo em arquivos que importam um
+ao outro, e um método sem tipo que chama outro escrito mais abaixo na mesma struct.
+
+**O que deixou de compilar na v3**, e a v2 já recusava: a recursão sem tipo, `fat := (k: u64): if k { 0: 1, _: k *
+fat(k - 1) }`.
+
+### Avaliar os valores para achar o tipo
+
+Ideia do dono: rodar a função e tirar o tipo do valor. Fora de um círculo é o que já acontece, sem rodar nada: o
+tipo da expressão é conhecido. Dentro de um círculo, o valor não basta, como o dono previu:
+
+| Função | O que os valores dizem | O que acontece |
+|---|---|---|
+| `f := (k: u64): if k { 0: 1, _: f(k - 1) * 1000 }` | `f(1)`, `f(2)` e `f(3)` cabem em `int` | com `int`, `f(4)` dá −727379968; com `u64`, 1000000000000 |
+| `p := (k: u64): q(k)` e `q := (k: u64): p(k)` | não há valor: não termina | não há tipo a achar |
+| `w := (k: u64): if k { 0: 1, 9: "one", _: w(k - 1) }` | número para `k` de 0 a 8, texto para 9 | o tipo mudaria conforme o argumento que se testou; hoje é erro |
+
+A primeira linha é a perigosa: o programa compilaria e daria o número errado sem aviso. Além disso, mudar uma
+constante no corpo mudaria o tipo, e com ele quem chama; e a checagem de um corpo passaria a depender de executar
+outros, o que tira do motor a rodada em paralelo.
+
+**Onde a ideia ficou:** na mensagem. O compilador olha os valores e os ramos que já têm tipo e sugere: `fat` recebe
+`u64 fat(u64 k): ...`, porque `k *` é u64. Quando só há números, ele sugere `int` e diz que os números não
+decidem qual inteiro. Se o palpite errar, erra só a sugestão. (O compilador não executa a função: lê os tipos das
+partes. Executar não diria mais, pela primeira linha da tabela.)
+
+**Como foi verificado:** `src/v3/tests/circles_diff.py` sorteia programas de funções e métodos que se chamam, com e
+sem tipo, em até 3 arquivos, e compara com um modelo próprio da regra. Em 2.700 programas sorteados, 0 erros. Conferido em cada um: um erro por círculo; a mesma saída que com todos os tipos escritos; a mesma resposta
+com 1 e 4 operários e com as funções em outra ordem; e o tipo sugerido compila. Três defeitos plantados foram
+achados. O juiz também achou um defeito na primeira versão: a ordem passava por funções com tipo escrito, que não
+esperam ninguém, e um programa certo era recusado conforme a ordem do arquivo.
 
 ## Ordem sugerida
 
 1. O fechamento do grafo (4): é defeito, e um programa grande que trata erros não compila.
-2. O resultado desconhecido aceito calado (7): é defeito; a regra espera o dono.
+2. O resultado desconhecido aceito calado (7): feito, com a regra decidida pelo dono.
 3. A ordem dos corpos (1) e a declaração em partes (2).
 
 A numeração do rebaixamento (3), a segunda rodada (5) e a união como soma e cópia (6) ficam de fora.

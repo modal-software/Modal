@@ -845,6 +845,20 @@ static Sym *select_by_literals(Ck *c, const Node *args, Sym *first, int argc)
     return NULL;
 }
 
+// What the call of fn gives. When nobody wrote its type and its body was not checked yet, it is not known:
+// that is said here, where it is asked (unwritten.c puts them in an order in which this is rare).
+static TypeId result_of_call(Ck *c, Sym *fn, uint32_t at)
+{
+    TypeId t = fn_ret_type(c, fn);
+    uint32_t turn;
+    if (t == T_NONE && fn && fn->vstate != 2 && fn->decl && unwritten_fn(c, fn->decl, &turn))
+    {
+        ck_error(c, DIAG_RESULT_UNKNOWN, at, ck_text_n(fn->name, fn->len), NULL, NULL, NULL);
+        return T_EXTERN; // (said once: nothing more about the value)
+    }
+    return t;
+}
+
 TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
 {
     if (call->flags & AST_F_STAGED)
@@ -967,7 +981,7 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
     {
         check_args(c, args, NULL, NULL, 0);
         ck_info(c, call, 1)->ref = fn;
-        return fn_ret_type(c, fn);
+        return result_of_call(c, fn, at);
     }
     if (!(typed_overloads(c, first, argc)))
     {
@@ -989,7 +1003,7 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
             (uint8_t)((fn_fails(fn) && c->handled != call ? EE_ERRORS : 0) |
                       (c->guard != call ? EE_PANICS : 0) |
                       (fx_tail_jumps(c, call, fn) ? 0 : EE_GROWS) | EE_CALLS));
-    return fn_ret_type(c, fn);
+    return result_of_call(c, fn, at);
 }
 
 // ---- the language's primitives ---------------------------------------------------------------
@@ -1427,7 +1441,7 @@ static TypeId check_call(Ck *c, Node *n)
             }
             ck_info(c, n, 1)->ref = fn;
             fx_edge(c, fn, EE_CALLS | EE_PANICS);
-            return fn_ret_type(c, fn);
+            return result_of_call(c, fn, tok);
         }
         else if (kind == NAME_LOCAL && type_kind(&c->ts, type) == T_FUNC)
         {
@@ -3483,7 +3497,11 @@ static void check_body_decl(Ck *c, Node *decl, Sym *enclosing)
         {
             for (Node *m = decl->StructDecl.members; m; m = m->next)
             {
-                check_body_decl(c, m, self);
+                uint32_t turn;
+                if (!unwritten_fn(c, m, &turn)) // (it is a body by itself: jobs.c)
+                {
+                    check_body_decl(c, m, self);
+                }
             }
         }
         break;
@@ -3493,9 +3511,9 @@ static void check_body_decl(Ck *c, Node *decl, Sym *enclosing)
     }
 }
 
-void check_body(Ck *c, Node *decl)
+void check_body(Ck *c, Node *decl, Sym *in)
 {
-    check_body_decl(c, decl, NULL);
+    check_body_decl(c, decl, in);
 }
 
 // Is there anything check_body does with it?
@@ -4080,7 +4098,9 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
             units[nunits++] = m;
         }
     }
+    unwritten_start(c, units, nunits);
     bodies_check(c, units, nunits, sig != 0);
+    unwritten_say(c);
     ptime_mark("bodies");
     late_units(c);
     ptime_mark("late_units");

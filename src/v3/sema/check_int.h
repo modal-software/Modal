@@ -90,6 +90,7 @@ typedef struct
 // Functions made once per type (generic.c, docs/comptime.md §3.2)
 typedef struct Spec Spec;
 typedef struct GenericInfo GenericInfo;
+typedef struct Unwrittens Unwrittens; // unwritten.c
 typedef struct
 {
     Sym *fn;
@@ -216,6 +217,7 @@ struct Ck
     // functions made once per type: what is known of each generic, each specialization made, the
     // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
     VEC(GenericInfo *) generics;
+    Unwrittens *unwritten;     // the functions whose result has no type written (NULL: there are none)
     Sym *result_of;            // the function whose result type is being read: `[.]T` asks its body
     VEC(ResultSlot) results;   // resarr.c
     VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)
@@ -510,7 +512,7 @@ void specs_check(Ck *c, uint32_t from, uint32_t to); // the bodies of these spec
 // check.c
 void ck_info_start(Ck *c);
 void ck_info_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at); // infos[at] is n's, in that specialization
-void check_body(Ck *c, Node *decl);
+void check_body(Ck *c, Node *decl, Sym *in); // in: the struct it is a member of (NULL: of the file)
 int has_body(const Node *decl);
 uint32_t body_order(Ck *c, Node ***out);
 void generic_ahead(Ck *c, Sym *fn); // generic.c: is fn made once per type? found, and kept in it

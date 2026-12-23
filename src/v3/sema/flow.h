@@ -149,6 +149,11 @@ void pw_relay_field(Ck *c, uint32_t first, const Node *target);
 const FxEdge *fx_edges(Ck *c, uint32_t *n); // every call noted, in order
 
 // a job's facts (jobs.c), as fx_take and fx_join (effects.c)
+// The functions whose result has no type written (unwritten.c): which are in a circle is known before the
+// bodies, and is said after them.
+void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods);
+void unwritten_say(Ck *c);
+Sym *unwritten_fn(const Ck *c, const Node *decl, uint32_t *turn); // (NULL: it is not one) its turn is after those it names
 typedef struct PwLog PwLog;
 const PwLog *pw_take(Ck *c);
 void pw_drop(Ck *c);
