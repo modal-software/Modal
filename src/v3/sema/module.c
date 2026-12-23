@@ -1024,6 +1024,12 @@ int module_chain_known(ModuleSet *ms, Mod *m, const Node *base)
     return t.known && t.scope;
 }
 
+const Mod *module_binding_scope(ModuleSet *ms, const Sym *binding)
+{
+    Target t = follow_import(ms, binding, 0);
+    return t.known ? t.mod : NULL;
+}
+
 Sym *module_binding_target(ModuleSet *ms, Sym *binding)
 {
     for (int depth = 0; binding && binding->kind == SYM_IMPORT && depth < FOLLOW_MAX; depth++)
@@ -1295,7 +1301,7 @@ static void build_load(ModuleSet *ms)
 }
 
 // The callee of a call is std's type.each: `type.each(...)`, `std.type.each(...)`.
-static Sym *std_type(ModuleSet *ms)
+Sym *module_std_type(ModuleSet *ms)
 {
     for (uint32_t i = 0; ms->std_dir && i < ms->mods.len; i++)
     {
@@ -1317,7 +1323,7 @@ static int std_each_call(ModuleSet *ms, Mod *m, const Node *binding)
         return 0;
     }
     const Node *sel = call->Call.callee;
-    Sym *st = std_type(ms);
+    Sym *st = module_std_type(ms);
     if (!st || !tok_word(m, sel->tok, "each"))
     {
         return 0;

@@ -171,5 +171,7 @@ int module_chain_known(ModuleSet *ms, Mod *m, const Node *base); // its members 
 // What a binding names (`point := import("./geo").point`), through re-exports; NULL if it names no
 // declaration.
 Sym *module_binding_target(ModuleSet *ms, Sym *binding);
+Sym *module_std_type(ModuleSet *ms); // std's `type`, when a file of it that has one was read
+const Mod *module_binding_scope(ModuleSet *ms, const Sym *binding); // the file it leads into (NULL: not read)
 
 #endif

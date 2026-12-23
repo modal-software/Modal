@@ -155,21 +155,24 @@ void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods);
 void unwritten_say(Ck *c);
 Sym *unwritten_fn(const Ck *c, const Node *decl, uint32_t *turn); // (NULL: it is not one) its turn is after those it names
 typedef struct PwLog PwLog;
-// What the check of a body read and gave (reads.c), when that is asked for.
+// What the check of a body asked and gave, when that is noted (checked.c).
+typedef struct Question Question;
 typedef struct Checked
 {
     const Node *decl;
     uint32_t spec;     // it is the body of this specialization (0: of its declaration)
     uint32_t unit;
     uint32_t from, to; // its tokens
-    uint64_t key;      // of its own text
+    uint64_t text;     // as it is written
     uint64_t said;     // the messages, with their places from where it begins
-    struct Reads *reads;
+    uint64_t facts;    // what it left for after the bodies: calls, writes, views that are kept
+    VEC(Question) asked;
     struct Checked *out; // the one this began in the middle of (NULL)
 } Checked;
 Checked *checked_start(Ck *c, const Mod *m, const Node *decl, uint32_t spec);
 void checked_end(void);
 void checked_said(const Ck *c, DiagCode code, uint32_t tok, const char *const *args);
+void checked_fact(Ck *c, int what, const Sym *s, uint32_t tok, uint64_t v); // it left a fact for after the bodies
 void checked_write(Ck *c, Checked *const *list, uint32_t n, const char *file);
 void checks_say(Ck *c); // (jobs.c) all of them, when every body is checked
 const PwLog *pw_take(Ck *c);

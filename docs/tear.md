@@ -234,7 +234,7 @@ só mede quando pedem (`tear_watch`); sem isso, são 0,02% de instruções a mai
   que pelo compilador C, com 1 e 4 operários e em duas ordens sorteadas.
   Ele compara backends do mesmo binário: um erro nos dois lados só aparece em `jobs_diff.sh REF`.
 - `src/v3/tests/facts_diff.py`: o que a obra de uma função dá não muda quando a edição é em outro lugar.
-- `src/v3/tests/keys_diff.py`: a mesma chave do que a obra leu dá o mesmo resultado, em edições sorteadas de todos
+- `src/v3/tests/keys_diff.py` (e com `--check`, para a checagem dos corpos): a mesma chave do que a obra leu dá o mesmo resultado, em edições sorteadas de todos
   os programas (`-n` quantas, `-s` a semente, `-v` mostra o que só a checagem leu).
 
 ## Processador

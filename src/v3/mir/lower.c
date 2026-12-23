@@ -2558,6 +2558,7 @@ static unsigned may_stop_visit(const Node *n, unsigned depth, void *ctx)
 // a stop with its text, or an error. It is kept meanwhile in a record of the frame.
 static uint32_t fork_open(Lw *w)
 {
+    w->fork_text = typed_fork_message(w->t); // (asked again here: it is this function that reads it)
     if (!w->fork_text || w->fork_text > 65536)
     {
         unsupported(w, "a fork that keeps no text of a failure, or all of it (`fork_message`)");

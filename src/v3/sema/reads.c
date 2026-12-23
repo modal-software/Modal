@@ -3,7 +3,6 @@
 
 #include "v3/sema/flow.h"
 
-#include <stdio.h>
 #include <string.h>
 
 typedef struct
@@ -22,23 +21,9 @@ struct Reads
     VEC(const Sym *) syms;
     VEC(NameAsked) names;
     VEC(TypeId) numbers;
-    VEC(uint32_t) beyond; // the names nothing declares, asked further: 2 * the token, + 1 for a member
-    VEC(const Sym *) places; // where each of these is written was read
     uint64_t answers;
     int place, errors;
-    const Checked *check; // what a check read, not a job of the lowering (NULL)
 };
-
-static uint64_t mix(uint64_t h, uint64_t v)
-{
-    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
-    return h ^ h >> 29;
-}
-
-static uint64_t mix_text(uint64_t h, const char *s, size_t n)
-{
-    return mix(mix(h, n), sym_hash(s, n, h));
-}
 
 // ---- the list ----------------------------------------------------------------------------------
 
@@ -99,48 +84,6 @@ void reads_name(Reads *r, const Mod *m, const Sym *st, const char *name, uint32_
     name_asked(r, st ? st->members : m->r.scope, name, len);
 }
 
-void scope_told(Reads *r, const Scope *in, const char *name, uint32_t len, const Sym *found)
-{
-    if (found)
-    {
-        reads_sym(r, found, 0);
-        return;
-    }
-    name_asked(r, in, name, len);
-}
-
-void reads_found(const Sym *s)
-{
-    if (scope_asked)
-    {
-        reads_sym(scope_asked, s, 0);
-    }
-}
-
-void reads_beyond(uint32_t tok, int member)
-{
-    if (scope_asked)
-    {
-        VEC_PUSH(LIST, &scope_asked->beyond, 2 * tok + (uint32_t)member);
-    }
-}
-
-void reads_own_place(void)
-{
-    if (scope_asked)
-    {
-        scope_asked->place = 1;
-    }
-}
-
-void reads_place_of(const Sym *s)
-{
-    if (scope_asked)
-    {
-        VEC_PUSH(LIST, &scope_asked->places, s);
-    }
-}
-
 static void name_asked(Reads *r, const Scope *in, const char *name, uint32_t len)
 {
     for (uint32_t i = 0; i < r->names.len; i++)
@@ -171,13 +114,6 @@ void reads_place(Reads *r)
 
 // ---- the faces ---------------------------------------------------------------------------------
 
-typedef struct
-{
-    const Node *leave; // (not read: a function's body, when its face is wanted)
-    uint32_t from, to; // the tokens
-    uint64_t shape;    // what a token does not say: `mut`, `error`, the kind of a node
-} Extent;
-
 static unsigned extent_visit(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
@@ -186,16 +122,25 @@ static unsigned extent_visit(const Node *n, unsigned depth, void *ctx)
     {
         return ~0u;
     }
-    e->from = n->tok < e->from ? n->tok : e->from;
-    e->to = n->tok > e->to ? n->tok : e->to;
+    if (n->tok != TOK_SYNTH_AMP) // (a node the check made is not in the text)
+    {
+        e->from = n->tok < e->from ? n->tok : e->from;
+        e->to = n->tok > e->to ? n->tok : e->to;
+    }
     e->shape = mix(e->shape, (uint64_t)n->kind << 32 | (uint64_t)n->flags << 16 | n->aux);
     return 0;
 }
 
-static uint64_t mix_source(uint64_t h, const Mod *m, const Node *n, const Node *leave)
+Extent extent_of(const Node *n, const Node *leave)
 {
     Extent e = {leave, UINT32_MAX, 0, 0};
     ast_walk(n, extent_visit, &e);
+    return e;
+}
+
+uint64_t mix_source(uint64_t h, const Mod *m, const Node *n, const Node *leave)
+{
+    Extent e = extent_of(n, leave);
     const Token *a = &m->unit.toks[e.from], *b = &m->unit.toks[e.to];
     return mix_text(mix(h, e.shape), m->unit.src + a->start, b->start + b->len - a->start);
 }
@@ -206,48 +151,64 @@ static const Node *body_of_fn(const Sym *fn)
     return n->kid[1] ? n->kid[1]->Sig.body : NULL;
 }
 
-static uint64_t mix_type(Ck *c, uint64_t h, TypeId t);
 
-// While the key of a check is made: its list, which grows. A check may look at a value down to the last
-// struct in it (does it own memory? does it hold a view?), so each struct that a face speaks of is read
-// too. And what is found of the body that is checked is what the check gives, so its own face has none.
-static Reads *whole;
-static int grows; // (not while what the check gave is read: that would hide a thing it read and nobody noted)
+// While the key of a check is made (faces_of): a check may look at a value down to the last struct in it
+// (does it own memory? does it hold a view?), so each struct that a face speaks of is read too. And what
+// is found of the body that is checked is what the check gives, so its own face has none of it.
+static _Thread_local Faces *whole;
+
+void faces_of(Faces *f)
+{
+    whole = f;
+}
 
 static int is_own(const Sym *s)
 {
-    const Checked *k = whole ? whole->check : NULL;
+    const Checked *k = whole ? whole->own : NULL;
     return k && s->unit == k->unit && s->tok >= k->from && s->tok <= k->to;
 }
 
+static void face_too(const Sym *s)
+{
+    for (uint32_t i = 0; i < whole->more.len; i++)
+    {
+        if (whole->more.data[i] == s)
+        {
+            return;
+        }
+    }
+    VEC_PUSH(LIST, &whole->more, s);
+}
+
 // Whose it is, in no number: the file, the struct it is in, its name, and what it was made for.
-static uint64_t mix_name(Ck *c, uint64_t h, const Sym *s)
+uint64_t mix_name(Ck *c, uint64_t h, const Sym *s)
 {
     const Mod *m = mod_at(c->ms, s->unit);
     h = mix_text(mix(h, s->kind), m->unit.path, strlen(m->unit.path));
     h = s->owner ? mix_text(h, s->owner->name, s->owner->len) : h;
     h = mix_text(h, s->name, s->len);
-    if (grows && s->kind == SYM_STRUCT)
+    if (whole && whole->grows && (s->owner || s->kind == SYM_STRUCT))
     {
-        reads_sym(whole, s, 0);
-    }
-    if (grows && s->owner)
-    {
-        reads_sym(whole, s->owner, 0);
+        face_too(s->owner ? s->owner : s);
     }
     if (is_own(s)) // (a literal has no name but where it is)
     {
-        h = mix(h, ck_tok(m, s->tok)->start - ck_tok(m, whole->check->from)->start);
+        h = mix(h, ck_tok(m, s->tok)->start - ck_tok(m, whole->own->from)->start);
     }
-    if (s->made)
+    if (s->made) // (what it is called does not say what it was made for)
     {
-        char text[256];
-        h = mix_text(h, text, strlen(type_str(&c->ts, type_sym(&c->ts, T_STRUCT, (Sym *)s), text, sizeof(text))));
+        const TypeId *types;
+        uint32_t n;
+        typefn_of(c, type_sym(&c->ts, T_STRUCT, (Sym *)s), &types, &n);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            h = mix_type(c, h, types[i]);
+        }
     }
     return h;
 }
 
-static uint64_t mix_type(Ck *c, uint64_t h, TypeId t)
+uint64_t mix_type(Ck *c, uint64_t h, TypeId t)
 {
     for (;; t = (TypeId)type_ref(&c->ts, t))
     {
@@ -290,9 +251,9 @@ static unsigned meaning_visit(const Node *n, unsigned depth, void *ctx)
         const Token *t = ck_tok(v->m, n->tok);
         Sym *s = resolve_target(v->c, scope_find(v->m->r.scope, v->m->unit.src + t->start, t->len));
         v->h = s ? mix_name(v->c, v->h, s) : mix(v->h, 0);
-        if (s)
+        if (s && whole->grows)
         {
-            reads_sym(whole, s, 0);
+            face_too(s);
         }
     }
     return 0;
@@ -361,7 +322,7 @@ int fn_writes_param(Ck *c, const Sym *fn, uint32_t tok)
 
 // How a function is called, and what the one that calls it is told of its body: what it gives when
 // that is not written, whether it comes back, the parameters it writes, what it takes unsaid.
-static uint64_t mix_fn(Ck *c, uint64_t h, Sym *fn)
+uint64_t mix_fn(Ck *c, uint64_t h, Sym *fn)
 {
     const Mod *m = mod_at(c->ms, fn->unit);
     const Node *body = body_of_fn(fn);
@@ -455,9 +416,9 @@ static uint64_t mix_value(Ck *c, uint64_t h, Sym *s)
     return h;
 }
 
-static uint64_t face(Ck *c, Sym *s)
+uint64_t face(Ck *c, Sym *s)
 {
-    uint64_t h = mix(mix_name(c, 1, s), whole ? s->flags : s->flags & ~SYM_F_PUBLIC); // (a check says who may use it)
+    uint64_t h = mix(mix_name(c, 1, s), s->flags & ~SYM_F_PUBLIC); // (that one says somebody uses it)
     h = is_own(s) ? mix_name(c, 1, s) : h;
     switch (s->kind)
     {
@@ -473,20 +434,33 @@ static uint64_t face(Ck *c, Sym *s)
     case SYM_CONST:
     case SYM_FIELD:
         return s->owner || !s->decl ? h : mix_value(c, h, s);
+    case SYM_IMPORT:
+        // (a check sees through it: to nothing, when the file it is of has errors)
+        if (whole)
+        {
+            const Sym *to = module_binding_target(c->ms, s);
+            const Mod *in = module_binding_scope(c->ms, s);
+            h = in ? mix_text(h, in->unit.path, strlen(in->unit.path)) : mix(h, 0);
+            h = to ? mix_name(c, h, to) : mix(h, 0);
+            if (to && whole->grows)
+            {
+                face_too(to);
+            }
+        }
+        return s->decl ? mix_source(h, mod_at(c->ms, s->unit), s->decl, NULL) : h;
     default:
         h = s->decl ? mix_source(h, mod_at(c->ms, s->unit), s->decl, NULL) : h;
         return whole && s->kind == SYM_TYPEFN ? mix_meanings(c, h, mod_at(c->ms, s->unit), s->decl, NULL) : h;
     }
 }
 
-static uint64_t mix_place(uint64_t h, const Mod *m, uint32_t tok)
+uint64_t mix_place(uint64_t h, const Mod *m, uint32_t tok)
 {
     uint32_t line, col;
     diag_position(m->file, ck_tok(m, tok)->start, &line, &col);
     return mix(mix(h, line), col);
 }
 
-// What was read, after h: the key of what did the reading.
 static uint64_t mix_read(Ck *c, uint64_t h, const Reads *r)
 {
     for (uint32_t i = 0; i < r->syms.len; i++)
@@ -514,16 +488,6 @@ static uint64_t mix_read(Ck *c, uint64_t h, const Reads *r)
             }
         }
     }
-    for (uint32_t i = 0; i < r->beyond.len; i++)
-    {
-        uint32_t tok = r->beyond.data[i] / 2;
-        const Sym *s = r->beyond.data[i] % 2 ? member_named(c, tok) : NULL;
-        h = s ? mix_text(h, s->owner->name, s->owner->len) : mix(h, r->beyond.data[i] % 2 ? 0 : (uint64_t)wildcard_provides(c, tok));
-    }
-    for (uint32_t i = 0; i < r->places.len; i++)
-    {
-        h = mix_place(h, mod_at(c->ms, r->places.data[i]->unit), r->places.data[i]->tok);
-    }
     return h;
 }
 
@@ -532,119 +496,4 @@ ReadsKey reads_key(Ck *c, const Reads *r, Sym *fn)
     const Mod *m = mod_at(c->ms, fn->unit);
     uint64_t h = mix_read(c, mix_source(face(c, fn), m, fn_node(fn), NULL), r);
     return (ReadsKey){r->place ? mix_place(h, m, fn_node(fn)->tok) : h, r->answers};
-}
-
-// ---- the check of a body -----------------------------------------------------------------------
-//
-// MODAL3_CHECKS=FILE: of each body, a hash of what its check gave (what is known of its nodes and what
-// was said of it), the key of what it read, and its name. (keys_diff.py --check is the judge.)
-
-static _Thread_local Checked *checking;
-
-Checked *checked_start(Ck *c, const Mod *m, const Node *decl, uint32_t spec)
-{
-    Checked *k = REGION_ZNEW(LIST, Checked, 1);
-    Extent e = {NULL, UINT32_MAX, 0, 0};
-    ast_walk(decl, extent_visit, &e);
-    k->decl = decl, k->spec = spec, k->unit = m->id, k->from = e.from, k->to = e.to;
-    k->key = mix(mix_source(1, m, decl, NULL), (uint64_t)c->implicit_self); // (as it is written: the check may note things in it)
-    k->reads = typed_reads_new();
-    k->reads->check = k;
-    k->out = checking; // (a function made for a type may be checked in the middle of the one that calls it)
-    checking = k;
-    scope_asked = k->reads;
-    return k;
-}
-
-void checked_end(void)
-{
-    checking = checking ? checking->out : NULL;
-    scope_asked = checking ? checking->reads : NULL;
-}
-
-void checked_said(const Ck *c, DiagCode code, uint32_t tok, const char *const *args)
-{
-    Checked *k = checking;
-    if (!k)
-    {
-        return;
-    }
-    const Mod *home = mod_at(c->ms, k->unit);
-    k->said = mix(mix(k->said, code), ck_tok(c->m, tok)->start - (c->m == home ? ck_tok(home, k->from)->start : 0));
-    if (c->m != home) // (it is shown at the call that had it made: that place was read)
-    {
-        k->said = mix_text(k->said, c->m->unit.path, strlen(c->m->unit.path));
-        k->key = mix(k->key, ck_tok(c->m, tok)->start);
-    }
-    for (uint32_t i = 0; i < 4; i++)
-    {
-        k->said = args[i] ? mix_text(k->said, args[i], strlen(args[i])) : mix(k->said, 0);
-    }
-}
-
-typedef struct
-{
-    Ck *c;
-    const Checked *k;
-    uint64_t h;
-    uint32_t nth;
-} Given;
-
-static unsigned given_visit(const Node *n, unsigned depth, void *ctx)
-{
-    (void)depth;
-    Given *g = ctx;
-    uint32_t turn;
-    if (n != g->k->decl && unwritten_fn(g->c, n, &turn))
-    {
-        return ~0u; // (a body by itself)
-    }
-    g->nth++;
-    const NodeInfo *i = ck_info(g->c, n, 0);
-    if (!i)
-    {
-        return 0;
-    }
-    uint64_t h = mix(mix_type(g->c, mix(g->h, g->nth), i->type), (uint64_t)i->value);
-    h = mix(mix(mix(h, i->known), (uint64_t)i->side), (uint64_t)i->open);
-    h = i->ref ? mix_name(g->c, h, i->ref) : mix(h, 0);
-    g->h = i->body ? mix_name(g->c, h, i->body) : mix(h, i->made != NULL);
-    if (i->made && i->made != n)
-    {
-        ast_walk(i->made, given_visit, g);
-    }
-    return 0;
-}
-
-void checked_write(Ck *c, Checked *const *list, uint32_t n, const char *file)
-{
-    FILE *out = fopen(file, "w");
-    c->quiet++;
-    for (uint32_t i = 0; out && i < n; i++)
-    {
-        const Checked *k = list[i];
-        Mod *m = mod_at(c->ms, k->unit);
-        begin_unit(c, m);
-        uint32_t spec_was = c->spec_id;
-        const Spec *binding_was = c->binding;
-        c->spec_id = k->spec;
-        c->binding = k->spec ? spec_by_id(c, k->spec) : NULL;
-        Given g = {c, k, k->said, 0};
-        whole = k->reads;
-        ast_walk(k->decl, given_visit, &g);
-        grows = 1;
-        const Sym *fn = k->spec ? spec_sym(c, k->spec - 1) : NULL;
-        uint64_t key = mix_read(c, fn ? mix_fn(c, k->key, (Sym *)fn) : k->key, k->reads);
-        key = k->reads->place ? mix_place(key, m, k->from) : key;
-        whole = NULL, grows = 0;
-        c->spec_id = spec_was, c->binding = binding_was;
-        const Token *t = ck_tok(m, k->decl->tok);
-        fprintf(out, "%016llx %016llx %016llx %s %.*s%s\n", (unsigned long long)g.h, (unsigned long long)key, 0ull,
-                m->unit.path, (int)t->len, m->unit.src + t->start, k->said ? " said" : "");
-    }
-    c->quiet--;
-    if (out)
-    {
-        fclose(out);
-    }
 }

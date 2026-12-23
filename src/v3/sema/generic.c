@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#define GEN_PARAMS 8
+#define GEN_PARAMS SPEC_GIVEN
 #define SPEC_DEPTH_MAX 8192 // a recursion over fields is as deep as its struct has fields
 
 struct GenericInfo
@@ -56,6 +56,21 @@ static Mod *home_of_fn(const Ck *c, const Sym *fn)
 }
 
 static const Node *length_slice(const Mod *home, const Node *param);
+
+const Sym *spec_generic(const Spec *sp)
+{
+    return sp->of;
+}
+
+int spec_given(const Spec *sp, uint32_t i, TypeId *t, uint32_t *len, const Sym **fn)
+{
+    if (i == GEN_PARAMS)
+    {
+        return 0;
+    }
+    *t = sp->types[i], *len = sp->lens[i], *fn = sp->fns[i];
+    return 1;
+}
 
 Sym *spec_sym(const Ck *c, uint32_t i)
 {

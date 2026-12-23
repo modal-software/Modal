@@ -57,6 +57,11 @@ static TypeMade *find_made(Ck *c, Sym *fn, const TypeId *types, uint32_t n)
     return NULL;
 }
 
+const Sym *typefn_made(const Ck *c, uint32_t i)
+{
+    return i < c->made.len ? c->made.data[i]->made : NULL;
+}
+
 // The struct `fn` gives for these types, made when it is not yet. NULL: an error was reported.
 static Sym *make(Ck *c, Mod *at, uint32_t tok, Sym *fn, const TypeId *types, uint32_t n, int loud)
 {

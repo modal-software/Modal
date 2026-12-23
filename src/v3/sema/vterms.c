@@ -171,6 +171,17 @@ int vw_chain_calls(const Vw *w, uint32_t chain, VwCond *out)
     return n;
 }
 
+// A fact of views left for after the bodies, with the calls its chain goes through (checked_fact).
+static void fact_views(Ck *c, int what, const Sym *s, uint32_t tok, uint64_t v, uint32_t chain)
+{
+    checked_fact(c, what, s, tok, v);
+    for (const Vw *w = vw_of(c); chain; chain = w->links.data[chain - 1].before)
+    {
+        const VwCond *k = &w->links.data[chain - 1].k;
+        checked_fact(c, 'L', fx_sym(c, k->fn), 0, (uint64_t)k->param << 32 | k->to << 1 | (k->own != 0));
+    }
+}
+
 // Does the chain hold the condition already (an AND of mask bits: once is enough)?
 static int vw_has_cond(const Vw *w, uint32_t chain, VwCond k)
 {
@@ -857,6 +868,7 @@ static void vw_note(Ck *c, const Node *e, const VwTerm *t, const char *where, co
         x.place = place->tok;
     }
     VEC_PUSH(CHECK, &vw_of(c)->esc, x);
+    fact_views(c, 'K', NULL, x.at, (uint64_t)x.kind << 3 | x.named << 2 | x.own << 1 | x.called, x.calls);
 }
 
 // e goes to a place that outlives the function (where): what it views through calls is noted.
@@ -939,6 +951,7 @@ void vw_result(Ck *c, const Node *value)
         else if (!t->kind)
         {
             VEC_PUSH(CHECK, &w->facts, ((VwFact){fx_num(c, c->fn), t->bit, t->calls, 0, t->own}));
+            fact_views(c, 'V', c->fn, 0, (uint64_t)t->bit << 1 | (t->own != 0), t->calls);
         }
     }
     w->t.len = start;
@@ -951,6 +964,7 @@ void vw_next_clause(Ck *c, Sym *fn, Sym *next)
     {
         return;
     }
+    checked_fact(c, 'N', next, 0, 0);
     Vw *w = vw_of(c);
     uint32_t me = fx_num(c, fn), to = fx_num(c, next);
     // each parameter's bit (the 30th and those after share pw_bit(29): one fact for them all), and
@@ -1107,6 +1121,7 @@ static void vw_note_store(Ck *c, const Node *arg, const VwTerm *t, Sym *fn, uint
              : t->kind == DIES_PLACE               ? "this reference"
                                                    : "this slice");
     VEC_PUSH(CHECK, &vw_of(c)->esc, x);
+    fact_views(c, 'S', fn, x.at, (uint64_t)from << 32 | to, x.calls);
 }
 
 // Local l may view what the terms view too.
@@ -1161,6 +1176,8 @@ static void vw_keep(Ck *c, const Node *arg, const VwTerm *src, int ns, Sym *fn, 
                                dst.kind == VW_D_BITS && x.of == fx_num(c, c->fn) + 1 ? dst.bits
                                                                                      : PW_GLOBAL,
                                x.own}));
+            fact_views(c, 'V', fx_sym(c, x.of - 1), 0, (uint64_t)x.bit << 1 | (x.own != 0), x.calls);
+            checked_fact(c, 'V', NULL, 0, w->facts.data[w->facts.len - 1].to);
         }
     }
     if (nt)

@@ -142,6 +142,54 @@ Em `reached`, com 54.001 funções, mudar o corpo de uma refaz 1; trocar o nome 
 quem a chama. Sem ninguém pedir as notas, a compilação com 1 operário ficou 0,8% mais lenta (350,6 e 353,5 ms),
 e com 4 não deu diferença.
 
+**O que a checagem de um corpo leu, anotado onde os nomes são procurados.** Aqui não há porta: a checagem lê as
+declarações direto. Mas um corpo só alcança o resto do programa pelos nomes que estão nele, e todo nome passa por
+`scope_find`. É ali que fica a nota (`sema/checked.c`), e quem escreve a checagem não declara nada.
+
+O que se guarda são as **perguntas**, não as respostas: este nome, neste escopo. Guardar só o que foi achado erra
+no caso de um nome que não existia e passou a existir, porque não houve achado para comparar. Para usar uma
+checagem guardada, fazem-se as mesmas perguntas ao programa de agora; se o texto do corpo e as respostas são os
+mesmos, ela vale. Uma resposta é o que a declaração mostra aos outros, até o último struct que há dentro dela.
+
+Sete perguntas não são um nome num escopo e têm nota própria: o que a checagem achou de outra função (o tipo que
+ninguém escreveu, a cláusula seguinte), a linha de uma declaração, a linha do próprio corpo, se um nome solto é
+membro de algum struct, se um `.*` pode trazê-lo, o `type` da std e a função dada a uma especialização.
+
+O resultado comparado é tudo o que a checagem deixa: o que se sabe de cada nó, as mensagens e o que fica para
+depois dos corpos (chamadas, escritas, visões guardadas). Por isso uma edição recusada também conta.
+`MODAL3_CHECKS=ARQUIVO` escreve isso com as perguntas por extenso, `MODAL3_ASK=ARQUIVO` responde aqui às perguntas
+de outra compilação, e `keys_diff.py --check` julga nos dois sentidos, a edição e a edição desfeita:
+
+| 379 programas, 36.206 edições, 2 sorteios | Corpos |
+|---|---|
+| checados | 340.457 |
+| refeitos pela chave | 50.739 |
+| que saíram mesmo diferentes | 28.214 |
+| mesma chave e resultado diferente | **0** |
+| com uma pergunta que não tem nome para ser refeita | 51 |
+
+Seis esquecimentos plantados foram todos achados. Em `reached`, das 54.001 checagens:
+
+| Edição | Refeitas |
+|---|---|
+| uma linha no topo | 0 |
+| o corpo de uma função | 1 |
+| a assinatura de uma função | 2: ela e quem a chama |
+| uma função nova no fim | 1 |
+
+Sem ninguém pedir as notas, o tempo é o mesmo (163,9 e 164,5 ms com 1 operário; 72,3 e 71,9 com 4). Com elas, e
+escrevendo o arquivo, vai a 343 ms: quem for guardar de verdade não precisa das palavras, só dos ponteiros.
+
+O que o juiz achou além das notas da checagem, tudo já corrigido:
+
+- O rebaixamento lia `fork_message` do `build.modal` sem anotar: mesma chave, quadro de outro tamanho. Nenhum
+  programa de teste tinha um; agora há `tests/jobs/fork_text`, e o juiz edita também os arquivos ao lado de um
+  `main.modal`.
+- Dois structs feitos por uma função de tipo tinham o mesmo nome na chave (`pair`, para `pair(u8)` e `pair(u16)`).
+- O juiz tratava uma queda do compilador como um programa recusado e o pulava. Havia duas: uma só com
+  `MODAL3_FACTS`, num nó que a checagem cria, e outra que qualquer pessoa encontrava, `==` de um struct que contém
+  a si mesmo (`tests/jobs/endless_struct.modal`; a v2 cai nela até hoje).
+
 **Nada é reaproveitado ainda.** Isto prova quando um resultado guardado vale; guardar e usar vem a seguir.
 
 E achar o que mudou é barato. `experiments/tear/o-que-mudou.c` corta o texto em declarações, resume cada uma e
@@ -279,12 +327,12 @@ Cada passo se fecha com uma medida, e nenhum muda a linguagem.
 | | Passo | Fecha quando | Depende |
 |---|---|---|---|
 | 1 | O corte em memória | feito | |
-| 2 | Lugar e número fora do resultado (regras 1 e 2) | feito no rebaixamento; falta na checagem | |
+| 2 | Lugar e número fora do resultado (regras 1 e 2) | feito no rebaixamento; na checagem, o resumo não tem lugar, mas os nós guardam o índice do símbolo no arquivo | |
 | 3 | `specs`: unir corpos e fechar o grafo em obras | menos de 15% do tempo com um núcleo só | |
 | 4 | Menos instruções no rebaixamento | 3 µs por função | |
 | 5 | Registradores por região no corte | até 3 vezes o tempo do `gcc -O1` nos laços | |
 | 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |
-| 6b | O mesmo na checagem de um corpo | mesma chave, mesma checagem, erros incluídos | 2 |
+| 6b | O mesmo na checagem de um corpo | feito: 0 erros em 340 mil corpos, erros incluídos (seção 3) | |
 | 6c | Guardar e usar de novo, num processo que fica aberto | editar um corpo de `reached` em menos de 2 ms, com os bytes de uma compilação do zero | 6a, 6b, 3 |
 | 6d | Guardar em disco | só se medir que vale: hoje um programa comum compila do zero em 0,5 ms | 6c |
 | 7 | Remendar o programa em memória | menos de 100 µs depois de achada a mudança | 6c, dono |

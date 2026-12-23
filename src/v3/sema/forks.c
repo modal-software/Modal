@@ -277,6 +277,7 @@ static void pw_body_facts(Ck *c, const PwBody *b, uint32_t fn, const uint32_t *r
         {
             VEC_PUSH(CHECK, &p->own,
                      ((PwOwn){fn, r, p->write.data[k].m, p->write.data[k].at, kind}));
+            checked_fact(c, 'O', fx_sym(c, fn), p->write.data[k].at, (uint64_t)r << 8 | kind);
             own[kind] |= r;
         }
     }
@@ -296,6 +297,8 @@ static void pw_body_facts(Ck *c, const PwBody *b, uint32_t fn, const uint32_t *r
         {
             VEC_PUSH(CHECK, &p->edges,
                      ((PwEdge){fn, pp->callee, r, pp->param, pp->m, pp->at, pp->field}));
+            checked_fact(c, 'E', fx_sym(c, fn), pp->at, (uint64_t)pp->param << 32 | r);
+            checked_fact(c, 'E', fx_sym(c, pp->callee), 0, (uint64_t)pp->field);
         }
     }
 }
@@ -657,6 +660,7 @@ static void pw_imm_add(Ck *c, const Node *ident, Sym *fn, uint32_t param, int ho
         CHECK, &pw_of(c)->imms,
         ((PwImm){c->m, ident->tok, fx_num(c, fn), param, (uint8_t)how,
                  (uint8_t)pw_param_asks(c, fn, param), pn ? pn->tok : 0, mod_at(c->ms, fn->unit)}));
+    checked_fact(c, 'I', fn, ident->tok, (uint64_t)param << 32 | (uint32_t)how << 1 | (uint32_t)pw_param_asks(c, fn, param));
 }
 
 static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
@@ -750,6 +754,11 @@ static void relay_walk(Ck *c, const Node *expr, uint32_t outer, uint32_t outerp,
             }
             VEC_PUSH(CHECK, &p->relays, r);
             c->relays_pending = 1;
+            checked_fact(c, 'R', outer ? fx_sym(c, outer - 1) : NULL, r.name, (uint64_t)outerp << 16 | r.how << 8 | r.asks);
+            for (int m = 0; m < nn; m++)
+            {
+                checked_fact(c, 'R', fx_sym(c, r.cond[m].fn), 0, r.cond[m].param);
+            }
         }
     }
 }
@@ -830,6 +839,7 @@ void pw_pass_expr(Ck *c, const Node *expr, Sym *fn, uint32_t param, uint32_t cal
     if (c->pw_fork && names.any)
     {
         VEC_PUSH(CHECK, &p->forks, ((PwFork){c->m, call_tok, expr->tok, callee, param}));
+        checked_fact(c, 'F', fx_sym(c, callee), expr->tok, param);
     }
 }
 
@@ -891,6 +901,7 @@ void pw_call(Ck *c, const Node *call, Sym *fn)
     if (c->pw_fork)
     {
         VEC_PUSH(CHECK, &p->forks, ((PwFork){c->m, at, at, fx_num(c, fn), 0}));
+        checked_fact(c, 'F', fn, at, 0);
     }
     if ((cn->kind == AST_Selector || c->has_self) && fn_has_self(c, fn))
     {

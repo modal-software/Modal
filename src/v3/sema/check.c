@@ -443,6 +443,7 @@ void ck_note_use(Ck *c, Sym *member)
     if (mod_at(c->ms, member->unit)->domain != c->m->domain)
     {
         module_use(c->ms, member, mod_at(c->ms, member->unit)->provided ? UINT32_MAX : c->m->domain);
+        checked_fact(c, 'u', member, 0, 0);
     }
 }
 
@@ -537,6 +538,7 @@ static int same_group(Ck *c, Sym *a, Sym *b)
 // The clause a pattern that does not match goes on to: the next definition of the same types.
 static Sym *next_clause(Ck *c, Sym *fn)
 {
+    reads_found(fn); // (its face has the ones of its name that are after it)
     int patterns = 0;
     for (const Node *p = fn_params(c, fn); p; p = p->next)
     {
@@ -1116,13 +1118,8 @@ static TypeId check_type_query(Ck *c, Node *call, uint32_t at, const char *what)
     }
     if (!strcmp(what, "typeof")) // a value of std's type: its descriptor (id, size, fields)
     {
-        Sym *st = NULL;
-        for (uint32_t i = 0; i < c->ms->mods.len && !st; i++)
-        {
-            Mod *sm = mod_at(c->ms, i);
-            Sym *x = sm->in_std ? scope_find(sm->r.scope, "type", 4) : NULL;
-            st = x && x->kind == SYM_STRUCT && !x->owner ? x : NULL;
-        }
+        reads_std_type();
+        Sym *st = module_std_type(c->ms);
         if (!st)
         {
             ck_error(c, DIAG_TYPEOF_STD_TYPE, at, NULL, NULL, NULL, NULL);

@@ -11,7 +11,7 @@
 #ifndef MODAL_V3_READS_H
 #define MODAL_V3_READS_H
 
-#include "v3/sema/check_int.h"
+#include "v3/sema/flow.h"
 #include "v3/sema/typed.h"
 
 // `own`: it is what the check says of a node of the job's own text, and goes in the answers too
@@ -26,5 +26,42 @@ void reads_place(Reads *r);                               // where the job's own
 
 
 ReadsKey reads_key(Ck *c, const Reads *r, Sym *fn);
+
+// ---- the faces, for whoever makes a key ---------------------------------------------------------
+
+static inline uint64_t mix(uint64_t h, uint64_t v)
+{
+    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+    return h ^ h >> 29;
+}
+
+static inline uint64_t mix_text(uint64_t h, const char *s, size_t n)
+{
+    return mix(mix(h, n), sym_hash(s, n, h));
+}
+
+typedef struct
+{
+    const Node *leave; // (not read: a function's body, when its face is wanted)
+    uint32_t from, to; // the tokens
+    uint64_t shape;    // what a token does not say: `mut`, `error`, the kind of a node
+} Extent;
+
+Extent extent_of(const Node *n, const Node *leave);
+uint64_t mix_source(uint64_t h, const Mod *m, const Node *n, const Node *leave);
+uint64_t mix_place(uint64_t h, const Mod *m, uint32_t tok); // the line and the column
+uint64_t mix_type(Ck *c, uint64_t h, TypeId t);
+uint64_t mix_name(Ck *c, uint64_t h, const Sym *s);
+uint64_t mix_fn(Ck *c, uint64_t h, Sym *fn);
+uint64_t face(Ck *c, Sym *s);
+
+// The faces a check may see are wider than the lowering's: while one of these is set, on this thread.
+typedef struct
+{
+    const Checked *own;      // what is found of this body is not told
+    int grows;               // the structs a face speaks of go in `more`, and what a generic's names stand for
+    VEC(const Sym *) more;
+} Faces;
+void faces_of(Faces *f); // (NULL: the lowering's again)
 
 #endif

@@ -64,16 +64,13 @@ static Sym *find_hashed(const Scope *s, uint32_t hash, const char *name, uint32_
     return NULL;
 }
 
-_Thread_local struct Reads *scope_asked;
-
 Sym *scope_find(const Scope *s, const char *name, uint32_t len)
 {
-    Sym *found = find_hashed(s, (uint32_t)sym_hash(name, len, 0), name, len);
-    if (scope_asked)
+    if (checking)
     {
-        scope_told(scope_asked, s, name, len, found);
+        scope_told(s, name, len);
     }
-    return found;
+    return find_hashed(s, (uint32_t)sym_hash(name, len, 0), name, len);
 }
 
 Sym *scope_same(const Scope *s, const Sym *sym)

@@ -228,6 +228,7 @@ void fx_panic(Ck *c, int kind)
         Fx *x = fx_of(c);
         uint32_t at = fn_number(c, c->fn);
         x->fns.data[at].panics |= (uint8_t)(1u << (kind - 1));
+        checked_fact(c, 'p', c->fn, 0, (uint64_t)kind);
         x->facts++;
     }
 }
@@ -239,6 +240,7 @@ void fx_any(Ck *c)
         Fx *x = fx_of(c);
         uint32_t at = fn_number(c, c->fn);
         x->fns.data[at].flags |= EF_ANY;
+        checked_fact(c, 'y', c->fn, 0, 0);
         x->facts++;
     }
 }
@@ -252,6 +254,7 @@ void fx_global(Ck *c)
         if (!(f->flags & EF_GLOBALS))
         {
             f->flags |= EF_GLOBALS;
+            checked_fact(c, 'g', c->fn, 0, 0);
             x->facts++;
         }
     }
@@ -269,6 +272,7 @@ void fx_note(Ck *c, int fx, uint32_t tok)
     if (!(f->own & fx))
     {
         f->own |= (uint8_t)fx;
+        checked_fact(c, 'w', c->fn, tok, (uint64_t)fx);
         VEC_PUSH(CHECK, &x->where,
                  ((FxWhere){fn_number(c, c->fn), (uint8_t)fx, c->m, ck_tok(c->m, tok)->start}));
         x->facts++;
@@ -370,6 +374,7 @@ static void fx_close(Ck *c);
 void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked, uint32_t tok)
 {
     VEC_PUSH(CHECK, &fx_of(c)->arenas, ((FxArena){define, callee, (uint8_t)blocked, c->m, tok}));
+    checked_fact(c, 'a', callee, tok, (uint64_t)blocked);
 }
 
 // --audit: the k-th `n, e := f()` that takes the arena, and what an error does to it ("'f': on an
@@ -413,6 +418,7 @@ void fx_error(Ck *c, uint64_t id, const Sym *name)
         Fx *x = fx_of(c);
         uint32_t at = fn_number(c, c->fn);
         VEC_PUSH(CHECK, &x->ids, ((FxId){at, id, name}));
+        checked_fact(c, 'i', name, 0, name ? 0 : id);
         x->facts++;
     }
 }
@@ -426,6 +432,8 @@ void fx_edge(Ck *c, Sym *to, uint8_t flags)
     Fx *x = fx_of(c);
     uint32_t from = fn_number(c, c->fn), target = fn_number(c, to);
     VEC_PUSH(CHECK, &x->edges, ((FxEdge){from, target, flags}));
+    checked_fact(c, 'e', c->fn, 0, flags);
+    checked_fact(c, 'e', to, 0, 0);
     x->facts++;
 }
 
@@ -831,6 +839,7 @@ void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken
         em.taken[em.ntaken++] = taken[k];
     }
     VEC_PUSH(CHECK, &x->matches, em);
+    checked_fact(c, 'm', callee, tok, 2 * em.ntaken + em.value); // (which ones: they are named in the arms)
 }
 
 // ---- `n, e := f()`, where f says it cannot fail: is e always nil? -----------------------------
@@ -840,6 +849,7 @@ void fx_nil(Ck *c, uint32_t tok, Sym *callee, int unread)
     if (!c->quiet)
     {
         VEC_PUSH(CHECK, &fx_of(c)->nils, ((FxNil){c->m, tok, callee}));
+        checked_fact(c, 'n', callee, tok, 0);
     }
     fn_number(c, callee); // (outside a function there is no call in the graph)
     fx_edge(c, callee, unread ? EE_UNREAD : 0);
@@ -958,6 +968,7 @@ void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const cha
 {
     ck_alone(c);
     VEC_PUSH(CHECK, &fx_of(c)->late, ((FxLate){c->m, code, tok, {a0, a1, NULL, NULL}}));
+    checked_said(c, code, tok, (const char *const[]){a0, a1, NULL, NULL});
 }
 
 static void late_finish(Ck *c)

@@ -81,10 +81,9 @@ int sym_order(const void *a, const void *b); // qsort of a Sym * array by the or
 // more to it.
 Scope *scope_new(Sym *owner, uint32_t nbuckets);
 // A body reaches the rest of the program by the names in it, and every name is looked up here: while the
-// thread has a list, what was asked and what was found is noted in it (reads.c).
-struct Reads;
-extern _Thread_local struct Reads *scope_asked;
-void scope_told(struct Reads *r, const Scope *in, const char *name, uint32_t len, const Sym *found);
+// check of one is noted on this thread, so is each question (checked.c).
+extern _Thread_local struct Checked *checking;
+void scope_told(const Scope *in, const char *name, uint32_t len);
 Sym *scope_find(const Scope *s, const char *name, uint32_t len);
 Sym *scope_same(const Scope *s, const Sym *sym); // the one that has the name of `sym`
 void scope_insert(Scope *s, Sym *sym);
