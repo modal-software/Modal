@@ -495,7 +495,8 @@ int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed);
 void ck_alone_at(Ck *c, const char *file, int line);
 uint8_t fact_known(const Ck *c, const Sym *st, Fact fact); // 0: not asked yet
 void fact_keep(Ck *c, Sym *st, Fact fact, uint8_t value);
-void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods); // units in order, callees' first
+// Units in order, callees' first. `listed`: what the bodies create is to be listed, as v2 does.
+void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed);
 // The tree is about to be written at `at`, `size` bytes (8 at most): put back if the body is given
 // up. A body is its job's, tree and all; the tree of a function made once per type is of all that
 // are made of it, so a job that checks one of those gives it up here.

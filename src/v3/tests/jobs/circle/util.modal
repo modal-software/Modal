@@ -1,0 +1,7 @@
+m := import("./main")
+
+-- 'f' is always nil, and --warn says it: 'add' was joined before this one asks
+u64 twice(u64 k) {
+    b, f := m.add(k, k)
+    return f.(nil: b, _: 0)
+}

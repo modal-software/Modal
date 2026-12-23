@@ -4080,7 +4080,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
             units[nunits++] = m;
         }
     }
-    bodies_check(c, units, nunits);
+    bodies_check(c, units, nunits, sig != 0);
     ptime_mark("bodies");
     late_units(c);
     ptime_mark("late_units");

@@ -62,9 +62,9 @@ flowchart LR
         declarar --> ligar["ligar em ordem<br/>EM SÉRIE"]
     end
     subgraph M["Meio: rodadas"]
-        ordem["ordem dos corpos<br/>EM SÉRIE no fim"] --> corpos["checar cada corpo"]
-        corpos --> uniao["dar números<br/>EM SÉRIE"]
-        uniao -. "especializações criadas" .-> corpos
+        corpos["checar cada corpo"] --> uniao["dar números aos que terminaram<br/>EM SÉRIE"]
+        uniao --> sozinhos["checar os que desistiram<br/>EM SÉRIE"]
+        sozinhos -. "especializações criadas" .-> corpos
     end
     subgraph B["Fundo: obras que acham obras, e rodada"]
         alcance["alcançar uma função<br/>e rebaixá-la"] -. "funções achadas" .-> alcance
@@ -72,8 +72,8 @@ flowchart LR
         numerar --> grafo["grafo de chamadas e pilha<br/>quase todo EM SÉRIE"]
         grafo --> escrever["escrever o C de cada função"]
     end
-    ligar ==> ordem
-    uniao ==> alcance
+    ligar ==> corpos
+    sozinhos ==> alcance
 ```
 
 Cada caixa EM SÉRIE e cada seta grossa é uma parede: todos os núcleos esperam por ela. Dentro da frente
@@ -87,21 +87,32 @@ não há mais parede entre alcançar e rebaixar.
 | Leitura e análise | tarefa: um arquivo | texto, tokens, árvore | número do arquivo, na ordem dos imports |
 | Arquivo grande | tarefa: um pedaço | seus tokens, suas declarações | lugar dos tokens, conferência do corte |
 | Declaração | tarefa: um arquivo | seus símbolos e seu escopo | o domínio do módulo |
-| Ordem dos corpos | uma declaração | a lista do que ela chama | percurso em profundidade |
+| Ordem dos que desistiram | uma declaração | a lista do que ela chama | percurso em profundidade |
 | Função feita por tipo? | uma função | a resposta no símbolo dela | as que são, uma a uma |
 | Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
 | Alcance e rebaixamento | uma função | o que ela chama, MIR, textos, variáveis, mensagens | numeração por distância a `main`, posições no programa |
 | Escrita do C | uma função, um bloco de tabela | o seu pedaço de texto | gravar os pedaços em ordem |
 
 Um corpo que precisa do que só um pode fazer (relatar um erro, criar uma função literal ou a struct de
-uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**, e a união o
-checa na sua vez. A desistência depende só do que estava congelado, então são sempre os mesmos corpos.
+uma função de tipo, carregar um arquivo da std, saber o que outro corpo devolve) **desiste**. A união junta
+primeiro todos os que terminaram, na ordem do arquivo, e depois checa os que desistiram, um a um. A
+desistência depende só do que estava congelado, então são sempre os mesmos corpos.
 `MODAL3_JOBS_WHY=1` diz a linha de cada uma. Em `examples` e nos programas de teste são 283 de 2.169
 corpos (13%): 145 para relatar um erro, 40 para criar uma função literal, 27 uma união de resultado e
 18 a struct de uma função de tipo.
 
 Perguntar ao grafo de chamadas o que outra função pode fazer também é desistir (`fx_close`): o grafo
 de uma obra só tem o corpo dela. Sem isso, `b, f := add(1, 2)` era tido como capaz de falhar.
+
+**Só quem desistiu precisa de ordem**, porque só ele pergunta o que os outros fazem. Se dois ou mais
+desistem no mesmo arquivo, cada um vem depois dos que chama. Achar essa ordem é ler as chamadas do
+arquivo inteiro, e custava 6,4 dos 160 ms mesmo quando ninguém desistia. Duas consequências:
+
+- Com `--sig` e `--audit` a ordem das chamadas vale para todos os corpos: o que eles criam é listado na
+  ordem em que nasce, e a v2 lista nessa.
+- Entre funções que se chamam em círculo, quem desistiu sabe mais do que antes. Duas funções iguais podiam
+  ter o aviso «sempre nil» numa e não na outra, conforme a que vinha primeiro; agora têm nas duas. Em 2.100
+  programas sorteados com círculos, os que a v2 e a v3 aceitavam deram o mesmo C.
 
 ### Arquivo grande em pedaços
 
@@ -258,19 +269,22 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 
 ## O que falta
 
-Com 4 operários, dos 157 ms do arquivo grande cerca de 32 ainda são em série. É o piso: com mais núcleos
+Com 4 operários, dos 155 ms do arquivo grande cerca de 27 ainda são em série. É o piso: com mais núcleos
 o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|
 | declarar um arquivo grande | 8 | declarar em partes; com erro, refazer em ordem |
-| ordem dos corpos | 6,5 | só quem desiste precisa dela |
 | numerar e dar lugar às funções | 4,0 | numerar pelo lugar da declaração, em vez de percorrer o grafo |
 | números depois da checagem | 3,7 | a obra já escreve o número final; a união vira soma e cópia |
-| adiantar corpos, std, ligar, ciclos do grafo, plano de pilha, resto | 10 | |
+| adiantar corpos, std, ligar, lista dos corpos, ciclos do grafo, plano de pilha, resto | 11 | |
 
 - **Funções literais, uniões de resultado e structs de funções de tipo** ainda fazem o corpo desistir.
   Podem seguir a regra 4, como as especializações.
+- **Função de uma linha sem tipo escrito, chamada em círculo** (`b := (k: u64): a(k - 1)`, com `a` chamando
+  `b`). O tipo do que ela devolve só existe depois de ela ser checada. Quem pergunta antes disso recebe
+  «nada» na v2, que recusa o programa, e silêncio na v3, que aceita até devolver `u64` como `u8`. O que se
+  aceita depende da ordem de checagem. Falta uma regra que não dependa: é semântica, decisão do dono.
 
 ## O que outros fazem
 

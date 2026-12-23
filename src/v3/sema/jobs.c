@@ -8,8 +8,9 @@
 //
 // A body that needs what only one at a time may do (say an error, make a function for a type, load a
 // file of std, know what another body is found to return) is given up (ck_alone): the union checks it
-// in its turn, alone, with what the ones before it left. Whether it is given up depends on what was
-// known before the round and on nothing else, so it is the same bodies with any number of workers.
+// alone, when all that finished are joined and after the ones it calls. Whether it is given up depends
+// on what was known before the round and on nothing else, so it is the same bodies with any number of
+// workers.
 #include "v3/sema/flow.h"
 
 #include "v3/base/ptime.h"
@@ -460,7 +461,7 @@ static Bodies *bodies_of(Ck *c)
     return c->bodies;
 }
 
-// One round: every body of the list, as jobs, then the union in the list's order.
+// One round: every body of the list, as jobs.
 static void bodies_round(Bodies *j, Body *body, uint32_t n)
 {
     Ck *c = j->c;
@@ -475,6 +476,13 @@ static void bodies_round(Bodies *j, Body *body, uint32_t n)
     tear_run(c->tear, n, 16, body_job, j);
     freeze(0);
     ptime_mark("bodies: round");
+    j->all += n;
+}
+
+// The union, in the list's order; the ones given up are checked in their turn.
+static void bodies_union(Bodies *j, Body *body, uint32_t n)
+{
+    Ck *c = j->c;
     for (uint32_t i = 0; i <= n; i++)
     {
         if (i < n && body[i].log)
@@ -491,7 +499,87 @@ static void bodies_round(Bodies *j, Body *body, uint32_t n)
             j->alone++;
         }
     }
-    j->all += n;
+}
+
+// The one of a declaration in a list that is in the order of its file.
+static const Body *body_of(const Body *list, uint32_t n, const Node *decl)
+{
+    uint32_t from = 0;
+    for (uint32_t to = n; from < to;)
+    {
+        uint32_t mid = from + (to - from) / 2;
+        if (list[mid].decl->tok < decl->tok)
+        {
+            from = mid + 1;
+        }
+        else
+        {
+            to = mid;
+        }
+    }
+    return from < n && list[from].decl == decl ? &list[from] : NULL;
+}
+
+// The bodies of each file (they are together, in the order it is written) after the ones they call.
+static void callees_first(Ck *c, Body *list, uint32_t n)
+{
+    for (uint32_t from = 0, to; from < n; from = to)
+    {
+        for (to = from + 1; to < n && list[to].m == list[from].m; to++)
+        {
+        }
+        if (to - from == 1)
+        {
+            continue;
+        }
+        RegionMark mark = region_mark(&regions[REGION_LOWER]);
+        const Body *was = memcpy(REGION_NEW(&regions[REGION_LOWER], Body, to - from), &list[from],
+                                 (to - from) * sizeof(Body));
+        begin_unit(c, was->m);
+        Node **decls;
+        uint32_t nd = body_order(c, &decls), at = from;
+        for (uint32_t i = 0; i < nd; i++)
+        {
+            const Body *b = body_of(was, to - from, decls[i]);
+            if (b)
+            {
+                list[at++] = *b;
+            }
+        }
+        region_release(&regions[REGION_LOWER], mark);
+    }
+}
+
+// Those that are finished come first: nobody asks anything of them but what they left. Only the
+// ones given up ask what others were found to do, and follow the order of the calls.
+static void finished_first(Ck *c, Body *body, uint32_t n)
+{
+    uint32_t done = 0, left = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        left += !body[i].log;
+    }
+    if (!left)
+    {
+        return;
+    }
+    RegionMark mark = region_mark(&regions[REGION_LOWER]);
+    Body *alone = REGION_NEW(&regions[REGION_LOWER], Body, left);
+    left = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (!body[i].log)
+        {
+            alone[left++] = body[i];
+        }
+        else if (done++ != i)
+        {
+            body[done - 1] = body[i];
+        }
+    }
+    memcpy(&body[done], alone, left * sizeof(Body));
+    region_release(&regions[REGION_LOWER], mark);
+    callees_first(c, &body[done], left);
 }
 
 static void stats_say(const Bodies *j, const char *what)
@@ -502,7 +590,7 @@ static void stats_say(const Bodies *j, const char *what)
     }
 }
 
-void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods)
+void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
 {
     Region *table = &regions[REGION_EMIT];
     Bodies *j = bodies_of(c);
@@ -510,22 +598,31 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods)
     for (uint32_t k = 0; k < nmods; k++)
     {
         begin_unit(c, mods[k]);
-        Node **decls;
-        uint32_t n = body_order(c, &decls);
-        for (uint32_t i = 0; i < n; i++)
+        for (Node *d = mods[k]->unit.root->Module.decls; d; d = d->next)
         {
-            if (has_body(decls[i]))
+            if (has_body(d))
             {
-                VEC_PUSH(table, &list, ((Body){.m = mods[k], .decl = decls[i], .implicit_self = (uint8_t)c->implicit_self}));
+                VEC_PUSH(
+                    table, &list,
+                    ((Body){.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self}));
             }
         }
     }
-    ptime_mark("bodies: order");
+    if (listed)
+    {
+        callees_first(c, list.data, list.len);
+    }
+    ptime_mark("bodies: list");
     ck_info_start(c);
     j->infos = c->infos;
     facts_ahead(j, mods, nmods);
     ptime_mark("bodies: ahead");
     bodies_round(j, list.data, list.len);
+    if (!listed)
+    {
+        finished_first(c, list.data, list.len);
+    }
+    bodies_union(j, list.data, list.len);
     stats_say(j, "bodies");
 }
 
@@ -550,6 +647,7 @@ void specs_check(Ck *c, uint32_t from, uint32_t to)
     {
         ck_info_start(c);
         bodies_round(j, list, to - from);
+        bodies_union(j, list, to - from);
         stats_say(j, "specializations");
     }
 }
