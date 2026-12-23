@@ -15,7 +15,8 @@ a separação é conferida por comando, e a pasta pode virar outro repositório 
 ### Regras das duas primeiras
 
 1. **Uma obra escreve só no que é dela.** Uma faixa de obras `[a, b)` tem um dono só. Dividir é
-   trocar `[a, b)` por `[a, k)` e `[k, b)`: é o valor linear do Par, usado uma vez.
+   trocar `[a, b)` por `[a, k)` e `[k, b)`: é o valor linear do Par, usado uma vez. Gravar o mesmo valor
+   também é escrever: `x += 0` lê e grava, e apaga o que outro escreveu no meio.
 2. **O que é de todos fica congelado durante a rodada.** Nenhuma obra espera outra, então não há trava.
 3. **Número que depende da ordem é dado depois, na ordem das obras.** Durante a rodada cada obra usa
    números próprios. A união traduz.
@@ -57,7 +58,7 @@ ordem.
 flowchart LR
     subgraph F["Frente: tarefas verdes"]
         ler["ler um arquivo"] --> varrer["varrer e analisar<br/>(arquivo grande: em pedaços)"]
-        varrer --> declarar["declarar"]
+        varrer --> declarar["declarar<br/>(arquivo grande: em partes)"]
         varrer -. "imports achados" .-> ler
         declarar --> ligar["ligar em ordem<br/>EM SÉRIE"]
     end
@@ -85,8 +86,9 @@ não há mais parede entre alcançar e rebaixar.
 | Etapa | Obra | O que é da obra | União, em série |
 |---|---|---|---|
 | Leitura e análise | tarefa: um arquivo | texto, tokens, árvore | número do arquivo, na ordem dos imports |
-| Arquivo grande | tarefa: um pedaço | seus tokens, suas declarações | lugar dos tokens, conferência do corte |
+| Arquivo grande | tarefa: um pedaço | seus tokens, suas declarações, os símbolos delas | lugar dos tokens, conferência do corte, primeiro número de cada pedaço |
 | Declaração | tarefa: um arquivo | seus símbolos e seu escopo | o domínio do módulo |
+| Declaração de um arquivo grande | tarefa: uma parte da tabela de nomes | os nomes dessa parte, os métodos das structs dela | métodos do próprio módulo, conferência das cláusulas |
 | Ordem dos que desistiram | uma declaração | a lista do que ela chama | percurso em profundidade |
 | Função feita por tipo? | uma função | a resposta no símbolo dela | as que são, uma a uma |
 | Checagem | um corpo, e depois o corpo de uma especialização | fatos dos seus nós, tipos, chamadas, escritas, views | números de função, tipo e cadeia |
@@ -122,6 +124,22 @@ palpite. Ele está certo se cada pedaço termina exatamente onde o seguinte come
 sem erro. Se um falha, o arquivo inteiro é feito como antes. Em código comum quase nenhum corte
 falha: 859 de 878 arquivos deram certo mesmo com pedaços de 32 bytes.
 
+### Nomes em partes
+
+Declarar é pôr cada nome numa tabela e ver se já estava lá. A tabela é cortada em 16 partes pelo começo
+do hash do nome, e cada parte é de uma tarefa só. Dois nomes iguais caem sempre na mesma parte.
+
+- O símbolo é feito junto com a árvore, pela tarefa do pedaço: isso não pergunta nada a ninguém e é a
+  maior parte do trabalho.
+- Cada parte percorre os pedaços na ordem do arquivo. Então, de duas definições do mesmo nome, a primeira
+  é a mesma de sempre, e as sobrecargas e cláusulas ficam na ordem em que foram escritas.
+- Um método escrito fora da struct vai para a parte da struct, não para a do nome dele.
+- Se há algo a dizer (erro ou aviso), ou um caso raro (`self: <módulo>` com o nome de outra função,
+  método de `type.each`), o arquivo é declarado de novo em ordem. A mensagem sai de um lugar só.
+
+Isso tirou cerca de 7,5 dos 156 ms do arquivo grande com 4 operários. Com 1 operário nada muda: o arquivo
+não é cortado.
+
 ### Lotes no rebaixamento
 
 As funções vão em lotes de 16: primeiro se anda por todas, depois se rebaixam todas. Uma de cada vez
@@ -156,6 +174,11 @@ rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias me
   512 bytes.
 - `src/v3/tests/cut_diff.py REF`: arquivos feitos para enganar o corte, com código válido dentro de
   comentários e textos, linhas que continuam na seguinte e coisas que nunca fecham.
+- `src/v3/tests/names_diff.py REF`: arquivos de declarações sorteadas em qualquer ordem, metade com algo
+  errado: nomes repetidos, cláusulas fora de ordem, métodos de tipos que não são do arquivo. Dezessete
+  falhas plantadas: doze ele vê; uma só faz o arquivo ser declarado em ordem; as outras quatro mudam
+  números e ordem que quase nunca chegam à saída. Para essas, um binário de teste declarou cada arquivo das duas
+  formas e comparou símbolo por símbolo. Foi ele que achou o `x += 0` da regra 1, em 1 de 150 execuções.
 - `src/v3/tests/calls_diff.py REF`: programas sorteados com muitas funções de tipos diferentes, em vários
   arquivos, que se chamam umas às outras. Existe porque um defeito da regra 5 passou por todos os outros
   testes: o `out` de uma função ficava para a seguinte do mesmo lote, e o programa podia sair com uma
@@ -269,12 +292,11 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 
 ## O que falta
 
-Com 4 operários, dos 155 ms do arquivo grande cerca de 27 ainda são em série. É o piso: com mais núcleos
+Com 4 operários, dos 149 ms do arquivo grande cerca de 20 ainda são em série. É o piso: com mais núcleos
 o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|
-| declarar um arquivo grande | 8 | declarar em partes; com erro, refazer em ordem |
 | numerar e dar lugar às funções | 4,0 | numerar pelo lugar da declaração, em vez de percorrer o grafo |
 | números depois da checagem | 3,7 | a obra já escreve o número final; a união vira soma e cópia |
 | adiantar corpos, std, ligar, lista dos corpos, ciclos do grafo, plano de pilha, resto | 11 | |

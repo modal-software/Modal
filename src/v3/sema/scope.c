@@ -27,24 +27,34 @@ uint64_t sym_hash(const void *data, size_t len, uint64_t seed)
     return h ^ (h >> 32);
 }
 
+int sym_order(const void *a, const void *b)
+{
+    uint32_t x = (*(Sym *const *)a)->id, y = (*(Sym *const *)b)->id;
+    return (x > y) - (x < y);
+}
+
 Scope *scope_new(Sym *owner, uint32_t nbuckets)
 {
-    uint32_t n = 1;
-    while (n < nbuckets)
+    uint32_t shift = 32;
+    while (1ull << (32 - shift) < nbuckets)
     {
-        n <<= 1;
+        shift--;
     }
-    Scope *s = REGION_NEW(CHECK, Scope, 1);
+    Scope *s = REGION_ZNEW(CHECK, Scope, 1);
     s->owner = owner;
-    s->mask = n - 1;
-    s->buckets = REGION_ZNEW(CHECK, Sym *, n);
+    s->shift = shift;
+    s->buckets = REGION_ZNEW(CHECK, Sym *, 1ull << (32 - shift));
     return s;
 }
 
-Sym *scope_find(const Scope *s, const char *name, uint32_t len)
+static Sym **bucket_of(const Scope *s, uint32_t hash)
 {
-    uint32_t hash = (uint32_t)sym_hash(name, len, 0);
-    for (Sym *x = s->buckets[hash & s->mask]; x; x = x->next)
+    return &s->buckets[(uint64_t)hash >> s->shift];
+}
+
+static Sym *find_hashed(const Scope *s, uint32_t hash, const char *name, uint32_t len)
+{
+    for (Sym *x = *bucket_of(s, hash); x; x = x->next)
     {
         if (x->hash == hash && x->len == len && memcmp(x->name, name, len) == 0)
         {
@@ -54,42 +64,45 @@ Sym *scope_find(const Scope *s, const char *name, uint32_t len)
     return NULL;
 }
 
+Sym *scope_find(const Scope *s, const char *name, uint32_t len)
+{
+    return find_hashed(s, (uint32_t)sym_hash(name, len, 0), name, len);
+}
+
+Sym *scope_same(const Scope *s, const Sym *sym)
+{
+    return find_hashed(s, sym->hash, sym->name, sym->len);
+}
+
 // Twice the buckets, each chain read from its newest and kept in that order: a name's symbols stay
 // in the order a lookup finds them.
 static void scope_grow(Scope *s)
 {
-    uint32_t old_n = s->mask + 1, n = old_n * 2;
-    Sym **buckets = REGION_ZNEW(CHECK, Sym *, n);
-    Sym **tails = REGION_ZNEW(CHECK, Sym *, n);
+    uint32_t old_n = 1u << (32 - s->shift);
+    Sym **old = s->buckets;
+    s->buckets = REGION_ZNEW(CHECK, Sym *, 2 * (size_t)old_n);
+    s->shift--;
     for (uint32_t i = 0; i < old_n; i++)
     {
-        for (Sym *x = s->buckets[i], *next; x; x = next)
+        Sym **tail[2] = {&s->buckets[2 * i], &s->buckets[2 * i + 1]};
+        for (Sym *x = old[i], *next; x; x = next)
         {
             next = x->next;
-            uint32_t b = x->hash & (n - 1);
+            Sym ***t = &tail[bucket_of(s, x->hash) - &s->buckets[2 * i]];
             x->next = NULL;
-            if (tails[b])
-            {
-                tails[b]->next = x;
-            }
-            else
-            {
-                buckets[b] = x;
-            }
-            tails[b] = x;
+            **t = x;
+            *t = &x->next;
         }
     }
-    s->buckets = buckets;
-    s->mask = n - 1;
 }
 
 void scope_insert(Scope *s, Sym *sym)
 {
-    if (++s->count > 2 * (s->mask + 1))
+    if (++s->count > 2ull << (32 - s->shift))
     {
         scope_grow(s);
     }
-    Sym **b = &s->buckets[sym->hash & s->mask];
+    Sym **b = bucket_of(s, sym->hash);
     sym->next = *b;
     *b = sym;
 }

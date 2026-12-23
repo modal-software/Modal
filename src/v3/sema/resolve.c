@@ -101,66 +101,121 @@ static Sym *find_tok(const Resolver *r, const Scope *scope, uint32_t tok)
     return scope_find(scope, r->u->src + res_tok(r, tok)->start, res_tok(r, tok)->len);
 }
 
-static void declare_value(Resolver *r, Scope *scope, Sym *owner, SymKind kind, uint8_t flags,
-                          uint32_t tok, Node *decl)
+static int is_function(const Node *decl)
 {
-    Sym *previous = find_tok(r, scope, tok);
+    return decl->kind == AST_MethodDecl || (decl->kind == AST_Define && decl->Define.value &&
+                                            decl->Define.value->kind == AST_FnLit);
+}
+
+// A function: type-first (`T name(...)`), it may be defined again.
+static Sym *function_new(Resolver *r, Sym *owner, Node *decl)
+{
+    int again = decl->kind == AST_MethodDecl && decl->flags & AST_F_MUT;
+    int patterns = clause_has_patterns(callable_params(decl));
+    return sym_new(r, SYM_METHOD,
+                   (uint8_t)((again ? SYM_F_MUT : 0) | (patterns ? SYM_F_PATTERNS : 0)), decl->tok,
+                   owner, decl);
+}
+
+static Sym *import_new(Resolver *r, Node *item)
+{
+    const Node *alias = item->ImportItem.alias;
+    return sym_new(r, SYM_IMPORT, 0, alias ? alias->tok : item->tok, NULL, item);
+}
+
+// What a declaration makes that is not a struct, nor a list of imports; NULL: nothing.
+static Sym *value_new(Resolver *r, Sym *owner, Node *d)
+{
+    Node *value = d->kind == AST_Define ? d->Define.value : NULL;
+    switch (d->kind)
+    {
+    case AST_TypefnDecl: // `vec(T: type): struct { ... }`
+        return sym_new(r, SYM_TYPEFN, 0, d->tok, owner, d);
+    case AST_FieldDecl:
+        return sym_new(r, owner ? SYM_FIELD : SYM_CONST, (d->flags & AST_F_MUT) ? SYM_F_MUT : 0,
+                       d->tok, owner, d);
+    case AST_TypeAlias: // `text: []u8`
+        return sym_new(r, SYM_CONST, 0, d->tok, owner, d);
+    case AST_Define:
+        return sym_new(r, value && ast_import_root(value) ? SYM_IMPORT : SYM_CONST, 0, d->tok,
+                       owner, d);
+    default:
+        return NULL;
+    }
+}
+
+static int put_value(Resolver *r, Scope *scope, Sym *s)
+{
+    const Sym *previous = scope_same(scope, s);
     if (previous)
     {
-        redeclared(r, DIAG_REDECLARED, tok, previous);
-        return;
+        redeclared(r, DIAG_REDECLARED, s->tok, previous);
+        return 0;
     }
-    scope_insert(scope, sym_new(r, kind, flags, tok, owner, decl));
+    scope_insert(scope, s);
+    return 1;
 }
 
 // `outside` is 1 for a method written outside its struct's braces, 0 otherwise.
-static void declare_callable(Resolver *r, Scope *scope, Sym *owner, uint32_t tok, Node *decl,
-                             int overloadable, int outside)
+static int put_function(Resolver *r, Scope *scope, Sym *s, int outside)
 {
-    uint8_t flags = (uint8_t)(overloadable ? SYM_F_MUT : 0);
-    Sym *first = find_tok(r, scope, tok);
-    if (!first)
-    {
-        scope_insert(scope, sym_new(r, SYM_METHOD, flags, tok, owner, decl));
-        return;
-    }
-    if (first->kind == SYM_FIELD && outside)
+    Sym *first = scope_same(scope, s);
+    if (!first || (first->kind == SYM_FIELD && outside))
     {
         // An accessor may carry the name of the field it reads: `u8 n1(self: T): self.n1`.
         // `x.n1(...)` is the method and `x.n1` the field, so the name is never ambiguous.
         // It is inserted in front of the field, which is what a lookup then finds.
-        scope_insert(scope, sym_new(r, SYM_METHOD, flags, tok, owner, decl));
-        return;
+        scope_insert(scope, s);
+        if (s->flags & SYM_F_MUT && s->flags & SYM_F_PATTERNS)
+        {
+            VEC_PUSH(CHECK, &r->groups, s);
+        }
+        return 1;
     }
     if (first->kind != SYM_METHOD)
     {
-        redeclared(r, DIAG_REDECLARED, tok, first);
-        return;
+        redeclared(r, DIAG_REDECLARED, s->tok, first);
+        return 0;
     }
-    if (!overloadable || !(first->flags & SYM_F_MUT))
+    if (!(s->flags & first->flags & SYM_F_MUT))
     {
-        redeclared(r, DIAG_REDECLARED_ONCE, tok, first);
-        return;
+        redeclared(r, DIAG_REDECLARED_ONCE, s->tok, first);
+        return 0;
     }
 
     // Clauses: definitions with as many parameters are tried in order, so one without patterns
     // catches everything and must come last. The group's index answers "the same signature?" and
     // "a catch-all of these types?" by hash, so n clauses cost n, not n².
-    Node *mine = callable_params(decl);
+    Node *mine = callable_params(s->decl);
     Sym *other;
     switch (clause_conflict(r, first, mine, &other))
     {
     case CLAUSE_SAME:
-        redeclared(r, clause_has_patterns(mine) ? DIAG_REDECLARED_PATTERNS : DIAG_REDECLARED_TYPES,
-                   tok, other);
-        return;
+        redeclared(r, s->flags & SYM_F_PATTERNS ? DIAG_REDECLARED_PATTERNS : DIAG_REDECLARED_TYPES,
+                   s->tok, other);
+        return 0;
     case CLAUSE_SHADOWED:
-        redeclared(r, DIAG_CLAUSE_NEVER_RUNS, tok, other);
-        return;
+        redeclared(r, DIAG_CLAUSE_NEVER_RUNS, s->tok, other);
+        return 0;
     default:
         break;
     }
-    clause_link(r, first, sym_new(r, SYM_METHOD, flags, tok, owner, decl), mine);
+    clause_link(r, first, s, mine);
+    return 1;
+}
+
+// A symbol takes its place in a scope. 0: it has none there, and it was said why.
+static int put(Resolver *r, Scope *scope, Sym *s, int outside)
+{
+    return s->kind == SYM_METHOD ? put_function(r, scope, s, outside) : put_value(r, scope, s);
+}
+
+// The same for the one just made: without a place, its number is the next one's.
+static int declare(Resolver *r, Scope *scope, Sym *s, int outside)
+{
+    int placed = put(r, scope, s, outside);
+    r->syms.len -= !placed;
+    return placed;
 }
 
 // ---- where a callable lives
@@ -186,15 +241,24 @@ static int tok_is(const Resolver *r, uint32_t tok, const char *word, size_t n)
 }
 
 // The `grid := type.each(...)` bound in this file under the name at token `name`, or NULL.
-static Node *bound_to_each(const Resolver *r, uint32_t name)
+static Node *bound_to_each(Resolver *r, uint32_t name)
 {
+    if (r->each == 1)
+    {
+        return NULL;
+    }
+    r->each = 1;
     for (Node *d = r->u->root->Module.decls; d; d = d->next)
     {
         const Node *v = d->kind == AST_Define ? d->Define.value : NULL;
         if (v && v->kind == AST_Call && v->Call.callee->kind == AST_Selector &&
-            tok_equals(r, d->tok, name) && tok_is(r, v->Call.callee->tok, "each", 4))
+            tok_is(r, v->Call.callee->tok, "each", 4))
         {
-            return d;
+            r->each = 2;
+            if (tok_equals(r, d->tok, name))
+            {
+                return d;
+            }
         }
     }
     return NULL;
@@ -254,42 +318,6 @@ static void check_member_self(Resolver *r, const Sym *owner, const Node *params)
     resolve_error(r, DIAG_SELF_TYPE_IN_STRUCT, type->tok, name, NULL);
 }
 
-static void declare_define(Resolver *r, Scope *scope, Sym *owner, Node *decl, int top_level)
-{
-    Node *value = decl->Define.value;
-    if (value && value->kind == AST_FnLit)
-    {
-        Node *params = value->FnLit.params;
-        if (top_level)
-        {
-            Home home = callable_home(r, params);
-            if (!home.scope)
-            {
-                return;
-            }
-            scope = home.scope;
-            owner = home.owner;
-        }
-        else
-        {
-            check_member_self(r, owner, params);
-        }
-        declare_callable(r, scope, owner, decl->tok, decl, 0, top_level && owner);
-        return;
-    }
-    declare_value(r, scope, owner, value && ast_import_root(value) ? SYM_IMPORT : SYM_CONST, 0,
-                  decl->tok, decl);
-}
-
-static void declare_import_items(Resolver *r, Node *item)
-{
-    for (; item; item = item->next)
-    {
-        Node *alias = item->ImportItem.alias;
-        declare_value(r, r->scope, NULL, SYM_IMPORT, 0, alias ? alias->tok : item->tok, item);
-    }
-}
-
 // A scope's hash table is sized once, from the number of declarations it will hold, so lookups
 // stay O(1) in a file with thousands of declarations and small scopes stay small.
 static uint32_t bucket_count(const Node *first, uint32_t minimum)
@@ -308,19 +336,21 @@ static uint32_t bucket_count(const Node *first, uint32_t minimum)
 
 static void declare_members(Resolver *r, Sym *self, Node *decl);
 
+static Sym *struct_new(Resolver *r, uint32_t name_tok, Sym *owner, Node *decl)
+{
+    Sym *self = sym_new(r, SYM_STRUCT, 0, name_tok, owner, decl);
+    self->members = scope_new(self, bucket_count(decl->StructDecl.members, 8));
+    return self;
+}
+
 // Nesting is bounded by the parser's depth limit, so this recursion is too.
 static void declare_struct(Resolver *r, Scope *scope, Sym *owner, Node *decl)
 {
-    Sym *previous = find_tok(r, scope, decl->tok);
-    if (previous)
+    Sym *self = struct_new(r, decl->tok, owner, decl);
+    if (declare(r, scope, self, 0))
     {
-        redeclared(r, DIAG_REDECLARED, decl->tok, previous);
-        return;
+        declare_members(r, self, decl);
     }
-    Sym *self = sym_new(r, SYM_STRUCT, 0, decl->tok, owner, decl);
-    self->members = scope_new(self, bucket_count(decl->StructDecl.members, 8));
-    scope_insert(scope, self);
-    declare_members(r, self, decl);
 }
 
 // The members of `self`, a struct declared by `decl`: its fields, structs and methods.
@@ -330,34 +360,27 @@ static void declare_members(Resolver *r, Sym *self, Node *decl)
     int is_union = (decl->aux & DECL_UNION) != 0;
     for (Node *m = decl->StructDecl.members; m; m = m->next)
     {
-        switch (m->kind)
+        if (is_function(m))
         {
-        case AST_StructDecl:
+            check_member_self(r, self, callable_params(m));
+            declare(r, members, function_new(r, self, m), 0);
+        }
+        else if (m->kind == AST_StructDecl)
+        {
             declare_struct(r, members, self, m);
-            break;
-        case AST_FieldDecl:
-            if (is_union && find_tok(r, members, m->tok))
-            {
-                resolve_error(r, DIAG_UNION_SIDE_TWICE, m->tok, resolve_text(r, decl->tok),
-                              resolve_text(r, m->tok));
-                break;
-            }
-            declare_value(r, members, self, SYM_FIELD, (m->flags & AST_F_MUT) ? SYM_F_MUT : 0,
-                          m->tok, m);
-            if (m->flags & AST_F_PLACED)
+        }
+        else if (m->kind == AST_FieldDecl && is_union && find_tok(r, members, m->tok))
+        {
+            resolve_error(r, DIAG_UNION_SIDE_TWICE, m->tok, resolve_text(r, decl->tok),
+                          resolve_text(r, m->tok));
+        }
+        else if (m->kind == AST_FieldDecl || m->kind == AST_Define)
+        {
+            declare(r, members, value_new(r, self, m), 0);
+            if (m->flags & AST_F_PLACED && m->kind == AST_FieldDecl)
             {
                 self->flags |= SYM_F_REGISTERS; // read at every field
             }
-            break;
-        case AST_MethodDecl:
-            check_member_self(r, self, m->MethodDecl.params);
-            declare_callable(r, members, self, m->tok, m, m->flags & AST_F_MUT, 0); // inside
-            break;
-        case AST_Define:
-            declare_define(r, members, self, m, 0);
-            break;
-        default:
-            break;
         }
     }
 }
@@ -368,8 +391,7 @@ static void declare_members(Resolver *r, Sym *self, Node *decl)
 Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl)
 {
     uint32_t kept = r->syms.len;
-    Sym *self = sym_new(r, SYM_STRUCT, 0, name_tok, NULL, decl);
-    self->members = scope_new(self, bucket_count(decl->StructDecl.members, 8));
+    Sym *self = struct_new(r, name_tok, NULL, decl);
     declare_members(r, self, decl);
     r->syms.len = kept;
     return self;
@@ -377,7 +399,7 @@ Sym *resolve_made_struct(Resolver *r, uint32_t name_tok, Node *decl)
 
 void resolve_attach(Resolver *r, Sym *made, Node *method)
 {
-    declare_callable(r, made->members, made, method->tok, method, method->flags & AST_F_MUT, 1);
+    declare(r, made->members, function_new(r, made, method), 1);
 }
 
 void resolve_place(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit)
@@ -385,10 +407,48 @@ void resolve_place(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uin
     r->u = u;
     r->file = file;
     r->ms = ms;
-    r->unit = unit;
-    for (uint32_t i = 0; i < r->syms.len; i++)
+    for (uint32_t i = 0; unit != r->unit && i < r->syms.len; i++)
     {
         r->syms.data[i]->unit = unit;
+    }
+    r->unit = unit;
+}
+
+static Node *import_items(const Node *d)
+{
+    return d->kind == AST_ValDecl      ? d->ValDecl.items
+           : d->kind == AST_ImportPick ? d->ImportPick.items // bare import(x).(a, b as c)
+                                       : NULL;
+}
+
+// A declaration at the top level that is not a struct.
+static void declare_top(Resolver *r, Node *d)
+{
+    for (Node *item = import_items(d); item; item = item->next)
+    {
+        declare(r, r->scope, import_new(r, item), 0);
+    }
+    if (is_function(d))
+    {
+        Home home = callable_home(r, callable_params(d));
+        if (home.scope)
+        {
+            declare(r, home.scope, function_new(r, home.owner, d), home.owner != NULL);
+        }
+        else if (home.each && d->kind == AST_MethodDecl)
+        {
+            VEC_PUSH(CHECK, &r->each_methods, ((EachMethod){d, home.each}));
+        }
+        return;
+    }
+    if (d->kind == AST_StructLit) // the face line of before: visibility follows use now
+    {
+        resolve_error(r, DIAG_FACE_LINE, d->tok, NULL, NULL);
+    }
+    Sym *s = value_new(r, NULL, d);
+    if (s)
+    {
+        declare(r, r->scope, s, 0);
     }
 }
 
@@ -398,7 +458,6 @@ int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint3
     *r = (Resolver){
         .u = u, .ms = ms, .unit = unit, .file = file, .domain = domain, .domain_len = domain_len};
     r->scope = scope_new(NULL, bucket_count(u->root->Module.decls, 16));
-
     // Pass 1: structs, so that `name(self: T)` can attach to a T declared further down.
     for (Node *d = u->root->Module.decls; d; d = d->next)
     {
@@ -407,52 +466,201 @@ int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint3
             declare_struct(r, r->scope, NULL, d);
         }
     }
-
     // Pass 2: everything else at the top level.
     for (Node *d = u->root->Module.decls; d; d = d->next)
     {
-        switch (d->kind)
+        if (d->kind != AST_StructDecl)
         {
-        case AST_TypefnDecl: // `vec(T: type): struct { ... }`
-            declare_value(r, r->scope, NULL, SYM_TYPEFN, 0, d->tok, d);
-            break;
-        case AST_FieldDecl:
-            declare_value(r, r->scope, NULL, SYM_CONST, (d->flags & AST_F_MUT) ? SYM_F_MUT : 0,
-                          d->tok, d);
-            break;
-        case AST_TypeAlias: // `text: []u8`
-            declare_value(r, r->scope, NULL, SYM_CONST, 0, d->tok, d);
-            break;
-        case AST_MethodDecl:
-        {
-            Home home = callable_home(r, d->MethodDecl.params);
-            if (home.scope)
-            {
-                declare_callable(r, home.scope, home.owner, d->tok, d, d->flags & AST_F_MUT,
-                                 home.owner != NULL);
-            }
-            else if (home.each)
-            {
-                VEC_PUSH(CHECK, &r->each_methods, ((EachMethod){d, home.each}));
-            }
-            break;
-        }
-        case AST_Define:
-            declare_define(r, r->scope, NULL, d, 1);
-            break;
-        case AST_ValDecl:
-            declare_import_items(r, d->ValDecl.items);
-            break;
-        case AST_ImportPick: // bare import(x).(a, b as c)
-            declare_import_items(r, d->ImportPick.items);
-            break;
-        case AST_StructLit: // the face line of before: visibility follows use now
-            resolve_error(r, DIAG_FACE_LINE, d->tok, NULL, NULL);
-            break;
-        default:
-            break;
+            declare_top(r, d);
         }
     }
     clause_check(r);
     return r->errors;
+}
+
+// ---- a file declared in pieces -----------------------------------------------------------------
+//
+// Each piece makes the symbols of its declarations: that asks nothing of the others, and is most of
+// the work. The module's table is then made in parts, by one worker each. A name is always in the
+// same part, and a part takes the pieces in order, so of two definitions of a name the one written
+// first is the first here too. A method written outside its struct goes in the part of the struct.
+//
+// Whatever is wrong is found by the same functions, but in no order: then the file is declared
+// again by resolve_unit, which says it.
+
+static uint32_t part_of(uint32_t hash)
+{
+    return hash >> (32 - RESOLVE_PART_BITS); // (the top of the hash, as a scope's buckets)
+}
+
+static void line_up(SymLine *l, Sym *s)
+{
+    *(l->last ? &l->last->next : &l->first) = s;
+    l->last = s;
+}
+
+void resolve_piece(ResolvePiece *p, const Unit *u, Node *decls)
+{
+    *p = (ResolvePiece){.structs = {.u = u, .file = RESOLVE_NO_FILE},
+                        .rest = {.u = u, .file = RESOLVE_NO_FILE}};
+    Resolver *r = &p->rest;
+    for (Node *d = decls; d; d = d->next)
+    {
+        for (Node *item = import_items(d); item; item = item->next)
+        {
+            Sym *s = import_new(r, item);
+            line_up(&p->names[part_of(s->hash)], s);
+        }
+        const Node *params = is_function(d) ? callable_params(d) : NULL;
+        const Node *of = params && is_self_name(r, params->tok) ? params->Param.type : NULL;
+        Sym *s = NULL;
+        if (d->kind == AST_StructDecl)
+        {
+            s = struct_new(&p->structs, d->tok, NULL, d);
+            declare_members(&p->structs, s, d);
+        }
+        else
+        {
+            s = is_function(d) ? function_new(r, NULL, d) : value_new(r, NULL, d);
+        }
+        if (of)
+        {
+            const Token *t = res_tok(r, of->tok);
+            uint32_t hash = (uint32_t)sym_hash(r->u->src + t->start, t->len, 0);
+            line_up(&p->methods[part_of(hash)], s);
+        }
+        else if (s)
+        {
+            line_up(&p->names[part_of(s->hash)], s);
+        }
+        r->errors += d->kind == AST_StructLit;
+    }
+}
+
+void resolve_pieces(Resolver *r, const Unit *u, const char *domain, uint32_t domain_len,
+                    ResolvePiece *p, uint32_t n, ResolvePart *part)
+{
+    *r = (Resolver){.u = u, .file = RESOLVE_NO_FILE, .domain = domain, .domain_len = domain_len};
+    uint32_t structs = 0, rest = 0, buckets = 1u << RESOLVE_PART_BITS;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        structs += p[i].structs.syms.len;
+    }
+    for (uint32_t i = 0, at = 0; i < n; i++)
+    {
+        p[i].structs_at = at;
+        p[i].rest_at = structs + rest;
+        at += p[i].structs.syms.len;
+        rest += p[i].rest.syms.len;
+        r->errors += p[i].structs.errors + p[i].rest.errors;
+    }
+    r->syms.len = r->syms.cap = structs + rest;
+    r->syms.data = REGION_NEW(CHECK, Sym *, r->syms.len + 1);
+    while (buckets < r->syms.len)
+    {
+        buckets *= 2;
+    }
+    r->scope = scope_new(NULL, buckets);
+    for (uint32_t i = 0; i < RESOLVE_PARTS; i++)
+    {
+        part[i] = (ResolvePart){.table = *r->scope, .r = *r};
+        part[i].r.scope = &part[i].table; // (the same buckets, and its own count)
+    }
+}
+
+void resolve_listed(Resolver *r, const ResolvePiece *p)
+{
+    const Resolver *in = &p->structs, *rest = &p->rest;
+    for (uint32_t i = 0; i < in->syms.len; i++)
+    {
+        in->syms.data[i]->id += p->structs_at;
+        r->syms.data[p->structs_at + i] = in->syms.data[i];
+    }
+    if (rest->syms.len) // (their part, that has them in its core's cache, gives them their numbers)
+    {
+        memcpy(&r->syms.data[p->rest_at], rest->syms.data, rest->syms.len * sizeof(Sym *));
+    }
+}
+
+void resolve_part(ResolvePart *part, uint32_t k, const ResolvePiece *p, uint32_t n)
+{
+    Resolver *r = &part->r;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        for (Sym *s = p[i].names[k].first, *next; s; s = next)
+        {
+            next = s->next;
+            if (s->kind != SYM_STRUCT) // (a struct's is given by resolve_listed, maybe now)
+            {
+                s->id += p[i].rest_at;
+            }
+            put(r, r->scope, s, 0);
+        }
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        for (Sym *s = p[i].methods[k].first, *next; s; s = next)
+        {
+            next = s->next;
+            s->id += p[i].rest_at;
+            const Node *type = callable_params(s->decl)->Param.type;
+            Sym *of = type->kind == AST_TypeName && type->aux == 0
+                          ? find_tok(r, r->scope, type->tok)
+                          : NULL;
+            if (of && of->kind == SYM_STRUCT)
+            {
+                s->owner = of;
+                put(r, of->members, s, 1);
+            }
+            else
+            {
+                VEC_PUSH(CHECK, &part->left, s);
+            }
+        }
+    }
+}
+
+static void groups_add(Resolver *r, const Resolver *of)
+{
+    for (uint32_t i = 0; i < of->groups.len; i++)
+    {
+        VEC_PUSH(CHECK, &r->groups, of->groups.data[i]);
+    }
+}
+
+int resolve_end(Resolver *r, const ResolvePiece *p, uint32_t n, const ResolvePart *part)
+{
+    VEC(Sym *) left = {0};
+    for (uint32_t i = 0; i < n; i++)
+    {
+        groups_add(r, &p[i].structs);
+    }
+    for (uint32_t i = 0; i < RESOLVE_PARTS; i++)
+    {
+        r->errors += part[i].r.errors;
+        r->scope->count += part[i].table.count;
+        groups_add(r, &part[i].r);
+        for (uint32_t k = 0; k < part[i].left.len; k++)
+        {
+            VEC_PUSH(CHECK, &left, part[i].left.data[k]);
+        }
+    }
+    if (left.len > 1)
+    {
+        qsort(left.data, left.len, sizeof(Sym *), sym_order);
+    }
+    for (uint32_t i = 0; i < left.len && !r->errors; i++) // `self: <module>`
+    {
+        Home home = callable_home(r, callable_params(left.data[i]->decl));
+        if (!home.scope || scope_same(home.scope, left.data[i]))
+        {
+            return 0; // (definitions of one name are put in the order they are written)
+        }
+        put(r, home.scope, left.data[i], 0);
+    }
+    if (!r->errors)
+    {
+        clause_check(r);
+    }
+    return !r->errors;
 }

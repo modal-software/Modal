@@ -42,6 +42,8 @@ typedef struct
     // the index of the names defined more than once (clause.c)
     ClauseEntry *clauses;
     uint32_t clauses_cap, clauses_used;
+    VEC(Sym *) groups; // the first definition of those, and of what has a literal for a parameter
+    uint8_t each;      // the file binds a struct of `type.each`: 0 not asked, 1 no, 2 yes
 } Resolver;
 
 #define RESOLVE_NO_FILE UINT32_MAX // declared before it has an id: nobody will see its messages
@@ -52,6 +54,49 @@ int resolve_unit(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint3
 // A file declared before its place in the set was known (front.c) takes it. Nothing else that
 // resolve_unit makes depends on it.
 void resolve_place(Resolver *r, const Unit *u, uint32_t file, ModuleSet *ms, uint32_t unit);
+
+// ---- a big file, declared by several workers (front.c)
+//
+// What resolve_unit makes of a file with nothing wrong in it. The unit needs its tree only at the
+// end. Each step is for all the pieces, or parts, before the next:
+//   resolve_piece    a job for each piece: the symbols of its declarations
+//   resolve_pieces   once: the number each piece begins at, and the module's table
+//   resolve_listed   a job for each piece: its symbols in the list of the file's } at the
+//   resolve_part     a job for each part of the table: the names that are there  } same time
+//   resolve_end      once. 0: something is wrong, or rare: the file is to be declared in order
+enum
+{
+    RESOLVE_PART_BITS = 4,
+    RESOLVE_PARTS = 1 << RESOLVE_PART_BITS
+};
+
+typedef struct
+{
+    Sym *first, *last; // chained by `next`, as they are not in a scope yet
+} SymLine;
+
+typedef struct
+{
+    Resolver structs, rest; // the symbols of its structs, with all that is in them; and the others
+    uint32_t structs_at, rest_at;
+    // by the part of the table their name is in, and, for a method written outside its struct, the
+    // struct's name
+    SymLine names[RESOLVE_PARTS], methods[RESOLVE_PARTS];
+} ResolvePiece;
+
+typedef struct
+{
+    _Alignas(64) Resolver r;
+    Scope table;     // the module's, as this part sees it
+    VEC(Sym *) left; // methods whose `self` is not a struct of the file
+} ResolvePart;
+
+void resolve_piece(ResolvePiece *p, const Unit *u, Node *decls);
+void resolve_pieces(Resolver *r, const Unit *u, const char *domain, uint32_t domain_len,
+                    ResolvePiece *p, uint32_t n, ResolvePart *part);
+void resolve_listed(Resolver *r, const ResolvePiece *p);
+void resolve_part(ResolvePart *part, uint32_t k, const ResolvePiece *p, uint32_t n);
+int resolve_end(Resolver *r, const ResolvePiece *p, uint32_t n, const ResolvePart *part);
 
 // ---- shared by resolve.c and clause.c
 void resolve_error(Resolver *r, DiagCode code, uint32_t tok, const char *a0, const char *a1);

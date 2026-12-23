@@ -47,6 +47,7 @@ struct Front
     uint8_t sliced[TEAR_MAX_WORKERS];
     uint32_t taken, again; // files the first task asked for, and those it has to make again
     uint32_t cut, miscut;  // of the taken: made in pieces, and those that were cut in vain
+    uint32_t ordered;      // of those in pieces: something in it had to be declared in order
     pthread_mutex_t lock;  // the table's
     Ahead *line[LINES];
 };
@@ -260,6 +261,11 @@ typedef struct
     Token *toks;                     // all of the file's
     size_t room;                     // the bytes of a draft: it holds the tokens of any piece
     Draft *drafts[TEAR_MAX_WORKERS]; // of each worker, not in use
+    Unit unit;                       // the file, for who declares it
+    ResolvePiece *names;             // of each piece
+    uint32_t n;                      // how many pieces
+    ResolvePart *part;
+    Resolver *r;
 } Pieces;
 
 typedef struct
@@ -269,6 +275,7 @@ typedef struct
     uint32_t first, n; // its tokens
     int last, whole;
     List decls;
+    ResolvePiece *names;
     ImportSites imports;
     TearCell counted, placed, parsed;
 } Piece;
@@ -324,10 +331,16 @@ static void piece_parse(TearGreen *g, void *ctx)
     {
         import_sites(d, &p->imports);
     }
+    if (p->whole) // (its tree is in this core's cache)
+    {
+        diag_hush(1);
+        resolve_piece(p->names, &p->all->unit, p->decls.head);
+        p->names->rest.errors += diag_hush(0); // (a warning too is to be said in order)
+    }
     tear_fill(g, &p->parsed);
 }
 
-static Node *tree_in_pieces(Front *f, Ahead *a)
+static Node *tree_in_pieces(Front *f, Ahead *a, Pieces *all)
 {
     uint32_t len = (uint32_t)a->len, longest = 0;
     uint32_t step = len / PIECES > f->piece ? len / PIECES + 1 : f->piece;
@@ -338,14 +351,25 @@ static Node *tree_in_pieces(Front *f, Ahead *a)
         return NULL;
     }
     Piece *p = REGION_ZNEW(CHECK, Piece, n);
-    Pieces all = {.f = f, .src = a->src};
-    all.toks = REGION_NEW(&regions[REGION_PARSE], Token, (size_t)len + 1); // (one a byte, at most)
+    Token *toks =
+        REGION_NEW(&regions[REGION_PARSE], Token, (size_t)len + 1); // (one a byte, at most)
+    *all = (Pieces){.f = f,
+                    .src = a->src,
+                    .toks = toks,
+                    .unit = {.path = a->path, .src = a->src, .toks = toks},
+                    .n = n};
+    unit_name_of(a->canon, &all->unit.name, &all->unit.name_len);
+    all->names = REGION_NEW(CHECK, ResolvePiece, n);
     for (uint32_t i = 0; i < n; i++)
     {
-        p[i] = (Piece){.all = &all, .from = at[i], .to = at[i + 1], .last = i + 1 == n};
+        p[i] = (Piece){.all = all,
+                       .from = at[i],
+                       .to = at[i + 1],
+                       .last = i + 1 == n,
+                       .names = &all->names[i]};
         longest = p[i].to - p[i].from > longest ? p[i].to - p[i].from : longest;
     }
-    all.room = sizeof(Draft) + longest * sizeof(Token);
+    all->room = sizeof(Draft) + longest * sizeof(Token);
     for (uint32_t i = 0; i < n; i++)
     {
         tear_spawn(f->g, piece_scan, &p[i], p[i].to - p[i].from);
@@ -356,7 +380,7 @@ static Node *tree_in_pieces(Front *f, Ahead *a)
     }
     for (uint32_t w = 0; w < TEAR_MAX_WORKERS; w++)
     {
-        for (Draft *d = all.drafts[w], *next; d; d = next)
+        for (Draft *d = all->drafts[w], *next; d; d = next)
         {
             next = d->next;
             free(d);
@@ -390,8 +414,61 @@ static Node *tree_in_pieces(Front *f, Ahead *a)
             VEC_PUSH(CHECK, &a->imports, p[i].imports.data[k]);
         }
     }
-    a->toks = (TokenList){all.toks, p[n - 1].first + p[n - 1].n + 1};
-    return whole ? new_Module(0, decls.head) : NULL;
+    a->toks = (TokenList){toks, p[n - 1].first + p[n - 1].n + 1};
+    all->unit.root = whole ? new_Module(0, decls.head) : NULL;
+    return all->unit.root;
+}
+
+typedef struct
+{
+    Pieces *all;
+    uint32_t i;
+    TearCell done;
+} Naming;
+
+static void piece_listed(TearGreen *g, void *ctx)
+{
+    Naming *k = ctx;
+    resolve_listed(k->all->r, &k->all->names[k->i]);
+    tear_fill(g, &k->done);
+}
+
+static void part_declared(TearGreen *g, void *ctx)
+{
+    Naming *k = ctx;
+    diag_hush(1);
+    resolve_part(&k->all->part[k->i], k->i, k->all->names, k->all->n);
+    k->all->part[k->i].r.errors += diag_hush(0);
+    tear_fill(g, &k->done);
+}
+
+// 0: it is to be declared in order.
+static int declare_in_pieces(Front *f, Ahead *a, Pieces *all)
+{
+    const char *domain;
+    uint32_t domain_len, n = all->n;
+    domain_name_of(a->canon, &domain, &domain_len);
+    all->r = &a->r;
+    all->part = REGION_NEW(CHECK, ResolvePart, RESOLVE_PARTS);
+    resolve_pieces(all->r, &all->unit, domain, domain_len, all->names, n, all->part);
+    if (all->r->errors)
+    {
+        return 0;
+    }
+    Naming *k = REGION_ZNEW(CHECK, Naming, n + RESOLVE_PARTS);
+    for (uint32_t i = 0; i < n + RESOLVE_PARTS; i++)
+    {
+        k[i].all = all;
+        k[i].i = i < RESOLVE_PARTS ? i : i - RESOLVE_PARTS;
+        tear_spawn(f->g, i < RESOLVE_PARTS ? part_declared : piece_listed, &k[i], a->len / n);
+    }
+    for (uint32_t i = 0; i < n + RESOLVE_PARTS; i++)
+    {
+        tear_wait(f->g, &k[i].done);
+    }
+    diag_hush(1); // (after the last wait: other tasks of this worker say when they are to be heard)
+    int made = resolve_end(all->r, all->names, n, all->part);
+    return !diag_hush(0) && made;
 }
 
 static Node *tree_whole(Ahead *a)
@@ -423,19 +500,26 @@ static void file_make(Front *f, Ahead *a)
     file_read(f, a);
     tear_fill(f->g, &a->read);
     Node *root = NULL;
+    Pieces pieces;
     if (a->src && room_for(f, a->len))
     {
         int cut = a->len >= 2 * f->piece && tear_workers(f->t) > 1;
-        root = cut ? tree_in_pieces(f, a) : NULL;
+        root = cut ? tree_in_pieces(f, a, &pieces) : NULL;
         a->cut = (uint8_t)(root ? 1 : 2 * cut);
         root = root ? root : tree_whole(a);
     }
     if (root)
     {
         go_for(f, a);
-        diag_hush(1);
-        declare(a, root);
-        a->root = diag_hush(0) ? NULL : root;
+        int made = a->cut == 1 && declare_in_pieces(f, a, &pieces);
+        if (!made)
+        {
+            a->ordered = a->cut == 1;
+            diag_hush(1);
+            declare(a, root);
+            made = !diag_hush(0);
+        }
+        a->root = made ? root : NULL;
     }
     tear_fill(f->g, &a->parsed);
 }
@@ -478,6 +562,7 @@ int front_tree(Front *f, Ahead *a)
     f->taken++;
     f->again += !a->root;
     f->cut += a->cut == 1;
+    f->ordered += a->ordered;
     f->miscut += a->cut == 2;
     return a->root != NULL;
 }
@@ -560,9 +645,10 @@ static Mod *read_ahead(ModuleSet *ms, Mod *first, Ahead *entry, const char *path
     {
         fprintf(stderr,
                 "front: %llu tasks on %u workers, %llu waits, %llu calls that could block, "
-                "%u files taken, %u of them made again, %u made in pieces, %u cut in vain\n",
+                "%u files taken, %u of them made again, %u made in pieces, %u of them declared in "
+                "order, %u cut in vain\n",
                 (unsigned long long)st.tasks, st.workers, (unsigned long long)st.waits,
-                (unsigned long long)st.blocks, f.taken, f.again, f.cut, f.miscut);
+                (unsigned long long)st.blocks, f.taken, f.again, f.cut, f.ordered, f.miscut);
     }
     return f.first;
 }

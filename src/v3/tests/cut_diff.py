@@ -110,7 +110,7 @@ def check(i):
         same &= got == want
         good = want[2] == 0
     told = says(v3, '--resolve', path, MODAL_JOBS='4', TEAR_JITTER=str(1 + i % 6), MODAL3_JOBS_STATS='1')[1]
-    told = re.search(r'(\d+) made in pieces, (\d+) cut in vain', told)
+    told = re.search(r'(\d+) made in pieces, .*?(\d+) cut in vain', told)
     if told:
         cut = int(told[1]), int(told[2])
     if same:

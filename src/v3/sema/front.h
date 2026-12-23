@@ -30,6 +30,8 @@ typedef struct Ahead
     TokenList toks;
     Node *root;
     uint8_t cut; // the tree was made in pieces (1), or whole after the pieces were of no use (2)
+    uint8_t ordered; // made in pieces, but its names were declared in order: something is wrong, or
+                     // rare
     ImportSites imports;
     Resolver r; // what it declares, but for its place in the set (resolve_place)
 } Ahead;

@@ -211,7 +211,7 @@ static uint32_t signature_hash(const Resolver *r, const Node *params, int patter
 
 static uint32_t entry_slot(const Resolver *r, const Sym *first, uint32_t key, uint32_t kind)
 {
-    return mix32(mix32(first->id * 0x9e3779b1u, key), kind) & (r->clauses_cap - 1);
+    return mix32(mix32(first->tok * 0x9e3779b1u, key), kind) & (r->clauses_cap - 1);
 }
 
 static void entry_put(Resolver *r, Sym *first, uint32_t key, uint32_t kind, Sym *sym);
@@ -271,7 +271,7 @@ static Sym *entry_find(const Resolver *r, uint32_t kind, Sym *first, uint32_t ke
 
 static Sym **entry_tail(Resolver *r, Sym *first)
 {
-    for (uint32_t i = entry_slot(r, first, first->id, ENTRY_TAIL); r->clauses[i].first;
+    for (uint32_t i = entry_slot(r, first, 0, ENTRY_TAIL); r->clauses[i].first;
          i = (i + 1) & (r->clauses_cap - 1))
     {
         if (r->clauses[i].first == first && r->clauses[i].kind == ENTRY_TAIL)
@@ -291,15 +291,22 @@ static void entry_add(Resolver *r, Sym *first, Sym *sym, const Node *params)
     }
 }
 
-// A group enters the index when its second definition is read.
+// A group enters the index when its second definition is read, or, if another resolver read some of
+// it, the first that this one reads.
 static void entry_first(Resolver *r, Sym *first)
 {
     if (r->clauses_cap && entry_tail(r, first))
     {
         return;
     }
-    entry_put(r, first, first->id, ENTRY_TAIL, first);
-    entry_add(r, first, first, callable_params(first->decl));
+    Sym *last = first;
+    for (Sym *s = first; s; s = s->next_overload)
+    {
+        entry_add(r, first, s, callable_params(s->decl));
+        last = s;
+    }
+    entry_put(r, first, 0, ENTRY_TAIL, last);
+    VEC_PUSH(CHECK, &r->groups, first);
 }
 
 int clause_conflict(Resolver *r, Sym *first, Node *mine, Sym **other)
@@ -780,14 +787,13 @@ static void clause_group(Chain *c, const ClauseKey *group, uint32_t n)
 
 // One chain of definitions of a name: its groups are the definitions with the same parameter
 // types (clauses), found by sorting on the types' hash.
-static void clause_chain(Chain *c, Sym *head, uint8_t *seen)
+static void clause_chain(Chain *c, Sym *head)
 {
     Resolver *r = c->r;
     c->syms.len = 0;
     for (Sym *t = head; t; t = t->next_overload)
     {
         VEC_PUSH(CHECK, &c->syms, t);
-        seen[t->id >> 3] |= (uint8_t)(1u << (t->id & 7));
     }
     uint32_t m = c->syms.len;
     c->keys.len = 0;
@@ -839,24 +845,26 @@ static void clause_chain(Chain *c, Sym *head, uint8_t *seen)
 void clause_check(Resolver *r)
 {
     // Every group of clauses ends with one that takes every value: a call always finds one.
-    // Each chain of definitions is read once (its first one has the lowest id), so the check
-    // costs what the clauses cost, with n log n sorts in place of pairs.
+    // The check costs what the clauses cost, with n log n sorts in place of pairs.
     Chain c = {.r = r};
-    uint8_t *seen = REGION_ZNEW(CHECK, uint8_t, (r->syms.len + 7) / 8 + 1);
-    for (uint32_t i = 0; i < r->syms.len; i++)
+    if (r->groups.len > 1)
     {
-        Sym *sym = r->syms.data[i];
-        if (sym->kind != SYM_METHOD || !(sym->flags & SYM_F_MUT) || (seen[i >> 3] >> (i & 7) & 1))
+        qsort(r->groups.data, r->groups.len, sizeof(Sym *), sym_order);
+    }
+    for (uint32_t i = 0; i < r->groups.len; i++)
+    {
+        Sym *first = r->groups.data[i];
+        if (i && first == r->groups.data[i - 1]) // (a literal in it, and a second definition)
         {
             continue;
         }
-        if (!sym->next_overload)
+        if (!first->next_overload)
         {
-            clause_last(r, sym); // a definition alone
+            clause_last(r, first); // a definition alone
         }
         else
         {
-            clause_chain(&c, sym, seen);
+            clause_chain(&c, first);
         }
     }
 }

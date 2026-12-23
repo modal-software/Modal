@@ -26,6 +26,7 @@ enum
     SYM_F_LITERAL = 1u << 3,   // a function literal, written in a body (fnlit.c)
     SYM_F_CAPTURES = 1u << 4,  // a literal that reads locals of the function around it
     SYM_F_SPEC = 1u << 5,      // a function made once per type: its bindings are in Ck.specs
+    SYM_F_PATTERNS = 1u << 6,  // a function with a literal among its parameters: `fact(u64 0)`
 };
 
 typedef struct Scope Scope;
@@ -65,12 +66,13 @@ struct Sym
 struct Scope
 {
     Sym *owner;
-    Sym **buckets;
-    uint32_t mask;
+    Sym **buckets;  // 1 << (32 - shift): a name's is at the top bits of its hash
+    uint32_t shift; // (so the names that begin a hash alike are together: resolve_part)
     uint32_t count;
 };
 
 uint64_t sym_hash(const void *data, size_t len, uint64_t seed);
+int sym_order(const void *a, const void *b); // qsort of a Sym * array by the order of declaration
 
 // A scope starts with a power of two at least nbuckets and grows (doubling) when it holds twice as
 // many symbols: methods attached from outside a struct are not counted by it. What it is made of is
@@ -78,6 +80,7 @@ uint64_t sym_hash(const void *data, size_t len, uint64_t seed);
 // more to it.
 Scope *scope_new(Sym *owner, uint32_t nbuckets);
 Sym *scope_find(const Scope *s, const char *name, uint32_t len);
+Sym *scope_same(const Scope *s, const Sym *sym); // the one that has the name of `sym`
 void scope_insert(Scope *s, Sym *sym);
 
 #endif
