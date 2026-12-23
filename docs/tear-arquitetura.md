@@ -272,6 +272,58 @@ acontece hoje entre alcance e rebaixamento.
 As regras 1 e 2 parecem contradizer `tear-study.md` §3, que mediu nomes pelo conteúdo e desistiu. Lá a pergunta
 era outra: se aceleravam uma compilação do zero, e não aceleram. Aqui o ganho é na segunda.
 
+### O produto: o que cada obra entrega
+
+Um fato guardado é um **produto**, e tem quatro partes. As três primeiras já existem nas obras de hoje, espalhadas;
+a proposta é que todo produto tenha as quatro, com o mesmo nome em toda etapa.
+
+| Parte | O que é | Para que serve |
+|---|---|---|
+| **conteúdo** | o resultado: nós checados, MIR, bytes | é o que se reaproveita |
+| **face** | só o que os outros podem ler dele | se ela não mudou, ninguém mais é refeito |
+| **perguntas** | o que ele leu, e onde perguntou | dizem se ele ainda vale |
+| **lugar** | linha, posição, número no programa | muda sem invalidar o resto |
+
+Exemplo: trocar `k * 2` por `k * 3` no corpo de `dobro` muda o conteúdo e não a face. Só `dobro` é refeita.
+Trocar o tipo do resultado muda a face, e quem chama `dobro` volta a ser perguntado.
+
+| Produto | Face | Perguntas anotadas | Guardado |
+|---|---|---|---|
+| declaração (texto, árvore) | a assinatura, os campos | não precisa: vem do texto | não |
+| **resultado inferido** (`sema/inferred.c`) | o tipo | sim, com as do corpo | não |
+| checagem de um corpo | o que escreve, se volta, o que captura | sim (`checked.c`) | não |
+| efeitos no grafo de chamadas | se para, se falha, que vistas guarda | não: percorre o programa | não |
+| MIR de uma função | nenhuma: só o código dela a lê | sim (`reads.c`) | não |
+| código de máquina | o tamanho e as chamadas a preencher | não precisa: vem da MIR | não |
+
+### A vida de um produto na edição
+
+```
+fechado --(algo que ele perguntou mudou de face)--> em dúvida
+em dúvida --(mesmas respostas)--> fechado, sem refazer
+em dúvida --(resposta diferente)--> refeito --(mesma face)--> para aqui
+                                           --(outra face)--> quem perguntou fica em dúvida
+```
+
+Só o que está em dúvida é visitado. Do zero, todo produto começa ausente e o caminho é o mesmo, então não há dois
+compiladores para manter iguais.
+
+### O que falta para isso valer
+
+1. **O índice ao contrário.** Hoje um corpo sabe o que perguntou, mas um nome não sabe quem perguntou por ele. Sem
+   isso, mudar uma assinatura obriga a repetir as perguntas de todos os corpos. O índice vai de (escopo, nome) aos
+   corpos, inclusive quando o nome não existia.
+2. **O grafo de chamadas por grupos.** Os efeitos sobem de quem é chamado para quem chama. Cada grupo de funções
+   que se chamam em círculo vira um produto com face. Refaz-se o grupo da edição e sobe-se só enquanto a face mudar.
+   No pior caso, uma função que todos usam, ainda é o programa inteiro.
+3. **Números que não andam.** Tipos, funções e tokens guardam o número enquanto o processo está aberto, e o que
+   sai de uso deixa um buraco. A ordem do programa fica numa tabela à parte, para a saída ser igual à do zero.
+4. **Memória por produto.** Hoje a memória é por etapa e some inteira. Um processo aberto precisa soltar o conteúdo
+   antigo de um corpo. Proposta: deixar acumular e compilar do zero quando o lixo passar de metade.
+
+Nada desta lista está feito, e o ganho dela não foi medido. A ordem é a do passo 6c: o item 3 primeiro (6c.1), depois
+2 (6c.3). O item 1 só é preciso quando uma assinatura muda, e o 4 quando o processo ficar aberto por muito tempo.
+
 ### O controle da v2, um a um
 
 | O que a fila de fases dá | O que dá isso na estrutura nova |

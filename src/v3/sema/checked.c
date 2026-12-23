@@ -180,7 +180,7 @@ static unsigned given_visit(const Node *n, unsigned depth, void *ctx)
     (void)depth;
     Given *g = ctx;
     uint32_t turn;
-    if (n != g->k->decl && unwritten_fn(g->c, n, &turn))
+    if (n != g->k->decl && inferred_fn(g->c, n, &turn))
     {
         return ~0u; // (a body by itself)
     }

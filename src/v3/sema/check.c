@@ -862,12 +862,12 @@ static Sym *select_by_literals(Ck *c, const Node *args, Sym *first, int argc)
 }
 
 // What the call of fn gives. When nobody wrote its type and its body was not checked yet, it is not known:
-// that is said here, where it is asked (unwritten.c puts them in an order in which this is rare).
+// that is said here, where it is asked (inferred.c puts them in an order in which this is rare).
 static TypeId result_of_call(Ck *c, Sym *fn, uint32_t at)
 {
     TypeId t = fn_ret_type(c, fn);
     uint32_t turn;
-    if (t == T_NONE && fn && fn->vstate != 2 && fn->decl && unwritten_fn(c, fn->decl, &turn))
+    if (t == T_NONE && fn && fn->vstate != 2 && fn->decl && inferred_fn(c, fn->decl, &turn))
     {
         ck_error(c, DIAG_RESULT_UNKNOWN, at, ck_text_n(fn->name, fn->len), NULL, NULL, NULL);
         return T_EXTERN; // (said once: nothing more about the value)
@@ -3509,7 +3509,7 @@ static void check_body_decl(Ck *c, Node *decl, Sym *enclosing)
             for (Node *m = decl->StructDecl.members; m; m = m->next)
             {
                 uint32_t turn;
-                if (!unwritten_fn(c, m, &turn)) // (it is a body by itself: jobs.c)
+                if (!inferred_fn(c, m, &turn)) // (it is a body by itself: jobs.c)
                 {
                     check_body_decl(c, m, self);
                 }
@@ -4159,9 +4159,9 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
             units[nunits++] = m;
         }
     }
-    unwritten_start(c, units, nunits);
+    inferred_start(c, units, nunits);
     bodies_check(c, units, nunits, sig != 0);
-    unwritten_say(c);
+    inferred_say(c);
     ptime_mark("bodies");
     late_units(c);
     ptime_mark("late_units");

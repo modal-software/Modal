@@ -1,4 +1,4 @@
-// unwritten.c (v3): the functions whose result's type nobody wrote, `twice := (k: u64): k * 2`.
+// inferred.c (v3): inferred results, the type of a function that nobody wrote: `twice := (k: u64): k * 2`.
 //
 // The type is that of the expression, so when the expression names another of these functions it depends
 // on the type of that one. When such a chain comes back to where it began, the type depends on itself:
@@ -29,18 +29,18 @@ typedef struct
     uint32_t circle;         // 1 + the circle it is in (0: none)
     uint32_t turn;           // the ones it names have a lower one
     uint8_t open;
-} Unwritten;
+} Inferred;
 
-struct Unwrittens
+struct InferredSet
 {
     Ck *c;
-    Unwritten *all; // in the order of the files and, in each, in the order they are written
+    Inferred *all; // in the order of the files and, in each, in the order they are written
     uint32_t n, ncircles;
     uint32_t *slot, mask; // by the declaration: 1 + its place in `all`
     uint32_t *method;     // by the hash of a name, of the methods: 1 + the last of them
 };
 
-static const Node *unwritten_lit(const Sym *s)
+static const Node *inferred_lit(const Sym *s)
 {
     const Node *lit = s->kind == SYM_METHOD && s->decl && s->decl->kind == AST_Define ? s->decl->Define.value : NULL;
     int is = lit && lit->kind == AST_FnLit && (lit->flags & AST_F_ONELINE) && lit->FnLit.sig &&
@@ -48,7 +48,7 @@ static const Node *unwritten_lit(const Sym *s)
     return is ? lit : NULL;
 }
 
-static uint32_t slot_of(const Unwrittens *u, const Node *decl)
+static uint32_t slot_of(const InferredSet *u, const Node *decl)
 {
     uint32_t at = (uint32_t)(((uintptr_t)decl >> 3) * 0x9E3779B97F4A7C15ull >> 32) & u->mask;
     while (u->slot[at] && u->all[u->slot[at] - 1].decl != decl)
@@ -58,15 +58,15 @@ static uint32_t slot_of(const Unwrittens *u, const Node *decl)
     return at;
 }
 
-static uint32_t find(const Unwrittens *u, const Sym *s) // 1 + its place (0: it is not one)
+static uint32_t find(const InferredSet *u, const Sym *s) // 1 + its place (0: it is not one)
 {
     return s && s->kind == SYM_METHOD && s->decl ? u->slot[slot_of(u, s->decl)] : 0;
 }
 
 typedef struct
 {
-    const Unwrittens *u;
-    const Unwritten *me;
+    const InferredSet *u;
+    const Inferred *me;
     VEC(uint32_t) names;
     VEC(uint32_t) maybe;
     VEC(uint32_t) own; // the tokens of the names the body declares itself: parameters, locals
@@ -163,8 +163,8 @@ static unsigned names_visit(const Node *n, unsigned depth, void *ctx)
 static void names_job(void *ctx, uint32_t i, uint32_t worker)
 {
     (void)worker;
-    const Unwrittens *u = ctx;
-    Unwritten *me = &u->all[i];
+    const InferredSet *u = ctx;
+    Inferred *me = &u->all[i];
     RegionMark mark = region_mark(&regions[REGION_LOWER]);
     Names v = {.u = u, .me = me};
     ast_walk(me->lit, names_visit, &v);
@@ -181,7 +181,7 @@ static void names_job(void *ctx, uint32_t i, uint32_t worker)
 
 // Tarjan's: a function is given its turn after the ones it names (with sure, only those it is known to,
 // and the circles are found).
-static void walk(Unwrittens *u, int sure)
+static void walk(InferredSet *u, int sure)
 {
     uint32_t *path = REGION_NEW(CHECK, uint32_t, u->n + 1), *open = REGION_NEW(CHECK, uint32_t, u->n + 1);
     uint32_t *at = REGION_ZNEW(CHECK, uint32_t, u->n + 1), nopen = 0, seen = 0, turn = 0;
@@ -199,7 +199,7 @@ static void walk(Unwrittens *u, int sure)
         while (sp)
         {
             uint32_t i = path[sp - 1];
-            Unwritten *f = &u->all[i];
+            Inferred *f = &u->all[i];
             if (!f->seen)
             {
                 f->seen = f->low = ++seen;
@@ -209,7 +209,7 @@ static void walk(Unwrittens *u, int sure)
             uint32_t nnames = sure ? f->nsure : f->nnames;
             if (at[i] < nnames)
             {
-                const Unwritten *to = &u->all[f->names[at[i]]];
+                const Inferred *to = &u->all[f->names[at[i]]];
                 if (!to->seen)
                 {
                     path[sp++] = f->names[at[i]]; // (its own place in the list is read again after it)
@@ -243,18 +243,18 @@ static void walk(Unwrittens *u, int sure)
     }
 }
 
-void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods)
+void inferred_start(Ck *c, Mod *const *mods, uint32_t nmods)
 {
-    VEC(Unwritten) all = {0};
+    VEC(Inferred) all = {0};
     for (uint32_t k = 0; k < nmods; k++)
     {
         for (uint32_t i = 0; i < mods[k]->r.syms.len; i++)
         {
             Sym *s = mods[k]->r.syms.data[i];
-            const Node *lit = unwritten_lit(s);
+            const Node *lit = inferred_lit(s);
             if (lit)
             {
-                VEC_PUSH(CHECK, &all, ((Unwritten){.fn = s, .m = mods[k], .decl = s->decl, .lit = lit}));
+                VEC_PUSH(CHECK, &all, ((Inferred){.fn = s, .m = mods[k], .decl = s->decl, .lit = lit}));
             }
         }
     }
@@ -262,7 +262,7 @@ void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods)
     {
         return;
     }
-    Unwrittens *u = c->unwritten = REGION_ZNEW(CHECK, Unwrittens, 1);
+    InferredSet *u = c->inferred = REGION_ZNEW(CHECK, InferredSet, 1);
     u->c = c, u->all = all.data, u->n = all.len;
     for (u->mask = 15; u->mask < 2 * u->n; u->mask = 2 * u->mask + 1)
     {
@@ -272,7 +272,7 @@ void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods)
     int methods = 0;
     for (uint32_t i = 0; i < u->n; i++)
     {
-        Unwritten *f = &u->all[i];
+        Inferred *f = &u->all[i];
         u->slot[slot_of(u, f->decl)] = i + 1;
         if (f->fn->owner)
         {
@@ -298,9 +298,9 @@ void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods)
     }
 }
 
-Sym *unwritten_fn(const Ck *c, const Node *decl, uint32_t *turn)
+Sym *inferred_fn(const Ck *c, const Node *decl, uint32_t *turn)
 {
-    const Unwrittens *u = c->unwritten;
+    const InferredSet *u = c->inferred;
     uint32_t at = u && decl->kind == AST_Define ? u->slot[slot_of(u, decl)] : 0;
     *turn = at ? u->all[at - 1].turn : 0;
     return at ? u->all[at - 1].fn : NULL;
@@ -361,7 +361,7 @@ static unsigned tokens_visit(const Node *n, unsigned depth, void *ctx)
 }
 
 // `(k: u64, xs: []u8)` as the type-first form writes it: `u64 k, []u8 xs`
-static const char *params_text(const Unwritten *f)
+static const char *params_text(const Inferred *f)
 {
     size_t cap = 256, n = 0;
     char *s = REGION_NEW(CHECK, char, cap);
@@ -392,9 +392,9 @@ static const char *params_text(const Unwritten *f)
     return s;
 }
 
-void unwritten_say(Ck *c)
+void inferred_say(Ck *c)
 {
-    const Unwrittens *u = c->unwritten;
+    const InferredSet *u = c->inferred;
     if (!u || !u->ncircles)
     {
         return;
@@ -411,7 +411,7 @@ void unwritten_say(Ck *c)
     }
     for (uint32_t i = 0; i < u->n; i++)
     {
-        const Unwritten *f = &u->all[i], *at = f;
+        const Inferred *f = &u->all[i], *at = f;
         if (!f->circle || first[f->circle] != i + 1)
         {
             continue; // (it is said at the first of them)

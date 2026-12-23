@@ -192,7 +192,7 @@ preciso a obra escrever direto no lugar final, sem registro. Não foi tentado.
 ## 7. O tipo de um resultado que ninguém escreveu, em círculo
 
 **Decidido pelo dono em 23/12/2026: a opção A. Quem fecha o círculo escreve o tipo, na forma que já existe,
-`u64 fat(u64 k): ...`. Nenhuma sintaxe nova.** Feito na v3 (`sema/unwritten.c`); a v2 fica como está.
+`u64 fat(u64 k): ...`. Nenhuma sintaxe nova.** Feito na v3 (`sema/inferred.c`); a v2 fica como está.
 
 `b := (k: u64): expressão` tem o tipo da expressão. Se ela chama alguém que chama `b`, o tipo pode depender
 dele mesmo.

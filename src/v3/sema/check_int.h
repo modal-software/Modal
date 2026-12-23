@@ -90,7 +90,7 @@ typedef struct
 // Functions made once per type (generic.c, docs/comptime.md §3.2)
 typedef struct Spec Spec;
 typedef struct GenericInfo GenericInfo;
-typedef struct Unwrittens Unwrittens; // unwritten.c
+typedef struct InferredSet InferredSet; // inferred.c
 typedef struct
 {
     Sym *fn;
@@ -217,7 +217,7 @@ struct Ck
     // functions made once per type: what is known of each generic, each specialization made, the
     // one whose names are being read (binding) and whose body is being checked (spec_id, 1 + index)
     VEC(GenericInfo *) generics;
-    Unwrittens *unwritten;     // the functions whose result has no type written (NULL: there are none)
+    InferredSet *inferred;     // the functions whose result has no type written (NULL: there are none)
     Sym *result_of;            // the function whose result type is being read: `[.]T` asks its body
     VEC(ResultSlot) results;   // resarr.c
     VEC(Sym *) done; // the functions whose body is checked, in the order the checks end (--audit lists by it)

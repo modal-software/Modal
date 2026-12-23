@@ -632,7 +632,7 @@ static int by_turn(const void *a, const void *b)
 // all the others, each after those it names. (The order of the calls does not do: it goes through the
 // functions whose type is written, which wait for nobody, and through files that import each other.)
 // Returns how many they are.
-static uint32_t unwritten_first(Body *body, uint32_t n)
+static uint32_t inferred_first(Body *body, uint32_t n)
 {
     uint32_t first = 0, rest = 0;
     for (uint32_t i = 0; i < n; i++)
@@ -663,7 +663,7 @@ static void list_members(const Ck *c, BodyList *list, Body b, const Node *st)
     for (Node *m = st->StructDecl.members; m; m = m->next)
     {
         b.decl = m;
-        b.in = unwritten_fn(c, m, &b.turn);
+        b.in = inferred_fn(c, m, &b.turn);
         if (b.in)
         {
             b.in = b.in->owner;
@@ -705,7 +705,7 @@ static void finished_first(Ck *c, Body *body, uint32_t n)
     }
     memcpy(&body[done], alone, left * sizeof(Body));
     region_release(&regions[REGION_LOWER], mark);
-    uint32_t first = unwritten_first(&body[done], left);
+    uint32_t first = inferred_first(&body[done], left);
     callees_first(c, &body[done + first], left - first);
 }
 
@@ -730,9 +730,9 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
             if (has_body(d))
             {
                 Body b = {.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self};
-                unwritten_fn(c, d, &b.turn);
+                inferred_fn(c, d, &b.turn);
                 VEC_PUSH(table, &list, b);
-                if (c->unwritten && d->kind == AST_StructDecl)
+                if (c->inferred && d->kind == AST_StructDecl)
                 {
                     b.turn = 0;
                     list_members(c, &list, b, d);
@@ -742,7 +742,7 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
     }
     if (listed)
     {
-        uint32_t first = unwritten_first(list.data, list.len);
+        uint32_t first = inferred_first(list.data, list.len);
         callees_first(c, list.data + first, list.len - first);
     }
     ptime_mark("bodies: list");

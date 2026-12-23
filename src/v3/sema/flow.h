@@ -150,11 +150,11 @@ void pw_relay_field(Ck *c, uint32_t first, const Node *target);
 const FxEdge *fx_edges(Ck *c, uint32_t *n); // every call noted, in order
 
 // a job's facts (jobs.c), as fx_take and fx_join (effects.c)
-// The functions whose result has no type written (unwritten.c): which are in a circle is known before the
+// The functions whose result has no type written (inferred.c): which are in a circle is known before the
 // bodies, and is said after them.
-void unwritten_start(Ck *c, Mod *const *mods, uint32_t nmods);
-void unwritten_say(Ck *c);
-Sym *unwritten_fn(const Ck *c, const Node *decl, uint32_t *turn); // (NULL: it is not one) its turn is after those it names
+void inferred_start(Ck *c, Mod *const *mods, uint32_t nmods);
+void inferred_say(Ck *c);
+Sym *inferred_fn(const Ck *c, const Node *decl, uint32_t *turn); // (NULL: it is not one) its turn is after those it names
 typedef struct PwLog PwLog;
 // What the check of a body asked and gave, when that is noted (checked.c).
 typedef struct Question Question;

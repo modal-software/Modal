@@ -51,7 +51,7 @@ struct Sym
     Sym *next_overload; // the next definition of the same name (of one `T name(...)`)
     // what the check learns (types.h): 1 + the index of a struct in the type table (0: none yet);
     // the type of a module-level value (vstate 0: not read yet, 1: being read, 2: read), or of the
-    // result of a function when nobody wrote it (2: found, 3: it depends on itself, see unwritten.c)
+    // result of a function when nobody wrote it (2: found, 3: it depends on itself, see inferred.c)
     uint32_t tref;
     uint32_t vtype;
     uint8_t vstate;

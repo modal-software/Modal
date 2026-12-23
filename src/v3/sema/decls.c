@@ -421,7 +421,7 @@ TypeId fn_ret_type(Ck *c, Sym *fn)
         {
             ck_alone(c); // (it may be: another job's)
         }
-        return fn->vstate >= 2 ? fn->vtype : T_NONE; // (3: it depends on itself, unwritten.c)
+        return fn->vstate >= 2 ? fn->vtype : T_NONE; // (3: it depends on itself, inferred.c)
     }
     const Spec *saved = c->binding;
     if (!fn_is_literal(fn))
