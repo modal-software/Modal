@@ -340,6 +340,20 @@ TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the 
 void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared);
 TypeId check_slice(Ck *c, Node *n, TypeId base);
 int writable_slice(Ck *c, Node *n);
+// The structs a walk over fields is inside of. One that holds itself has an error of its own
+// (check_holds) and no end: the walk stops where it comes back.
+typedef struct Within
+{
+    const Sym *st;
+    const struct Within *out;
+} Within;
+static inline int is_within(const Within *w, const Sym *st)
+{
+    for (; w && w->st != st; w = w->out)
+    {
+    }
+    return w != NULL;
+}
 TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner);
 
 // ---- moves, R54 (moves.c)
@@ -439,7 +453,8 @@ void fnlit_read_outer(Ck *c, uint32_t tok, int at);   // a local of the function
 void fnlit_call_waiting(Ck *c, Sym *lit, Node *args); // the first call types a pattern-only literal
 void fnlit_enter(Ck *c, Sym *lit);                    // check_callable of a literal begins ...
 void fnlit_leave(Ck *c);                              // ... and ends
-// reads.c: a message of the body this thread checks says a line: of its own text, of where s is written
+// checked.c: a message of the body this thread checks says a line: of its own text, of where s is written
+void reads_std_type(void);
 void reads_own_place(void);
 void reads_beyond(uint32_t tok, int member); // a name nothing declares: is it a member of some struct, may `.*` bring it
 int wildcard_provides(Ck *c, uint32_t tok);
@@ -474,6 +489,7 @@ int type_has_variable(Ck *c, const Mod *home, const Node *t); // a type that nam
 // ---- types made by type functions (typefn.c)
 TypeId typefn_apply(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud); // `pair(u8)`
 TypeId typefn_bound(Ck *c, const Mod *home, Sym *owner, uint32_t tok);   // T in a struct it made
+const Sym *typefn_made(const Ck *c, uint32_t i); // the i-th struct a type function gave (NULL: no more)
 Sym *typefn_of(Ck *c, TypeId t, const TypeId **types, uint32_t *n); // the function, if made by one
 TypeId typefn_call(Ck *c, Sym *fn, const Node *call); // `pair(u8)` as a value: the type it makes
 TypeId argument_type(Ck *c, const Node *a); // generic.c: the type a call's argument names
@@ -524,6 +540,9 @@ void check_body(Ck *c, Node *decl, Sym *in); // in: the struct it is a member of
 int has_body(const Node *decl);
 uint32_t body_order(Ck *c, Node ***out);
 void generic_ahead(Ck *c, Sym *fn); // generic.c: is fn made once per type? found, and kept in it
+const Sym *spec_generic(const Spec *sp);
+#define SPEC_GIVEN 8 // the most things one is made for
+int spec_given(const Spec *sp, uint32_t i, TypeId *t, uint32_t *len, const Sym **fn); // the i-th thing it was made for (0: no more)
 const Spec *spec_by_id(const Ck *c, uint32_t id); // 1 + its index
 Mod *spec_home(const Ck *c, uint32_t id);
 void spec_check(Ck *c, uint32_t id); // its body, as a job or alone

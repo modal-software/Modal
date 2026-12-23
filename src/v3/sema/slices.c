@@ -218,7 +218,7 @@ int writable_slice(Ck *c, Node *n)
 // The first field `==` of a struct cannot compare: its type, and its path (`in.name`) in path;
 // T_NONE when every one is a number, a bool, a struct of those or an array of them. An owner is
 // not compared (*owner 1).
-TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
+static TypeId eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner, const Within *out)
 {
     const Types *ts = &c->ts;
     while (type_kind(ts, t) == T_ARRAY)
@@ -234,6 +234,11 @@ TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
         return t;
     }
     Sym *st = type_symbol(ts, t);
+    if (is_within(out, st))
+    {
+        return T_NONE;
+    }
+    Within here = {st, out};
     Mod *home = mod_at(c->ms, st->unit);
     for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
     {
@@ -244,7 +249,7 @@ TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
         TypeId ft = member_type(c, st, m);
         char inner[200] = "";
         int owns = type_owns(c, ft);
-        TypeId bad = owns ? ft : struct_eq_refusal(c, ft, inner, sizeof(inner), owner);
+        TypeId bad = owns ? ft : eq_refusal(c, ft, inner, sizeof(inner), owner, &here);
         if (owns)
         {
             *owner = 1; // an owner (R60): its memory is its own, whatever two of them hold
@@ -265,4 +270,9 @@ TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
         }
     }
     return T_NONE;
+}
+
+TypeId struct_eq_refusal(Ck *c, TypeId t, char *path, size_t size, int *owner)
+{
+    return eq_refusal(c, t, path, size, owner, NULL);
 }

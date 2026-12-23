@@ -78,7 +78,7 @@ int vw_carries_type(Ck *c, TypeId t)
 
 // A struct that holds an array by value, itself or in a struct it holds: a view of that array is of
 // the struct's memory.
-int holds_array(Ck *c, TypeId t)
+static int has_array(Ck *c, TypeId t, const Within *out)
 {
     const Types *ts = &c->ts;
     if (type_kind(ts, t) != T_STRUCT)
@@ -86,10 +86,11 @@ int holds_array(Ck *c, TypeId t)
         return 0;
     }
     Sym *st = type_symbol(ts, t);
-    if (!st->decl)
+    if (!st->decl || is_within(out, st))
     {
         return 0;
     }
+    Within here = {st, out};
     for (const Node *m = st->decl->StructDecl.members; m; m = m->next)
     {
         if (m->kind != AST_FieldDecl)
@@ -97,13 +98,17 @@ int holds_array(Ck *c, TypeId t)
             continue;
         }
         TypeId ft = member_type(c, st, m);
-        if (type_kind(ts, ft) == T_ARRAY ||
-            (type_kind(ts, ft) == T_STRUCT && type_symbol(ts, ft) != st && holds_array(c, ft)))
+        if (type_kind(ts, ft) == T_ARRAY || has_array(c, ft, &here))
         {
             return 1;
         }
     }
     return 0;
+}
+
+int holds_array(Ck *c, TypeId t)
+{
+    return has_array(c, t, NULL);
 }
 
 static const Node *through_parens(const Node *n)
