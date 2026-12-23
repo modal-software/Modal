@@ -100,6 +100,7 @@ typedef struct
     const void *binding;
     int in_body;
 } TypedMark;
+TypedMark typed_mark(const Typed *t); // (to leave a body whose reading stops in the middle)
 TypedMark typed_enter(const Typed *t, const Sym *fn);
 void typed_leave(const Typed *t, TypedMark mark);
 // A parameter of a specialization that its call gave as a type (`T: type`): known while

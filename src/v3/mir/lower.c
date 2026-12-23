@@ -5917,9 +5917,11 @@ static void worker_begin(LowerJobs *j, uint32_t worker)
     w->local = 1;
 }
 
-// The program of the next job begins: no function, and an empty log.
+// The program of the next function begins: an empty log, and nothing of the function before it,
+// since which ones a worker runs, and in what order, is different at each run.
 static void begin_log(Lw *w)
 {
+    memset(&w->f, 0, sizeof(w->f));
     EMPTY(w->msgs), EMPTY(w->kinds), EMPTY(w->texts), EMPTY(w->globals), EMPTY(w->fix);
     EMPTY(w->fns);
     w->insts = 0;
@@ -5940,13 +5942,16 @@ static void function_walk(ReachCtx *rc, Reached *f)
 {
     Lw *w = rc->w;
     RegionMark top = region_mark(LOWER);
+    const TypedMark outside = typed_mark(w->t);
     if (setjmp(w->bail))
     {
+        typed_leave(w->t, outside);
         f->log.why = w->why;
         return;
     }
     begin_log(w);
     EMPTY(rc->calls);
+    rc->put = NULL;
     fn_add(w, f->sym); // (the first of its own list)
     reach_one(rc, f->sym);
     f->ncalls = rc->calls.len;
@@ -5959,8 +5964,10 @@ static void function_lower(Lw *w, Reached *f)
 {
     FnLog *log = &f->log;
     RegionMark top = region_mark(LOWER);
+    const TypedMark outside = typed_mark(w->t);
     if (setjmp(w->bail))
     {
+        typed_leave(w->t, outside);
         log->why = w->why;
         return;
     }

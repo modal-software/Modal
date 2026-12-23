@@ -164,9 +164,14 @@ int typed_fn_is_generic(const Typed *t, Sym *fn)
     return !spec_of(t->c, fn) && fn_is_generic(t->c, fn);
 }
 
+TypedMark typed_mark(const Typed *t)
+{
+    return (TypedMark){t->c->spec_id, t->c->binding, t->c->in_body};
+}
+
 TypedMark typed_enter(const Typed *t, const Sym *fn)
 {
-    TypedMark m = {t->c->spec_id, t->c->binding, t->c->in_body};
+    TypedMark m = typed_mark(t);
     // (a literal's facts are those of the specialization it is written in)
     uint32_t id = fn_is_literal(fn) ? fn->home_spec : fn->spec;
     t->c->spec_id = id;

@@ -22,6 +22,9 @@ a separação é conferida por comando, e a pasta pode virar outro repositório 
 4. **O que uma obra cria é dela até a união.** Um tipo, uma especialização, um fato sobre uma
    declaração: a obra cria o seu e usa. A união, na ordem das obras, adota o que é novo e troca o que já
    existia pelo que ficou.
+5. **Uma obra começa sem nada da anterior.** Quais obras um operário faz, e em que ordem, muda a cada
+   execução. O que ele guarda entre duas só pode ser memória a reusar, nunca um valor, nem quando a
+   anterior parou no meio.
 
 Duas obras podem querer a mesma coisa. Há dois jeitos, e a v3 usa os dois:
 
@@ -142,6 +145,11 @@ rebaixamento caiu de 102 para cerca de 55 ms (1 operário, o menor de várias me
   512 bytes.
 - `src/v3/tests/cut_diff.py REF`: arquivos feitos para enganar o corte, com código válido dentro de
   comentários e textos, linhas que continuam na seguinte e coisas que nunca fecham.
+- `src/v3/tests/calls_diff.py REF`: programas sorteados com muitas funções de tipos diferentes, em vários
+  arquivos, que se chamam umas às outras. Existe porque um defeito da regra 5 passou por todos os outros
+  testes: o `out` de uma função ficava para a seguinte do mesmo lote, e o programa podia sair com uma
+  função a mais, conforme a ordem. Os programas do repositório são pequenos demais para um lote misturar
+  funções tão diferentes. Este vê o defeito em 6 de 300 programas.
 - **Falhas plantadas.** Doze no corte: as oito que mudam a saída são vistas por um dos dois testes acima, e
   as outras quatro só fazem o arquivo ser refeito inteiro. No motor, `make tear` vê todas as plantadas em
   `grow.c` e em `tear_drop`, menos uma, que é corrida e quem vê é o ThreadSanitizer.
