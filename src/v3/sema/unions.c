@@ -450,10 +450,7 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
         Sym *m = new_member(c, st, home->id, f->tok, ck_tok(home, f->tok), SYM_FIELD, f, home->id);
         if (f->FieldDecl.type->kind != AST_Side) // (the types as they were resolved here: `T` of a
         {                                         // specialization is its own, not the name's)
-            while (sides[side] == T_NIL)
-            {
-                side++;
-            }
+            side += (int)side == nil_at; // (the one written `nil` has no field; a `T` that is nil has)
             m->vtype = sides[side++];
             m->vstate = 2;
         }
