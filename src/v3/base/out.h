@@ -17,9 +17,11 @@ typedef struct
 void out_grow(Out *o, size_t more);
 void out_free(Out *o);
 
-static inline char *out_room(Out *o, size_t n) // at least n bytes at the end, to be written
+// At least n bytes at the end, to be written. One more is always left, so that there is memory even
+// to write nothing to: the first write asks for it, whatever its size.
+static inline char *out_room(Out *o, size_t n)
 {
-    if (__builtin_expect(o->cap - o->len < n, 0)) // the first write, or no room at all
+    if (__builtin_expect(o->cap - o->len <= n, 0)) // the first write, or no room at all
     {
         out_grow(o, n);
     }
@@ -28,11 +30,7 @@ static inline char *out_room(Out *o, size_t n) // at least n bytes at the end, t
 
 static inline void out_bytes(Out *o, const char *s, size_t n)
 {
-    char *at = out_room(o, n);
-    if (n) // (with nothing to write there may be no memory to write to)
-    {
-        memcpy(at, s, n);
-    }
+    memcpy(out_room(o, n), s, n);
     o->len += n;
 }
 

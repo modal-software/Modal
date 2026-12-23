@@ -154,7 +154,7 @@ void out_fmt(Out *o, const char *fmt, ...)
 
 size_t fmt_text(char *buf, size_t n, const char *fmt, ...)
 {
-    Out o = {buf, 0, n - 1, NULL};
+    Out o = {buf, 0, n, NULL}; // (the byte that is always left is the 0's)
     va_list ap;
     va_start(ap, fmt);
     put_fmt(&o, fmt, ap);
