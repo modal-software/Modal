@@ -486,7 +486,7 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
                 break;
             }
             after = best;
-            const char *msg = p->msgs[best];
+            char *msg = mir_msg_text(p, (uint64_t)best);
             size_t n = strlen(msg);
             while (n && (msg[n - 1] == '\n' || msg[n - 1] == ' '))
             {
@@ -499,6 +499,7 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
             }
             if (dup)
             {
+                free(msg);
                 continue;
             }
             if (nstops == ctexts)
@@ -507,7 +508,8 @@ void audit_print(Ck *c, const MirProgram *p, Sym *const *syms)
                 texts = realloc(texts, ctexts * sizeof(char *));
                 owners = realloc(owners, ctexts * sizeof(Sym *));
             }
-            texts[nstops] = strndup(msg, n);
+            msg[n] = 0;
+            texts[nstops] = msg;
             owners[nstops++] = s;
         }
     }

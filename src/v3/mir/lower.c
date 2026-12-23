@@ -234,13 +234,15 @@ typedef struct
 
 typedef struct
 {
-    const char *const *msgs;
+    const MirMsg *msgs; // (those of its own file: from the start of the function, as its place may change)
     const uint8_t *kinds;
     Text *texts;
     Global *vars; // (off: in m_bss, after the union)
     uint32_t *fix;
     uint32_t nmsgs, ntexts, nvars, nfix;
     uint32_t msg0; // where its messages start, after the union
+    uint32_t file, at; // where the function is written
+    uint8_t reads_error;
     uint32_t insts;
     const char *why; // what is not covered (NULL: all is)
 } FnLog;
@@ -299,8 +301,10 @@ struct Lw
     VEC(uint8_t) data;
     DataSlot *data_tab; // the texts in `data`, by hash (open addressing, a power of two)
     uint32_t data_cap, data_used;
-    VEC(const char *) msgs;
+    VEC(MirMsg) msgs;
     VEC(uint8_t) kinds; // of each stop in msgs
+    uint32_t decl_file, decl_at; // where the function being lowered is written
+    uint8_t reads_error;         // it has the number of an error in its code
     Fn f;
     uint32_t insts;
     uint32_t done; // functions this worker walked
@@ -956,7 +960,7 @@ static void seal_label(Lw *w, Label *l)
 
 // A stop: the check jumps to a stub at the end of the function that says why.
 static Label *trap_label(Lw *w, int kind,
-                         const char *text) // kind: 1 division, 2 index, 5 unhandled
+                         MirMsg text) // kind: 1 division, 2 index, 5 unhandled
 {
     Trap *t = REGION_NEW(LOWER, Trap, 1);
     label_init(&t->l);
@@ -969,15 +973,30 @@ static Label *trap_label(Lw *w, int kind,
 }
 
 // "path:line:col: what\n" for the token `tok` of the unit being lowered.
-static const char *site_text(Lw *w, uint32_t tok, const char *what)
+static MirMsg site_text(const Lw *w, uint32_t tok, const char *what)
 {
     const Mod *m = w->f.m;
-    uint32_t line, col;
-    diag_position(m->file, tok_at(m->unit.toks, tok)->start, &line, &col);
-    size_t n = strlen(m->unit.path) + strlen(what) + 32;
-    char *s = REGION_NEW(PROG, char, n);
-    snprintf(s, n, "%s:%u:%u: %s\n", m->unit.path, line, col, what);
-    return s;
+    return (MirMsg){what, m->file, tok_at(m->unit.toks, tok)->start};
+}
+
+// The number of an error: it comes from the order in which all are declared, so what reads it depends on
+// more than the error (the function says so in its log).
+static uint32_t error_number(Lw *w, const Sym *s)
+{
+    w->reads_error = 1;
+    return typed_error_id(w->t, s);
+}
+
+// A text made in memory of the caller: a message is read long after it is gone.
+static const char *kept_text(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    return memcpy(REGION_NEW(PROG, char, n), s, n);
+}
+
+static MirMsg plain_text(const char *what)
+{
+    return (MirMsg){what, MIR_NO_PLACE, 0};
 }
 
 static uint32_t frame_alloc(Lw *w, uint32_t size, uint32_t align)
@@ -1772,8 +1791,8 @@ static void propagate(Lw *w, uint32_t e)
     {
         uint32_t msg = w->msgs.len;
         VEC_PUSH(LOG(w), &w->msgs,
-                 "gets an error from a call, and nothing here handles it (at module level there "
-                 "is no `, e`)");
+                 plain_text("gets an error from a call, and nothing here handles it (at module level there "
+                            "is no `, e`)"));
         VEC_PUSH(LOG(w), &w->kinds, (uint8_t)5);
         emit(w, MIR_trap, 0, 0, 0, msg);
     }
@@ -1990,7 +2009,7 @@ static Place global_place(Lw *w, Sym *s)
             unsupported(w, "a module-level value that is not a variable");
         }
         uint32_t msg = w->msgs.len;
-        VEC_PUSH(LOG(w), &w->msgs, "uses a module variable (in the compiler it has only its first value)");
+        VEC_PUSH(LOG(w), &w->msgs, plain_text("uses a module variable (in the compiler it has only its first value)"));
         VEC_PUSH(LOG(w), &w->kinds, (uint8_t)CT_STOP_VARIABLE);
         emit(w, MIR_trap, 0, 0, 0, msg);
         return place_mem(konst(w, 0), 0, t);
@@ -2162,7 +2181,7 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
     Sym *target = typed_target(w->t, s);
     if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
     {
-        return konst_val(w, (int64_t)typed_error_id(w->t, target), T_ERROR); // an error's name
+        return konst_val(w, (int64_t)error_number(w, target), T_ERROR); // an error's name
     }
     if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD))
     {
@@ -2386,7 +2405,7 @@ static Place index_place(Lw *w, const Node *n)
     {
         snprintf(what, sizeof(what), "index out of range (0 to %llu)",
                  (unsigned long long)e.len_const - 1);
-        text = what;
+        text = kept_text(what);
     }
     // (an unsigned compare: a negative index is a huge one)
     Label *stop = trap_label(w, 2, site_text(w, n->tok, text));
@@ -3167,7 +3186,7 @@ static Val lower_selector(Lw *w, const Node *n)
     Sym *ref = typed_ref(w->t, n);
     if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
     {
-        return konst_val(w, (int64_t)typed_error_id(w->t, ref), T_ERROR); // `util.bad`
+        return konst_val(w, (int64_t)error_number(w, ref), T_ERROR); // `util.bad`
     }
     if (ref && (ref->kind == SYM_CONST || ref->kind == SYM_FIELD) && !ref->owner)
     {
@@ -3653,7 +3672,7 @@ static void stop_str(Lw *w, int kind, const char *const *seg, const Val *dyn, ui
     uint32_t msg = w->msgs.len;
     for (uint32_t i = 0; i <= nd; i++)
     {
-        VEC_PUSH(LOG(w), &w->msgs, seg[i]);
+        VEC_PUSH(LOG(w), &w->msgs, plain_text(seg[i]));
         VEC_PUSH(LOG(w), &w->kinds, (uint8_t)kind);
     }
     if (w->f.branch)
@@ -3756,7 +3775,7 @@ static Val lower_trap(Lw *w, const Node *call)
     }
     if (!nd)
     {
-        jump(w, trap_label(w, 6, seg[0]));
+        jump(w, trap_label(w, 6, plain_text(seg[0])));
         return void_val();
     }
     stop_str(w, 6, (const char *const *)seg, dyn, nd);
@@ -4239,7 +4258,7 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
         Sym *r = typed_ref(w->t, e);
         if (r && r->kind == SYM_CONST && typed_value_type(w->t, r) == T_ERROR)
         {
-            *id = typed_error_id(w->t, r);
+            *id = error_number(w, r);
             return EARM_NAME;
         }
         return EARM_VALUE;
@@ -4265,7 +4284,7 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
     Sym *target = r ? typed_target(w->t, r) : NULL;
     if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
     {
-        *id = typed_error_id(w->t, target);
+        *id = error_number(w, target);
         return EARM_NAME;
     }
     return EARM_VALUE;
@@ -4790,7 +4809,7 @@ static void write_error(Lw *w, Val v, Sink sk)
             {
                 continue;
             }
-            uint64_t id = typed_error_id(w->t, o);
+            uint64_t id = error_number(w, o);
             if (id <= 7) // a panic: above
             {
                 continue;
@@ -5128,7 +5147,7 @@ static void lower_define_two(Lw *w, const Node *n)
         char what[160];
         snprintf(what, sizeof(what), "panic.unhandled: the error in '%.*s' is not handled", (int)tl,
                  name);
-        branch(w, MIR_br_if, e, 0, trap_label(w, 5, site_text(w, second->tok, what)));
+        branch(w, MIR_br_if, e, 0, trap_label(w, 5, site_text(w, second->tok, kept_text(what))));
     }
 }
 
@@ -5749,7 +5768,9 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
     {
         // a call cycle checks its stack at the entry (the emitter decides where it is needed)
         w->f.m = m;
-        const char *text = site_text(w, f->tok, "the stack is full");
+        const MirMsg text = site_text(w, f->tok, "the stack is full");
+        w->decl_file = text.file;
+        w->decl_at = text.at;
         uint32_t msg = w->msgs.len;
         VEC_PUSH(LOG(w), &w->msgs, text);
         VEC_PUSH(LOG(w), &w->kinds, (uint8_t)7);
@@ -5922,6 +5943,7 @@ static void begin_log(Lw *w)
     EMPTY(w->msgs), EMPTY(w->kinds), EMPTY(w->texts), EMPTY(w->globals), EMPTY(w->fix);
     EMPTY(w->fns);
     w->insts = 0;
+    w->reads_error = 0;
     if (w->fhcap > 64) // (a table one function made wide is not cleared for each one after it)
     {
         free(w->fh);
@@ -5983,7 +6005,15 @@ static void function_lower(Lw *w, Reached *f)
         }
     }
     *log = (FnLog){.nmsgs = w->msgs.len, .ntexts = w->texts.len, .nvars = w->globals.len, .nfix = w->fix.len, .insts = w->insts};
-    log->msgs = w->msgs.len ? KEEP(const char *, w->msgs) : NULL;
+    log->reads_error = w->reads_error;
+    log->file = w->decl_file;
+    log->at = w->decl_at;
+    for (uint32_t k = 0; k < w->msgs.len; k++)
+    {
+        MirMsg *m = &w->msgs.data[k];
+        m->at -= m->file == log->file ? log->at : 0;
+    }
+    log->msgs = w->msgs.len ? KEEP(MirMsg, w->msgs) : NULL;
     log->kinds = w->msgs.len ? KEEP(uint8_t, w->kinds) : NULL;
     log->texts = w->texts.len ? KEEP(Text, w->texts) : NULL;
     log->vars = w->globals.len ? KEEP(Global, w->globals) : NULL;
@@ -6030,6 +6060,79 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, 
     }
 }
 
+// MODAL3_FACTS=FILE: a hash of what the job of each function gave, before the union, and whose it is.
+// Nothing in it may say where the function is written or what number anything has: an edit elsewhere
+// must leave it as it was (docs/tear-arquitetura.md, tests/facts_diff.py).
+static uint64_t mix(uint64_t h, uint64_t v)
+{
+    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+    return h ^ h >> 29;
+}
+
+static uint64_t mix_bytes(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    h = mix(h, n);
+    for (size_t i = 0; i < n; i++)
+    {
+        h = mix(h, b[i]);
+    }
+    return h;
+}
+
+static uint64_t mix_sym(const Lw *w, uint64_t h, const Sym *s)
+{
+    const char *path = typed_mod(w->t, s->unit)->unit.path;
+    h = mix_bytes(h, path, strlen(path));
+    h = s->owner ? mix_bytes(h, s->owner->name, s->owner->len) : h;
+    return mix_bytes(h, s->name, s->len);
+}
+
+static void facts_write(const Lw *w, const LowerJobs *jobs, uint32_t n, const char *file)
+{
+    FILE *out = fopen(file, "w");
+    for (uint32_t i = 0; out && i < n; i++)
+    {
+        const Reached *f = jobs->order[i];
+        const FnLog *log = &f->log;
+        uint64_t h = mix(mix(mix(1, f->mf.nregs), f->mf.nargs), f->mf.nframe);
+        for (uint32_t pc = 0; pc < f->mf.len; pc++)
+        {
+            const MirInst *x = &f->mf.code[pc];
+            h = mix(mix(mix(mix(mix(h, x->op), (uint32_t)x->d), (uint32_t)x->a), (uint32_t)x->b), (uint64_t)x->k);
+        }
+        for (uint32_t k = 0; k < log->nmsgs; k++)
+        {
+            h = mix_bytes(mix(mix(h, log->kinds[k]), log->msgs[k].at), log->msgs[k].what, strlen(log->msgs[k].what));
+        }
+        for (uint32_t k = 0; k < log->ntexts; k++)
+        {
+            h = mix_bytes(h, log->texts[k].bytes, log->texts[k].len);
+        }
+        for (uint32_t k = 0; k < log->nvars; k++)
+        {
+            h = mix_sym(w, h, log->vars[k].sym);
+        }
+        for (uint32_t k = 0; k < f->ncalls; k++)
+        {
+            h = mix_sym(w, h, jobs->order[f->calls[k].id]->sym);
+        }
+        // `site`: a text of the program says where it is written; `error`: it has the number of one
+        const char *path = typed_mod(w->t, f->sym->unit)->unit.path;
+        int site = 0;
+        for (uint32_t k = 0; k < log->ntexts && !site; k++)
+        {
+            site = memmem(log->texts[k].bytes, log->texts[k].len, path, strlen(path)) != NULL;
+        }
+        fprintf(out, "%016llx %s %.*s%s%s\n", (unsigned long long)h, path, (int)f->sym->len, f->sym->name,
+                site ? " site" : "", log->reads_error ? " error" : "");
+    }
+    if (out)
+    {
+        fclose(out);
+    }
+}
+
 // The second round: every name of a log becomes its place in the program.
 static void place_job(void *ctx, uint32_t i, uint32_t worker)
 {
@@ -6041,7 +6144,12 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
     j->syms[i] = f->sym;
     if (log->nmsgs)
     {
-        memcpy(j->w->msgs.data + log->msg0, log->msgs, log->nmsgs * sizeof(char *));
+        for (uint32_t k = 0; k < log->nmsgs; k++)
+        {
+            MirMsg m = log->msgs[k];
+            m.at += m.file == log->file ? log->at : 0;
+            j->w->msgs.data[log->msg0 + k] = m;
+        }
         memcpy(j->w->kinds.data + log->msg0, log->kinds, log->nmsgs);
     }
     for (uint32_t k = 0; k < log->nfix; k++)
@@ -6121,7 +6229,12 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     {
         unsupported(w, why);
     }
-    w->msgs.data = REGION_NEW(PROG, const char *, nmsgs + 1);
+    const char *facts = getenv("MODAL3_FACTS");
+    if (facts)
+    {
+        facts_write(w, jobs, n, facts);
+    }
+    w->msgs.data = REGION_NEW(PROG, MirMsg, nmsgs + 1);
     w->kinds.data = REGION_NEW(PROG, uint8_t, nmsgs + 1);
     w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap = nmsgs;
     jobs->funcs = REGION_NEW(PROG, MirFunc, n + 1); // (and the init function)
@@ -6312,7 +6425,7 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
                              w->data.data, w->data.len,
                              w->data.len,  w->bss_len,
                              w->msgs.data, w->kinds.data,
-                             w->msgs.len};
+                             w->msgs.len,  diag_where};
     out->syms = w->fns.data;
     out->result_off = result_off;
     return 0;
@@ -6358,7 +6471,7 @@ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerSt
     }
     *out = (MirProgram){jobs->funcs, n,          init,      0,           w.data.data,
                         w.data.len,  w.data.len, w.bss_len, w.msgs.data, w.kinds.data,
-                        w.msgs.len};
+                        w.msgs.len,  diag_where};
     if (stats)
     {
         *stats = (LowerStats){n, w.insts, reached, jobs->syms};

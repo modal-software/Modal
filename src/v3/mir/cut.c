@@ -140,7 +140,9 @@ static void keep(const Run *run, Record *r, uint64_t k, const int64_t *pairs, ui
     r->kind = run->prog->kinds ? run->prog->kinds[k] : 0;
     for (uint64_t i = 0; i <= nd; i++)
     {
-        keep_text(r, run->prog->msgs[k + i], strlen(run->prog->msgs[k + i]));
+        char *text = mir_msg_text(run->prog, k + i);
+        keep_text(r, text, strlen(text));
+        free(text);
         if (i < nd)
         {
             keep_text(r, (const void *)(uintptr_t)pairs[2 * i], (uint64_t)pairs[2 * i + 1]);
@@ -164,7 +166,8 @@ static int64_t help_trap(Run *r, int64_t a, int64_t nd, int64_t k, int64_t *next
     flush(r);
     for (int64_t i = 0; i <= nd; i++)
     {
-        out_all(2, (const uint8_t *)p->msgs[k + i], strlen(p->msgs[k + i]));
+        const char *text = mir_msg_text(p, (uint64_t)(k + i)); // (the process ends)
+        out_all(2, (const uint8_t *)text, strlen(text));
         if (i < nd)
         {
             out_all(2, (const uint8_t *)(uintptr_t)next[1 + 2 * i], (size_t)next[2 + 2 * i]);

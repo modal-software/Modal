@@ -1330,9 +1330,8 @@ static const char stack_handler_text[] =
     "}\n"
     "#endif\n";
 
-static void emit_c_string(Out *out, const char *s)
+static void emit_escaped(Out *out, const char *s)
 {
-    out_ch(out, '"');
     for (; *s; s++)
     {
         unsigned char c = (unsigned char)*s;
@@ -1347,7 +1346,21 @@ static void emit_c_string(Out *out, const char *s)
             out_fmt(out, "\\%03o", c);
         }
     }
+}
+
+// Message k as a C string (mir_msg_text says how it is written).
+static void emit_message(Out *out, const MirProgram *p, uint32_t k)
+{
+    const MirMsg *m = &p->msgs[k];
+    uint32_t line, col;
     out_ch(out, '"');
+    if (m->file != MIR_NO_PLACE)
+    {
+        emit_escaped(out, p->where(m->file, m->at, &line, &col));
+        out_fmt(out, ":%u:%u: ", line, col);
+    }
+    emit_escaped(out, m->what);
+    out_str(out, m->file != MIR_NO_PLACE ? "\\012\"" : "\"");
 }
 
 // ---- which functions grow the stack: those with a call that is not a tail call into their own
@@ -1364,7 +1377,7 @@ typedef struct
 typedef struct
 {
     const Call *calls; // in the order of the code
-    const char *stack; // what it says when the stack is full (NULL: it has no check)
+    uint32_t stack; // 1 + the message it stops with when the stack is full (0: it has no check)
     uint32_t ncalls, len, nframe;
     uint32_t jumpbufs; // calls that are a boundary
     uint8_t recursive; // it calls itself
@@ -1598,7 +1611,7 @@ static uint32_t *stack_owners(const MirProgram *p, const CallEdge *edges, uint32
 // signal on the end of the stack, on its own stack, finds the function by the code position (the
 // nearest address below it, in the section m_fn that holds the program's functions) and stops the
 // program as m_stack_low does. A position outside them (the runtime's) has no name.
-static void emit_stack_handler(Out *out, const char *main_text)
+static void emit_stack_handler(Out *out, const MirProgram *p, uint32_t main_text)
 {
     out_str(out, "\n#include <signal.h>\n#include <ucontext.h>\n"
                  "int main(void);\n"
@@ -1606,13 +1619,13 @@ static void emit_stack_handler(Out *out, const char *main_text)
     if (main_text) // the entry and the init, inlined into main: its code position names them
     {
         out_str(out, "#ifdef __clang__\n    {(uintptr_t)&main, ");
-        emit_c_string(out, main_text);
+        emit_message(out, p, main_text - 1);
         out_str(out, "},\n#endif\n");
     }
 }
 
 // The line of function v in that table.
-static void handler_line(Out *out, const MirProgram *p, uint32_t v, const char *text, int twin, int fold_main)
+static void handler_line(Out *out, const MirProgram *p, uint32_t v, uint32_t text, int twin, int fold_main)
 {
     if (!text)
     {
@@ -1621,12 +1634,12 @@ static void handler_line(Out *out, const MirProgram *p, uint32_t v, const char *
     int folded = fold_main && (v == p->entry || v == p->init);
     out_str(out, folded ? "#ifndef __clang__\n" : "");
     out_fmt(out, "    {(uintptr_t)&f%u, ", v);
-    emit_c_string(out, text);
+    emit_message(out, p, text - 1);
     out_str(out, "},\n");
     if (twin)
     {
         out_fmt(out, "    {(uintptr_t)&m2_f%u, ", v);
-        emit_c_string(out, text);
+        emit_message(out, p, text - 1);
         out_str(out, "},\n");
     }
     out_str(out, folded ? "#endif\n" : "");
@@ -1663,7 +1676,7 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
             npend = 0;
             break;
         case MIR_stack:
-            d->stack = d->stack ? d->stack : j->p->msgs[in->k];
+            d->stack = d->stack ? d->stack : (uint32_t)in->k + 1;
             break;
         case MIR_sk_ch:
         case MIR_sk_uint:
@@ -1741,7 +1754,7 @@ typedef struct
     int fold_main;
     int forks; // a fork with a branch that may stop
     const Digest *d;
-    const char *const *texts; // m_fns: what each function says (NULL: it is not there)
+    const uint32_t *texts; // m_fns: 1 + the message of each function (0: it is not there)
     uint8_t *twin; // (one byte for each function: a line of it is shared only where two ranges meet)
     Piece *piece;
     struct
@@ -1828,7 +1841,7 @@ static void messages_job(void *ctx, uint32_t b, uint32_t worker)
     size_t at = out->len;
     for (uint32_t i = b * TABLE_BLOCK; i < c->p->nmsgs && i < (b + 1) * TABLE_BLOCK; i++)
     {
-        emit_c_string(out, c->p->msgs[i]);
+        emit_message(out, c->p, i);
         out_str(out, ",");
     }
     c->piece[b] = (Piece){worker, (uint32_t)(out->len - at), at};
@@ -1976,13 +1989,13 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     ptime_mark("emit: functions");
     if (sp.hardware)
     {
-        const char **texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(char *));
+        uint32_t *texts = calloc(p->nfuncs ? p->nfuncs : 1, sizeof(uint32_t));
         for (uint32_t i = 0; i < p->nfuncs; i++)
         {
             texts[i] = digest[owner[i]].stack;
         }
-        const char *main_text = fold_main ? digest[owner[p->entry]].stack : NULL;
-        emit_stack_handler(out, main_text);
+        uint32_t main_text = fold_main ? digest[owner[p->entry]].stack : 0;
+        emit_stack_handler(out, p, main_text);
         out_flush(file, out);
         fns->texts = texts;
         write_pieces(file, tear, fns, (p->nfuncs + TABLE_BLOCK - 1) / TABLE_BLOCK, 1, handler_job);

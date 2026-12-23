@@ -59,10 +59,11 @@ static int64_t stop_text(MirVm *vm, const MirInst *i, const int64_t *pend, uint3
     uint32_t nd = i->op == MIR_trap_str || i->op == MIR_hold_str ? npend / 2 : 0;
     for (uint32_t j = 0; j <= nd; j++)
     {
-        const char *m = vm->prog->msgs[i->k + j];
+        char *m = mir_msg_text(vm->prog, (uint64_t)i->k + j);
         size_t ml = strlen(m);
         ml = ml < cap - at ? ml : cap - at;
         memcpy(vm->trap_text + at, m, ml);
+        free(m);
         at += ml;
         if (j < nd)
         {

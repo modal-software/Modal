@@ -336,7 +336,8 @@ static const char *stop_reason(CtRun *r, const LowerCt *lc, const MirVm *vm, uin
     case MVM_TRAP:
     {
         uint32_t kind = vm->trap_kind;
-        const char *msg = vm->trap_dyn ? vm->trap_text : lc->prog.msgs[vm->trap_msg];
+        char *own = vm->trap_dyn ? NULL : mir_msg_text(&lc->prog, vm->trap_msg);
+        const char *msg = own ? own : vm->trap_text;
         if (kind == LOWER_CT_STOP_VARIABLE)
         {
             snprintf(buf, 600, "%s%s", name, msg);
@@ -354,6 +355,7 @@ static const char *stop_reason(CtRun *r, const LowerCt *lc, const MirVm *vm, uin
             }
             snprintf(buf, 600, "%.*s", (int)(n > 560 ? 560 : n), msg);
         }
+        free(own);
         break;
     }
     default:

@@ -131,6 +131,16 @@ int mir_call_is_tail(const MirFunc *f, uint32_t pc);
 int mir_tail_at(const MirFunc *f, const uint8_t *is_target, uint32_t pc, uint32_t *end);
 
 // A whole program: its functions (by index), its data and the messages of its traps.
+// What a stop says: `what`, or with a place "path:line:column: what\n". Of the place only the file and
+// the byte in it are kept, beside the code and not in it: who reads the message counts the lines.
+#define MIR_NO_PLACE UINT32_MAX
+typedef struct
+{
+    const char *what;
+    uint32_t file; // (the diagnostics' id) MIR_NO_PLACE: none
+    uint32_t at;
+} MirMsg;
+
 typedef struct
 {
     const MirFunc *funcs;
@@ -141,10 +151,13 @@ typedef struct
     uint32_t data_len;  // bytes of m_data (module variables included, they start zero)
     uint32_t data_init; // the first bytes, which have a value
     uint32_t bss_len;   // bytes of m_bss: the module variables, zero until the init function runs
-    const char *const *msgs; // what a `trap k` writes to the error output, k = the index
+    const MirMsg *msgs; // what a `trap k` writes to the error output, k = the index
     const uint8_t *kinds;    // what kind of stop each is (1 division, 2 index, 5 unhandled)
     uint32_t nmsgs;
+    // the path of a file, and the line and the column of a byte of it (NULL: no message has a place)
+    const char *(*where)(uint32_t file, uint32_t at, uint32_t *line, uint32_t *col);
 } MirProgram;
+char *mir_msg_text(const MirProgram *p, uint64_t k); // message k as it is written; to be freed
 void mir_emit_c_program(FILE *out, const MirProgram *p, Tear *tear); // its functions are jobs of `tear`
 
 // A program run by the interpreter that has its program (vm.c): the compiler's comptime. The program's

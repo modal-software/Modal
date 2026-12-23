@@ -101,6 +101,12 @@ void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col
     *col = offset - *lo + 1;
 }
 
+const char *diag_where(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
+{
+    diag_position(file, offset, line, col);
+    return files[file].name;
+}
+
 static void print_text(const Diag *d)
 {
     const char *t = diag_table[d->code].text;

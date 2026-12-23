@@ -94,7 +94,14 @@ static int run_in_vm(const MirProgram *prog)
     fflush(stdout);
     if (stopped)
     {
-        if (vm.stop == MVM_TRAP) { fprintf(stderr, "%s", vm.trap_dyn ? vm.trap_text : prog->msgs[vm.trap_msg]); } else { fprintf(stderr, "the interpreter stopped: %d in function %u\n", (int)vm.stop, vm.at_fn); }
+        if (vm.stop == MVM_TRAP)
+        {
+            fputs(vm.trap_dyn ? vm.trap_text : mir_msg_text(prog, vm.trap_msg), stderr); // (the process ends)
+        }
+        else
+        {
+            fprintf(stderr, "the interpreter stopped: %d in function %u\n", (int)vm.stop, vm.at_fn);
+        }
         return 1;
     }
     return (int)(r & 255);
