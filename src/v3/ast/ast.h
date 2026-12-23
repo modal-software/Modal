@@ -195,6 +195,7 @@ typedef struct
     uint32_t name_len;
     const char *src;
     const Token *toks;
+    uint32_t ntoks; // with the EOF at the end
     Node *root;
 } Unit;
 

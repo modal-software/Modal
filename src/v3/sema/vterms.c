@@ -52,7 +52,7 @@ Vw *vw_of(Ck *c)
     return c->vw;
 }
 
-// ---- the chains of calls, each there once ------------------------------------------------------
+// ---- the chains of calls, each of a body there once --------------------------------------------
 
 static size_t link_slot(Vw *w, const VwLink *l)
 {
@@ -76,11 +76,11 @@ static size_t link_slot(Vw *w, const VwLink *l)
 // The chain `before` with the call k after it.
 static uint32_t vw_chain(Vw *w, uint32_t before, VwCond k)
 {
-    if (2 * (w->links.len + 1) > w->link_cap)
+    if (2 * (w->links.len - w->link_from + 1) > w->link_cap)
     {
         w->link_cap = w->link_cap ? w->link_cap * 4 : 1024;
         w->link_index = REGION_ZNEW(CHECK, uint32_t, w->link_cap);
-        for (uint32_t i = 0; i < w->links.len; i++)
+        for (uint32_t i = w->link_from; i < w->links.len; i++)
         {
             w->link_index[link_slot(w, &w->links.data[i])] = i + 1;
         }
@@ -95,7 +95,7 @@ static uint32_t vw_chain(Vw *w, uint32_t before, VwCond k)
     return w->link_index[h];
 }
 
-// ---- what a job's body views and keeps, joined to the program's (effects.c: fx_join)
+// ---- what a job's body views and keeps, joined to the program's (effects.c: fx_put)
 
 struct VwLog
 {
@@ -105,7 +105,7 @@ struct VwLog
     uint32_t nlinks, nfacts, nesc;
 };
 
-const VwLog *vw_take(Ck *c)
+const VwLog *vw_take(Ck *c, uint32_t *n)
 {
     const Vw *w = vw_of(c);
     if (!(w->facts.len | w->esc.len)) // (a chain nothing kept speaks of is not needed)
@@ -117,6 +117,7 @@ const VwLog *vw_take(Ck *c)
     l->links = VEC_COPY(CHECK, &w->links);
     l->facts = VEC_COPY(CHECK, &w->facts);
     l->esc = VEC_COPY(CHECK, &w->esc);
+    n[AT_LINKS] = l->nlinks, n[AT_FACTS] = l->nfacts, n[AT_ESC] = l->nesc;
     return l;
 }
 
@@ -131,32 +132,46 @@ void vw_drop(Ck *c)
     w->owner = NULL;
 }
 
-void vw_join(Ck *c, const VwLog *l, const uint32_t *num)
+// (No body asks for a chain of another, so the table begins again after the ones that come here.)
+void vw_room(Ck *c, uint32_t *n)
+{
+    Vw *w = vw_of(c);
+    if (w->links.len != w->link_from)
+    {
+        memset(w->link_index, 0, w->link_cap * sizeof(uint32_t));
+    }
+    ROOM(&w->links, n[AT_LINKS]);
+    ROOM(&w->facts, n[AT_FACTS]);
+    ROOM(&w->esc, n[AT_ESC]);
+    w->link_from = w->links.len;
+}
+
+void vw_put(const Ck *c, const VwLog *l, const uint32_t *num, const uint32_t *at)
 {
     if (!l)
     {
         return;
     }
-    Vw *w = vw_of(c);
-    uint32_t *chain = REGION_NEW(&regions[REGION_LOWER], uint32_t, l->nlinks + 1);
-    chain[0] = 0;
+    const Vw *w = c->vw;
+    uint32_t first = at[AT_LINKS];
     for (uint32_t i = 0; i < l->nlinks; i++)
     {
-        VwCond k = l->links[i].k;
-        k.fn = num[k.fn];
-        chain[i + 1] = vw_chain(w, chain[l->links[i].before], k);
+        VwLink k = l->links[i];
+        k.k.fn = num[k.k.fn];
+        k.before += k.before ? first : 0;
+        w->links.data[first + i] = k;
     }
     for (uint32_t i = 0; i < l->nfacts; i++)
     {
         VwFact f = l->facts[i];
-        f.fn = num[f.fn], f.calls = chain[f.calls];
-        VEC_PUSH(CHECK, &w->facts, f);
+        f.fn = num[f.fn], f.calls += f.calls ? first : 0;
+        w->facts.data[at[AT_FACTS] + i] = f;
     }
     for (uint32_t i = 0; i < l->nesc; i++)
     {
         VwEsc e = l->esc[i];
-        e.sfn = e.store ? num[e.sfn] : e.sfn, e.calls = chain[e.calls];
-        VEC_PUSH(CHECK, &w->esc, e);
+        e.sfn = e.store ? num[e.sfn] : e.sfn, e.calls += e.calls ? first : 0;
+        w->esc.data[at[AT_ESC] + i] = e;
     }
 }
 

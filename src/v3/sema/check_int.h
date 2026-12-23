@@ -550,11 +550,33 @@ void spec_check(Ck *c, uint32_t id); // its body, as a job or alone
 // from here on spec_now(c, s) is the program's own for one of them (or s itself)
 void specs_join(Ck *c, Spec *const *own, uint32_t n, const OwnGeneric *asked, uint32_t nasked, TypesJoin *types);
 Sym *spec_now(const Ck *c, Sym *s);
-// a job's facts of the call graph: taken, let go, joined (num: the numbers of its functions)
+// The lists of the program that what the bodies leave is put in, one body after the other. How many
+// each job's body has for each, and then where in the list they go.
+typedef enum
+{
+    AT_EDGES, AT_IDS, AT_MATCHES, AT_NILS, AT_ARENAS,        // effects.c
+    AT_OWN, AT_PW_EDGES, AT_FORKS, AT_IMMS, AT_RELAYS,       // forks.c
+    AT_LINKS, AT_FACTS, AT_ESC,                              // vterms.c
+    AT_LISTS,
+} AtList;
+// A job's facts of the call graph: taken (n: how many for each list), let go, and joined in two steps.
+// In the order of the bodies, one after the other: its functions have their numbers in the program,
+// which is what it gives (num: the log has no use for them after). When all have them and there is
+// room, each body puts its own in their places, any number of them at once.
+// n more in a list, and n is where they begin.
+#define ROOM(v, n)                                                                                 \
+    do                                                                                             \
+    {                                                                                              \
+        uint32_t first = (v)->len;                                                                 \
+        VEC_EXTEND(CHECK, (v), (n));                                                               \
+        (n) = first;                                                                               \
+    } while (0)
 typedef struct FxLog FxLog;
-const FxLog *fx_take(Ck *c);
+const FxLog *fx_take(Ck *c, uint32_t *n);
 void fx_drop(Ck *c);
-uint32_t *fx_join(Ck *c, const FxLog *l); // (in REGION_LOWER: the caller lets it go)
+uint32_t *fx_number(Ck *c, const FxLog *l);
+void fx_room(Ck *c, uint32_t *n); // n more in each list; n: the place of the first of them
+void fx_put(const Ck *c, const FxLog *l, const uint32_t *num, const uint32_t *at);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

@@ -62,6 +62,9 @@ typedef struct
     uint32_t nbeside, nuses, ndone, nspecs, ngenerics, nfacts;
     uint32_t out;
     uint32_t info_at, info_end; // what it knows of its nodes: c->infos[info_at .. info_end)
+    uint32_t *at;        // how many it has for each of `lists`; joined: where in the list they go
+    const uint32_t *num; // joined: its functions' numbers in the program
+    uint16_t lists;      // the lists of the program (1 << AtList) it has something for: one or two, most
     uint8_t relays;
 } BodyLog;
 
@@ -69,7 +72,7 @@ typedef struct
 {
     Mod *m;
     Node *decl;
-    const BodyLog *log; // NULL: given up
+    BodyLog *log;       // NULL: given up
     const TypeId *map;  // its types' numbers in the program (NULL: the ones it gave them)
     uint32_t spec;      // it is the body of this specialization (0: of its declaration)
     Sym *in;            // the struct it is a member of, when it is a body by itself (NULL: a declaration of the file)
@@ -84,6 +87,7 @@ typedef struct Bodies
     Body *body;
     NodeInfo *infos;
     uint32_t first, types0, syms0;
+    uint32_t at[AT_LISTS]; // how many the bodies joined since `first` have for each list; then where those begin
     Sym **fns; // of the program: what is found of each before the bodies ask
     Ck *own[TEAR_MAX_WORKERS];
     uint8_t sliced[TEAR_MAX_WORKERS]; // it has its part of the table of the infos
@@ -389,9 +393,19 @@ static void body_job(void *ctx, uint32_t i, uint32_t worker)
     body_check(c, b);
     BodyLog *l = REGION_ZNEW(CHECK, BodyLog, 1);
     types_take(&c->ts, &l->types);
-    l->fx = fx_take(c);
-    l->pw = pw_take(c);
-    l->vw = vw_take(c);
+    uint32_t many[AT_LISTS] = {0}, some = 0;
+    l->fx = fx_take(c, many);
+    l->pw = pw_take(c, many);
+    l->vw = vw_take(c, many);
+    for (uint32_t k = 0; k < AT_LISTS; k++)
+    {
+        if (many[k])
+        {
+            l->lists |= (uint16_t)(1 << k);
+            many[some++] = many[k];
+        }
+    }
+    l->at = some ? memcpy(REGION_NEW(CHECK, uint32_t, some), many, some * sizeof(uint32_t)) : NULL;
     l->beside = VEC_COPY(CHECK, &w->beside), l->nbeside = w->beside.len;
     l->uses = VEC_COPY(CHECK, &c->ms->uses), l->nuses = c->ms->uses.len;
     l->done = VEC_COPY(CHECK, &c->done), l->ndone = c->done.len;
@@ -406,37 +420,57 @@ static void body_job(void *ctx, uint32_t i, uint32_t worker)
     body_drop(c);
 }
 
-// What a body knows of its nodes speaks of the types by the program's numbers, and of the
-// specializations it asked for by the program's own.
-static void types_job(void *ctx, uint32_t i, uint32_t worker)
+// What a body left is put in its places in the program's lists; and what it knows of its nodes speaks
+// from here on of the types by the program's numbers, and of the specializations it asked for by the
+// program's own.
+static void put_job(void *ctx, uint32_t i, uint32_t worker)
 {
     (void)worker;
-    Bodies *j = ctx;
+    const Bodies *j = ctx;
     const Body *b = &j->body[j->first + i];
-    for (uint32_t k = b->log->info_at; b->map && k < b->log->info_end; k++)
+    const BodyLog *l = b->log;
+    uint32_t at[AT_LISTS], nth = 0;
+    for (uint32_t some = l->lists; some; some &= some - 1)
+    {
+        uint32_t k = (uint32_t)__builtin_ctz(some);
+        at[k] = j->at[k] + l->at[nth++];
+    }
+    if (l->lists)
+    {
+        fx_put(j->c, l->fx, l->num, at);
+        pw_put(j->c, l->pw, l->num, at);
+        vw_put(j->c, l->vw, l->num, at);
+    }
+    for (uint32_t k = l->info_at; b->map && k < l->info_end; k++)
     {
         TypeId t = j->infos[k].type;
         j->infos[k].type = t >= j->types0 ? b->map[t - j->types0] : t;
     }
-    for (uint32_t k = b->log->info_at; b->log->nspecs && k < b->log->info_end; k++)
+    for (uint32_t k = l->info_at; l->nspecs && k < l->info_end; k++)
     {
         j->infos[k].ref = spec_now(j->c, j->infos[k].ref);
     }
 }
 
+// What only the order of the bodies says: the numbers of the types, the specializations and the
+// functions a body is the first to name, and where in each list what it left goes. One time over them
+// all: they do not fit in the cache, so a second one costs more than what jobs would take from this.
 static void body_join(Bodies *j, Body *b)
 {
     Ck *c = j->c;
-    const BodyLog *l = b->log;
-    RegionMark mark = region_mark(&regions[REGION_LOWER]);
+    BodyLog *l = b->log;
     TypesJoin types;
     types_join_start(&types, &l->types, j->types0, j->syms0);
     specs_join(c, l->specs, l->nspecs, l->generics, l->ngenerics, &types);
     b->map = types.same ? NULL : types.map;
-    const uint32_t *num = fx_join(c, l->fx);
-    pw_join(c, l->pw, num);
-    vw_join(c, l->vw, num);
-    region_release(&regions[REGION_LOWER], mark);
+    l->num = fx_number(c, l->fx);
+    uint32_t nth = 0;
+    for (uint32_t some = l->lists; some; some &= some - 1, nth++)
+    {
+        uint32_t *all = &j->at[__builtin_ctz(some)], n = l->at[nth];
+        l->at[nth] = *all;
+        *all += n;
+    }
     for (uint32_t i = 0; i < l->nfacts; i++)
     {
         uint8_t *at = fact_place(l->facts[i].st, l->facts[i].fact);
@@ -508,10 +542,12 @@ static void bodies_round(Bodies *j, Body *body, uint32_t n)
     j->all += n;
 }
 
-// The union, in the list's order; the ones given up are checked in their turn.
+// The union, in the list's order; the ones given up are checked in their turn. The ones between two of
+// these are joined in two steps: what hangs on their order here, and the rest as jobs.
 static void bodies_union(Bodies *j, Body *body, uint32_t n)
 {
     Ck *c = j->c;
+    memset(j->at, 0, sizeof j->at);
     for (uint32_t i = 0; i <= n; i++)
     {
         if (i < n && body[i].log)
@@ -520,7 +556,12 @@ static void bodies_union(Bodies *j, Body *body, uint32_t n)
             checks_keep(c, &body[i]);
             continue;
         }
-        tear_run(c->tear, i - j->first, 256, types_job, j); // (the ones before the one that comes alone)
+        if (i > j->first)
+        {
+            fx_room(c, j->at), pw_room(c, j->at), vw_room(c, j->at);
+            tear_run(c->tear, i - j->first, 256, put_job, j);
+            memset(j->at, 0, sizeof j->at);
+        }
         j->first = i + 1;
         if (i < n)
         {

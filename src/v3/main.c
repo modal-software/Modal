@@ -398,7 +398,7 @@ int main(int argc, char **argv)
     Node *root = parse(file, src, &toks);
     if (mode == AST)
     {
-        Unit u = {.path = path, .src = src, .toks = toks.data, .root = root};
+        Unit u = {.path = path, .src = src, .toks = toks.data, .ntoks = toks.len, .root = root};
         unit_name(path, &u);
         ast_print_unit(&u);
     }

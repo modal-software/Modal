@@ -395,6 +395,7 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
     if (ahead && front_tree(ms->front, ahead))
     {
         u->toks = ahead->toks.data;
+        u->ntoks = ahead->toks.len;
         u->root = ahead->root;
         m->ahead = ahead;
         m->r = ahead->r;
@@ -405,6 +406,7 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
         TokenList toks;
         scan(m->file, src, len, &toks);
         u->toks = toks.data;
+        u->ntoks = toks.len;
         u->root = parse(m->file, src, &toks);
         const Domain *dom = &ms->domains.data[m->domain];
         resolve_unit(&m->r, u, m->file, ms, m->id, dom->name, dom->name_len);

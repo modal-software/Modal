@@ -379,7 +379,7 @@ void pw_body_end(Ck *c, void *body, Sym *fn)
     c->pw_fork = b->fork;
 }
 
-// ---- what a job's body wrote and gave, joined to the program's (effects.c: fx_join) -----------
+// ---- what a job's body wrote and gave, joined to the program's (effects.c: fx_put) -----------
 
 struct PwLog
 {
@@ -391,7 +391,7 @@ struct PwLog
     uint32_t nown, nedges, nforks, nimms, nrelays;
 };
 
-const PwLog *pw_take(Ck *c)
+const PwLog *pw_take(Ck *c, uint32_t *n)
 {
     const Pw *p = pw_of(c);
     if (!(p->own.len | p->edges.len | p->forks.len | p->imms.len | p->relays.len))
@@ -406,6 +406,8 @@ const PwLog *pw_take(Ck *c)
     l->forks = VEC_COPY(CHECK, &p->forks);
     l->imms = VEC_COPY(CHECK, &p->imms);
     l->relays = VEC_COPY(CHECK, &p->relays);
+    n[AT_OWN] = l->nown, n[AT_PW_EDGES] = l->nedges, n[AT_FORKS] = l->nforks, n[AT_IMMS] = l->nimms;
+    n[AT_RELAYS] = l->nrelays;
     return l;
 }
 
@@ -419,36 +421,46 @@ void pw_drop(Ck *c)
     p->cur = NULL;
 }
 
-void pw_join(Ck *c, const PwLog *l, const uint32_t *num)
+void pw_room(Ck *c, uint32_t *n)
+{
+    Pw *p = pw_of(c);
+    ROOM(&p->own, n[AT_OWN]);
+    ROOM(&p->edges, n[AT_PW_EDGES]);
+    ROOM(&p->forks, n[AT_FORKS]);
+    ROOM(&p->imms, n[AT_IMMS]);
+    ROOM(&p->relays, n[AT_RELAYS]);
+}
+
+void pw_put(const Ck *c, const PwLog *l, const uint32_t *num, const uint32_t *at)
 {
     if (!l)
     {
         return;
     }
-    Pw *p = pw_of(c);
+    const Pw *p = c->pw;
     for (uint32_t i = 0; i < l->nown; i++)
     {
         PwOwn o = l->own[i];
         o.fn = num[o.fn];
-        VEC_PUSH(CHECK, &p->own, o);
+        p->own.data[at[AT_OWN] + i] = o;
     }
     for (uint32_t i = 0; i < l->nedges; i++)
     {
         PwEdge e = l->edges[i];
         e.from = num[e.from], e.to = num[e.to];
-        VEC_PUSH(CHECK, &p->edges, e);
+        p->edges.data[at[AT_PW_EDGES] + i] = e;
     }
     for (uint32_t i = 0; i < l->nforks; i++)
     {
         PwFork f = l->forks[i];
         f.callee = num[f.callee];
-        VEC_PUSH(CHECK, &p->forks, f);
+        p->forks.data[at[AT_FORKS] + i] = f;
     }
     for (uint32_t i = 0; i < l->nimms; i++)
     {
         PwImm m = l->imms[i];
         m.callee = num[m.callee];
-        VEC_PUSH(CHECK, &p->imms, m);
+        p->imms.data[at[AT_IMMS] + i] = m;
     }
     for (uint32_t i = 0; i < l->nrelays; i++)
     {
@@ -458,7 +470,7 @@ void pw_join(Ck *c, const PwLog *l, const uint32_t *num)
         {
             r.cond[k].fn = num[r.cond[k].fn];
         }
-        VEC_PUSH(CHECK, &p->relays, r);
+        p->relays.data[at[AT_RELAYS] + i] = r;
     }
 }
 

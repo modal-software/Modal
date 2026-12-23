@@ -16,6 +16,17 @@
 
 void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align);
 
+void vec_room_(Region *r, void **data, uint32_t *cap, uint32_t want, size_t elem, size_t align);
+
+// n more at the end, for whoever knows the place of each to write there.
+#define VEC_EXTEND(r, v, n)                                                                        \
+    do                                                                                             \
+    {                                                                                              \
+        vec_room_((r), (void **)&(v)->data, &(v)->cap, (v)->len + (n), sizeof(*(v)->data),         \
+                  _Alignof(__typeof__(*(v)->data)));                                               \
+        (v)->len += (n);                                                                           \
+    } while (0)
+
 #define VEC_PUSH(r, v, x)                                                                          \
     do                                                                                             \
     {                                                                                              \

@@ -350,7 +350,7 @@ static void report(Ck *c, const VwEsc *e)
 
 static int esc_order(const void *pa, const void *pb)
 {
-    const VwEsc *x = pa, *y = pb;
+    const VwEsc *x = *(const VwEsc *const *)pa, *y = *(const VwEsc *const *)pb;
     if (x->m != y->m)
     {
         return x->m->id < y->m->id ? -1 : 1;
@@ -365,7 +365,11 @@ static int esc_order(const void *pa, const void *pb)
     {
         return xr < yr ? -1 : 1;
     }
-    return (x->kind > y->kind) - (x->kind < y->kind); // (an array's message before a local's)
+    if (x->kind != y->kind)
+    {
+        return x->kind < y->kind ? -1 : 1; // (an array's message before a local's)
+    }
+    return x < y ? -1 : x > y; // (as they were noted)
 }
 
 // Two notes of one place about one local: said once.
@@ -384,27 +388,40 @@ void views_finish(Ck *c)
     }
     close_masks(c);
     relays_finish(c);
-    if (w->esc.len)
-    {
-        qsort(w->esc.data, w->esc.len, sizeof(VwEsc), esc_order);
-    }
-    const VwEsc *last = NULL;
+    // (nearly every view given to a call does not go past its memory: only the ones that do are put in
+    // the order of the text)
+    VEC(const VwEsc *) kept = {0};
     for (uint32_t k = 0; k < w->esc.len; k++)
     {
-        const VwEsc *e = &w->esc.data[k];
         int unknown = 0;
-        if (holds(w, e->calls, &unknown) && !(last && esc_same(e, last)))
+        if (holds(w, w->esc.data[k].calls, &unknown))
         {
-            if (unknown)
-            {
-                ck_note_out(c, OUT_VIEWS); // a function whose body is not checked here
-            }
-            else
-            {
-                report(c, e);
-            }
-            last = e;
+            VEC_PUSH(CHECK, &kept, &w->esc.data[k]);
         }
+    }
+    if (kept.len)
+    {
+        qsort(kept.data, kept.len, sizeof(*kept.data), esc_order);
+    }
+    const VwEsc *last = NULL;
+    for (uint32_t k = 0; k < kept.len; k++)
+    {
+        const VwEsc *e = kept.data[k];
+        int unknown = 0;
+        if (last && esc_same(e, last))
+        {
+            continue;
+        }
+        holds(w, e->calls, &unknown);
+        if (unknown)
+        {
+            ck_note_out(c, OUT_VIEWS); // a function whose body is not checked here
+        }
+        else
+        {
+            report(c, e);
+        }
+        last = e;
     }
     w->esc.len = 0;
 }

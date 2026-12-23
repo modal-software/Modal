@@ -45,7 +45,7 @@ typedef struct
     uint32_t fn, param, to, own;
 } VwCond;
 // A chain of calls: its last one, and the chain before it (0: none; else an index plus one). Each
-// chain is there once, so two chains are the same when their numbers are.
+// chain of a body is there once, so two of them are the same when their numbers are.
 typedef struct
 {
     VwCond k;
@@ -100,6 +100,7 @@ typedef struct Vw
     Sym *owner;    // the function (not a literal) whose body is being checked
     VEC(VwTerm) t; // the terms of the bodies being checked: Local.vt, and an expression's on top
     VEC(VwLink) links;
+    uint32_t link_from; // the ones before it are of the bodies jobs checked: not in the table
     uint32_t *link_index; // by the link's hash: its number, or 0
     uint32_t link_cap;
     VEC(VwFact) facts;
@@ -175,13 +176,15 @@ void checked_said(const Ck *c, DiagCode code, uint32_t tok, const char *const *a
 void checked_fact(Ck *c, int what, const Sym *s, uint32_t tok, uint64_t v); // it left a fact for after the bodies
 void checked_write(Ck *c, Checked *const *list, uint32_t n, const char *file);
 void checks_say(Ck *c); // (jobs.c) all of them, when every body is checked
-const PwLog *pw_take(Ck *c);
+const PwLog *pw_take(Ck *c, uint32_t *n); // (as effects.c: fx_take, fx_room, fx_put)
 void pw_drop(Ck *c);
-void pw_join(Ck *c, const PwLog *l, const uint32_t *num);
+void pw_room(Ck *c, uint32_t *n);
+void pw_put(const Ck *c, const PwLog *l, const uint32_t *num, const uint32_t *at);
 typedef struct VwLog VwLog;
-const VwLog *vw_take(Ck *c);
+const VwLog *vw_take(Ck *c, uint32_t *n);
 void vw_drop(Ck *c);
-void vw_join(Ck *c, const VwLog *l, const uint32_t *num);
+void vw_room(Ck *c, uint32_t *n);
+void vw_put(const Ck *c, const VwLog *l, const uint32_t *num, const uint32_t *at);
 
 // the end (views_finish.c, forks.c)
 void views_finish(Ck *c);

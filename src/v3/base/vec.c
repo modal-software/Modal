@@ -1,10 +1,14 @@
 // vec.c (v3): see vec.h.
 #include "v3/base/vec.h"
 
-void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align)
+void vec_room_(Region *r, void **data, uint32_t *cap, uint32_t want, size_t elem, size_t align)
 {
     uint32_t old = *cap;
-    uint32_t want = old ? old * 2 : 16;
+    if (want <= old)
+    {
+        return;
+    }
+    want = want < 2 * old ? 2 * old : want < 16 ? 16 : want;
     char *end = (char *)*data + (size_t)old * elem;
     if (*data && end == r->base + r->used)
     {
@@ -21,4 +25,9 @@ void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align)
         *data = moved;
     }
     *cap = want;
+}
+
+void vec_grow_(Region *r, void **data, uint32_t *cap, size_t elem, size_t align)
+{
+    vec_room_(r, data, cap, *cap + 1, elem, align);
 }

@@ -415,6 +415,7 @@ static Node *tree_in_pieces(Front *f, Ahead *a, Pieces *all)
         }
     }
     a->toks = (TokenList){toks, p[n - 1].first + p[n - 1].n + 1};
+    all->unit.ntoks = a->toks.len;
     all->unit.root = whole ? new_Module(0, decls.head) : NULL;
     return all->unit.root;
 }
@@ -486,7 +487,7 @@ static Node *tree_whole(Ahead *a)
 
 static void declare(Ahead *a, Node *root)
 {
-    Unit u = {.path = a->path, .src = a->src, .toks = a->toks.data, .root = root};
+    Unit u = {.path = a->path, .src = a->src, .toks = a->toks.data, .ntoks = a->toks.len, .root = root};
     const char *domain;
     uint32_t domain_len;
     unit_name_of(a->canon, &u.name, &u.name_len);
@@ -682,7 +683,7 @@ Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
                      .dev = m->dev,
                      .ino = m->ino,
                      .root = u->root,
-                     .toks = {.data = (Token *)u->toks},
+                     .toks = {.data = (Token *)u->toks, .len = u->ntoks},
                      .len = strlen(u->src)};
     import_sites(u->root, &entry->imports);
     if (!alone && names_files(entry))

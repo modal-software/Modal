@@ -283,7 +283,7 @@ void fx_note(Ck *c, int fx, uint32_t tok)
 // of the bodies, which gives the functions the numbers they would have had
 struct FxLog
 {
-    const FxFn *fns;
+    FxFn *fns; // joined: their numbers, in the same memory (fx_number)
     const FxEdge *edges;
     const FxId *ids;
     const FxMatch *matches;
@@ -293,7 +293,7 @@ struct FxLog
     uint32_t nfns, nedges, nids, nmatches, nnils, narenas, nwhere;
 };
 
-const FxLog *fx_take(Ck *c)
+const FxLog *fx_take(Ck *c, uint32_t *n)
 {
     const Fx *x = fx_of(c);
     FxLog *l = REGION_NEW(CHECK, FxLog, 1);
@@ -307,6 +307,8 @@ const FxLog *fx_take(Ck *c)
     l->nils = VEC_COPY(CHECK, &x->nils);
     l->arenas = VEC_COPY(CHECK, &x->arenas);
     l->where = VEC_COPY(CHECK, &x->where);
+    n[AT_EDGES] = l->nedges, n[AT_IDS] = l->nids, n[AT_MATCHES] = l->nmatches, n[AT_NILS] = l->nnils;
+    n[AT_ARENAS] = l->narenas;
     return l;
 }
 
@@ -321,15 +323,18 @@ void fx_drop(Ck *c)
     x->matches.len = x->nils.len = x->arenas.len = 0;
 }
 
-uint32_t *fx_join(Ck *c, const FxLog *l)
+uint32_t *fx_number(Ck *c, const FxLog *l)
 {
     Fx *x = fx_of(c);
-    uint32_t *num = REGION_NEW(&regions[REGION_LOWER], uint32_t, l->nfns + 1);
+    uint32_t *num = (uint32_t *)(void *)l->fns; // (each is written where one already read was)
+    _Static_assert(sizeof(FxFn) >= 2 * sizeof(uint32_t), "a number takes the place of a function");
     for (uint32_t i = 0; i < l->nfns; i++)
     {
-        num[i] = fn_number(c, spec_now(c, l->fns[i].sym));
-        x->fns.data[num[i]].flags |= l->fns[i].flags;
-        x->fns.data[num[i]].panics |= l->fns[i].panics;
+        FxFn f = l->fns[i];
+        uint32_t k = fn_number(c, spec_now(c, f.sym));
+        x->fns.data[k].flags |= f.flags;
+        x->fns.data[k].panics |= f.panics;
+        num[i] = k;
     }
     for (uint32_t i = 0; i < l->nwhere; i++)
     {
@@ -341,32 +346,49 @@ uint32_t *fx_join(Ck *c, const FxLog *l)
             VEC_PUSH(CHECK, &x->where, w);
         }
     }
+    x->facts++;
+    return num;
+}
+
+void fx_room(Ck *c, uint32_t *n)
+{
+    Fx *x = fx_of(c);
+    ROOM(&x->edges, n[AT_EDGES]);
+    ROOM(&x->ids, n[AT_IDS]);
+    ROOM(&x->matches, n[AT_MATCHES]);
+    ROOM(&x->nils, n[AT_NILS]);
+    ROOM(&x->arenas, n[AT_ARENAS]);
+}
+
+void fx_put(const Ck *c, const FxLog *l, const uint32_t *num, const uint32_t *at)
+{
+    const Fx *x = c->fx;
     for (uint32_t i = 0; i < l->nedges; i++)
     {
         const FxEdge *e = &l->edges[i];
-        VEC_PUSH(CHECK, &x->edges, ((FxEdge){num[e->from], num[e->to], e->flags}));
+        x->edges.data[at[AT_EDGES] + i] = (FxEdge){num[e->from], num[e->to], e->flags};
     }
     for (uint32_t i = 0; i < l->nids; i++)
     {
-        VEC_PUSH(CHECK, &x->ids, ((FxId){num[l->ids[i].fn], l->ids[i].id, l->ids[i].name}));
+        x->ids.data[at[AT_IDS] + i] = (FxId){num[l->ids[i].fn], l->ids[i].id, l->ids[i].name};
     }
     for (uint32_t i = 0; i < l->nmatches; i++)
     {
-        VEC_PUSH(CHECK, &x->matches, l->matches[i]);
-        x->matches.data[x->matches.len - 1].callee = spec_now(c, l->matches[i].callee);
+        FxMatch m = l->matches[i];
+        m.callee = spec_now(c, m.callee);
+        x->matches.data[at[AT_MATCHES] + i] = m;
     }
     for (uint32_t i = 0; i < l->nnils; i++)
     {
         const FxNil *q = &l->nils[i];
-        VEC_PUSH(CHECK, &x->nils, ((FxNil){q->m, q->tok, spec_now(c, q->callee)}));
+        x->nils.data[at[AT_NILS] + i] = (FxNil){q->m, q->tok, spec_now(c, q->callee)};
     }
     for (uint32_t i = 0; i < l->narenas; i++)
     {
-        VEC_PUSH(CHECK, &x->arenas, l->arenas[i]);
-        x->arenas.data[x->arenas.len - 1].callee = spec_now(c, l->arenas[i].callee);
+        FxArena a = l->arenas[i];
+        a.callee = spec_now(c, a.callee);
+        x->arenas.data[at[AT_ARENAS] + i] = a;
     }
-    x->facts++;
-    return num;
 }
 
 static void fx_close(Ck *c);

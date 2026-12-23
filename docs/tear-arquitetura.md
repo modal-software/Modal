@@ -25,7 +25,7 @@ a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam.
 | Etapa | ms | Núcleos | Só um, ms | Forma |
 |---|---|---|---|---|
 | ler, analisar, declarar | 25,0 | 3,14 | 0,0 | tarefas verdes |
-| alcance da std | 2,0 | 1,00 | 2,0 | em série |
+| alcance da std | 0,6 | 3,50 | 0,0 | rodada |
 | corpos adiantados | 2,8 | 2,91 | 1,0 | rodada |
 | checar os corpos | 32,3 | 3,99 | 0,0 | rodada |
 | unir a checagem e os que desistem | 4,6 | 1,16 | 4,2 | em série |
@@ -40,14 +40,45 @@ a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam.
 | disco, texto, tokens, árvore, nomes | sim | sim | |
 | corpos, especializações | sim | não esperam: desistem | 263 de 2.273 corpos desistem e são checados um a um |
 | comptime | dentro do corpo que pede | não | uma avaliação longa prende o seu operário |
-| fecho do grafo de chamadas, ciclos, plano de pilha | não | não | 5,2 ms em `specs` |
+| fecho do grafo de chamadas, ciclos, plano de pilha | não | não | 0,8 ms em `specs` |
 | MIR, C, código de máquina | sim | não precisam | |
 | compilador C (`--backend c --run`) | não | não | fica fora do motor; `--run` o dispensa |
 | `--audit`, `--sig` | não | não | escritos em série, na ordem |
 | o programa que roda | não | não | é o G5 do estudo, decisão do dono |
 
-O pior caso conhecido é `specs` (4.000 especializações): 2,73 núcleos, 36% do tempo com um só. São 23,0 ms
-unindo corpos e 5,2 fechando o grafo.
+O pior caso conhecido é `specs` (4.000 especializações, 20 mil corpos). A união passou a ter dois tempos, e o
+fecho do grafo passou a ordenar só as vistas que importam:
+
+| `specs`, 4 operários | Antes | Depois |
+|---|---|---|
+| tempo todo | 70,0 ms | 56,5 ms |
+| unir corpos | 19,5 ms | 10,8 ms |
+| fechar o grafo | 4,7 ms | 0,8 ms |
+| alcance da std | 0,93 ms | 0,38 ms |
+| núcleos, em média | 2,74 | 3,32 |
+| com um núcleo só | 38% | 18% |
+
+`reached` vai de 112,2 a 111,0 ms, e de 13% a 12% com um núcleo só. As duas versões foram medidas em seguida,
+com a máquina livre.
+
+- **Numerar em série, copiar em obras.** Só a ordem dos corpos diz o número de um tipo, de uma especialização
+  e de uma função que ele é o primeiro a nomear. O resto (arestas, vistas, garfos) só precisa saber em que
+  lugar da lista começa, e isso é uma soma. As cadeias de chamadas deixaram de ser procuradas numa tabela a
+  cada corpo: valem pelo lugar.
+- **O que resta em série é procurar tipos e especializações** (4,7 dos 6,4 ms), e cada um pode depender do
+  anterior.
+
+O que foi medido e não ficou:
+
+| Tentativa | Resultado |
+|---|---|
+| numerar as funções em obras (o menor corpo que nomeia, contar, dar, copiar) | só um núcleo cai a 13%, mas a união de `reached` vai de 4,2 a 8,1 ms: são quatro passadas sobre 10 MB que não cabem no cache |
+| pôr em obras, com instruções atômicas, as fichas dos nós das especializações | dentro do ruído |
+| dar às tabelas o tamanho final de antemão | 2%, dentro do ruído |
+| pedir ao processador as fichas seguintes antes da vez | 6% da união em `reached`, nada em `specs` |
+
+**A fração com um núcleo só não é meta sozinha.** A primeira tentativa da tabela a melhora e piora o
+programa. O que decide é o tempo; a fração diz onde olhar.
 
 **Tarefa verde só serve para espera.** Uma etapa que só calcula sobre o que está congelado não ganha nada
 com ela: paga a troca de pilha e não tem o que esperar. O critério é "nenhum núcleo parado", não "tudo é
@@ -328,7 +359,7 @@ Cada passo se fecha com uma medida, e nenhum muda a linguagem.
 |---|---|---|---|
 | 1 | O corte em memória | feito | |
 | 2 | Lugar e número fora do resultado (regras 1 e 2) | feito no rebaixamento; na checagem, o resumo não tem lugar, mas os nós guardam o índice do símbolo no arquivo | |
-| 3 | `specs`: unir corpos e fechar o grafo em obras | menos de 15% do tempo com um núcleo só | |
+| 3 | `specs`: unir corpos e fechar o grafo em obras | feito em parte: 19% menos tempo; 18% com um núcleo só, e não os 15% pedidos (seção 1) | |
 | 4 | Menos instruções no rebaixamento | 3 µs por função | |
 | 5 | Registradores por região no corte | até 3 vezes o tempo do `gcc -O1` nos laços | |
 | 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |

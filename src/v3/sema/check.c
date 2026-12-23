@@ -3735,11 +3735,18 @@ typedef struct
 } StdName;
 typedef struct
 {
+    const Mod *m;
+    uint32_t from, to;
+} StdPiece;
+typedef struct
+{
     StdFn *fns;
     StdName *names;
     uint32_t cap;
     uint32_t *work, nwork;
     uint64_t seen[4]; // (first byte, length) of the names: most words are not any
+    StdPiece *pieces; // the tokens of the program, and the names each piece uses (cap / 64 words)
+    uint64_t *hits;
 } StdReach;
 
 static unsigned std_key(const char *p, uint32_t len)
@@ -3748,30 +3755,29 @@ static unsigned std_key(const char *p, uint32_t len)
 }
 
 static int std_fn_reached(StdReach *r, const Mod *m, const Node *d);
-static StdName *std_name(StdReach *r, const char *p, uint32_t len, int make)
+
+enum { STD_PIECE = 8192 }; // how many tokens of the program one job reads
+
+// Where the name is, or would be.
+static StdName *std_slot(const StdReach *r, const char *p, uint32_t len)
 {
-    uint32_t h = text_hash(p, len);
-    for (uint32_t s = h & (r->cap - 1);; s = (s + 1) & (r->cap - 1))
+    uint32_t s = text_hash(p, len) & (r->cap - 1);
+    while (r->names[s].p && (r->names[s].len != len || memcmp(r->names[s].p, p, len)))
     {
-        StdName *e = &r->names[s];
-        if (!e->p)
-        {
-            if (!make)
-            {
-                return NULL;
-            }
-            e->p = p;
-            e->len = len;
-            return e;
-        }
-        if (e->len == len && !memcmp(e->p, p, len))
-        {
-            return e;
-        }
+        s = (s + 1) & (r->cap - 1);
     }
+    return &r->names[s];
 }
 
-static void std_scan(StdReach *r, const Mod *m, uint32_t from, uint32_t to)
+static const StdName *std_name(const StdReach *r, const char *p, uint32_t len)
+{
+    const StdName *e = std_slot(r, p, len);
+    return e->p ? e : NULL;
+}
+
+// The names used in some tokens: a bit in `hit` for each (its place in r->names). Nothing else is
+// written, so the pieces of the program are read by jobs.
+static void std_scan(const StdReach *r, const Mod *m, uint32_t from, uint32_t to, uint64_t *hit)
 {
     for (uint32_t t = from; t < to; t++)
     {
@@ -3802,16 +3808,38 @@ static void std_scan(StdReach *r, const Mod *m, uint32_t from, uint32_t to)
         {
             continue;
         }
-        StdName *e = std_name(r, m->unit.src + k->start, k->len, 0);
-        if (e && !e->reached)
+        const StdName *e = std_name(r, m->unit.src + k->start, k->len);
+        if (e)
         {
-            e->reached = 1;
-            for (uint32_t f = e->first; f; f = r->fns[f - 1].next)
+            size_t at = (size_t)(e - r->names);
+            hit[at >> 6] |= 1ull << (at & 63);
+        }
+    }
+}
+
+// The names of `hit` are reached, and `hit` is empty again.
+static void std_hit(StdReach *r, uint64_t *hit)
+{
+    for (uint32_t w = 0; w < r->cap / 64; w++)
+    {
+        for (; hit[w]; hit[w] &= hit[w] - 1)
+        {
+            StdName *e = &r->names[w * 64 + (uint32_t)__builtin_ctzll(hit[w])];
+            for (uint32_t f = e->reached ? 0 : e->first; f; f = r->fns[f - 1].next)
             {
                 r->work[r->nwork++] = f - 1;
             }
+            e->reached = 1;
         }
     }
+}
+
+static void std_scan_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    (void)worker;
+    const StdReach *r = ctx;
+    const StdPiece *p = &r->pieces[i];
+    std_scan(r, p->m, p->from, p->to, r->hits + (size_t)i * (r->cap / 64));
 }
 
 static StdReach *std_reach(Ck *c, uint32_t n)
@@ -3830,7 +3858,7 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         }
     }
     StdReach *r = REGION_ZNEW(CHECK, StdReach, 1);
-    r->cap = 16;
+    r->cap = 64; // (a whole word of `hits`)
     while (r->cap < nfn * 2 + 2)
     {
         r->cap *= 2;
@@ -3853,7 +3881,9 @@ static StdReach *std_reach(Ck *c, uint32_t n)
                 continue;
             }
             const Token *t = ck_tok(m, d->tok);
-            StdName *e = std_name(r, m->unit.src + t->start, t->len, 1);
+            StdName *e = std_slot(r, m->unit.src + t->start, t->len);
+            e->p = m->unit.src + t->start;
+            e->len = t->len;
             unsigned key = std_key(m->unit.src + t->start, t->len);
             r->seen[key >> 6] |= 1ull << (key & 63);
             StdFn *f = &r->fns[nfn++];
@@ -3866,6 +3896,16 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         }
     }
     // the roots: the files of the program, and what std declares that is not a function
+    uint32_t npiece = 0, words = r->cap / 64;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Mod *m = mod_at(ms, i);
+        npiece += m->broken || m->in_std || !m->unit.root ? 0 : (m->unit.ntoks + STD_PIECE - 1) / STD_PIECE;
+    }
+    r->pieces = REGION_NEW(CHECK, StdPiece, npiece + 1);
+    r->hits = REGION_ZNEW(CHECK, uint64_t, (size_t)(npiece + 1) * words); // (and one for std's)
+    uint64_t *hit = r->hits + (size_t)npiece * words;
+    npiece = 0;
     for (uint32_t i = 0; i < n; i++)
     {
         Mod *m = mod_at(ms, i);
@@ -3875,7 +3915,11 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         }
         if (!m->in_std)
         {
-            std_scan(r, m, 0, UINT32_MAX);
+            for (uint32_t at = 0; at < m->unit.ntoks; at += STD_PIECE)
+            {
+                uint32_t left = m->unit.ntoks - at;
+                r->pieces[npiece++] = (StdPiece){m, at, at + (left < STD_PIECE ? left : STD_PIECE)};
+            }
             continue;
         }
         for (Node *d = m->unit.root->Module.decls; d; d = d->next)
@@ -3884,14 +3928,20 @@ static StdReach *std_reach(Ck *c, uint32_t n)
             if (!is_function_decl(d) &&
                 !(d->kind == AST_Define && d->Define.value && ast_import_root(d->Define.value)))
             {
-                std_scan(r, m, from, to); // (an alias, `map := import(array).map`, names, reaches nothing)
+                std_scan(r, m, from, to, hit); // (an alias, `map := import(array).map`, names, reaches nothing)
             }
         }
     }
+    tear_run(c->tear, npiece, 1, std_scan_job, r);
+    for (uint32_t i = 0; i <= npiece; i++)
+    {
+        std_hit(r, r->hits + (size_t)i * words);
+    }
     while (r->nwork)
     {
-        StdFn *f = &r->fns[r->work[--r->nwork]];
-        std_scan(r, f->m, f->from, f->to);
+        const StdFn *f = &r->fns[r->work[--r->nwork]];
+        std_scan(r, f->m, f->from, f->to, hit);
+        std_hit(r, hit);
     }
     return r;
 }
@@ -3916,7 +3966,7 @@ static int std_fn_reached(StdReach *r, const Mod *m, const Node *d)
         return 1;
     }
     const Token *t = ck_tok(m, d->tok);
-    StdName *e = std_name(r, m->unit.src + t->start, t->len, 0);
+    const StdName *e = std_name(r, m->unit.src + t->start, t->len);
     return e && e->reached;
 }
 
