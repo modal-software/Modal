@@ -1,0 +1,363 @@
+diff --color -ru m/src/v3/sema/check_int.h inc/src/v3/sema/check_int.h
+--- src/v3/sema/check_int.h
++++ src/v3/sema/check_int.h
+@@ -610,6 +610,7 @@
+ void fx_match(Ck *c, uint32_t tok, Sym *callee, int value, const uint64_t *taken, uint32_t ntaken);
+ void ck_error_late(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1);
+ int fx_domain_limit(Ck *c, uint32_t domain); // what its limit in build.modal allows (FX_ bits), -1: none
++void fx_body_begins(Ck *c);
+ void fx_finish(Ck *c); // the call graph is settled: the passes over it (errors, writes, views)
+ 
+ // ---- --sig
+diff --color -ru m/src/v3/sema/effects.c inc/src/v3/sema/effects.c
+--- src/v3/sema/effects.c
++++ src/v3/sema/effects.c
+@@ -11,6 +11,7 @@
+ #include "v3/sema/flow.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ enum
+@@ -108,6 +109,7 @@
+     uint8_t *panics; // what comes up to f
+     uint8_t *val;    // FXC_*
+     uint8_t *kfx;    // the kind effects of f and of everything it reaches
++    struct Ask *ask;
+     uint32_t *comp;  // the strongly connected component of f
+ };
+ 
+@@ -196,11 +198,13 @@
+ 
+ // ---- noting facts, as the bodies are checked ---------------------------------------------------
+ 
++static void fx_touched(Ck *c, Fx *x, uint32_t at);
+ void fx_seen(Ck *c, Sym *fn)
+ {
+     Fx *x = fx_of(c);
+     uint32_t at = fn_number(c, fn);
+     FxFn *f = &x->fns.data[at];
++    fx_touched(c, x, at);
+     if (!(f->flags & EF_SEEN))
+     {
+         f->flags |= EF_SEEN;
+@@ -752,19 +756,286 @@
+     return n;
+ }
+ 
++// ---- asked while the bodies are checked ----------------------------------------------------------
++//
++// What a function can do is made of what those it calls can. A function whose body is done, and
++// whose callees all are, does not change any more: what is found of it is kept, so each function and
++// each call is walked once however many ask. One that reaches a body not checked yet, or the one
++// being checked, is walked again when asked again. Tarjan's walk from the function asked about gives
++// the recursions; inside one the facts go round until none is new.
++
++typedef struct
++{
++    uint32_t edge, edge_last, id, id_last; // 1 + the first and last call and error it notes
++    uint32_t num, low;                     // the walk: num <= Ask.base is of a walk before
++    uint32_t body;                         // it was last checked as part of this body
++    uint8_t final, on, panics, val;
++} AskFn;
++struct Ask
++{
++    AskFn *fn;
++    uint32_t nfn;
++    uint32_t *enext, *inext; // 1 + the next of the same function
++    uint32_t ecap, icap, elinked, ilinked;
++    uint32_t next, base, body;
++    uint32_t *stack, *fv, *fe, scap;
++};
++
++static void *ask_grow(void *old, size_t had, size_t want)
++{
++    void *p = region_alloc(CHECK, want, 8);
++    memset(p, 0, want);
++    if (had)
++    {
++        memcpy(p, old, had);
++    }
++    return p;
++}
++
++static struct Ask *ask_now(Fx *x)
++{
++    if (!x->ask)
++    {
++        x->ask = REGION_ZNEW(CHECK, struct Ask, 1);
++        x->ask->next = 1;
++    }
++    struct Ask *a = x->ask;
++    if (x->fns.len > a->nfn)
++    {
++        uint32_t n = x->fns.len * 2;
++        a->fn = ask_grow(a->fn, a->nfn * sizeof(AskFn), n * sizeof(AskFn));
++        a->stack = REGION_NEW(CHECK, uint32_t, n), a->fv = REGION_NEW(CHECK, uint32_t, n), a->fe = REGION_NEW(CHECK, uint32_t, n);
++        a->nfn = n;
++    }
++    if (x->edges.len > a->ecap)
++    {
++        uint32_t n = x->edges.len * 2;
++        a->enext = ask_grow(a->enext, a->ecap * sizeof(uint32_t), n * sizeof(uint32_t));
++        a->ecap = n;
++    }
++    if (x->ids.len > a->icap)
++    {
++        uint32_t n = x->ids.len * 2;
++        a->inext = ask_grow(a->inext, a->icap * sizeof(uint32_t), n * sizeof(uint32_t));
++        a->icap = n;
++    }
++    for (; a->elinked < x->edges.len; a->elinked++)
++    {
++        AskFn *f = &a->fn[x->edges.data[a->elinked].from];
++        *(f->edge ? &a->enext[f->edge_last - 1] : &f->edge) = a->elinked + 1;
++        f->edge_last = a->elinked + 1;
++    }
++    for (; a->ilinked < x->ids.len; a->ilinked++)
++    {
++        AskFn *f = &a->fn[x->ids.data[a->ilinked].fn];
++        *(f->id ? &a->inext[f->id_last - 1] : &f->id) = a->ilinked + 1;
++        f->id_last = a->ilinked + 1;
++    }
++    return a;
++}
++
++static void ask_enter(Ck *c, Fx *x, struct Ask *a, uint32_t f, uint32_t *ns)
++{
++    AskFn *k = &a->fn[f];
++    const FxFn *fn = &x->fns.data[f];
++    k->num = k->low = a->next++;
++    k->on = 1;
++    k->panics = fn->panics;
++    k->val = (uint8_t)((fn->flags & EF_GLOBALS ? FXC_GLOBALS : 0) | (fn->flags & EF_ANY ? FXC_ANY : 0));
++    if (!(fn->flags & EF_SEEN))
++    {
++        k->val |= FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0);
++    }
++    a->stack[(*ns)++] = f;
++}
++
++// a recursion, or a function alone: member[0 .. n)
++static void ask_settle(const Fx *x, struct Ask *a, const uint32_t *member, uint32_t n)
++{
++    uint8_t open = 0;
++    for (uint32_t i = 0; i < n; i++) // (all are still `on`)
++    {
++        AskFn *k = &a->fn[member[i]];
++        open |= k->body == a->body;
++        for (uint32_t e = k->edge; e; e = a->enext[e - 1])
++        {
++            const FxEdge *ed = &x->edges.data[e - 1];
++            const AskFn *g = &a->fn[ed->to];
++            if (g->on && ((ed->flags & EE_GROWS) || (x->fns.data[member[i]].flags & EF_FRAME)) && g->edge && !g->final)
++            {
++                int in = 0; // (on the stack, but of a recursion further out?)
++                in = g->num >= a->fn[member[n - 1]].num;
++                k->panics |= in ? (uint8_t)(1u << (PANIC_STACK - 1)) : 0;
++            }
++        }
++    }
++    for (int more = 1; more;)
++    {
++        more = 0;
++        for (uint32_t i = 0; i < n; i++)
++        {
++            AskFn *k = &a->fn[member[i]];
++            uint8_t p = k->panics, v = k->val;
++            for (uint32_t e = k->edge; e; e = a->enext[e - 1])
++            {
++                const FxEdge *ed = &x->edges.data[e - 1];
++                const AskFn *g = &a->fn[ed->to];
++                p |= ed->flags & EE_PANICS ? g->panics : 0;
++                v |= ed->flags & (EE_CALLS | EE_ERRORS | EE_PANICS) ? g->val & ~FXC_ANY : 0;
++                v |= ed->flags & EE_ERRORS ? g->val & FXC_ANY : 0;
++            }
++            more |= (p != k->panics || v != k->val) && n > 1;
++            k->panics = p, k->val = v;
++        }
++    }
++    for (uint32_t i = 0; i < n; i++)
++    {
++        AskFn *k = &a->fn[member[i]];
++        k->on = 0;
++        k->final = !open && !(k->val & FXC_NOTWHOLE);
++    }
++}
++
++static uint64_t ask_steps;
++static void ask_walk(Ck *c, Fx *x, struct Ask *a, uint32_t root)
++{
++    if (a->fn[root].final)
++    {
++        return;
++    }
++    uint32_t ns = 0, nf = 0;
++    a->base = a->next - 1;
++    ask_enter(c, x, a, root, &ns);
++    a->fv[nf] = root, a->fe[nf++] = a->fn[root].edge;
++    while (nf)
++    {
++        uint32_t v = a->fv[nf - 1], e = a->fe[nf - 1];
++        AskFn *k = &a->fn[v];
++        ask_steps++;
++        if (e)
++        {
++            a->fe[nf - 1] = a->enext[e - 1];
++            uint32_t w = x->edges.data[e - 1].to;
++            AskFn *g = &a->fn[w];
++            if (g->final)
++            {
++                continue;
++            }
++            if (g->num <= a->base)
++            {
++                ask_enter(c, x, a, w, &ns);
++                a->fv[nf] = w, a->fe[nf++] = g->edge;
++            }
++            else if (g->on && g->num < k->low)
++            {
++                k->low = g->num;
++            }
++            continue;
++        }
++        nf--;
++        if (k->low == k->num)
++        {
++            uint32_t from = ns;
++            while (a->stack[--from] != v)
++            {
++            }
++            // (the first one met is last, as ask_settle wants it)
++            uint32_t *m = &a->stack[from], n = ns - from, t = m[0];
++            m[0] = m[n - 1], m[n - 1] = t;
++            ask_settle(x, a, m, n);
++            ns = from;
++        }
++        if (nf && k->low < a->fn[a->fv[nf - 1]].low)
++        {
++            a->fn[a->fv[nf - 1]].low = k->low;
++        }
++    }
++}
++
++static uint32_t ask_ids(const Fx *x, const struct Ask *a, uint32_t fn, const FxId **out, uint32_t cap)
++{
++    uint32_t stack[256], seen[256], ns = 0, nseen = 0, n = 0;
++    stack[ns++] = fn;
++    seen[nseen++] = fn;
++    while (ns)
++    {
++        uint32_t f = stack[--ns];
++        for (uint32_t i = a->fn[f].id; i; i = a->inext[i - 1])
++        {
++            const FxId *d = &x->ids.data[i - 1];
++            int have = 0;
++            for (uint32_t k = 0; k < n && !have; k++)
++            {
++                have = out[k]->id == d->id;
++            }
++            if (!have && n < cap)
++            {
++                out[n++] = d;
++            }
++        }
++        for (uint32_t e = a->fn[f].edge; e; e = a->enext[e - 1])
++        {
++            const FxEdge *ed = &x->edges.data[e - 1];
++            int was = !(ed->flags & EE_ERRORS);
++            for (uint32_t k = 0; k < nseen && !was; k++)
++            {
++                was = seen[k] == ed->to;
++            }
++            if (!was && nseen < 256 && ns < 256)
++            {
++                seen[nseen++] = ed->to;
++                stack[ns++] = ed->to;
++            }
++        }
++    }
++    return n;
++}
++
++static void fx_touched(Ck *c, Fx *x, uint32_t at)
++{
++    if (!c->job)
++    {
++        struct Ask *a = ask_now(x);
++        a->fn[at].body = a->body;
++        a->fn[at].final = 0;
++    }
++}
++
++void fx_body_begins(Ck *c)
++{
++    ask_now(fx_of(c))->body++;
++}
++
+ void fx_error_set(Ck *c, Sym *fn, FxSet *out)
+ {
++    static int verify = -1;
++    verify = verify < 0 ? getenv("STUDY_VERIFY") != NULL : verify;
+     *out = (FxSet){0};
+-    fx_close(c);
+-    Fx *x = c->fx;
++    ck_alone(c);
++    Fx *x = fx_of(c);
+     if (!fn || !fn->fx || !(x->fns.data[fn->fx - 1].flags & EF_SEEN))
+     {
+         out->std_unseen = fn && mod_at(c->ms, fn->unit)->in_std;
+         return;
+     }
+     uint32_t f = fn->fx - 1;
++    struct Ask *a = ask_now(x);
++    ask_walk(c, x, a, f);
+     const FxId *found[128];
+-    uint32_t n = error_ids_of(x, f, found, 128);
++    uint32_t n = ask_ids(x, a, f, found, 128);
++    if (verify)
++    {
++        const FxId *other[128];
++        fx_close(c);
++        uint32_t m = error_ids_of(x, f, other, 128);
++        int bad = m != n || x->panics[f] != a->fn[f].panics || (x->val[f] & 7) != (a->fn[f].val & 7);
++        for (uint32_t k = 0; k < n && !bad; k++)
++        {
++            bad = found[k]->id != other[k]->id;
++        }
++        fprintf(stderr, "ASK %s %.*s ids %u/%u panics %x/%x val %x/%x final %d\n", bad ? "DIFFERENT" : "equal", (int)fn->len, fn->name, n, m,
++                a->fn[f].panics, x->panics[f], a->fn[f].val & 7, x->val[f] & 7, a->fn[f].final);
++    }
+     uint64_t *ids = REGION_NEW(CHECK, uint64_t, n + 1);
+     const Sym **names = REGION_NEW(CHECK, const Sym *, n + 1);
+     for (uint32_t k = 0; k < n; k++)
+@@ -772,13 +1043,13 @@
+         ids[k] = found[k]->id;
+         names[k] = found[k]->name;
+     }
+-    out->panics = x->panics[f];
+-    out->any = (x->val[f] & FXC_ANY) != 0;
++    out->panics = a->fn[f].panics;
++    out->any = (a->fn[f].val & FXC_ANY) != 0;
+     out->n = n;
+     out->ids = ids;
+     out->names = (const Sym *const *)names;
+-    out->whole = !(x->val[f] & FXC_NOTWHOLE);
+-    out->std_unseen = (x->val[f] & FXC_STD) != 0;
++    out->whole = !(a->fn[f].val & FXC_NOTWHOLE);
++    out->std_unseen = (a->fn[f].val & FXC_STD) != 0;
+ }
+ 
+ // ---- `if e { ... }` on the error of a call: its arms against the callee's set -----------------
+diff --color -ru m/src/v3/sema/jobs.c inc/src/v3/sema/jobs.c
+--- src/v3/sema/jobs.c
++++ src/v3/sema/jobs.c
+@@ -487,6 +487,7 @@
+         if (i < n)
+         {
+             begin_unit(c, body[i].m);
++            fx_body_begins(c);
+             body_check(c, &body[i]);
+             j->alone++;
+         }
