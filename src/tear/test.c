@@ -42,12 +42,13 @@ enum
     FOUND = 20000,
     MEET = 0, // branches that meet again
     CHAIN,    // each leads to the next
-    STAR      // the first leads to all, and ends after them: a long job, that keeps nobody waiting
+    STAR,     // the first leads to all, and ends after them: a long job, that keeps nobody waiting
+    LINE      // each leads to the next, and some end after that one began: another has to run it
 };
 
 typedef struct
 {
-    _Atomic uint32_t asked;
+    _Atomic uint32_t asked, began;
     uint32_t i, runs, reached; // (reached: by a walk of one thread)
     uint64_t value;
 } Found;
@@ -68,9 +69,9 @@ static uint32_t leads_to(uint32_t i, uint32_t *to)
         to[n++] = i % 3 ? i / 2 : i * 5 + 7;
         to[n++] = i % 11 ? i : (i * 31 + 5) % found_n;
     }
-    else if (found_shape == CHAIN)
+    else if (found_shape != STAR)
     {
-        to[n++] = i + 1;
+        to[n++] = i % 13 == 11 ? i + 2 : i + 1;
     }
     for (uint32_t k = 1; found_shape == STAR && i == 0 && k < found_n; k++)
     {
@@ -85,13 +86,11 @@ static uint32_t leads_to(uint32_t i, uint32_t *to)
     return in;
 }
 
-// The first job of a STAR gives the others these, and goes on when they are done.
-static void give_and_wait(TearGrow *g, uint32_t worker, void **jobs, uint32_t n)
+// A job waits for the others, that must do their part while it runs.
+static void wait_for(const _Atomic uint32_t *count, uint32_t want)
 {
-    uint32_t want = atomic_load(&found_ran) + n;
-    tear_found(g, worker, jobs, n);
     time_t end = time(NULL) + 8;
-    while (found_others && atomic_load(&found_ran) < want && !found_wrong)
+    while (found_others && atomic_load(count) < want && !found_wrong)
     {
         sched_yield();
         if (time(NULL) > end)
@@ -101,10 +100,19 @@ static void give_and_wait(TearGrow *g, uint32_t worker, void **jobs, uint32_t n)
     }
 }
 
+// The first job of a STAR gives the others these, and goes on when they are done.
+static void give_and_wait(TearGrow *g, uint32_t worker, void **jobs, uint32_t n)
+{
+    uint32_t want = atomic_load(&found_ran) + n;
+    tear_found(g, worker, jobs, n);
+    wait_for(&found_ran, want);
+}
+
 static void found_one(TearGrow *g, Found *f, uint32_t worker)
 {
     uint32_t few[4], *to = found_shape == STAR && !f->i ? malloc(found_n * sizeof(uint32_t)) : few;
     uint32_t n = leads_to(f->i, to), fresh = 0;
+    atomic_store(&f->began, 1);
     void **jobs = calloc(n + 1, sizeof(void *));
     for (uint32_t k = 0; k < n; k++)
     {
@@ -115,7 +123,14 @@ static void found_one(TearGrow *g, Found *f, uint32_t worker)
     }
     if (to == few)
     {
+        int is_long = found_shape == LINE && f->i % 16 == 0 && fresh;
+        usleep(is_long && found_others && f->i % 512 == 0 ? 2000 : 0); // (the others sleep)
         tear_found(g, worker, jobs, fresh);
+        if (is_long)
+        {
+            tear_help(g, worker);
+            wait_for(&((Found *)jobs[0])->began, 1);
+        }
     }
     else
     {
@@ -175,7 +190,7 @@ static int grow(int *runs)
     for (uint32_t w = 1; w <= 9; w++)
     {
         Tear *t = tear_open(w);
-        for (found_shape = MEET; found_shape <= STAR; found_shape++)
+        for (found_shape = MEET; found_shape <= LINE; found_shape++)
         {
             for (uint32_t s = 0; s < sizeof(sizes) / sizeof(*sizes); s++, ++*runs)
             {

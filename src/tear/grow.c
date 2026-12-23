@@ -103,19 +103,37 @@ static void room(List *l, uint32_t n)
     l->end = left;
 }
 
-// Jobs are in the worker's list: who sleeps hungry may take some. Either the hungry one sees them
-// (it counted itself, then looked), or it is seen here (`left` is written, then the count read).
+static void wake(TearGrow *g)
+{
+    pthread_mutex_lock(&g->lock);
+    pthread_cond_broadcast(&g->change);
+    pthread_mutex_unlock(&g->lock);
+}
+
+// Jobs are in the worker's list: who sleeps hungry may take some, but not the only one, which its
+// owner is about to run. Either the hungry one sees them (it counted itself, then looked), or it is
+// seen here (`left` is written, then the count read).
 static void tell(TearGrow *g, const List *l)
 {
     if (atomic_load(&g->hungry) && atomic_load(&l->left) > 1)
     {
-        pthread_mutex_lock(&g->lock);
-        pthread_cond_broadcast(&g->change);
-        pthread_mutex_unlock(&g->lock);
+        wake(g);
     }
 }
 
 static void loop_job(void *ctx, uint32_t job, uint32_t worker);
+
+void tear_help(TearGrow *g, uint32_t worker)
+{
+    if (worker == 0 && !g->called) // (another one is here because they were called)
+    {
+        g->called = g->workers > 1 && tear_call(g->t, g->workers, 1, loop_job, g);
+    }
+    else if (atomic_load(&g->hungry))
+    {
+        wake(g);
+    }
+}
 
 void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n)
 {
@@ -133,8 +151,10 @@ void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n)
     pthread_mutex_unlock(&l->lock);
     if (worker == 0 && !g->called)
     {
-        g->called =
-            g->workers > 1 && left > g->worth && tear_call(g->t, g->workers, 1, loop_job, g);
+        if (left > g->worth)
+        {
+            tear_help(g, 0);
+        }
         return;
     }
     tell(g, l);

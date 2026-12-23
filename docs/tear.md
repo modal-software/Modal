@@ -199,14 +199,17 @@ mesma em todas. O motor e as especializações foram feitos em duas branches, me
 | 600 módulos | 4 | 170 | 122 | 127 | 125 |
 | `specs`: 20.141 corpos, 4.000 especializações | 4 | 173 | 168 | 87 | 77 |
 | | 1 | 195 | 195 | 160 | 161 |
-| `chain20k`: 20 mil funções em cadeia | 4 | 208 | 236 | 70 | 104 |
-| | 1 | 268 | 272 | 138 | 141 |
+| `chain20k`: 20 mil funções em cadeia | 4 | 208 | 236 | 70 | 55 |
+| | 1 | 268 | 272 | 138 | 135 |
 
 - Os arquivos lidos adiante ajudam quem tem muitos arquivos. Os pedaços e o alcance junto com o
   rebaixamento ajudam quem tem um arquivo grande. Quase não se somam, porque são casos diferentes.
 - Com 1 operário a diferença fica em 1%, que é o ruído desta medida.
-- **A cadeia piora quando se alcança e se rebaixa numa etapa só** (de 70 para 104): cada função só é
-  achada pela anterior, então cada obra tem uma função.
+- **A cadeia é o pior caso do alcance junto com o rebaixamento**: cada função só é achada pela anterior.
+  Na primeira junção ela piorou de 70 para 104, com um operário só trabalhando. Duas coisas resolveram:
+  o lote que recebeu poucas obras se completa com as que ele mesmo acha, e uma obra que vai demorar
+  acorda os outros mesmo que tenha achado uma só (`tear_help`). O motor não acorda ninguém por uma obra
+  só, porque não sabe se quem a achou já vai rodá-la.
 - O disco estava em cache em todas as medidas. Com o disco frio não foi medido.
 
 Antes disso, na mesma máquina e com o mesmo programa de 54.001 funções (mediana de 11, outra hora do

@@ -75,6 +75,10 @@ void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob
                TearGrowStats *stats);
 // From a job: these are to be run too (the array is not kept).
 void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n);
+// From a job that goes on after what it found: the others are called for it, or woken, be it a
+// single one. The engine would leave that one to this worker, as it does not know how long this job
+// is.
+void tear_help(TearGrow *g, uint32_t worker);
 
 // ---- green tasks (green.c): work that waits -----------------------------------------------------
 //

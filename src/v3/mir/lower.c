@@ -303,6 +303,7 @@ struct Lw
     VEC(uint8_t) kinds; // of each stop in msgs
     Fn f;
     uint32_t insts;
+    uint32_t done; // functions this worker walked
     uint32_t init_any;
     // the compiler's own run (lower_comptime): the program is one expression and what it reaches
     int ct;
@@ -1788,7 +1789,9 @@ static void propagate(Lw *w, uint32_t e)
 
 enum
 {
-    FRESH = 32 // functions found for the first time that are given to the others together
+    BATCH = 16, // functions that are walked, and then lowered, together
+    FRESH = 32, // ... found for the first time that are given to the others together
+    ALONE = 64, // ... that the first worker does before it calls the others for less than a batch
 };
 
 typedef struct
@@ -5995,7 +5998,9 @@ static void function_lower(Lw *w, Reached *f)
 }
 
 // All are walked and then all are lowered: what they call is known sooner, and each step finds its
-// own code in the core's cache, and the second one the trees the first has read.
+// own code in the core's cache, and the second one the trees the first has read. When few are
+// given, the ones the walks find go in too: in a chain each function is found by the one before it,
+// and one at a time they would only go from core to core.
 static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, uint32_t worker)
 {
     LowerJobs *j = ctx;
@@ -6003,18 +6008,30 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, 
     {
         worker_begin(j, worker);
     }
-    ReachCtx rc = {.w = j->own[worker], .jobs = j, .g = g, .worker = worker};
+    Lw *w = j->own[worker];
+    ReachCtx rc = {.w = w, .jobs = j, .g = g, .worker = worker};
+    Reached *batch[BATCH];
+    memcpy(batch, job, n * sizeof(*batch));
     for (uint32_t i = 0; i < n; i++)
     {
-        function_walk(&rc, job[i]);
-    }
-    give_fresh(&rc);
-    for (uint32_t i = 0; i < n; i++)
-    {
-        const Reached *f = job[i];
-        if (f->walked)
+        function_walk(&rc, batch[i]);
+        while (n < BATCH && rc.nfresh)
         {
-            function_lower(rc.w, job[i]);
+            batch[n++] = rc.fresh[--rc.nfresh];
+        }
+    }
+    w->done += n;
+    int more = rc.nfresh && w->done > ALONE;
+    give_fresh(&rc);
+    if (more)
+    {
+        tear_help(g, worker);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (batch[i]->walked)
+        {
+            function_lower(w, batch[i]);
         }
     }
 }
@@ -6062,12 +6079,16 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     Reached *start = reached(jobs, first, &fresh);
     TearGrowStats st;
     typed_freeze(2);
-    tear_grow(tear, start, 16, 16, functions_job, jobs, &st);
+    tear_grow(tear, start, BATCH, BATCH, functions_job, jobs, &st);
     typed_freeze(0);
     ptime_mark("lower: functions");
-    uint32_t n = 1, nmsgs = 0;
+    uint32_t n = 1, nmsgs = 0, all = 0;
+    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    {
+        all += jobs->own[i] ? jobs->own[i]->done : 0;
+    }
     const char *why = NULL;
-    jobs->order = REGION_NEW(PROG, Reached *, st.jobs);
+    jobs->order = REGION_NEW(PROG, Reached *, all);
     jobs->order[0] = start;
     start->id = 0;
     for (uint32_t i = 0; i < n; i++)
@@ -6115,8 +6136,8 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     ptime_mark("lower: union");
     if (getenv("MODAL3_JOBS_STATS"))
     {
-        fprintf(stderr, "lower: %llu functions on %u workers, half of a list taken %llu times\n",
-                (unsigned long long)st.jobs, st.workers, (unsigned long long)st.thefts);
+        fprintf(stderr, "lower: %u functions on %u workers, half of a list taken %llu times\n", all,
+                st.workers, (unsigned long long)st.thefts);
     }
     return n;
 }
