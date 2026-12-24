@@ -33,6 +33,9 @@ class Function:
         self.gives = r.choice(TYPES)
         self.fails = r.random() < 0.2
         self.again = not self.fails and r.random() < 0.3
+        # Many values that live to the end press the number of registers. Few of them, each read for the
+        # last time somewhere, press where a register is given back and who must load it again.
+        self.few = r.random() < 0.5
         self.vars = {}      # name: type
         self.fixed = set()  # those that are never written (a loop's, the count of a recursion)
         self.arrays = []
@@ -65,6 +68,9 @@ class Function:
         r = self.r
         if depth == 0 or r.random() < 0.15:
             return self.leaf(t)
+        if r.random() < 0.15:  # (one place that reads a value twice, and may be the last)
+            of = self.leaf(t)
+            return f'{of} * {of}'
         if self.arrays and t == 'u64' and r.random() < 0.25:
             name, size = r.choice(self.arrays)
             return f'{name}[{self.index(size)}]'
@@ -121,6 +127,8 @@ class Function:
     def statement(self, depth, left):
         r = self.r
         what = r.random()
+        if self.few:  # (more places where ways meet, more calls, fewer new values)
+            what = r.choice([0.1, 0.4, 0.4, 0.4, 0.62, 0.7, 0.7, 0.8, 0.8, 0.8, 0.9, 0.9])
         writable = [v for v in self.vars if v not in self.fixed]
         if what < 0.3 or not writable:
             t = r.choice(TYPES)
@@ -182,13 +190,13 @@ class Function:
             size = r.choice([4, 7, 16])
             self.arrays.append((f'xs{n}', size))
             self.line(1, f'[{size}]u64 xs{n} = {{}}')
-        for _ in range(r.choice([1, 3, 6, 14])):
+        for _ in range(r.choice([1, 2, 3]) if self.few else r.choice([1, 3, 6, 14])):
             t = r.choice(TYPES)
             text = self.value(t, 1)
             self.line(1, f'{t} {self.new(t)} = {text}')
         for _ in range(r.randrange(2, 9)):
             self.statement(1, 4)
-        if r.random() < 0.7:  # (every value lives to the end)
+        if r.random() < (0.2 if self.few else 0.8):  # (every value lives to the end)
             t = self.gives
             every = ' + '.join(v if of == t else f'{t}({v})' for v, of in self.vars.items())
             if every:
@@ -228,7 +236,7 @@ resource.setrlimit(resource.RLIMIT_FSIZE, (MOST, MOST))
 def run(path, *how, **more):
     with tempfile.TemporaryFile(dir=folder) as out, tempfile.TemporaryFile(dir=folder) as err:
         try:
-            p = subprocess.run([v3, *how, path], env=dict(env, **more), stdout=out, stderr=err, timeout=20,
+            p = subprocess.run([v3, *how, path], env=dict(env, **more), stdout=out, stderr=err, timeout=int(os.environ.get('WAIT', 20)),
                                stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             return None
