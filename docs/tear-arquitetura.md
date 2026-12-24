@@ -360,45 +360,29 @@ que a ordem é fixa e o depurador anda em linha reta.
 `modal3 --run ARQUIVO` (`src/v3/mir/cut.c`). Sem compilador C, montador, ligador nem arquivo. `--backend c --run`
 compila pelo C, para um programa que roda por muito tempo. Onde o corte não cobre (arm64), `--run` vai pelo C sozinho.
 
-1. Uma obra por função: um plano diz onde fica cada valor (`regs.c`), e o código é escrito a partir dele
-   (`x64.c`). As chamadas ficam anotadas.
+1. Uma obra por função: cada instrução é o seu stencil de `mir.def`; o que precisa do programa (chamada,
+   endereço, saída, parada) é escrito à mão. As chamadas ficam anotadas.
 2. Um núcleo soma os tamanhos: 0,15 ms.
 3. Uma obra por função copia o código para o lugar e preenche as chamadas.
 
-| `reached`, 54.001 funções | Bytes | 1 operário, ms | 4 operários, ms |
-|---|---|---|---|
-| Todo valor na memória, um stencil por instrução (até 23/12) | 11,3 MB | 17,7 | 7,0 a 8,4 |
-| Valores em registradores (24/12) | 5,2 MB | 36,3 | 10,5 a 13,4 |
-
-**O código gerado.** A meta do passo 5 era até 3 vezes o `gcc -O1` nos laços.
-
-| Programa | antes | agora | `gcc -O1` | `gcc -O2` |
+| Programa | Funções | Bytes | 1 operário, ms | 4 operários, ms |
 |---|---|---|---|---|
-| Collatz até 300 mil | 500 ms | 86 ms | 58 (1,5 vez) | 51 (1,7) |
-| laço sobre 100 mil `u32`, 200 vezes | 335 ms | 61 ms | 54 (1,1) | 22 (2,8) |
-| `fib(35)` | 144 ms | 45 ms | 3 | 0,6 (o GCC desfaz a recursão) |
+| `hello` | 1 | 192 | 0,03 | 0,03 |
+| `chain20k` | 20.001 | 3,8 MB | 7,4 | 3,3 |
+| `reached` | 54.002 | 11,3 MB | 21,9 | 8,0 a 9,6 |
 
-### Onde fica cada valor
+**O preço é o código gerado.** Todo registro é uma posição na memória.
 
-O trecho entre duas chamadas é a unidade: uma chamada não deixa nada nos registradores.
+| Programa | `--run` | `gcc -O1` | `gcc -O2` |
+|---|---|---|---|
+| Collatz até 300 mil | 500 ms | 58 (8,6 vezes) | 51 (9,8) |
+| laço sobre 100 mil `u32`, 200 vezes | 334 ms | 54 (6,2) | 22 (15,4) |
+| `fib(35)` | 155 ms | 5 | 0,6 (o GCC desfaz a recursão) |
 
-- **O valor que atravessa uma chamada** tem um lugar no quadro. Toda escrita vai também para lá, e cada trecho o
-  carrega uma vez, antes do laço sem chamadas que o lê.
-- **Os outros valores** existem só no registrador. Um laço sem chamadas tem os 11 registradores para ele, não
-  importa o que a função faz em volta.
-- **O que a instrução pode dizer sozinha** não ocupa registrador: um número, um endereço do quadro, uma soma ou um
-  produto por 2, 4 ou 8 dentro de um endereço.
-
-O plano é um passe para a frente, um para trás e um pelos pontos onde um valor começa. Nenhum repete até parar de
-mudar. Se faltar registrador, fica na memória o valor menos lido, e uma leitura dentro de um laço vale 8 vezes a de
-fora. A chamada de si mesma no fim da função vira um salto, a não ser dentro de um laço. A divisão por um número
-conhecido vira um produto.
-
-**O preço.** Fazer o código de uma função custa cerca de 0,6 µs, contra 0,25 dos stencils. São 3 a 5 ms a mais em 54
-mil funções, e nada que se meça numa edição (0,8 ms nos dois, lado a lado).
-
-**O que falta para chegar ao `-O2`:** o mesmo endereço e a mesma conferência de índice calculados duas vezes na mesma
-volta, os argumentos passados pela memória e a expansão em linha.
+Ele serve para rodar enquanto se escreve. Para entregar, o C continua. O meio do caminho é a alocação de
+registradores por região, a parte da etapa 5 de `docs/v3.md` que falta. TPDE mostra que dá para gerar código da
+qualidade do `-O0` do LLVM de 8 a 24 vezes mais rápido que ele, em um passe só
+([Schwarz, Kamm e Engelke](https://arxiv.org/abs/2505.22610)).
 
 **Provas.**
 
@@ -408,12 +392,7 @@ volta, os argumentos passados pela memória e a expansão em linha.
   grandes: nada.
 - Pilha cheia de lixo antes de rodar: a saída não muda em arquivo nenhum. Nenhum deles lê registro que não
   escreveu.
-- `regs_diff.py` sorteia programas com muitos valores vivos ou com poucos, cada um lido pela última vez num ponto
-  qualquer. Compara com o interpretador, que não tem registradores, e repete com um valor errado posto em todos os
-  registradores a cada chamada (`MODAL3_CUT_POISON`). Mais de 30 mil programas, 0 diferentes. Nove mudanças erradas
-  postas de propósito no plano e no código: oito foram vistas, e a nona só deixa um laço mais lento.
-- A divisão por número contra a do processador: 75 milhões de contas, 0 erradas.
-- Quando o corte ainda era por stencils, nove falhas plantadas. Seis foram vistas numa amostra dos programas, e uma pelo programa feito para ela, que
+- Nove falhas plantadas. Seis foram vistas numa amostra dos programas, e uma pelo programa feito para ela, que
   estava fora da amostra. Uma não era falha. A última (cópia de 2 bytes) não era vista por programa nenhum, e
   agora é, por `copy_sizes.modal`.
 
@@ -450,7 +429,7 @@ Cada passo se fecha com uma medida, e nenhum muda a linguagem.
 | 2 | Lugar e número fora do resultado (regras 1 e 2) | feito no rebaixamento; na checagem, o resumo não tem lugar, mas os nós guardam o índice do símbolo no arquivo | |
 | 3 | `specs`: unir corpos e fechar o grafo em obras | feito em parte: 19% menos tempo; 18% com um núcleo só, e não os 15% pedidos (seção 1) | |
 | 4 | Menos instruções no rebaixamento | 3 µs por função | |
-| 5 | Registradores por região no corte | feito: 1,1 e 1,5 vez o `gcc -O1` nos dois laços medidos; o pedido era 3 (seção 5) | |
+| 5 | Registradores por região no corte | até 3 vezes o tempo do `gcc -O1` nos laços | |
 | 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |
 | 6b | O mesmo na checagem de um corpo | feito: 0 erros em 340 mil corpos, erros incluídos (seção 3) | |
 | 6c | Guardar e usar de novo, num processo que fica aberto | feito para o corpo de uma função: 0,5 ms até as mensagens e 0,7 ms até poder rodar em `reached`, com os bytes de uma compilação do zero (abaixo) | |
@@ -538,7 +517,7 @@ rendeu 0,5 ms: medido e não adotado. A entrada do programa é vazia, porque a d
 
 ## 8. Decisões do dono
 
-Em 23 e 24/12/2026:
+Em 23/12/2026:
 
 - **Guardar o resultado das obras** (passo 6): sim. Troca o mecanismo do cache incremental do estudo.
 - **O corte como o modo de rodar**: sim. `--run` gera código de máquina na memória, `--backend c --run` vai pelo
@@ -560,12 +539,6 @@ Em 23 e 24/12/2026:
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
   Feito, menos o índice: ele só serve a edições fora do corpo de uma função, que recomeçam do zero. Ficou como passo 6e.
-- **Codificação direta no lugar do stencil** (passo 5): confirmada em 24/12. O texto da compilação
-  convergente põe a codificação direta como regra e o stencil como reserva; `docs/v3.md` §4 dizia stencils. Um stencil
-  lê e escreve na memória em posições fixas, e um para cada combinação de registradores seriam milhares. O stencil
-  fica no X1 e na divisão com sinal por uma variável. O custo da escolha: uma instrução nova em `mir.def`, que tinha
-  código sozinha pelo stencil, agora pede também o seu em `x64.c`.
-  O que vem depois está em [v3.md](v3.md) §15.
 
 À espera:
 
@@ -573,3 +546,5 @@ Em 23 e 24/12/2026:
   número não pode ser guardado de uma edição para a outra.
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
+- **Stencil ou codificação direta.** O texto da compilação convergente põe a codificação direta como regra e o
+  stencil como reserva; `docs/v3.md` §4 diz stencils. O corte seguiu `docs/v3.md`, e a escolha volta no passo 5.
