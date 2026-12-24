@@ -68,7 +68,6 @@ main(): u8 {
     }
     print(a)
 
-    -{
     print(word, kind(c), kind(32), kind(7), size(0), size(5), size(200))
     print(command("help"), command("quit"), command(""), command("x"), sum(10000000, 0))
     if c {
@@ -80,7 +79,14 @@ main(): u8 {
         40..: print("above 40"),
         _: print("40 or less")
     }
-    }-
+    if c {
+        0..39: print("low")
+        40..60: print("middle")
+        _: print("high")
+    }
+    print(sign(-1), sign(0), sign(1))
+    print(share(0), share(4), share(70))
+    countdown(3)
     return 0
 }
 

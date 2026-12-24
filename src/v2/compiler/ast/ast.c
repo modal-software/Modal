@@ -13,7 +13,7 @@ const uint8_t ast_child_mask[AST__COUNT] = {
     [AST_CALL] = 3,       [AST_INDEX] = 3,       [AST_SELECTOR] = 1,   [AST_PAREN_GROUP] = 1,
     [AST_IMPORT_ALL] = 1, [AST_IMPORT_PICK] = 3,  [AST_SIG] = 3,
     [AST_STRUCT_LIT] = 1, [AST_FIELD_INIT] = 1, [AST_FOR] = 2,
-    [AST_TYPEFN_DECL] = 3, [AST_TYPE_APPLY] = 1,
+    [AST_TYPEFN_DECL] = 3, [AST_TYPE_APPLY] = 1, [AST_TYPE_UNION] = 1, [AST_HELD] = 3,   [AST_TYPE_ALIAS] = 1,
 };
 
 void node_array_grow(Unit *u)
@@ -65,10 +65,14 @@ static const char *ast_kind_name(AstNodeKind kind)
         [AST_IMPORT_PICK] = "import-pick",
         [AST_IMPORT_ITEM] = "item",
         [AST_STRUCT_LIT] = "struct-literal",
+        [AST_TYPE_ALIAS] = "type-alias",
+        [AST_SIDE] = "side",
         [AST_FIELD_INIT] = "field-init",
         [AST_FOR] = "for",
         [AST_TYPEFN_DECL] = "type-function-decl",
         [AST_TYPE_APPLY] = "type-apply",
+        [AST_TYPE_UNION] = "type-union",
+        [AST_HELD] = "held",
     };
     return kind < AST__COUNT && names[kind] ? names[kind] : "?";
 }
@@ -148,6 +152,14 @@ static void str_type(Str *s, const Unit *u, NodeId type)
             str_puts(s, "*");
             type = n->a;
             continue;
+        case AST_TYPE_UNION: // its sides are names
+            for (NodeId side = n->a; side; side = NEXT(u, side))
+            {
+                const Token *t = TOK(u, NODE(u, side)->tok);
+                str_puts(s, side == n->a ? "" : ", ");
+                str_put(s, TSTART(t), t->len);
+            }
+            return;
         case AST_TYPE_STRUCT:
             str_puts(s, "struct {...}");
             return;
@@ -292,6 +304,7 @@ static int print_visit(Unit *u, NodeId id, uint32_t depth, void *ctx)
     case AST_TYPE_SLICE:
     case AST_TYPE_ARRAY:
     case AST_TYPE_PTR:
+    case AST_TYPE_UNION:
         str_type(&s, u, id);
         printf(" %s", text);
         skip = VISIT_SKIP;

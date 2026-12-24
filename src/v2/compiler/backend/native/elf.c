@@ -14,6 +14,7 @@
 //
 // No section headers: the kernel does not read them (tools show the segments).
 #include "v2/compiler/backend/native/elf.h"
+#include "v2/compiler/cx.h"
 #include <string.h>
 
 #define EM_X86_64 62
@@ -110,5 +111,7 @@ static int write_elf(FILE *out, ElfCpu cpu, const uint8_t *code, size_t len, siz
     {
         return 1;
     }
+    cache_output_add(h, sizeof(h)); // (START-03: the file as this build wrote it)
+    cache_output_add(code, len);
     return 0;
 }

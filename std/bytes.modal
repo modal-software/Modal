@@ -7,14 +7,11 @@ A: type
 
 -- fold: one value from all the bytes, f(acc, c) from the first to the last.
 fold(s: []u8, acc: A, f: function(A, u8): A): A {
-    return fold_from(s, 0, acc, f)
-}
-
-fold_from(s: []u8, u64 i, acc: A, f: function(A, u8): A): A {
-    return if i {
-        s.len: acc
-        _: fold_from(s, i + 1, f(acc, s[i]), f)
+    A r = acc
+    for c: s {
+        r = f(r, c)
     }
+    return r
 }
 
 -- each: f of each byte, in order; with two parameters f also gets the index.

@@ -1,0 +1,87 @@
+-- What the native backend does with one instruction, or with none: a signed division by a
+-- constant (against the same one by a variable), an element read or written by its index in
+-- every width, and a bound the loop's own test already gave.
+print := import("std").io.print
+pt: struct { u64 x, u64 y }
+
+same(n: i64, d7: i64, d10: i64, d641: i64, d8: i64, d2: i64, big: i64): u64 {
+    u64 bad = 0
+    if n / 7 != n / d7 { bad = bad + 1 }
+    if n / 10 != n / d10 { bad = bad + 10 }
+    if n / 641 != n / d641 { bad = bad + 100 }
+    if n / 8 != n / d8 { bad = bad + 1000 }
+    if n / 2 != n / d2 { bad = bad + 10000 }
+    if n / 9223372036854775807 != n / big { bad = bad + 100000 }
+    return bad
+}
+narrow(n: i32, m: i16, k: i8, d: i32, e: i16, f: i8): u64 {
+    u64 bad = 0
+    if n / 1000 != n / d { bad = bad + 1 }
+    if m / 100 != m / e { bad = bad + 10 }
+    if k / 16 != k / f { bad = bad + 100 }
+    return bad
+}
+divisions(): u64 {
+    u64 bad = 0
+    i64 n = 0 - 9223372036854775807
+    for i: 0..999 {
+        bad = bad + same(n, 7, 10, 641, 8, 2, 9223372036854775807)
+        bad = bad + narrow(i32(n), i16(n), i8(n), 1000, 100, 16)
+        n = n * 6364136223846793005 + 1442695040888963407
+    }
+    for i: 0..400 {
+        i64 m = i64(i) - 200
+        bad = bad + same(m, 7, 10, 641, 8, 2, 9223372036854775807) + narrow(i32(m), i16(m), i8(m), 1000, 100, 16)
+    }
+    return bad + same(0 - 9223372036854775807 - 1, 7, 10, 641, 8, 2, 9223372036854775807)
+}
+
+widths(): i64 {
+    [9]u8 a = {}
+    [9]i8 b = {}
+    [9]u16 c = {}
+    [9]i16 d = {}
+    [9]u32 e = {}
+    [9]i32 f = {}
+    [9]u64 g = {}
+    [9]bool h = {}
+    [9]pt p = {}
+    for i: 0..8 {
+        a[i] = u8(i * 40)
+        b[i] = i8(i * 40)
+        c[i] = u16(i * 9000)
+        d[i] = i16(i * 9000)
+        e[i] = u32(i * 600000000)
+        f[i] = i32(i * 600000000)
+        g[i] = i * 3
+        h[i] = i > 4
+        p[i].y = i + 1
+    }
+    i64 sum = 0
+    for i: 0..8 {
+        sum = sum * 3 + i64(a[i]) + i64(b[i]) + i64(c[i]) + i64(d[i]) + i64(e[i]) + i64(f[i]) + i64(g[i]) + i64(p[i].y)
+        if h[i] { sum = sum + 1 }
+    }
+    return sum
+}
+
+total(xs: [6]u32, i: u64, acc: u64): u64 {
+    return if i < 6 { true: total(xs, i + 1, acc + u64(xs[i])), false: acc }
+}
+-- the index grows before it is used: the test said nothing of the new one
+ahead(xs: [6]u32, i: u64, acc: u64): u64 {
+    if i < 6 {
+        u64 j = i + 1
+        return ahead(xs, j, acc + u64(xs[j]))
+    }
+    return acc
+}
+
+main(): u8 {
+    print(divisions(), widths())
+    [6]u32 xs = {}
+    for i: 0..5 { xs[i] = u32(i) * 7 }
+    print(total(xs, 0, 0), total(xs, 4, 100), total(xs, 9, 1))
+    print(ahead(xs, 0, 0))
+    return 0
+}

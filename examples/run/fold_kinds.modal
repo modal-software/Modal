@@ -1,0 +1,35 @@
+-- fold is a `for x: xs` (R96): the elements come in order, each read once, with no index to check.
+-- The accumulator can be a number, a struct or a text, and f can stop the program or be computed
+-- by the compiler.
+print := import("std").io.print
+reduce := import("std").fold -- (the stage `s.(fold(...))` of a []u8 is std.bytes' own)
+pair: struct { u64 lo, u64 hi }
+span(r: pair, x: u64): pair { pair o = r
+  if x < o.lo { o.lo = x }
+  if x > o.hi { o.hi = x }
+  return o }
+longer(a: []u8, b: []u8): []u8 { return if a.len < b.len { true: b, _: a } }
+seen(acc: u64, x: u64): u64 { print("seen", acc, x)
+  return acc * 10 + x }
+digits(s: []u8): u64 { return s.(fold(u64(0), (n, c): n * 10 + u64(c) - 48)) }
+built := digits("2026")
+total(xs: [5]u64): u64 { return reduce(xs, u64(0), (s, x): s + x) }
+main(): u8 {
+  [5]u64 a = {}
+  for i: 0..4 { a[i] = i * 7 - i * i }
+  p := reduce(a, pair{ lo: 100, hi: 0 }, span)
+  print(p.lo, p.hi)
+  [3][]u8 w = {}
+  w[0] = "um"
+  w[1] = "quatro"
+  w[2] = "dois"
+  print(reduce(w, "", longer))
+  print(reduce(a, u64(1), seen))
+  print(built, digits(""), digits("907"), total(a))
+  [3]i8 t = {}
+  t[0] = 0 - 5
+  t[2] = 3
+  print(reduce(t, i64(0), (s, x): s + i64(x)))
+  print(reduce(a, u64(1000), (s, x): s / x))
+  return 0
+}

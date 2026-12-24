@@ -72,6 +72,27 @@ typedef enum
 // MIR_TRAP `sub`: one part of a message (`trap(a, b)` writes a, then b, then ends). It ends no
 // block; only the final trap (sub 0) does.
 #define MIR_TRAP_PART 1
+// A branch of a fork that can fail (study G2 to G4: the others run all the same, and the failure
+// of the first in the text goes on after them). A fork has a block of its frame: word 0 its
+// state (0: no branch failed yet, 1: a panic, 2: a declared error, in word 1), word 2 set when a
+// panic came back to a MIR_CALL_FORK, then the message, as build.modal's `fork_message` says
+// (build_fork_message):
+//   N bytes  word 3: N << FORK_CAP and the length so far, then, whole, the length with the panic's
+//            number in the top byte, as any message; its bytes from word 4
+//   "all"    word 3: the message, in memory of its own (FORK_OWNED in its length word)
+//   0        word 3: the first part, word 4 the last one, where the program has them. A
+//            part made while it runs (FORK_MADE) is not there: the word before it is the text
+//            that stands for the whole message, its place and what it was
+// MIR_TRAP_OPEN: a holds the block's address: the MIR_CALL_FORK or MIR_TRAP_KEEP that follows is
+// of that fork. MIR_TRAP_KEEP: the message at a is kept in the block, unless a branch failed
+// before (a part, or the last one, which has the panic's number: then the state is 1).
+#define MIR_TRAP_OPEN 2
+#define MIR_TRAP_KEEP 3
+#define FORK_TEXT 1024             // fork_message's default
+#define FORK_TEXT_MAX (64u << 10)  // and the most it may be, in bytes
+#define FORK_CAP 28
+#define FORK_OWNED (1ull << 55)
+#define FORK_MADE (0xffull << 56)  // (a panic's number is never 255)
 // MIR_CALL `sub`: a tail call (`return g(...)` as the function's last act). The arguments are in
 // the window as for any call; the backend moves them to slots 0 .. b - 1 (b: the callee's
 // parameter slots) and goes to the callee in this function's place, which returns to this
@@ -89,8 +110,11 @@ typedef enum
 // MIR_CALL sub MIR_CALL_SYS: a system call (std.sys.call; imm is 0, no function). Its number and
 // six arguments are the window's slots 0 to 6, and its result comes back in slot 0, as a call's.
 #define MIR_CALL_SYS 3
+// MIR_CALL sub MIR_CALL_FORK: a call in a branch of a fork. A panic below is kept in the fork's
+// block (as MIR_TRAP_KEEP) and comes back here, with the block's word 2 set and no result.
+#define MIR_CALL_FORK 4
 #define MIR_IS_TAIL(in) ((in)->op == MIR_CALL && (in)->sub == MIR_CALL_TAIL)
-#define MIR_ENDS(in) ((in)->op == MIR_RET || ((in)->op == MIR_TRAP && (in)->sub != MIR_TRAP_PART) || MIR_IS_TAIL(in))
+#define MIR_ENDS(in) ((in)->op == MIR_RET || ((in)->op == MIR_TRAP && (in)->sub == 0) || MIR_IS_TAIL(in))
 // Has a label as a target (imm); and does the code after it not follow from it?
 #define MIR_BRANCHES(in) ((in)->op == MIR_JZ || (in)->op == MIR_JNZ || (in)->op == MIR_JUMP)
 #define MIR_NO_FALLTHROUGH(in) (MIR_ENDS(in) || (in)->op == MIR_JUMP)
@@ -231,9 +255,14 @@ int mir_next_helper(MirFunc *out);
 int mir_clause_hold(const MirFunc *f);
 int mir_clause_merge(const MirFunc *g, MirFunc *out);
 int mir_clause_release(MirFunc *out);
-// The slots of an instruction from slot `from` up moved to `to` (a frame grown or shrunk: its
-// window moves with it).
-void mir_reframe(MirInst *in, uint32_t from, uint32_t to);
+// For the cache (registry.c): the clause held last as bytes, each function it calls by ref(callee)
+// (*out: malloc'd), and held again from them; the same bytes with each index replaced by its symbol.
+size_t mir_clause_export(uint32_t (*ref)(SymId), uint8_t **out);
+int mir_clause_import(SymId fn, const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t));
+size_t mir_clause_named(const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t), uint8_t **out);
+SymId mir_clause_waiting(SymId fn); // the held clause mir_clause_merge would join fn to (0: none)
+void mir_clause_joined(SymId fn);   // it was, by code put back: it waits no more
+int mir_clause_full(void);          // no more clauses can be held
 
 // Module-level variables live at the bottom of the value stack: how many there are (for the
 // entry, which puts main's frame after them).

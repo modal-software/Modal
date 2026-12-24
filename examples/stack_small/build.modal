@@ -1,0 +1,2 @@
+-- a small stack for a program that recurses: a call that does not fit stops with panic.stack
+stack := 2048

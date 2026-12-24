@@ -16,6 +16,7 @@
 context cx = {.ok = 1};
 Options opt;
 FILE *compile_out, *compile_err;
+int diag_redo;
 int diag_quiet_warnings; // the program is compiled again (main.c): its warnings were reported by the first
 
 // ---- regions ---------------------------------------------------------------------------------
@@ -555,6 +556,70 @@ uint64_t clock_ns(void)
     return (uint64_t)ts.tv_sec * 1000000000u + (uint64_t)ts.tv_nsec;
 }
 
+Span span_now;
+static uint64_t span_ns[SPAN__COUNT], span_from, span_main;
+static uint32_t span_times[SPAN__COUNT];
+static uint64_t span_first_run; // when the program was first entered
+
+Span span_switch(Span to)
+{
+    uint64_t now = clock_ns();
+    Span was = span_now;
+    span_ns[was] += now - span_from;
+    span_from = now;
+    span_now = to;
+    span_times[to]++;
+    if (to == SPAN_RUN && !span_first_run)
+    {
+        span_first_run = now;
+    }
+    return was;
+}
+
+void span_start(uint64_t at)
+{
+    span_main = span_from = at;
+}
+
+// One line each: `span NAME NANOSECONDS TIMES-ENTERED`, then `at NAME MOMENT`, on the system's
+// monotonic clock, which the process that started this one can read too (tools/spans.py).
+void span_print(void)
+{
+    static const char *const names[SPAN__COUNT] = {"driver", "read",  "parse", "check", "vm",     "lower", "optimize", "emit",
+                                                   "cache",  "cc",    "load",  "protect", "thread", "run",   "publish"};
+    span_switch(SPAN_DRIVER);
+    uint64_t end = span_from;
+    for (int i = 0; i < SPAN__COUNT; i++)
+    {
+        fprintf(stderr, "span %s %llu %u\n", names[i], (unsigned long long)span_ns[i], span_times[i]);
+    }
+    fprintf(stderr, "at main %llu\nat program %llu\nat end %llu\n", (unsigned long long)span_main,
+            (unsigned long long)span_first_run, (unsigned long long)end);
+    // what the system counted for this process (Linux; elsewhere there is nothing to read). Its peak
+    // memory is read here because a parent's count of a child starts with the parent's own.
+    static const struct
+    {
+        const char *file, *field, *as;
+    } counts[] = {{"/proc/self/status", "VmHWM:", "peak_kb"}, {"/proc/self/io", "rchar:", "read"}, {"/proc/self/io", "wchar:", "written"}};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++)
+    {
+        FILE *f = fopen(counts[i].file, "r");
+        char line[256];
+        while (f && fgets(line, sizeof(line), f))
+        {
+            size_t n = strlen(counts[i].field);
+            if (strncmp(line, counts[i].field, n) == 0)
+            {
+                fprintf(stderr, "used %s %llu\n", counts[i].as, strtoull(line + n, NULL, 10));
+            }
+        }
+        if (f)
+        {
+            fclose(f);
+        }
+    }
+}
+
 void diag_vat(Unit *u, uint32_t tok, const char *level, const char *fmt, va_list ap)
 {
     diag_vtok(u, TOK(u, tok), level, fmt, ap);
@@ -570,6 +635,13 @@ void diag_tok(Unit *u, const Token *t, const char *level, const char *fmt, ...)
     va_end(ap);
 }
 
+void diag_again(void)
+{
+    diag_redo = DIAG_REDO_LITERALS;
+    cx.errors++;
+    cx.ok = 0;
+}
+
 void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_list ap)
 {
     if (cx.quiet)
@@ -580,6 +652,21 @@ void diag_vtok(Unit *u, const Token *t, const char *level, const char *fmt, va_l
     if (level[0] == 'w' && (!opt.warn || diag_quiet_warnings)) // kept for --warn (and, later, the build's setting)
     {
         cx.warnings++;
+        return;
+    }
+    if (level[0] == 'e' && !cx.errors && opt.put_back)
+    {
+        // With every body checked the reports may say more (where a call is), in their own order:
+        // the program is compiled again with none put back (main.c), and that one reports.
+        uint32_t checked, back;
+        codegen_body_counts(&checked, &back);
+        diag_redo = back != 0;
+    }
+    if (diag_redo)
+    {
+        u->errors += level[0] == 'e';
+        cx.errors += level[0] == 'e';
+        cx.ok = 0;
         return;
     }
 

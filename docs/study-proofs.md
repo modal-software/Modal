@@ -2,7 +2,7 @@
 
 Gerado por `make study MD=docs/study-proofs.md`. Não edite à mão: rode de novo.
 
-Execução: 1944a65, Linux x86_64, backends: gcc, clang, elf.
+Execução: bee852d (compiler modified), Linux x86_64, backends: gcc, clang, elf.
 
 Cada prova roda os programas descritos no estudo com o compilador desta árvore e compara o que o estudo registrou (*esperado*) com o que o compilador fez (*observado*). Tempos são checados só pela razão de crescimento quando a entrada quadruplica; contagens, saídas e tamanhos são checados exatamente. Os programas fixos estão em `src/v2/tests/study/`; as famílias geradas estão em `proofs.py`.
 
@@ -26,19 +26,22 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`cache-warm-linear`](#cache-warm-linear) | §2.1, §6 (etapa B) | confirmada | No build quente, a fase `check` cresce linearmente com o número de arquivos: as chaves saem de uma passada só pelo grafo de imports (componentes de Tarjan, de baixo para cima), e a entrada do cache é achada por índice. Antes, cada chave percorria todos os outros arquivos e cada busca, todas as entradas (no máximo 4.096): 1.023 imports gastavam ~25 ms de `check` com tudo em cache. |
 | [`par-serial`](#par-serial) | §1.6 | confirmada | A referência serial da pipe paralela roda igual nos três caminhos; duas referências alcançam a mesma célula; `par` já é um nome válido de função. |
 | [`callback-producer`](#callback-producer) | §2.4 | confirmada | Um produtor com callback que interrompe o percurso: imprime 4, 9 e a contagem 2. |
-| [`junction`](#junction) | §5.9 | confirmada | A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 974 bytes com registradores e 1.270 com stencils; com um efeito por braço sai `9 1`, depois `4 11`. |
+| [`junction`](#junction) | §5.9 | confirmada | A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 930 bytes com registradores e 1.286 com stencils; com um efeito por braço sai `9 1`, depois `4 11`. |
 | [`reentry`](#reentry) | §5.10 | confirmada | Reentrar no mesmo produtor preserva a captura de cada ativação: outer 97 → inner 105 → outer 98 → inner 105. |
 | [`method-receiver`](#method-receiver) | §5.11 (consolidação) | confirmada | Uma struct global é um bloco com o layout da struct e tem endereço em todos os backends: um método altera a global ou o campo de uma struct local que o chama, inlinado ou não, e um método que também usa a global pelo nome vê as duas escritas (111). `&g.corner` alcança a própria global. Antes, o nativo guardava um slot por campo, sem endereço: o método recebia uma cópia, as escritas se perdiam e um método grande demais para inline terminava em segfault. |
-| [`native-sizes`](#native-sizes) | §5.7 | confirmada | Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três executáveis concordam; só `loops` diverge da fixture. |
+| [`native-sizes`](#native-sizes) | §5.7 | confirmada | Tamanho do ELF completo de quatro exemplos com registradores e com stencils. Os três executáveis concordam com a saída esperada. |
 | [`effect-card`](#effect-card) | §2.1, §6 (etapa C) | confirmada | Cada função e cada especialização tem uma ficha de efeitos (imprime, dispositivo, global mutável, erro, para o programa, aloca), calculada sempre. Em cada exemplo, o que C, ELF e VM observam está na ficha. |
 | [`effect-limit`](#effect-limit) | §2.1, §6 (etapa C: C2, C3) | confirmada | Um build.modal ao lado da entrada, em Modal, declara o limite de efeitos de um domínio (`build.domain("net").allow("prints")`). Uma chamada de fora do domínio a uma função cuja ficha tem um efeito fora do limite é erro, no limite, com a cadeia até o efeito. Sem limite, nada quebra e o `--audit` mostra o que o domínio traz. Nada do build.modal vai para o binário. |
 | [`build-settings`](#build-settings) | §6 (etapa C: C2) | confirmada | As configurações do build (orçamentos, pilha, saída, mapa de memória, orçamentos de comptime) saem do mod.modal para o build.modal, como valores calculados em Modal. O mod.modal que traz uma delas é recusado com a indicação de onde ela vai. |
 | [`optional-result`](#optional-result) | §6 (uniões gerais: U1) | confirmada | Um resultado `F, nil` diz que a função dá um valor ou nada. `return nil` é o lado nil; onde a função é chamada, um estágio toma os lados (`u64:`, `nil:`, `_:`) e o nil tem de ser tomado; `return find(k)` passa os dois lados adiante. Mesma saída em GCC, Clang, ELF (registradores e stencils) e na VM de compilação; o nil esquecido é erro de compilação. |
 | [`cache-body-product`](#cache-body-product) | §3.3, §6 (etapa F: F1) | confirmada | O cache guarda por produto: a chave de um arquivo cobre as declarações do que ele importa, e a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas (dos seus corpos e dos valores de módulo do que importa). Editar um corpo que nenhum cliente alcança deixa o cliente em cache; editar um corpo alcançado, direto, por outra função ou por um valor de módulo, faz checar de novo e achar o erro. Antes, qualquer edição na dependência checava o cliente de novo. |
 | [`cache-relocate-size`](#cache-relocate-size) | §6 (etapa F: F3, F4) | confirmada | O cache não guarda caminhos absolutos: um projeto copiado para outra pasta junto com o seu `.modal-cache` continua acertando. O cache tem tamanho máximo de 50 MB: ao salvar, se os arquivos da pasta passam disso, saem os usados há mais tempo, e o do programa fica. Entradas de arquivos que o programa não carrega mais saem do seu arquivo de cache. |
-| [`cache-code`](#cache-code) | §5.3, §6 (etapa F: F2) | confirmada | Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo. |
-| [`cache-comptime`](#cache-comptime) | §5.3, §6 (etapa F: F1) | confirmada | Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de novo; um valor feito do número de um tipo (`typeof(T).id`) também não. |
-| [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam. |
+| [`cache-code`](#cache-code) | §5.3, §6 (etapa F: F2) | confirmada | Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Especializações com tipos, comprimentos e callbacks nomeados têm produtos distintos mesmo quando muda a ordem das chamadas. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo. |
+| [`cache-publish`](#cache-publish) | §5.12 (START-02) | confirmada | Um build com `--cache` que reaproveita tudo não regrava o arquivo: o grafo de chamadas tem uma soma, gravada no fim, e quando ela, as entradas e os produtos são os mesmos não há o que publicar. O arquivo continua renovando a data de uso. Na sequência A, A, B, C, A, com uma dependência que muda sem mudar os bytes de máquina e com uma chamada trocada por outra igual, cada executável é o de um build sem cache, e a edição seguinte à repetição pulada ainda é vista. Dois builds ao mesmo tempo e um build morto no meio deixam um arquivo que serve. |
+| [`cache-program`](#cache-program) | §5.12 (START-03) | confirmada | Um build com `--cache` e `-o` igual ao anterior não faz nada: o cache guarda, antes dos produtos, o que o build leu (cada arquivo com a soma do que tinha, cada caminho procurado e não achado), a linha de comando, o compilador e o ambiente, e o executável pela soma do que o build escreveu. Basta conferir isso e o executável no disco. Qualquer diferença, ou um build que imprimiu algo além da última linha (aviso, saída de uma avaliação, erro), e o build é feito inteiro. Em cada passo o executável, a saída e o status são os de um build sem cache. Dois builds de programas diferentes ao mesmo tempo no mesmo `-o` não deixam o build seguinte aceitar o executável do outro. |
+| [`cache-comptime`](#cache-comptime) | §5.3, §6 (etapa F: F1) | confirmada | Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. A saída acompanha o valor. O número de um tipo (`typeof(T).id`) continua fora do cache. |
+| [`cache-output`](#cache-output) | §4.2, §5.3 (CACHE-01) | confirmada | Uma checagem que pula arquivos reproduz os bytes de comptime na ordem da avaliação. Um build nativo reaproveita a saída de valores persistíveis. A tentativa abandonada da VM não imprime, e a tentativa final imprime uma vez, inclusive em caso de erro. |
+| [`cache-measure`](#cache-measure) | §6 (etapa F: F5) | confirmada | Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova num arquivo da std, todos os que o carregam. |
 | [`type-each`](#type-each) | §4.3, §6 (etapa E: E2) | confirmada | `type.each(point, F: regra)` no nível de módulo é uma struct com os campos de `point`, na ordem, com os nomes e a mutabilidade deles; o tipo de cada um é o corpo da regra com F no lugar do tipo do campo (aqui `F`, `u64` e `[]u8`; `F: [N]F`, a prova `array-field`). Funciona com `point` de outro arquivo, por um nome importado, e sobre outra struct feita assim; um método se prende à struct feita. Mesma saída em GCC, Clang e ELF (registradores e stencils). Um campo imutável continua imutável; sobre algo que não é struct, sobre um bloco de registradores e dentro de um corpo é erro. Com `--cache`, tirar um campo de `point` faz o arquivo da ligação checar de novo e achar o erro. |
 | [`array-field`](#array-field) | §4.3, §6 (etapa E: E2) | confirmada | Um campo array numa struct roda nos backends: ler e escrever `g.x[i]` (por `*grid`, por `self` e numa variável de módulo também), um array de structs como campo (`g.ps[i].y`), um campo array dentro de outro campo, o literal que recebe um array (de um local, de um parâmetro, de uma chamada, de outro campo), a struct passada e devolvida por valor e o campo como valor (ligado, devolvido, passado, `.len`). O exemplo da decisão E2, `type.each(point, F: [1024]F)`, roda. Mesma saída em GCC, Clang e ELF (registradores e stencils). Antes, ler o campo era recusado nos backends e escrever nele, na checagem; um campo imutável continua imutável. |
 | [`sys-call`](#sys-call) | §2.1, §6 (etapa G: G5, o pré-requisito) | confirmada | Código Modal faz uma chamada de sistema do Linux: `call := import("std").sys.call`, `call(n, a, ...)` com até seis argumentos (números, referências, `[]u8`) e um i64 de volta (negativo: -errno). `write`, `getpid`, um `close` que falha, um `pipe` que o sistema escreve por `&fds` e um `read` para `&buf` dão a mesma saída em GCC, Clang, ELF e stencils, sem a biblioteca C; o que o programa imprimiu antes sai antes. A ficha diz `system`; um limite de domínio sem `allow("system")` a recusa. Não roda em compilação, nem num ramo de garfo, nem num alvo que não é Linux. |
@@ -51,6 +54,11 @@ Cada prova roda os programas descritos no estudo com o compilador desta árvore 
 | [`fork-struct`](#fork-struct) | §1.6, §6 (etapa G: G7, G4, G6) | confirmada | O garfo em struct, `bytes.resumo{ primeiro, ultimo: ultimo }`: cada campo é um estágio do valor (um nome sozinho é a função que recebe o valor, outra expressão é calculada como escrita), e o resultado é a struct. O primeiro passo roda em série, na ordem do código, e dá a saída da referência serial (`par16.modal`) em GCC, Clang e ELF (registradores e stencils); `nome:` dentro do garfo é campo. Um nome que é método do valor (`self: T`) é esse método sobre o valor. Sem o tipo (`text.{ size, first }`), o garfo faz a struct do lugar para onde vai: o tipo da declaração, do resultado, da atribuição ou do campo. Sem tipo conhecido, com um tipo que não é struct, ou sobre algo que não é um nome, é erro. |
 | [`fork-reads`](#fork-reads) | §1.6, §6 (etapa G: G1) | confirmada | Os ramos de um garfo só leem o que compartilham. O checker anota, para cada função, os parâmetros pelos quais ela escreve memória de quem a chamou (um campo de `self`, um elemento ou campo atrás de um ponteiro), também pelas funções que ela chama e pelos locais que apontam para o mesmo lugar, e as variáveis de módulo que ela escreve. Um ramo que escreve no valor do garfo, ou numa variável de módulo, é erro, com o lugar da escrita. Ler (o ponteiro, uma variável de módulo) e escrever na própria cópia (um parâmetro por valor) continuam valendo. Com `--cache`, o erro aparece igual nas execuções quentes: o corpo de um arquivo que o cache pulou é checado quando um ramo o alcança. |
 | [`cache-late-errors`](#cache-late-errors) | §2.1, §6 (etapa F: F1) | confirmada | Um erro que o checker só acha depois de checar todos os corpos (um `if e` que não toma todo o conjunto de erros da chamada, um garfo cujo ramo escreve) aparece também na segunda execução com `--cache`. Antes, o arquivo era guardado como limpo antes desse erro, e a execução quente dizia `ok`. |
+| [`cache-cards`](#cache-cards) | §2.1, §6 (etapas C e F: CACHE-02) | confirmada | Com `--cache`, a ficha de cada função de um arquivo pulado (o que ela faz, os erros que dá, o que escreve, guarda e devolve, e suas chamadas) fica no cache, uma por especialização. O limite do `build.modal`, um `if e` e um empréstimo são conferidos contra ela. Mudar um corpo de leitura para escrita, parada, erro novo ou guarda do parâmetro dá o mesmo erro, no mesmo lugar, de uma execução sem cache, com os outros arquivos pulados. Um valor do `build.modal` calculado por função de outro arquivo entra na chave. |
+| [`cache-bodies`](#cache-bodies) | §5.3, §6 (etapa F: CACHE-03) | confirmada | No build nativo com `--cache`, o corpo de uma função cujo produto vale não é lido: sua ficha e seu código são repostos, e o checker não passa por ele (`--stats` conta os corpos checados e os repostos). Depois de editar um corpo, deslocar linhas ou mover a pasta, o executável, o mapa de traps, o status e os diagnósticos são iguais aos de um build sem cache. Um erro faz o programa ser compilado de novo com todos os corpos checados, e o cache fica como estava. |
+| [`cache-made`](#cache-made) | §5.3, §6 (etapa F: CACHE-04) | confirmada | No build nativo com `--cache`, uma função que usa uma struct feita por função de tipo (`vec([]u8)`) ou uma união sem nome, e uma função escrita por cláusulas, também são repostas. A struct é pedida de novo pela função de tipo e pelos tipos dados, e não pela ordem em que foi feita. Uma cláusula editada é juntada de novo com a seguinte. O executável, o mapa de traps e os erros são os de um build sem cache. |
+| [`cache-literals`](#cache-literals) | §5.3, §6 (etapa F: CACHE-04) | confirmada | No build nativo com `--cache`, uma função com literais de função volta do cache com eles e com o que foi especializado para eles. O nome do literal é a função que o contém e a ordem dele nela. A função e o que foi feito para os literais dela voltam juntos; se uma parte não vale mais (o número de uma guarda mudou), o programa é compilado de novo com os corpos que têm literais lidos, e os outros repostos. Uma função de uma linha com literal é sempre lida. O executável, o mapa de traps e os erros são os de um build sem cache. |
+| [`cache-traps`](#cache-traps) | §5.3, §6 (etapa F: CACHE-04) | confirmada | Uma função com mais de 64 guardas, reposta do cache, tem todas no mapa `.traps`. |
 
 <a id="stages"></a>
 
@@ -149,10 +157,10 @@ Reproduzir: `make study P=arms-quadratic`
 |---|---|---|---|
 | pico de nós, lista, 4096 braços | — | 1055 KB | info |
 | pico de nós, lista, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, lista, 4096/1024 | <= 8x | 4.0x | ok |
+| fase parse, lista, 4096/1024 | <= 8x | 3.9x | ok |
 | pico de nós, cadeia, 4096 braços | — | 1119 KB | info |
 | pico de nós, cadeia, 4096/1024 | <= 5x | 4.4x | ok |
-| fase parse, cadeia, 4096/1024 | <= 8x | 1.8x | ok |
+| fase parse, cadeia, 4096/1024 | <= 8x | 3.1x | ok |
 | 300 braços, lista, gcc | 3 | 3 | ok |
 | 300 braços, lista, clang | 3 | 3 | ok |
 | 300 braços, lista, elf | 3 | 3 | ok |
@@ -247,13 +255,13 @@ Reproduzir: `make study P=unit-ceiling`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | 70.000 imports: status | 0 | 0 | ok |
-| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-3ffgl51u/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
+| 70.000 imports: arquivos | 70001 files | ok: /tmp/modal-study-n41ch68k/imports70000/main.modal: 70001 files, 140002 declarations, 3 invocations and 70002 names resolved  | ok |
 | 70.000 imports, C | 70000 3 | 70000 3 | ok |
 | 70.000 imports, elf | 70000 3 | 70000 3 | ok |
 | 70.000 pastas (um domínio cada), C | 70000 3 | 70000 3 | ok |
 | uma cadeia de 20.000 imports, C | 2 | 2 | ok |
-| fase link, 4.081 arquivos | — | 11.618 ms | info |
-| fase link, 4.080/1.020 imports | <= 6x | 4.2x | ok |
+| fase link, 4.081 arquivos | — | 9.471 ms | info |
+| fase link, 4.080/1.020 imports | <= 6x | 4.0x | ok |
 
 <a id="vm-descriptors"></a>
 
@@ -305,11 +313,11 @@ Reproduzir: `make study P=interner-lengths`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| fase check, mesmo comprimento, 4096 structs | — | 0.430 ms | info |
-| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.9x | ok |
-| fase check, comprimentos distintos, 4096 structs | — | 0.696 ms | info |
-| fase check, comprimentos distintos, 4096/1024 | <= 8x | 5.3x | ok |
-| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.6x | ok |
+| fase check, mesmo comprimento, 4096 structs | — | 0.662 ms | info |
+| fase check, mesmo comprimento, 4096/1024 | <= 8x | 4.4x | ok |
+| fase check, comprimentos distintos, 4096 structs | — | 0.998 ms | info |
+| fase check, comprimentos distintos, 4096/1024 | <= 8x | 4.8x | ok |
+| fase check com 4096 structs, distintos/mesmo comprimento | <= 3x | 1.5x | ok |
 
 <a id="cache-kinds"></a>
 
@@ -337,7 +345,7 @@ Reproduzir: `make study P=cache-stale-comptime`
 |---|---|---|---|
 | antes da edição, cache frio: status | 0 | 0 | ok |
 | sem edição, cache quente: status | 0 | 0 | ok |
-| sem edição, cache quente: fase check frio/quente | >= 10x | 42.7x | ok |
+| sem edição, cache quente: fase check frio/quente | >= 10x | 44.0x | ok |
 | depois da edição, cache quente: status | 1 | 1 | ok |
 | depois da edição, cache quente: erro | 'k' divides by zero | 'v' cannot be computed by the compiler: 'k' divides by zero | ok |
 | depois da edição, sem cache: status | 1 | 1 | ok |
@@ -356,14 +364,14 @@ Reproduzir: `make study P=cache-unrelated-edit`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| check frio | — | 3.286 ms | info |
+| check frio | — | 3.349 ms | info |
 | light editado: status | 0 | 0 | ok |
-| check depois de editar light | — | 0.235 ms | info |
-| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 14.0x | ok |
-| light editado: o cache volta a acertar | >= 5x | 50.6x | ok |
+| check depois de editar light | — | 0.195 ms | info |
+| light editado: check frio/depois da edição (heavy fica em cache) | >= 5x | 17.2x | ok |
+| light editado: o cache volta a acertar | >= 5x | 41.9x | ok |
 | y (num ciclo com x) editado: status | 0 | 0 | ok |
-| y editado: check frio/depois da edição | >= 5x | 14.3x | ok |
-| y editado: o cache volta a acertar | >= 5x | 50.6x | ok |
+| y editado: check frio/depois da edição | >= 5x | 7.9x | ok |
+| y editado: o cache volta a acertar | >= 5x | 52.3x | ok |
 | mod.modal com implicit_self: status | 0 | 0 | ok |
 | implicit_self desligado no mod.modal, cache quente: status | 1 | 1 | ok |
 
@@ -377,9 +385,9 @@ Reproduzir: `make study P=cache-warm-linear`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| check quente, 1101 arquivos | — | 0.363 ms | info |
-| check quente, 4401 arquivos | — | 1.482 ms | info |
-| check quente, 4400/1100 arquivos | <= 6x | 4.1x | ok |
+| check quente, 1101 arquivos | — | 0.319 ms | info |
+| check quente, 4401 arquivos | — | 1.526 ms | info |
+| check quente, 4400/1100 arquivos | <= 6x | 4.8x | ok |
 
 <a id="par-serial"></a>
 
@@ -413,7 +421,7 @@ Reproduzir: `make study P=callback-producer`
 
 ## `junction` (§5.9): confirmada
 
-A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 974 bytes com registradores e 1.270 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.
+A junção de `choose` dá `9 4` em todos os caminhos; o ELF tem 930 bytes com registradores e 1.286 com stencils; com um efeito por braço sai `9 1`, depois `4 11`.
 
 Reproduzir: `make study P=junction`
 
@@ -427,8 +435,8 @@ Reproduzir: `make study P=junction`
 | visits.modal, clang | 9 1 4 11 | 9 1 4 11 | ok |
 | visits.modal, elf | 9 1 4 11 | 9 1 4 11 | ok |
 | visits.modal, elf stencils | 9 1 4 11 | 9 1 4 11 | ok |
-| bytes do ELF, registradores | 974 | 974 | ok |
-| bytes do ELF, stencils | 1270 | 1270 | ok |
+| bytes do ELF, registradores | 930 | 930 | ok |
+| bytes do ELF, stencils | 1286 | 1286 | ok |
 
 <a id="reentry"></a>
 
@@ -477,30 +485,30 @@ Reproduzir: `make study P=method-receiver`
 
 ## `native-sizes` (§5.7): confirmada
 
-Tamanho do ELF completo de quatro exemplos, com registradores e com stencils; os três executáveis concordam; só `loops` diverge da fixture.
+Tamanho do ELF completo de quatro exemplos com registradores e com stencils. Os três executáveis concordam com a saída esperada.
 
 Reproduzir: `make study P=native-sizes`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| generic_loop, bytes registradores | 826 | 826 | ok |
-| generic_loop, bytes stencils | 962 | 962 | ok |
+| generic_loop, bytes registradores | 850 | 850 | ok |
+| generic_loop, bytes stencils | 1042 | 1042 | ok |
 | generic_loop, bytes C (gcc -O2, depende da toolchain) | — | 16224 | info |
 | generic_loop, executáveis concordam | sim | sim | ok |
 | generic_loop, saída igual à fixture | sim | sim | ok |
-| loops, bytes registradores | 1510 | 1510 | ok |
-| loops, bytes stencils | 2110 | 2110 | ok |
+| loops, bytes registradores | 1398 | 1398 | ok |
+| loops, bytes stencils | 1902 | 1902 | ok |
 | loops, bytes C (gcc -O2, depende da toolchain) | — | 16192 | info |
 | loops, executáveis concordam | sim | sim | ok |
-| loops, saída igual à fixture | não | não | ok |
-| map_fold, bytes registradores | 3270 | 3270 | ok |
-| map_fold, bytes stencils | 6070 | 6070 | ok |
-| map_fold, bytes C (gcc -O2, depende da toolchain) | — | 16400 | info |
+| loops, saída igual à fixture | sim | sim | ok |
+| map_fold, bytes registradores | 2662 | 2662 | ok |
+| map_fold, bytes stencils | 5306 | 5306 | ok |
+| map_fold, bytes C (gcc -O2, depende da toolchain) | — | 16632 | info |
 | map_fold, executáveis concordam | sim | sim | ok |
 | map_fold, saída igual à fixture | sim | sim | ok |
-| matching, bytes registradores | 4970 | 4970 | ok |
-| matching, bytes stencils | 8074 | 8074 | ok |
-| matching, bytes C (gcc -O2, depende da toolchain) | — | 20416 | info |
+| matching, bytes registradores | 4622 | 4622 | ok |
+| matching, bytes stencils | 7774 | 7774 | ok |
+| matching, bytes C (gcc -O2, depende da toolchain) | — | 20408 | info |
 | matching, executáveis concordam | sim | sim | ok |
 | matching, saída igual à fixture | sim | sim | ok |
 
@@ -588,7 +596,7 @@ Reproduzir: `make study P=effect-card`
 | panic por braço: elf stencils para, e a ficha diz | stops | prints, stops | ok |
 | panic por cláusula: ficha de main | stops | prints, stops | ok |
 | device: ficha de send | device | device | ok |
-| execuções de examples/run comparadas | >= 100 | 416.0 | ok |
+| execuções de examples/run comparadas | >= 100 | 516.0 | ok |
 | execuções em que main faz algo fora da ficha | — | — | ok |
 
 <a id="effect-limit"></a>
@@ -631,7 +639,7 @@ Reproduzir: `make study P=build-settings`
 | sem build.modal, o padrão, clang | — | — | ok |
 | sem build.modal, o padrão, elf | — | — | ok |
 | no mod.modal, recusado | mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ./mod.modal:1:1: 'max_ram' is the build's, not the domain's: write it in build.modal, beside the entry file | ok |
-| um nome que não é configuração do build | build.modal:1:1: 'max_rom' is neither a setting of the build | build.modal:1:1: 'max_rom' is neither a setting of the build (max_code, max_ram, stack, output_buffer, comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size), a limit (build.domain(...)) nor a folder read (build.read(...)); a value used to compute them is written as a function | ok |
+| um nome que não é configuração do build | build.modal:1:1: 'max_rom' is neither a setting of the build | build.modal:1:1: 'max_rom' is neither a setting of the build (max_code, max_ram, stack, output_buffer, fork_message, comptime_steps, comptime_depth, flash_origin, flash_size, ram_origin, ram_size), a limit (build.domain(...)) nor a folder read (build.read(...)); a value used to compute them is written as a function | ok |
 | max_code calculado, no nativo | over max_code = 20 (build.modal) |  error [main.modal:2:1]: the program's code is 58 bytes, over max_code = 20 (build.modal)    2 \| main(): u8 {      \| ^  1 error  | ok |
 
 <a id="optional-result"></a>
@@ -664,9 +672,9 @@ Reproduzir: `make study P=cache-body-product`
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| quente, sem edição: check frio/quente | >= 5x | 33.3x | ok |
+| quente, sem edição: check frio/quente | >= 5x | 54.7x | ok |
 | corpo que main não alcança editado: status | 0 | 0 | ok |
-| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 12.2x | ok |
+| corpo que main não alcança editado: main fica em cache (frio/depois) | >= 5x | 15.3x | ok |
 | corpo alcançado por outra função (used -> helper) editado: status | 1 | 1 | ok |
 | used -> helper: o erro aparece | divides by zero | 'v' cannot be computed by the compiler: 'helper' divides by zero | ok |
 | de volta: status | 0 | 0 | ok |
@@ -694,7 +702,7 @@ Reproduzir: `make study P=cache-relocate-size`
 
 ## `cache-code` (§5.3, §6 (etapa F: F2)): confirmada
 
-Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo.
+Com `--cache` e `-o` (ou `--run`) no backend nativo, o código de máquina de cada função é um produto no mesmo arquivo `.cache` do programa, com a chave `codegen(função, alvo, perfil)`: a função, o que ela alcança no grafo de chamadas e o build. Cada produto traz também o que a função perguntou ao programa inteiro (slot de global, código de trap, valor de constante, número de erro, layout, corpo inline) e só é usado se cada pergunta der a mesma resposta. Especializações com tipos, comprimentos e callbacks nomeados têm produtos distintos mesmo quando muda a ordem das chamadas. Quente, nenhuma função passa pelo lowering, pelo otimizador nem pela emissão, e o executável é idêntico, byte a byte, ao de um build sem cache. Editar o corpo de uma função gera de novo só ela e quem a alcança. Linhas deslocadas e um erro novo no topo continuam dando o executável de um build sem cache. Um arquivo danificado ou cortado só custa gerar de novo.
 
 Reproduzir: `make study P=cache-code`
 
@@ -719,55 +727,188 @@ Reproduzir: `make study P=cache-code`
 | danificado: o executável é idêntico ao de um build sem cache | True | True | ok |
 | cortado: status | 0 | 0 | ok |
 | cortado: o executável é idêntico ao de um build sem cache | True | True | ok |
-| dobra: a chamada é calculada pelo compilador | 1 calls computed by the compiler | memory    code 74 B, ram 64 B: value stack 0 B (0 slots, exact), output 0 B, 0 nested calls 0 B, runtime 0 B, entry 64 B functions 3 with registers, 0 folded into an identical one, 1 calls computed by the compiler files 2  source 1211 B  tokens 39  nodes kept 19  symbols 5 code cache: 0 functions reused, 2 generated and kept, 0 generated (not kept) value cache: 0 module values reused, 0 computed and kept, 0 computed (not kept) memory: 93.8 KB in use, 100.0 KB taken from the system at peak   arena              43.9 KB peak       40.0 KB resident   tokens             15.3 KB peak        8.0 KB resident   nodes              20.1 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               2.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                1.0 KB peak  in the shared page   mir                 5.0 KB peak        8.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       12.0 KB resident ok: main.modal -> a (backend native)  | ok |
+| dobra: a chamada é calculada pelo compilador | 1 calls computed by the compiler | memory    code 74 B, ram 64 B: value stack 0 B (0 slots, exact), output 0 B, 0 nested calls 0 B, runtime 0 B, entry 64 B functions 3 with registers, 0 folded into an identical one, 1 calls computed by the compiler files 2  source 1211 B  tokens 41  nodes kept 19  symbols 5 code cache: 0 functions reused, 2 generated and kept, 0 generated (not kept) check: 3 function bodies checked, 0 put back without being read value cache: 0 module values reused, 0 computed and kept, 0 computed (not kept) memory: 93.9 KB in use, 100.0 KB taken from the system at peak   arena              44.0 KB peak       40.0 KB resident   tokens             15.3 KB peak        8.0 KB resident   nodes              20.1 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               2.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                0.5 KB peak  in the shared page   mir                 5.6 KB peak        8.0 KB resident   fn ranges           3.5 KB peak        4.0 KB resident   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       12.0 KB resident ok: main.modal -> a (backend native)  | ok |
 | dobra: corpo da chamada editado, o executável é o de um build sem cache | True | True | ok |
-| structs: quente, nenhuma função gerada de novo | 0 generated and kept | memory    code 5434 B, ram 1024 B: value stack 184 B (23 slots, exact), output 488 B, 1 nested calls 32 B, runtime 224 B, entry 80 B functions 5 with registers, 0 folded into an identical one, 0 calls computed by the compiler files 1  source 1371 B  tokens 183  nodes kept 100  symbols 17 code cache: 4 functions reused, 0 generated and kept, 0 generated (not kept) value cache: 3 module values reused, 0 computed and kept, 0 computed (not kept) memory: 73.3 KB in use, 112.0 KB taken from the system at peak   arena              26.9 KB peak       28.0 KB resident   tokens              8.5 KB peak        8.0 KB resident   nodes              10.0 KB peak        4.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                8.3 KB peak        8.0 KB resident   mir                23.6 KB peak       24.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   calls               1.0 KB peak  in the shared page   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       16.0 KB resident ok: p.modal -> b (backend native)  | ok |
+| structs: quente, nenhuma função gerada de novo | 0 generated and kept | memory    code 5274 B, ram 1040 B: value stack 184 B (23 slots, exact), output 488 B, 1 nested calls 32 B, runtime 224 B, entry 96 B functions 5 with registers, 0 folded into an identical one, 0 calls computed by the compiler files 1  source 1371 B  tokens 184  nodes kept 100  symbols 17 code cache: 4 functions reused, 0 generated and kept, 0 generated (not kept) check: 1 function bodies checked, 4 put back without being read value cache: 3 module values reused, 0 computed and kept, 0 computed (not kept) memory: 72.7 KB in use, 124.0 KB taken from the system at peak   arena              32.5 KB peak       36.0 KB resident   tokens              8.5 KB peak        8.0 KB resident   nodes              10.0 KB peak        4.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                6.5 KB peak        8.0 KB resident   mir                25.4 KB peak       28.0 KB resident   fn ranges           3.5 KB peak        4.0 KB resident   calls               1.0 KB peak  in the shared page   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       16.0 KB resident ok: p.modal -> b (backend native)  | ok |
+| especializações: build frio | 0 | 0 | ok |
+| quente: tipos, comprimentos e callbacks reutilizados | True | True | ok |
+| quente: binário das especializações idêntico ao sem cache | True | True | ok |
+| ordem inversa: tipos, comprimentos e callbacks reutilizados | True | True | ok |
+| ordem inversa: binário das especializações idêntico ao sem cache | True | True | ok |
+| corpo editado: recompila | True | True | ok |
+| corpo editado: binário das especializações idêntico ao sem cache | True | True | ok |
+| callback editado: recompila | True | True | ok |
+| callback editado: binário das especializações idêntico ao sem cache | True | True | ok |
+
+<a id="cache-publish"></a>
+
+## `cache-publish` (§5.12 (START-02)): confirmada
+
+Um build com `--cache` que reaproveita tudo não regrava o arquivo: o grafo de chamadas tem uma soma, gravada no fim, e quando ela, as entradas e os produtos são os mesmos não há o que publicar. O arquivo continua renovando a data de uso. Na sequência A, A, B, C, A, com uma dependência que muda sem mudar os bytes de máquina e com uma chamada trocada por outra igual, cada executável é o de um build sem cache, e a edição seguinte à repetição pulada ainda é vista. Dois builds ao mesmo tempo e um build morto no meio deixam um arquivo que serve.
+
+Reproduzir: `make study P=cache-publish`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| A: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| A de novo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| A de novo: nenhuma função gerada | 0 | 0 | ok |
+| A de novo: o arquivo não é substituído | True | True | ok |
+| B: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| B (a folha muda): funções geradas | >= 2 | 2.0 | ok |
+| B: o arquivo é substituído | True | True | ok |
+| B de novo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| B de novo: o arquivo não é substituído | True | True | ok |
+| C (a mesma conta por outra função): o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| C com a folha escrita de outro modo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| C de novo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| D (a folha que ninguém alcança muda): o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| E (a chamada volta): o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| A no fim: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| A no fim, de novo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| A no fim, de novo: nenhuma função gerada | 0 | 0 | ok |
+| depois de dois builds ao mesmo tempo: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| dois builds ao mesmo tempo: nenhuma função gerada depois | 0 | 0 | ok |
+| depois de builds mortos no meio: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| e mais uma vez: o executável é o de um build sem cache | (0, True) | (0, True) | ok |
+| depois de builds mortos, de novo: nenhuma função gerada | 0 | 0 | ok |
+
+<a id="cache-program"></a>
+
+## `cache-program` (§5.12 (START-03)): confirmada
+
+Um build com `--cache` e `-o` igual ao anterior não faz nada: o cache guarda, antes dos produtos, o que o build leu (cada arquivo com a soma do que tinha, cada caminho procurado e não achado), a linha de comando, o compilador e o ambiente, e o executável pela soma do que o build escreveu. Basta conferir isso e o executável no disco. Qualquer diferença, ou um build que imprimiu algo além da última linha (aviso, saída de uma avaliação, erro), e o build é feito inteiro. Em cada passo o executável, a saída e o status são os de um build sem cache. Dois builds de programas diferentes ao mesmo tempo no mesmo `-o` não deixam o build seguinte aceitar o executável do outro.
+
+Reproduzir: `make study P=cache-program`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| primeiro build: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| e de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| dependência editada: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| dependência com outra data e os mesmos bytes: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| executável apagado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| executável alterado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| executável sem permissão de execução: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| outro -o: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| outra opção (--eager): (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| o -o de antes: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| MODAL_REGS=0: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo com ele: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| sem ele: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| build que confere o cache (MODAL_CACHE_VERIFY): (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| import achado na pasta de cima: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| aparece um lib.modal mais perto: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| ele some: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| impressão em compile-time: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: imprime de novo: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| aviso com --warn: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: avisa de novo: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| aviso só contado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| erro: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: o mesmo erro: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| embed: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| arquivo lido por embed editado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| build.modal editado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| registro danificado: (pulado, igual a um build sem cache) | (False, True) | (False, True) | ok |
+| de novo: (pulado, igual a um build sem cache) | (True, True) | (True, True) | ok |
+| dois programas no mesmo -o ao mesmo tempo, 10 vezes: executáveis errados depois | 0 | 0 | ok |
+| 2.000 funções: repetição pulada contra a que reaproveita cada função | >= 3x | 13.5x | ok |
 
 <a id="cache-comptime"></a>
 
 ## `cache-comptime` (§5.3, §6 (etapa F: F1)): confirmada
 
-Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. Uma avaliação que imprime não é guardada e imprime de novo; um valor feito do número de um tipo (`typeof(T).id`) também não.
+Com `--cache` e `-o`, um valor de módulo calculado em compile-time é o produto `comptime(declaração)` no mesmo `.cache`: o valor, o log do que a avaliação perguntou ao programa e os corpos que ela deixou para inline. Quente, a avaliação não roda. A chave do código de máquina de uma função leva os valores que ela pode ler, e não o que os calculou (corte antecipado): editar o corpo da função que calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada. Um valor novo dá o executável de um build sem cache. A saída acompanha o valor. O número de um tipo (`typeof(T).id`) continua fora do cache.
 
 Reproduzir: `make study P=cache-comptime`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
 | frio: status | 0 | 0 | ok |
-| frio: limit calculado e guardado; o print não | (0, 1, 1) | (0, 1, 1) | ok |
-| quente: limit reaproveitado, o print calculado de novo | (1, 0, 1) | (1, 0, 1) | ok |
-| quente: o print de compile-time sai de novo | computing at compile time | computing at compile time memory    code 78 B, ram 64 B: value stack 0 B (0 slots, exact), output 0 B, 0 nested calls 0 B, runtime 0 B, entry 64 B functions 6 with registers, 0 folded into an identical one, 0 calls computed by the compiler files 2  source 404 B  tokens 96  nodes kept 59  symbols 10 code cache: 3 functions reused, 0 generated and kept, 2 generated (not kept) value cache: 1 module values reused, 0 computed and kept, 1 computed (not kept) memory: 45.3 KB in use, 72.0 KB taken from the system at peak   arena              21.1 KB peak       20.0 KB resident   tokens              4.2 KB peak        4.0 KB resident   nodes               5.0 KB peak        4.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   code                0.5 KB peak  in the shared page   mir                 3.2 KB peak        4.0 KB resident   fn ranges           3.0 KB peak        4.0 KB resident   calls               1.0 KB peak  in the shared page   runtime calls       1.0 KB peak  in the shared page   lib calls           1.0 KB peak  in the shared page   branches            1.0 KB peak  in the shared page   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size       16.0 KB resident ok: main.modal -> warm (backend native)  | ok |
+| frio, limit e print guardados | (0, 2, 0) | (0, 2, 0) | ok |
+| quente, limit e print reaproveitados | (2, 0, 0) | (2, 0, 0) | ok |
+| quente, uma única impressão | 1 | 1 | ok |
 | quente: nenhuma função gerada de novo | 0 | 0 | ok |
-| build frio | — | 10.6 ms | info |
-| build quente (a avaliação não roda) | — | 1.2 ms | info |
+| build frio | — | 23.3 ms | info |
+| build quente (a avaliação não roda) | — | 1.6 ms | info |
 | quente: o executável é idêntico ao de um build sem cache | True | True | ok |
+| MODAL_CACHE_VERIFY=1, uma única impressão | 1 | 1 | ok |
 | MODAL_CACHE_VERIFY=1: nenhuma diferença | False | False | ok |
-| corpo editado, mesmo valor: limit calculado de novo | (0, 1, 1) | (0, 1, 1) | ok |
+| corpo editado, mesmo valor, módulo recalculado | (0, 2, 0) | (0, 2, 0) | ok |
 | corpo editado, mesmo valor: só heavy é gerada de novo | 1 | 1 | ok |
 | corpo editado, mesmo valor: o executável é o de um build sem cache | True | True | ok |
 | valor novo: o executável é o de um build sem cache | True | True | ok |
 | valor novo: a saída muda | True | True | ok |
 | typeof(T).id: quente, o executável é o de um build sem cache | True | True | ok |
 
+<a id="cache-output"></a>
+
+## `cache-output` (§4.2, §5.3 (CACHE-01)): confirmada
+
+Uma checagem que pula arquivos reproduz os bytes de comptime na ordem da avaliação. Um build nativo reaproveita a saída de valores persistíveis. A tentativa abandonada da VM não imprime, e a tentativa final imprime uma vez, inclusive em caso de erro.
+
+Reproduzir: `make study P=cache-output`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| checagem, limpo | True | True | ok |
+| checagem, frio | True | True | ok |
+| checagem, quente | True | True | ok |
+| --backend native --run, limpo | True | True | ok |
+| --backend native --run, frio | True | True | ok |
+| --backend native --run, quente | True | True | ok |
+| --backend c --run, limpo | True | True | ok |
+| --backend c --run, frio | True | True | ok |
+| --backend c --run, quente | True | True | ok |
+| --backend native -o app, limpo | True | True | ok |
+| --backend native -o app, frio | True | True | ok |
+| --backend native -o app, quente | True | True | ok |
+| --backend c -o app.c, limpo | True | True | ok |
+| --backend c -o app.c, frio | True | True | ok |
+| --backend c -o app.c, quente | True | True | ok |
+| a checagem reutiliza o arquivo que imprime | True | True | ok |
+| first na checagem | True | True | ok |
+| first no build | True | True | ok |
+| changed na checagem | True | True | ok |
+| changed no build | True | True | ok |
+| escrita parcial 1 | (0, 'partial\n') | (0, 'partial\n') | ok |
+| escrita parcial 2 | (0, 'partial\n') | (0, 'partial\n') | ok |
+| projeto e cache movidos | (0, 'entry\nchanged\nlast\nruntime\n') | (0, 'entry\nchanged\nlast\nruntime\n') | ok |
+| VM 999, checagem | True | True | ok |
+| VM 999, build | True | True | ok |
+| VM 1000, checagem | True | True | ok |
+| VM 1000, build | True | True | ok |
+
 <a id="cache-measure"></a>
 
 ## `cache-measure` (§6 (etapa F: F5)): confirmada
 
-Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova na std, todos os que a carregam.
+Medição do cache num projeto montado com os programas de `examples/run` e uma cópia da std. Quente, nenhum programa checa o próprio arquivo de novo. Uma edição de corpo na std faz checar de novo só os programas que alcançam aquele corpo (antes: todos os que carregam a std); uma declaração nova num arquivo da std, todos os que o carregam.
 
 Reproduzir: `make study P=cache-measure`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| programas medidos (checam e dizem o que o cache pulou) | 105 | 105 | ok |
-| programas que carregam a std | — | 42 | info |
-| frio: check somado | — | 16.2 ms | info |
+| programas medidos (checam e dizem o que o cache pulou) | 130 | 130 | ok |
+| programas que carregam a std | — | 54 | info |
+| frio: check somado | — | 28.3 ms | info |
 | quente: programas checados de novo | 0 | 0 | ok |
-| quente: check somado | — | 1.6 ms | info |
-| corpo de fold_from (genérico) editado: checados de novo | — | 8 de 42 (check 3.7 ms) | info |
-| corpo de fold_from editado: fração dos que carregam a std | <= 0.5 | 0.2 | ok |
-| corpo de assert editado (type.at o chama): checados de novo | — | 42 de 42 (check 7.3 ms) | info |
-| declaração nova na std: todos os que a carregam checam de novo | 42 | 42 | ok |
+| quente: check somado | — | 2.0 ms | info |
+| corpo de fold (genérico) editado: checados de novo | — | 8 de 54 (check 3.9 ms) | info |
+| corpo de fold editado: fração dos que carregam a std | <= 0.5 | 0.1 | ok |
+| corpo de assert editado (type.at o chama): checados de novo | — | 53 de 54 (check 9.1 ms) | info |
+| programas que carregam a std sem carregar o arquivo editado | <= 2 | 1.0 | ok |
+| declaração nova na std: todos os que carregam o arquivo checam de novo | 53 | 53 | ok |
 
 <a id="type-each"></a>
 
@@ -910,7 +1051,7 @@ Reproduzir: `make study P=comptime-budget-where`
 
 | Verificação | Esperado | Observado | |
 |---|---|---|---|
-| passos | takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 124 times in a row, called by 'outer' | ok |
+| passos | takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 142 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: takes more steps than comptime_steps = 1000 (build.modal) allows: it was in 'spin', which called itself 142 times in a row, called by 'outer' | ok |
 | profundidade | calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | main.modal:4:1: 'big' cannot be computed by the compiler: calls nest deeper than comptime_depth = 50 (build.modal) allows: it was in 'spin', which called itself 48 times in a row, called by 'outer' | ok |
 
 <a id="comptime-inputs"></a>
@@ -986,7 +1127,7 @@ Reproduzir: `make study P=fork-reads`
 | ramos que leem, e um que escreve na própria cópia, elf | 1 7 1 1 | 1 7 1 1 | ok |
 | ramos que leem, e um que escreve na própria cópia, elf stencils | 1 7 1 1 | 1 7 1 1 | ok |
 | --cache, quente | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
-| --cache, main.modal editado: util.modal pulado | cache: 1 of 2 files skipped |  error [main.modal:26:22]: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork   26 \|     r := q.par{ a: u.escreve(q), b: u.le(q) }      \|                      ^  1 error files 2  source 740 B  tokens 146  nodes kept 90  symbols 19 cache: 1 of 2 files skipped (unchanged, and so is what they reach) memory: 24.9 KB in use, 48.0 KB taken from the system at peak   arena               7.0 KB peak        8.0 KB resident   tokens              6.2 KB peak        8.0 KB resident   nodes               7.5 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size        4.0 KB resident  | ok |
+| --cache, main.modal editado: util.modal pulado | cache: 1 of 2 files skipped |  error [main.modal:26:22]: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork   26 \|     r := q.par{ a: u.escreve(q), b: u.le(q) }      \|                      ^  1 error files 2  source 740 B  tokens 148  nodes kept 90  symbols 19 cache: 1 of 2 files skipped (unchanged, and so is what they reach) memory: 23.7 KB in use, 48.0 KB taken from the system at peak   arena               6.6 KB peak        8.0 KB resident   tokens              6.2 KB peak        8.0 KB resident   nodes               7.5 KB peak        8.0 KB resident   symbols             1.5 KB peak        4.0 KB resident   types               0.8 KB peak        4.0 KB resident   scopes              0.5 KB peak        4.0 KB resident   names               1.0 KB peak        4.0 KB resident   symbol names        0.2 KB peak        4.0 KB resident   list stage          1.0 KB peak  in the shared page   shared page        16.0 KB size        4.0 KB resident  | ok |
 | --cache, main.modal editado: o mesmo erro | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | (1, "main.modal:26:22: the branches of a fork only read what they share, and 'escreve' writes through 'q' (its parameter 'p', util.modal:2): give this branch a copy of its own, or write after the fork") | ok |
 
 <a id="cache-late-errors"></a>
@@ -1002,3 +1143,204 @@ Reproduzir: `make study P=cache-late-errors`
 | sem cache | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |
 | --cache, fria | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |
 | --cache, quente | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | (1, "main.modal:12:15: 'parse' can also give too_big: add arms for them, or end with `_: ...`") | ok |
+| saída antes do erro tardio | (1, 1) | (1, 1) | ok |
+| saída e diagnóstico com cache, tentativa 1 | True | True | ok |
+| saída e diagnóstico com cache, tentativa 2 | True | True | ok |
+
+<a id="cache-cards"></a>
+
+## `cache-cards` (§2.1, §6 (etapas C e F: CACHE-02)): confirmada
+
+Com `--cache`, a ficha de cada função de um arquivo pulado (o que ela faz, os erros que dá, o que escreve, guarda e devolve, e suas chamadas) fica no cache, uma por especialização. O limite do `build.modal`, um `if e` e um empréstimo são conferidos contra ela. Mudar um corpo de leitura para escrita, parada, erro novo ou guarda do parâmetro dá o mesmo erro, no mesmo lugar, de uma execução sem cache, com os outros arquivos pulados. Um valor do `build.modal` calculado por função de outro arquivo entra na chave.
+
+Reproduzir: `make study P=cache-cards`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| primeira vez: igual a sem cache | True | True | ok |
+| o programa está dentro do limite | 0 | 0 | ok |
+| leitura vira escrita, por uma especialização: igual a sem cache | True | True | ok |
+| leitura vira escrita, por uma especialização: é erro | 1 | 1 | ok |
+| leitura vira escrita, por uma especialização: o erro | does not allow global: 'twice' |  error [build.modal:7:1]: the limit of 'net' does not allow global: 'twice', called by 'up' (a.modal), has it (a mutable module variable, wire.modal:27)    7 \| net := mine("net")      \| ^  1 error  | ok |
+| leitura vira escrita, por uma especialização: os outros arquivos são pulados | True | True | ok |
+| leitura vira escrita, por uma especialização, desfeito: igual a sem cache | True | True | ok |
+| leitura vira escrita, por uma especialização, desfeito: compila | 0 | 0 | ok |
+| pode parar, dentro de um ciclo de chamadas: igual a sem cache | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas: é erro | 1 | 1 | ok |
+| pode parar, dentro de um ciclo de chamadas: o erro | does not allow stops: 'ping' |  error [build.modal:7:1]: the limit of 'net' does not allow stops: 'ping', called by 'up' (a.modal), has it (a panic can stop the program, through 'half', wire.modal:16)    7 \| net := mine("net")      \| ^  1 error  | ok |
+| pode parar, dentro de um ciclo de chamadas: os outros arquivos são pulados | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas, desfeito: igual a sem cache | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas, desfeito: compila | 0 | 0 | ok |
+| um erro a mais: igual a sem cache | True | True | ok |
+| um erro a mais: é erro | 1 | 1 | ok |
+| um erro a mais: o erro | 'take' can also give worse |  error [./a.modal:9:17]: 'take' can also give worse: add arms for them, or end with `_: ...`    9 \|     return if e { nil: k, w.bad: 1 }      \|                 ^  1 error  | ok |
+| um erro a mais: os outros arquivos são pulados | True | True | ok |
+| um erro a mais, desfeito: igual a sem cache | True | True | ok |
+| um erro a mais, desfeito: compila | 0 | 0 | ok |
+| passa a guardar o que recebe: igual a sem cache | True | True | ok |
+| passa a guardar o que recebe: é erro | 1 | 1 | ok |
+| passa a guardar o que recebe: o erro | keeps its parameter 's' in a module's variable |  error [./a.modal:5:19]: 'xs' is an array local to this function: its memory ends when the function returns, but 'look' keeps its parameter 's' in a module's variable, which outlives it. Give 'look' something declared after 'xs' (it ends with it), or memory that lives on (a copy, std's vec)    5 \|     return w.look(xs)      \|                   ^  error [build.modal:7:1]: the limit of 'net' does not allow global: 'look', called by 'lent' (a.modal), has it (a mutable module variable, wire.modal:24)    7 \| net := mine("net")      \| ^  2 errors  | ok |
+| passa a guardar o que recebe: os outros arquivos são pulados | True | True | ok |
+| passa a guardar o que recebe, desfeito: igual a sem cache | True | True | ok |
+| passa a guardar o que recebe, desfeito: compila | 0 | 0 | ok |
+| passa a alocar: igual a sem cache | True | True | ok |
+| passa a alocar: é erro | 1 | 1 | ok |
+| passa a alocar: o erro | does not allow allocates: 'look' |  error [build.modal:7:1]: the limit of 'net' does not allow allocates: 'look', called by 'lent' (a.modal), has it (takes the arena, through 'put', wire.modal:13)    7 \| net := mine("net")      \| ^  1 error  | ok |
+| passa a alocar: os outros arquivos são pulados | True | True | ok |
+| passa a alocar, desfeito: igual a sem cache | True | True | ok |
+| passa a alocar, desfeito: compila | 0 | 0 | ok |
+| uma função que o build.modal chama: igual a sem cache | True | True | ok |
+| uma função que o build.modal chama: é erro | 1 | 1 | ok |
+| uma função que o build.modal chama: o erro | does not allow error: 'take' |  error [build.modal:7:1]: the limit of 'net' does not allow error: 'take', called by 'read' (a.modal), has it (an error can come back, wire.modal:17)    7 \| net := mine("net")      \| ^  1 error  | ok |
+| uma função que o build.modal chama: os outros arquivos são pulados | True | True | ok |
+| uma função que o build.modal chama, desfeito: igual a sem cache | True | True | ok |
+| uma função que o build.modal chama, desfeito: compila | 0 | 0 | ok |
+
+<a id="cache-bodies"></a>
+
+## `cache-bodies` (§5.3, §6 (etapa F: CACHE-03)): confirmada
+
+No build nativo com `--cache`, o corpo de uma função cujo produto vale não é lido: sua ficha e seu código são repostos, e o checker não passa por ele (`--stats` conta os corpos checados e os repostos). Depois de editar um corpo, deslocar linhas ou mover a pasta, o executável, o mapa de traps, o status e os diagnósticos são iguais aos de um build sem cache. Um erro faz o programa ser compilado de novo com todos os corpos checados, e o cache fica como estava.
+
+Reproduzir: `make study P=cache-bodies`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: executável, traps, status e erros iguais | True | True | ok |
+| frio: nenhum corpo reposto | 0 | 0 | ok |
+| sem edição: executável, traps, status e erros iguais | True | True | ok |
+| sem edição: só o main e o que não tem produto é checado | True | True | ok |
+| main editado: executável, traps, status e erros iguais | True | True | ok |
+| main editado: os mesmos corpos repostos | (3, 17) | (3, 17) | ok |
+| leitura vira escrita, por uma especialização: executável, traps, status e erros iguais | True | True | ok |
+| leitura vira escrita, por uma especialização: é erro | 1 | 1 | ok |
+| leitura vira escrita, por uma especialização, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| leitura vira escrita, por uma especialização, desfeito: o cache não se perdeu | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas: executável, traps, status e erros iguais | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas: é erro | 1 | 1 | ok |
+| pode parar, dentro de um ciclo de chamadas, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| pode parar, dentro de um ciclo de chamadas, desfeito: o cache não se perdeu | True | True | ok |
+| um erro a mais: executável, traps, status e erros iguais | True | True | ok |
+| um erro a mais: é erro | 1 | 1 | ok |
+| um erro a mais, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| um erro a mais, desfeito: o cache não se perdeu | True | True | ok |
+| passa a guardar o que recebe: executável, traps, status e erros iguais | True | True | ok |
+| passa a guardar o que recebe: é erro | 1 | 1 | ok |
+| passa a guardar o que recebe, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| passa a guardar o que recebe, desfeito: o cache não se perdeu | True | True | ok |
+| passa a alocar: executável, traps, status e erros iguais | True | True | ok |
+| passa a alocar: é erro | 1 | 1 | ok |
+| passa a alocar, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| passa a alocar, desfeito: o cache não se perdeu | True | True | ok |
+| uma função que o build.modal chama: executável, traps, status e erros iguais | True | True | ok |
+| uma função que o build.modal chama: é erro | 1 | 1 | ok |
+| uma função que o build.modal chama, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| uma função que o build.modal chama, desfeito: o cache não se perdeu | True | True | ok |
+| linhas deslocadas: executável, traps, status e erros iguais | True | True | ok |
+| MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo | 0 | 0 | ok |
+| pasta movida: executável, traps, status e erros iguais | True | True | ok |
+| pasta movida: corpos repostos | 17 | 17 | ok |
+
+<a id="cache-made"></a>
+
+## `cache-made` (§5.3, §6 (etapa F: CACHE-04)): confirmada
+
+No build nativo com `--cache`, uma função que usa uma struct feita por função de tipo (`vec([]u8)`) ou uma união sem nome, e uma função escrita por cláusulas, também são repostas. A struct é pedida de novo pela função de tipo e pelos tipos dados, e não pela ordem em que foi feita. Uma cláusula editada é juntada de novo com a seguinte. O executável, o mapa de traps e os erros são os de um build sem cache.
+
+Reproduzir: `make study P=cache-made`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: executável, traps, status e erros iguais | True | True | ok |
+| frio: compila | 0 | 0 | ok |
+| sem edição: executável, traps, status e erros iguais | True | True | ok |
+| sem edição: só o main e o corpo que avisa são checados (checados, repostos) | (2, 40) | (2, 40) | ok |
+| ordem dos imports trocada: as structs são feitas noutra ordem: executável, traps, status e erros iguais | True | True | ok |
+| ordem dos imports trocada: as structs são feitas noutra ordem: compila, e há corpos repostos | True | True | ok |
+| ordem dos imports trocada: as structs são feitas noutra ordem, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| campo novo na struct da função de tipo: executável, traps, status e erros iguais | True | True | ok |
+| campo novo na struct da função de tipo: compila, e há corpos repostos | True | True | ok |
+| campo novo na struct da função de tipo, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| outro tipo dado, antes dos outros: executável, traps, status e erros iguais | True | True | ok |
+| outro tipo dado, antes dos outros: compila, e há corpos repostos | True | True | ok |
+| outro tipo dado, antes dos outros, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| um lado a mais usado na união: executável, traps, status e erros iguais | True | True | ok |
+| um lado a mais usado na união: compila, e há corpos repostos | True | True | ok |
+| um lado a mais usado na união, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| primeira cláusula editada: executável, traps, status e erros iguais | True | True | ok |
+| primeira cláusula editada: compila, e há corpos repostos | True | True | ok |
+| primeira cláusula editada, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| última cláusula editada: executável, traps, status e erros iguais | True | True | ok |
+| última cláusula editada: compila, e há corpos repostos | True | True | ok |
+| última cláusula editada, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| cláusula do meio editada, feita por tamanho: executável, traps, status e erros iguais | True | True | ok |
+| cláusula do meio editada, feita por tamanho: compila, e há corpos repostos | True | True | ok |
+| cláusula do meio editada, feita por tamanho, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| cláusula nova no meio: executável, traps, status e erros iguais | True | True | ok |
+| cláusula nova no meio: compila, e há corpos repostos | True | True | ok |
+| cláusula nova no meio, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| um trap novo antes das cláusulas: os números mudam: executável, traps, status e erros iguais | True | True | ok |
+| um trap novo antes das cláusulas: os números mudam: compila, e há corpos repostos | True | True | ok |
+| um trap novo antes das cláusulas: os números mudam, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo | 0 | 0 | ok |
+
+<a id="cache-literals"></a>
+
+## `cache-literals` (§5.3, §6 (etapa F: CACHE-04)): confirmada
+
+No build nativo com `--cache`, uma função com literais de função volta do cache com eles e com o que foi especializado para eles. O nome do literal é a função que o contém e a ordem dele nela. A função e o que foi feito para os literais dela voltam juntos; se uma parte não vale mais (o número de uma guarda mudou), o programa é compilado de novo com os corpos que têm literais lidos, e os outros repostos. Uma função de uma linha com literal é sempre lida. O executável, o mapa de traps e os erros são os de um build sem cache.
+
+Reproduzir: `make study P=cache-literals`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| frio: executável, traps, status e erros iguais | True | True | ok |
+| frio: compila | 0 | 0 | ok |
+| sem edição: executável, traps, status e erros iguais | True | True | ok |
+| sem edição: só o main e a função de uma linha são checados (checados, repostos) | (2, 9) | (2, 9) | ok |
+| o corpo do literal: executável, traps, status e erros iguais | True | True | ok |
+| o corpo do literal: compila | 0 | 0 | ok |
+| o corpo do literal: corpos repostos | >= 5x | 5.0x | ok |
+| o corpo do literal, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| um literal antes de outro: executável, traps, status e erros iguais | True | True | ok |
+| um literal antes de outro: compila | 0 | 0 | ok |
+| um literal antes de outro: corpos repostos | >= 1x | 1.0x | ok |
+| um literal antes de outro, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| o que o literal captura: executável, traps, status e erros iguais | True | True | ok |
+| o que o literal captura: compila | 0 | 0 | ok |
+| o que o literal captura: corpos repostos | >= 5x | 5.0x | ok |
+| o que o literal captura, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| um literal aninhado: executável, traps, status e erros iguais | True | True | ok |
+| um literal aninhado: compila | 0 | 0 | ok |
+| um literal aninhado: corpos repostos | >= 8x | 8.0x | ok |
+| um literal aninhado, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| a função que recebe o literal: executável, traps, status e erros iguais | True | True | ok |
+| a função que recebe o literal: compila | 0 | 0 | ok |
+| a função que recebe o literal: corpos repostos | >= 0x | 0.0x | ok |
+| a função que recebe o literal, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| as linhas deslocadas: executável, traps, status e erros iguais | True | True | ok |
+| as linhas deslocadas: compila | 0 | 0 | ok |
+| as linhas deslocadas: corpos repostos | >= 0x | 0.0x | ok |
+| as linhas deslocadas, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| uma guarda nova antes das outras: executável, traps, status e erros iguais | True | True | ok |
+| uma guarda nova antes das outras: compila | 0 | 0 | ok |
+| uma guarda nova antes das outras: corpos repostos | >= 3x | 3.0x | ok |
+| uma guarda nova antes das outras, desfeito: executável, traps, status e erros iguais | True | True | ok |
+| só o main editado: executável, traps, status e erros iguais | True | True | ok |
+| só o main editado: as funções com literais voltam (checados, repostos) | (2, 9) | (2, 9) | ok |
+| MODAL_CACHE_VERIFY: fichas e código iguais aos feitos de novo | 0 | 0 | ok |
+
+<a id="cache-traps"></a>
+
+## `cache-traps` (§5.3, §6 (etapa F: CACHE-04)): confirmada
+
+Uma função com mais de 64 guardas, reposta do cache, tem todas no mapa `.traps`.
+
+Reproduzir: `make study P=cache-traps`
+
+| Verificação | Esperado | Observado | |
+|---|---|---|---|
+| o programa tem mais de 64 guardas | True | True | ok |
+| frio: executável e traps iguais | True | True | ok |
+| quente: executável e traps iguais | True | True | ok |
+| quente: a função foi reposta | 1 | 1 | ok |

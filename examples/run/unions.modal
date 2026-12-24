@@ -1,0 +1,104 @@
+-- A union has a name, `value: u64, text, nil`, and one side at a time (U2). A value of a side goes
+-- where the union is expected; `if v { u64: ... }` opens it, and v is that side inside the arm.
+print := import("std").io.print
+vec := import("std").vec
+type := import("std").type
+text: []u8
+point: struct {
+    i32 x, y: i32
+    i32 sum(self): self.x + self.y
+}
+bytes: vec(u8)
+ref: *point
+three: [3]u32
+tiny: u8, nil
+flag: nil, bool, i8
+big: point, text, bytes, three, ref, nil
+node: struct {
+    big what
+    u32 n
+    flag f
+}
+i64 weigh(big b): if b {
+    point: i64(b.sum())
+    text: i64(b.len)
+    bytes: i64(b.len) * 100
+    three: i64(b[0]) + i64(b[2])
+    ref: i64(b.x) * 1000
+    nil: -1
+}
+i64 look(b: *big): if *b {
+    point: i64(b.sum())
+    text: i64(b.len)
+    bytes: i64(b.len) * 100
+    three: i64(b[0]) + i64(b[2])
+    ref: i64(b.x) * 1000
+    nil: -1
+}
+grow(*big b) {
+    if *b {
+        bytes: b.push(9)
+        point: b.x = b.x + 1
+        text: b = "bigger"
+        _: { *b = nil }
+    }
+}
+word(f: flag): []u8 { return f.(nil: "nothing", bool: "bool", i8: "i8") }
+count(t: tiny): u64 {
+    if t {
+        u8: return u64(t) + 1
+        nil: return 0
+    }
+}
+same(T: type, v: T): T { return v }
+main(): u8 {
+    point p = point{ x: 3, y: 4 }
+    print(weigh(p), weigh("abcd"), weigh(&p), weigh(nil))
+    [3]u32 t = {}
+    t[0] = 5
+    t[2] = 6
+    print(weigh(t))
+    bytes b = {}
+    b.push(1)
+    b.push(2)
+    big owner = b
+    print(weigh(owner))
+    node n = node{ what: "hi", n: 2, f: true }
+    print(look(&n.what), n.n, word(n.f))
+    n.what = point{ x: 10, y: 20 }
+    n.f = nil
+    print(look(&n.what), word(n.f), word({}))
+    n.f = i8(0 - 3)
+    print(word(n.f), n.f.(nil: 0, bool: 1, i8: 2))
+    print(count(200), count(nil), count({}))
+    [3]tiny ts = {}
+    ts[1] = 7
+    for x: ts { print(count(x)) }
+    print(ts[1].(u8: same_u, nil: 99))
+    big z = p
+    if z {
+        point: {
+            z.x = 100
+            print(z.sum())
+        }
+        _: print("other")
+    }
+    print(weigh(z), p.x)
+    big g = point{ x: 1, y: 1 }
+    grow(&g)
+    print(look(&g))
+    g = "x"
+    grow(&g)
+    print(look(&g))
+    bytes more = {}
+    g = more
+    grow(&g)
+    grow(&g)
+    print(look(&g))
+    g = &p
+    grow(&g)
+    print(look(&g))
+    print(look(&g), same(tiny, 5).(u8: 10, nil: 1))
+    return 0
+}
+same_u(v: u8): u64 { return u64(v) * 3 }

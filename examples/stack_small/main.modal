@@ -1,0 +1,13 @@
+print := import("std").io.print
+u64 count = 1000
+
+down(n: u64): u64 {
+    0: return 0
+    _: return 1 + down(n - 1)
+}
+
+main(): u8 {
+    print(down(10))
+    print(down(count))
+    return 0
+}

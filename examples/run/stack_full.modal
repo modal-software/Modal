@@ -1,0 +1,69 @@
+-- A recursion that does not fit in the stack stops with panic.stack, before it writes past the
+-- end (guards.md §5): a boundary recovers from it, and what runs after has the whole stack again.
+-- A call that is the function's last act is a loop: it takes no stack, however many turns.
+print := import("std").io.print
+panic := import("std").panic
+
+u64 count = 100000000 -- variables: known only when the program runs
+u64 turns = 3000000
+u64 slot = 7
+
+sum(n: u64): u64 {
+    0: return 0
+    _: return n + sum(n - 1)
+}
+
+even(n: u64): u64 {
+    0: return 1
+    _: return 1 + odd(n - 1)
+}
+
+odd(n: u64): u64 {
+    0: return 0
+    _: return 1 + even(n - 1)
+}
+
+-- a large frame: a few calls fill the stack
+big(n: u64): u64 {
+    [4000]u64 a = {}
+    a[slot] = n
+    if n { 0: return 0, _: return a[slot] + big(n - 1) }
+}
+
+-- the recursion's frame is small, the one of what it calls is large
+table(n: u64): u64 {
+    [2000]u64 a = {}
+    a[slot] = n
+    return a[slot] + a[slot + 1]
+}
+
+calls(n: u64): u64 {
+    0: return 0
+    _: return table(n) + calls(n - 1)
+}
+
+-- a loop
+add(n, acc: u64): u64 {
+    (0, _): return acc
+    _: return add(n - 1, acc + n)
+}
+
+said(name: []u8, e: error) {
+    e.(nil: print(name, "ok"), panic.stack: print(name, "panic.stack"), _: print(name, "another"))
+}
+
+main(): u8 {
+    a, e1 := sum(count)
+    said("sum", e1)
+    b, e2 := even(count)
+    said("even", e2)
+    c, e3 := big(count)
+    said("big", e3)
+    d, e4 := calls(count)
+    said("calls", e4)
+    print(a, b, c, d)
+    f, e5 := sum(1000)
+    said("again", e5)
+    print(f, add(turns, 0))
+    return 0
+}

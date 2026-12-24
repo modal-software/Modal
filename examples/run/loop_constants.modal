@@ -1,0 +1,109 @@
+-- A constant stays known inside a loop only when nothing there writes it and every way in has it
+-- (study R100); and a guard inside a loop is written after the function. Each function gives what
+-- the program says, whichever of the two happens to it.
+print := import("std").io.print
+u64 turns = 5
+
+-- not written: known in both loops
+u64 kept(u64 n) {
+    u64 step = 3
+    u64 s = 0
+    for i: 1..n {
+        for j: 1..n { s = s + step }
+        s = s * step
+    }
+    return s + step
+}
+-- written in the loop, after it is read
+u64 later(u64 n) {
+    u64 step = 3
+    u64 s = 0
+    for i: 1..n {
+        s = s * 10 + step
+        step = step + 1
+    }
+    return s
+}
+-- written only in an arm of the inner loop: the outer one sees it on its next turn
+u64 inner(u64 n) {
+    u64 step = 1
+    u64 s = 0
+    for i: 1..n {
+        s = s * 10 + step
+        for j: 1..n { if j * i == 4 { step = 7 } }
+    }
+    return s
+}
+-- put back to the same value, and to another one in a loop beside it
+u64 again(u64 n) {
+    u64 step = 2
+    u64 s = 0
+    for i: 1..n {
+        s = s + step
+        step = 2
+    }
+    for i: 1..n {
+        step = 9
+        s = s * 2 + step
+    }
+    return s * 10 + step
+}
+-- two ways to the loop with two values, and two with the same
+u64 ways(u64 n, u64 k) {
+    u64 a = 4
+    u64 b = 4
+    if k > 2 {
+        a = 5
+        b = 4
+    }
+    u64 s = 0
+    for i: 1..n { s = s * 10 + a + b }
+    return s
+}
+-- written through its address, by a call inside the loop
+bump(p: *u64) { *p = *p + 1 }
+u64 pointed(u64 n) {
+    u64 seen = 1
+    u64 still = 1
+    u64 s = 0
+    for i: 1..n {
+        s = s * 10 + seen + still
+        bump(&seen)
+    }
+    return s
+}
+-- a call between two uses, and one that calls itself
+u64 down(u64 n, u64 by) {
+    u64 one = 1
+    if n < by { return one }
+    u64 rest = down(n - by, by)
+    return rest * 2 + one
+}
+-- a loop left early
+u64 early(u64 n) {
+    u64 limit = 3
+    for i: 1..n {
+        if i == limit { return i * 100 + limit }
+    }
+    return limit
+}
+-- guards inside loops: both pass, the second in an arm
+u64 guarded(xs: [..]u64, n: u64) {
+    u64 s = 0
+    for i: 0..n {
+        s = s + xs[i]
+        if i / 2 * 2 != i { s = s * 2 + xs[i - 1] }
+    }
+    return s
+}
+
+main(): u8 {
+    u64 n = turns
+    print(kept(n), later(n), inner(n), again(n))
+    print(ways(n, 1), ways(n, 3), pointed(n), down(n, 2), early(n), early(2))
+    [6]u64 a = {}
+    for i: 0..5 { a[i] = i * i + 1 }
+    print(guarded(a, n))
+    print(guarded(a, n + 1)) -- the first one past the end: the trap, from after the function
+    return 0
+}

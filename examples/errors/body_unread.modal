@@ -1,0 +1,12 @@
+-- The body of `f` has a character that is not Modal's: that is the only error. Its callers are not
+-- told that it keeps what they give it, which nobody can know.
+f(xs: [..]u64, n: u64): u64 {
+    u64 s = 0
+    for i: 0..n { s = s + xs[i] % 2 }
+    return s
+}
+main(): u8 {
+    [6]u64 a = {}
+    u64 r = f(a, 3)
+    return u8(r)
+}

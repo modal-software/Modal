@@ -77,6 +77,8 @@ typedef struct Backend
 const Backend *backend_find(const char *name); // NULL if no backend has that name
 const Backend *backend_default(void);
 void backend_list(FILE *out);
+// The message of a panic.stack in fn, as every backend writes it. Returns its length.
+size_t stack_panic_text(SymId fn, char *out, size_t cap);
 
 // One Init per backend, each in its own directory.
 void backend_c_init(Backend *b);      // backend/c/emit.c

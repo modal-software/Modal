@@ -574,6 +574,7 @@ static void declare_struct(Unit *u, Scope *scope, SymId owner, NodeId decl)
         return;
     }
 
+    cx.unions |= (NODE(u, decl)->aux & DECL_UNION) != 0;
     SymId self = symbol_new(u, SYM_STRUCT, 0, tok, owner, decl);
     Scope *members =
         scope_new(scope, self, bucket_count(u, NODE(u, decl)->a, SCOPE_STRUCT_BUCKETS));
@@ -589,6 +590,13 @@ static void declare_struct(Unit *u, Scope *scope, SymId owner, NodeId decl)
             declare_struct(u, members, self, m);
             break;
         case AST_FIELD_DECL:
+            if ((NODE(u, decl)->aux & DECL_UNION) && scope_find_token(members, TOK(u, n->tok)))
+            {
+                const Token *side = TOK(u, n->tok);
+                diag_at(u, n->tok, "error", "'%.*s' has two sides of one type, %.*s: a side is told by its type. Give "
+                        "one of them a struct of its own", (int)t->len, TSTART(t), (int)side->len, TSTART(side));
+                break;
+            }
             declare_value(u, members, self, SYM_FIELD, (n->flags & AST_F_MUT) ? SYM_F_MUT : 0,
                           n->tok, m);
             if (n->flags & AST_F_PLACED)
@@ -674,6 +682,9 @@ void sema_declare(Unit *u)
         case AST_FIELD_DECL:
             declare_value(u, u->scope, 0, SYM_CONST, (n->flags & AST_F_MUT) ? SYM_F_MUT : 0, n->tok,
                           d);
+            break;
+        case AST_TYPE_ALIAS: // `text: []u8`
+            declare_value(u, u->scope, 0, SYM_CONST, 0, n->tok, d);
             break;
         case AST_METHOD_DECL:
         {

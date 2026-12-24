@@ -1,8 +1,29 @@
 #!/bin/sh
-# Front-end checks for v2. Run from the repository root: `make test_v2`.
+# Front-end checks for v2. Run from the repository root: `make test`.
 BIN=${BIN:-./modal}
 EX=./examples
 fail=0
+work=$(mktemp -d "${TMPDIR:-/tmp}/modal-examples.XXXXXX") || exit 1
+trap 'rm -rf "$work"' EXIT
+
+# Check the program itself, before a pipe to cmp or untrap can hide its status.
+program_status() {
+    case "$1" in
+        patterns) want=13 ;;
+        globals) want=2 ;;
+        literals) want=10 ;;
+        output) want=7 ;;
+        locals) want=42 ;;
+        divide|guards|primitives|array_bounds|any|errors|panics|fork_failures|eval_order|loop_math|fold_kinds|for_slice_len|loop_constants) want=1 ;;
+        *) want=0 ;;
+    esac
+    [ "$2" = "$want" ] || { echo "$1 exited with $2, expected $want" >&2; return 1; }
+}
+
+run_example() {
+    "$BIN" --backend "$1" --run "$EX/run/$2.modal" >"$work/out" 2>&1
+    program_status "$2" "$?" && cmp -s "$work/out" "$EX/run/$2.expected"
+}
 
 check() { # description, command...
     desc=$1
@@ -33,12 +54,12 @@ expect_no_output() { # description, pattern, file, flags...: the pattern must no
     pattern=$2
     file=$3
     shift 3
-    if $BIN "$@" "$file" 2>&1 | grep -q -- "$pattern"; then
-        echo "FAIL  $desc (found: $pattern)"
-        fail=1
-    else
-        echo "ok    $desc"
-    fi
+    $BIN "$@" "$file" 2>&1 | grep -q -- "$pattern"
+    case $? in
+        0) echo "FAIL  $desc (found: $pattern)"; fail=1 ;;
+        1) echo "ok    $desc" ;;
+        *) echo "FAIL  $desc (invalid search: $pattern)"; fail=1 ;;
+    esac
 }
 
 expect_fail() { # description, file
@@ -151,8 +172,8 @@ else
     echo "FAIL  unknown backend is rejected"
     fail=1
 fi
-for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays; do
-    if $BIN --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
+for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays array_bounds fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail loop_args stack_full stack_arms stack_turns field_rules vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays references_write union_values tail_locals type_names unions union_results side_names fork_failures eval_order loop_math reference_uses for_inline fold_kinds for_slice_len vector_sums loop_constants c_names view_unused assign_place; do
+    if run_example c "$prog"; then
         echo "ok    $prog.modal compiles to C and prints the expected output"
     else
         echo "FAIL  $prog.modal compiles to C and prints the expected output"
@@ -222,6 +243,14 @@ else
     echo "FAIL  a program compiled again prints nothing twice:$reprint_bad"
     fail=1
 fi
+# A body that is not read to its end gives its own error once, and none about what it might keep.
+once=$($BIN --run $EX/errors/body_unread.modal 2>&1 | grep -c '^error')
+if [ "$once" = 1 ]; then
+    echo "ok    a body that cannot be read gives one error"
+else
+    echo "FAIL  a body that cannot be read gives one error (gave $once)"
+    fail=1
+fi
 
 # A warning of a program compiled again is reported once (by the first compilation).
 W=$EX/errors/warn_reprint.modal
@@ -242,7 +271,7 @@ CRASH=${TMPDIR:-/tmp}/modal-test-crash-$$.modal
   i=$((i + 1)); done; echo '; return 0 }'; } > "$CRASH"
 crash_out=$( (ulimit -s 8192; $BIN "$CRASH") 2>&1); crash_status=$?
 rm -f "$CRASH"
-if printf '%s\n' "$crash_out" | grep -q "1:9\]: cannot initialize u8 with bool" &&
+if printf '%s\n' "$crash_out" | grep "1:9\]: cannot initialize u8 with bool" >/dev/null &&
    { [ $crash_status = 1 ] || [ $crash_status -gt 128 ]; }; then
     echo "ok    a compiler stopped by a signal writes what it reported first (status $crash_status)"
 else
@@ -295,6 +324,35 @@ else
     fail=1
 fi
 rm -f "$DC" "$DC.o"
+# Reading a device's register does something by itself: it stays when nobody uses the value, in a
+# loop or not (the native backend took it out before R96; C's volatile never did).
+cat > "$DC.modal" <<'EOF'
+regs: struct { u32 dr @ 0x00, u32 sr @ 0x44 }
+port: regs @ 0x100_0000_0000
+nil ack(n: u64) {
+    for i: 0..n { st := port.sr }
+}
+main(): u8 {
+    old := port.sr
+    ack(u64(old))
+    return 0
+}
+EOF
+if [ "$($BIN --backend native --mir -o "$DC.bin" "$DC.modal" 2>/dev/null | awk '/^fn /{ n = $2 } /^    load.*imm=68 /{ c[n]++ } END { print c["ack"] "," (c["main"] >= 2) }')" = 1,1 ]; then
+    echo "ok    a device's register is read though nobody uses the value"
+else
+    echo "FAIL  a device's register is read though nobody uses the value"
+    fail=1
+fi
+rm -f "$DC.modal" "$DC.bin" "$DC.bin.traps"
+# `for x: xs` over a slice nobody changes: no check on each element, so nothing that can trap (R96)
+if [ "$($BIN --backend native --mir -o "$DC.bin" $EX/run/for_slice_len.modal 2>/dev/null | awk '/^fn /{ n = $2; t[n] += 0 } /^    trap/{ t[n]++ } END { print t["sum"] "," t["pairs"] "," (t["shorter"] > 0) }')" = 0,0,1 ]; then
+    echo "ok    a loop over a slice nobody changes checks no index"
+else
+    echo "FAIL  a loop over a slice nobody changes checks no index"
+    fail=1
+fi
+rm -f "$DC.bin" "$DC.bin.traps"
 
 expect_output "an immutable module binding cannot be assigned" "globals.modal:17:.*'limit' is immutable" $EX/errors/globals.modal
 L=$EX/errors/locals.modal
@@ -319,8 +377,8 @@ fi
 
 # the native backend (copy-and-patch): same output and exit status as the C backend
 if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays; do
-        if $BIN --backend native --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays array_bounds fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail loop_args stack_full stack_arms stack_turns field_rules bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays references_write union_values tail_locals side_names fork_failures eval_order loop_math reference_uses for_inline fold_kinds for_slice_len vector_sums loop_constants c_names view_unused; do
+        if run_example native "$prog"; then
             echo "ok    $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
         else
             echo "FAIL  $prog.modal compiles to arm64 by copy-and-patch and prints the expected output"
@@ -349,8 +407,8 @@ if [ "$(uname -m)" = arm64 ] || [ "$(uname -m)" = aarch64 ]; then
 fi
 # x86-64: on an x86-64 host, or on Apple Silicon through Rosetta
 if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays; do
-        if $BIN --backend x86_64 --run $EX/run/$prog.modal 2>&1 | cmp -s - $EX/run/$prog.expected; then
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays array_bounds fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses zero_places_nostd deep_tail loop_args stack_full stack_arms stack_turns field_rules bytes_slices error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays references_write union_values tail_locals side_names fork_failures eval_order loop_math reference_uses for_inline fold_kinds for_slice_len vector_sums loop_constants c_names view_unused; do
+        if run_example x86_64 "$prog"; then
             echo "ok    $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
         else
             echo "FAIL  $prog.modal compiles to x86-64 by copy-and-patch and prints the expected output"
@@ -360,7 +418,7 @@ if [ "$(uname -m)" = x86_64 ] || arch -x86_64 /usr/bin/true 2>/dev/null; then
 fi
 # Linux: static ELF executables, run on macOS through tools/elfrun.c (only the two system
 # calls are replaced), or directly on Linux.
-ELF=${TMPDIR:-/tmp}/modal-test-elf-$$
+ELF=$work/program
 # A binary written with -o says `trap N` where a guard's place would be; <binary>.traps gives
 # the place back, so its output compares with the same .expected as --run's.
 untrap() {
@@ -370,19 +428,38 @@ untrap() {
             $0 = substr($0, 1, RSTART - 1) m[substr($0, RSTART, RLENGTH)] substr($0, RSTART + RLENGTH) }
         { print }' "$1" -
 }
+run_board() {
+    $board_arch "$ELF.run" "$@"
+}
+
+# A module can print during compilation (pipes, equal_reprint). Include those
+# bytes exactly once, excluding the driver's final success line.
+run_elf() {
+    "$BIN" --target "$cpu-linux" -o "$ELF" "$EX/run/$1.modal" >"$work/build" 2>&1 || return 1
+    [ "$(tail -n 1 "$work/build")" = "ok: $EX/run/$1.modal -> $ELF (backend $cpu)" ] || return 1
+    sed '$d' "$work/build" >"$work/out" || return 1
+    $runner "$ELF" >"$work/runtime" 2>&1
+    program_status "$1" "$?" || return 1
+    untrap "$ELF.traps" <"$work/runtime" >>"$work/out" && cmp -s "$work/out" "$EX/run/$1.expected"
+}
+
 for cpu in arm64 x86_64; do
     if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = "$cpu" -o "$(uname -m)-$cpu" = aarch64-arm64 ]; then
         runner=""
+        # Ordinary Linux ELFs run directly. Only elfrun supplies the device
+        # and board memory mappings used by the last two examples.
+        ${CC:-cc} -D_GNU_SOURCE -O2 -std=c17 ./src/v2/tools/elfrun.c -o "$ELF.run" || exit 1
+        board_arch=""
     elif [ "$(uname -s)" = Darwin ] && { [ $cpu = arm64 ] && [ "$(uname -m)" = arm64 ] || { [ $cpu = x86_64 ] && arch -x86_64 /usr/bin/true 2>/dev/null; }; }; then
         ${CC:-cc} -arch $cpu -O2 -std=c17 ./src/v2/tools/elfrun.c -o "$ELF.run" 2>/dev/null || continue
-        runner="$ELF.run"
-        [ $cpu = x86_64 ] && runner="arch -x86_64 $ELF.run"
+        board_arch=""
+        [ $cpu = x86_64 ] && board_arch="arch -x86_64"
+        runner=run_board
     else
         continue
     fi
-    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread word_arrays; do
-        if $BIN --target $cpu-linux -o "$ELF" $EX/run/$prog.modal >/dev/null 2>&1 &&
-            $runner "$ELF" 2>&1 | untrap "$ELF.traps" | cmp -s - $EX/run/$prog.expected; then
+    for prog in hello counter context patterns globals literals structs output locals divide same comptime guards primitives loops quotients matching arms arm_edges arm_search arm_consts clauses_nil arrays array_bounds fields reflect field_use nested module_structs any types generic fields_each bound pipes errors error_stages panics error_sets arena_errors closures functions struct_arrays generic_loop print_errors struct_errors captures len lengths map_fold array_moves array_big array_frames array_results fields_grouped type_vars conditions error_struct stage_values optional type_each compare_widths result_length grouped_mutable arm_return literal_blocks array_methods for_loops array_stages param_defaults byte_stages dyn_arrays stage_calls length_exprs zero_values slices slices_write body_field type_functions generic_pair type_function_uses slice_words vec vec_calls zero_places zero_places_nostd runtime_arrays deep_tail loop_args stack_full stack_arms stack_turns field_rules vec_moves bytes_slices type_first_apply error_stage_return nested_structs clause_slices bytes_equal zero_typed struct_equal view_calls equal_unread equal_reprint slice_unread word_arrays references_write union_values tail_locals type_names unions union_results side_names fork_failures eval_order loop_math reference_uses for_inline fold_kinds for_slice_len vector_sums loop_constants c_names view_unused assign_place; do
+        if run_elf "$prog"; then
             echo "ok    $prog.modal as a Linux $cpu ELF prints the expected output"
         else
             echo "FAIL  $prog.modal as a Linux $cpu ELF prints the expected output"
@@ -390,7 +467,8 @@ for cpu in arm64 x86_64; do
         fi
     done
     if $BIN --target $cpu-linux -o "$ELF" $EX/run/device.modal >/dev/null 2>&1 &&
-        $runner --device 0x10000000000 48 "$ELF" 2>&1 | cmp -s - $EX/run/device.expected; then
+        run_board --device 0x10000000000 48 "$ELF" >"$ELF.out" 2>&1 &&
+        cmp -s "$ELF.out" $EX/run/device.expected; then
         echo "ok    device.modal on $cpu: registers stored at their offsets and widths"
     else
         echo "FAIL  device.modal on $cpu: registers stored at their offsets and widths"
@@ -399,7 +477,7 @@ for cpu in arm64 x86_64; do
     # bare metal: the image at the memory map's flash, the stack at the top of its RAM, print
     # through `out` to a UART; the halt after main ends the run with main's result
     $BIN --target $cpu-none -o "$ELF" $EX/board/blink.modal >/dev/null 2>&1 &&
-        $runner --ram 0x10000020000 4096 --device 0x10000000000 8 "$ELF" > "$ELF.out" 2>&1
+        run_board --ram 0x10000020000 4096 --device 0x10000000000 8 "$ELF" > "$ELF.out" 2>&1
     bare_status=$?
     if [ $bare_status = 42 ] && cmp -s "$ELF.out" $EX/board/blink.expected; then
         echo "ok    a bare-metal $cpu image runs from its memory map and prints to its UART"
@@ -527,6 +605,45 @@ for b in c native; do
     fi
 done
 expect_output "audit: what a domain brings in, and its limit" "net: prints, stops  (limit: prints, stops)" $LM --audit
+# what a fork keeps of a failed branch's message (study R88): the same text in C and native, with
+# each `fork_message`, and the number of a panic a boundary takes
+fork_message() { # setting which bytes ("": not looked at, the text has a path) ending
+    FM="${TMPDIR:-/tmp}/modal-fork-$$"
+    rm -rf "$FM" && mkdir -p "$FM"
+    sed "s/^which := 0/which := $2/" $EX/fork_message/main.modal > "$FM/main.modal"
+    [ -z "$1" ] || echo "fork_message := $1" > "$FM/build.modal"
+    for how in "c 1" "native 0" "native 1" "native leaf"; do
+        MODAL_REGS=${how#* } $BIN --backend ${how% *} --run "$FM/main.modal" > "$FM/out" 2> "$FM/err"
+        st=$?
+        bytes=$(wc -c < "$FM/err" | tr -d ' ')
+        case "$(cat "$FM/err")" in *"$4") ends=1 ;; *) ends=0 ;; esac
+        if [ $st = 1 ] && [ "$(cat "$FM/out")" = "100 1" ] && [ "${3:-$bytes}" = "$bytes" ] && [ $ends = 1 ]; then
+            echo "ok    fork_message ${1:-not said}, failure $2 ($how)"
+        else
+            echo "FAIL  fork_message ${1:-not said}, failure $2 ($how): $bytes bytes, $(tail -c 60 "$FM/err")"
+            fail=1
+        fi
+    done
+    rm -rf "$FM"
+}
+fork_message "" 0 1024 XYZABCD
+fork_message 100 0 100 JKLMNOP
+fork_message 0 0 10 "long:  end"
+fork_message '"all"' 0 3010 "GHIJ end"
+fork_message 0 1 "" ":23:11: assert is false"
+fork_message '"all"' 1 18 "BBBBBBBB is false"
+fork_message 0 2 "" ":28:13: index out of range (0 to 3)"
+fork_message 7 1 7 BBBBBBB
+FM="${TMPDIR:-/tmp}/modal-fork-$$"
+mkdir -p "$FM" && cp $EX/fork_message/main.modal "$FM/main.modal"
+echo 'fork_message := "none"' > "$FM/build.modal"
+expect_output "fork_message is a number or \"all\"" "build.modal:1:1.*'fork_message' is a whole number of bytes, or \"all\"" "$FM/main.modal"
+echo 'fork_message := 65537' > "$FM/build.modal"
+expect_output "fork_message has an end, in a frame" "build.modal:1:1.*fork_message is at most 65536 bytes" "$FM/main.modal"
+echo 'fork_message := "all"' > "$FM/build.modal"
+expect_output "\"all\" needs a system" "build.modal:1:1.*takes memory from the system when a branch fails, and the target is arm64-none" "$FM/main.modal" --target arm64-none -o "$FM/out"
+expect_output "\"all\" in native code is Linux's" "fork_message := \"all\" takes memory with Linux's system calls, and the target is arm64-macos" "$FM/main.modal" --backend native --target arm64-macos -o "$FM/out"
+rm -rf "$FM"
 expect_output "a limit refuses an effect, at the limit" "limit/build.modal:4:1.*the limit of 'net' does not allow stops: 'half', called by 'main'" $EX/errors/limit/main.modal
 expect_output "visibility: what another domain uses is public" "^    lo: i32" $DM --sig
 expect_output "visibility: a writable public field says so" "^    x: i32  (writable)" $DM --sig
@@ -568,8 +685,8 @@ expect_output "generic: an argument of the bound type" "generic.modal:15:.*.c. s
 expect_output "generic: the type argument names a type" "generic.modal:16:.*takes this argument as a type" $GE
 expect_output "generic: a constant fits the bound type" "generic.modal:17:.*300 does not fit u8" $GE
 expect_output "order: a function written below its caller is checked first" "order.modal:4:.*'f' is always nil: 'add' can neither fail nor panic" $EX/errors/order.modal --warn
-expect_output "arena: an error gives back what the call allocated" "arena_errors.modal:48:.*'build': on an error the arena goes back" $EX/run/arena_errors.modal --audit
-expect_output "arena: kept when a module variable could hold what it allocated" "arena_errors.modal:54:.*'count': the arena keeps what it allocated on an error: it, or a function it calls, uses a mutable module variable" $EX/run/arena_errors.modal --audit
+expect_output "arena: an error gives back what the call allocated" "arena_errors.modal:52:18: 'build': on an error the arena goes back" $EX/run/arena_errors.modal --audit
+expect_output "arena: kept when a module variable could hold what it allocated" "arena_errors.modal:56:18: 'count': the arena keeps what it allocated on an error: it, or a function it calls, uses a mutable module variable" $EX/run/arena_errors.modal --audit
 CL=$EX/errors/closures.modal
 expect_output "closures: a literal reads a local, never assigns it" "closures.modal:5:.*'count' is a local of the function around this literal" $CL
 expect_output "closures: a capture is one slot" "closures.modal:7:.*a literal reads 'p' of the function around it, a \\[4\\]u8" $CL
@@ -617,7 +734,7 @@ fi
 # returned lives there, and nothing is copied back (no `return *(m_arr_N *)`).
 AR_C=${TMPDIR:-/tmp}/modal-array-results.$$.c
 if $BIN -o "$AR_C" $EX/run/array_results.modal >/dev/null 2>&1 &&
-    grep -q "v_out = m_ret->a" "$AR_C" && grep -q "M_TAIL m_build__1(m_ret" "$AR_C" &&
+    grep -q "v_out = m_ret->a" "$AR_C" && grep -q "M_TAIL pa1_build(m_ret" "$AR_C" &&
     ! grep -q "return \*(m_arr" "$AR_C"; then
     echo "ok    C: an array result is written in the caller's place"
 else
@@ -629,6 +746,51 @@ expect_output "order: a function of an imported file is checked before its calle
 SE=$EX/errors/error_sets.modal
 expect_output "error sets: a match on a call's error takes its whole set" "error_sets.modal:18:.*'serve' can also give too_big, panic.division" $SE
 expect_output "error sets: an error that is always nil is said" "error_sets.modal:26:.*'f' is always nil: 'add' can neither fail nor panic" $SE --warn
+# the stack guard (panic.stack): a recursion says so, a loop does not; without a boundary it stops
+expect_output "a recursion that grows the stack can give panic.stack" "errors: panic.stack" $EX/run/stack_full.modal --sig
+for b in c native; do
+    for regs in 0 1; do
+        out=$(MODAL_REGS=$regs $BIN --backend $b --run $EX/stack_small/main.modal 2>&1)
+        status=$?
+        want="10
+1000"
+        [ $b = native ] && want="10
+$EX/stack_small/main.modal:4:1: the stack is full" # (C has the system's stack: \`stack\` is not its)
+        if [ "$out" = "$want" ] && [ $status = $([ $b = native ] && echo 1 || echo 0) ]; then
+            echo "ok    a small stack in build.modal, a recursion past it ($b, MODAL_REGS=$regs)"
+        else
+            echo "FAIL  a small stack in build.modal, a recursion past it ($b, MODAL_REGS=$regs)"
+            fail=1
+        fi
+    done
+done
+# without optimization an array of an arm takes its bytes of the stack: the check counts them
+o0=$(mktemp -d)
+if $BIN --backend c -o "$o0/a.c" $EX/run/stack_arms.modal >/dev/null 2>&1 &&
+    ${CC:-cc} -O0 -w -o "$o0/a" "$o0/a.c" && "$o0/a" 2>&1 | cmp -s - $EX/run/stack_arms.expected; then
+    echo "ok    stack_arms.modal, its C compiled with -O0, stops before the end of the stack"
+else
+    echo "FAIL  stack_arms.modal, its C compiled with -O0, stops before the end of the stack"
+    fail=1
+fi
+# one check every few turns is still before the end, whatever the C compiler joins
+if $BIN --backend c -o "$o0/t.c" $EX/run/stack_turns.modal >/dev/null 2>&1; then
+    for opt in -O0 -O2 -O3; do
+        if ${CC:-cc} $opt -w -o "$o0/t" "$o0/t.c" && "$o0/t" 2>&1 | cmp -s - $EX/run/stack_turns.expected; then
+            echo "ok    stack_turns.modal, its C compiled with $opt, stops before the end of the stack"
+        else
+            echo "FAIL  stack_turns.modal, its C compiled with $opt, stops before the end of the stack"
+            fail=1
+        fi
+    done
+fi
+rm -rf "$o0"
+if $BIN --sig $EX/run/stack_full.modal 2>&1 | grep -A2 "^  add(" | grep -q "effects: none"; then
+    echo "ok    a call that is the last act is a loop: no panic.stack"
+else
+    echo "FAIL  a call that is the last act is a loop: no panic.stack"
+    fail=1
+fi
 expect_output "error sets: --sig lists what each function can give" "errors: bad_input, too_big, panic.division" $EX/run/error_sets.modal --sig
 ES=$EX/errors/error_stages.modal
 expect_output "error stages: an error no arm takes goes up" "error_stages.modal:5:.*'parse' can fail, and its error is not handled here" $ES
@@ -709,6 +871,22 @@ expect_output "nor of a struct parameter's array" "view_escapes.modal:60:41.*thi
 expect_output "nor a local bound to a struct's array" "view_escapes.modal:65:12.*'v' views 's', a struct of this function's" $VE
 expect_no_output "a struct behind a reference outlives the call" "view_escapes.modal:67:" $VE
 expect_no_output "a struct holding an array is returned whole" "view_escapes.modal:7[0-2]:" $VE
+RX=$EX/errors/reference_escapes.modal
+expect_output "a reference to a local is not returned" "reference_escapes.modal:15:12.*this is a reference to 'h', a local of this function: it ends when the function returns" $RX
+expect_output "nor one a local holds" "reference_escapes.modal:20:12.*'p' holds a reference to 'h'" $RX
+expect_output "nor one to a number" "reference_escapes.modal:24:12.*a reference to 'k'" $RX
+expect_output "nor one a call gives back, in a field" "reference_escapes.modal:27:20.*the result of 'pick' may hold a reference to 'h'.*'pick' may give back its parameter 'h'" $RX
+expect_output "nor one a method gives of a local" "reference_escapes.modal:31:14.*'me' may give back its 'self'" $RX
+expect_output "nor one read through another" "reference_escapes.modal:36:12.*the result of 'inner' may hold a reference to 'h'" $RX
+expect_output "nor one written after the reference was made" "reference_escapes.modal:43:.*may be a reference to 'a'" $RX
+expect_output "nor given to a call that keeps it" "reference_escapes.modal:47:.*'keep' keeps its parameter 'h' in what its parameter 'b' refers to" $RX
+expect_output "nor written through a reference" "reference_escapes.modal:51:.*not kept in what a reference points to" $RX
+expect_output "nor in a local that ends later" "reference_escapes.modal:59:.*'i' ends with its block, before 'b' does" $RX
+expect_output "nor by a literal that reads it" "reference_escapes.modal:69:.*a reference to 'h'" $RX
+expect_output "nor as an \*any" "reference_escapes.modal:74:.*a reference to 'h'" $RX
+expect_output "a view through a union's arm is held to what it views" "reference_escapes.modal:80:.*views 'a'" $RX
+expect_output "nor through a value and its error" "reference_escapes.modal:86:12.*'v' views 'a'" $RX
+expect_output "nor read through a reference to its holder" "reference_escapes.modal:93:.*views 'a'.*read through a reference" $RX
 VC=$EX/errors/view_calls.modal
 expect_output "a view a call gives back is held to what it views" "view_calls.modal:13:12.*the result of 'first' views 'a', an array local to this function ('first' returns a view of its parameter 'xs').*not kept in the result" $VC
 expect_output "nor a local bound to one" "view_calls.modal:18:12.*'v' views 'a'.*'first' returns a view" $VC
@@ -727,8 +905,48 @@ expect_output "a call that does not view hides none that does, in either order" 
 expect_output "nor does the same array given twice" "view_calls.modal:109:12.*the result of 'second' views 'a'" $VC
 expect_output "a call nested in itself 7 deep counts once" "view_calls.modal:115:12.*the result of 'first' views 'a'" $VC
 expect_output "and 40 deep" "view_calls.modal:119:12.*the result of 'first' views 'a'" $VC
-expect_output "7 calls deep: the 7th is taken as giving back a view" "view_calls.modal:130:12.*the result of 'v7' views 'a'.*'v1' returns a view" $VC
-expect_output "more than 32 sources: merged, not let go" "view_calls.modal:167:12.*the result of 'last_of' views 'a1'.*the calls here may give back a view of it" $VC
+expect_output "7 calls deep, each gives back a view" "view_calls.modal:130:12.*the result of 'v7' views 'a'.*'v1' returns a view" $VC
+expect_output "33 sources: each is told apart" "view_calls.modal:167:12.*the result of 'last_of' views 'a3[0-3]'.*'last_of' returns a view" $VC
+# The lists of the analysis have an end (255 calls in a chain, 256 sources): past it nothing is let
+# through. 300 calls that give a view back, then one that does not: kept.
+VF=${TMPDIR:-/tmp}/modal-test-views-$$.modal
+view_chain() { # how many calls, the last one's name
+    awk -v n="$1" -v last="$2" 'BEGIN {
+        for (i = 1; i <= n; i++) printf "s%d(t: []u8): []u8 { return t }\n", i
+        print "fixed(t: []u8): []u8 { return \"fixed\" }\nsame(t: []u8): []u8 { return t }"
+        print "far(): []u8 {\n    [4]u8 a = {}\n    v0 := a[0..]"
+        for (i = 1; i <= n; i++) printf "    v%d := s%d(v%d)\n", i, i, i - 1
+        printf "    return %s(v%d)\n}\nmain(): u8 { return 0 }\n", last, n }' >"$VF"
+}
+view_chain 300 fixed
+if $BIN "$VF" >/dev/null 2>&1; then
+    echo "ok    a view let go of after 300 calls is not a view"
+else
+    echo "FAIL  a view let go of after 300 calls is not a view"
+    fail=1
+fi
+view_chain 200 same
+expect_output "one given back by 201 calls is" "the result of 'same' views 'a'" "$VF"
+view_chain 300 same
+expect_output "and by 301, past the chain's end" "the result of 'same' views 'a'" "$VF"
+awk 'BEGIN { n = 300
+    for (i = 0; i < n; i++) printf "s%d(t: []u8): []u8 { return t }\n", i
+    print "far(k: u64): []u8 {"
+    for (i = 0; i < n; i++) printf "    [2]u8 a%d = {}\n", i
+    print "    return if k {"
+    for (i = 0; i < n; i++) printf "        %d: s%d(a%d[0..])\n", i, i, i
+    print "        _: \"\"\n    }\n}\nmain(): u8 { return 0 }" }' >"$VF"
+expect_output "more than 256 sources: merged, not let go" "modal-test-views.*:603:12.*not kept in the result" "$VF"
+rm -f "$VF"
+VG=$EX/errors/view_given_back.modal
+expect_output "a view an arm's function gives back, of a call's value" "view_given_back.modal:13:32.*the result of 'same' views 'a'.*'side' returns a view.*'same' of its parameter 't'" $VG
+expect_output "of a union with a name" "view_given_back.modal:18:.*the result of 'deep' views 'a'" $VG
+expect_output "of a call that can fail" "view_given_back.modal:22:.*the result of 'deep' views 'a'" $VG
+expect_output "a value no arm takes goes on with what it views" "view_given_back.modal:26:12.*the result of 'fails' views 'a'" $VG
+expect_output "in an arm of another match" "view_given_back.modal:30:62.*the result of 'deep' views 'a'" $VG
+expect_output "a text no arm takes, a call's" "view_given_back.modal:34:12.*the result of 'same' views 'a'" $VG
+expect_output "a text no arm takes, a local's" "view_given_back.modal:39:12.*'s' views 'a'" $VG
+expect_output "a struct whose field holds a view is not a copy" "view_given_back.modal:48:12.*the result of 'put' views 'a'" $VG
 VA=$EX/errors/view_arms.modal
 expect_output "a view through a match arm: a slice of a local" "view_arms.modal:5:31.*this slice views 'a', an array local to this function.*not kept in the result" $VA
 expect_output "nor a call's view in an arm" "view_arms.modal:9:30.*the result of 'first' views 'a'.*'first' returns a view of its parameter 'xs'" $VA
@@ -753,6 +971,11 @@ expect_output "nor where what a parameter holds points" "view_keeps_deep.modal:2
 expect_output "nor in a writable view of structs" "view_keeps_deep.modal:31:19.*.keep_dyn. keeps its parameter .s. in" $VKD
 expect_output "nor a method keeping it where its field points" "view_keeps_deep.modal:37:12.*.set. keeps its parameter .s. in" $VKD
 expect_no_output "a holder of its own is legal" "view_keeps_deep.modal:\(4[0-9]\|5[0-9]\):" $VKD
+VW=$EX/errors/view_whole.modal
+expect_output "a whole array given to a mutable slice that is kept" "view_whole.modal:10:11.*'stash' keeps its parameter 's' in a module's variable" $VW
+expect_output "nor given back by the call" "view_whole.modal:15:12.*the result of 'same' views 'a'" $VW
+expect_output "nor kept in a parameter's reference" "view_whole.modal:19:12.*'put' keeps its parameter 's' in what its parameter 'b' refers to" $VW
+expect_no_output "read, kept for less, or copied, it is legal" "view_whole.modal:\(2[1-9]\|3[0-9]\):" $VW
 VKL=$EX/errors/view_keeps_lent.modal
 expect_output "a view kept in a buffer a struct borrows, through a call" "view_keeps_lent.modal:12:15.*'keep' keeps its parameter 's' in" $VKL
 expect_output "nor stored directly in it" "view_keeps_lent.modal:18:21.*views 'a', an array local" $VKL
@@ -760,23 +983,53 @@ expect_no_output "a vec of its own is legal" "view_keeps_lent.modal:\(2[0-9]\|3[
 VKF=$EX/errors/view_keeps_literal.modal
 expect_output "a function literal that keeps a view is named as one" "view_keeps_literal.modal:6:8.*but the function literal keeps its parameter 's' in a module's variable" $VKF
 IF=$EX/errors/immutable_fields.modal
-expect_output "a field of a bound local is immutable" "immutable_fields.modal:7:.*'v' is immutable (bound with \`v := ...\`)" $IF
-expect_output "nor a field of a field" "immutable_fields.modal:9:.*'w' is immutable (bound with \`w := ...\`)" $IF
+expect_output "a field declared name-first is not written" "immutable_fields.modal:7:.*'k' is immutable (declared .k: T.)" $IF
+expect_output "nor a field of a field" "immutable_fields.modal:9:.*'k' is immutable (declared .k: T.)" $IF
 expect_output "nor a field of an element of a bound array" "immutable_fields.modal:12:.*'c' is immutable (bound with \`c := ...\`)" $IF
-expect_output "nor a field of a name-first parameter" "immutable_fields.modal:16:.*'h' is immutable (a parameter declared \`h: T\`)" $IF
+expect_output "nor through a name-first parameter" "immutable_fields.modal:16:.*'k' is immutable (declared .k: T.)" $IF
 expect_output "nor a field of an element of a parameter" "immutable_fields.modal:20:.*'hs' is immutable (a parameter declared \`hs: T\`)" $IF
-expect_output "nor a field of a field of a parameter" "immutable_fields.modal:24:.*'w' is immutable (a parameter declared \`w: T\`)" $IF
-expect_output "nor a field of a bound module variable" "immutable_fields.modal:29:.*'g' is immutable (a module variable bound" $IF
-expect_output "nor at the end of a 70-field chain" "immutable_fields.modal:105:.*'d' is immutable (a parameter declared \`d: T\`)" $IF
-expect_no_output "type-first variables, and a write through a reference, are legal" "immutable_fields.modal:\(10[89]\|1[1-2][0-9]\):" $IF
+expect_output "nor a field of a field of a parameter" "immutable_fields.modal:24:.*'k' is immutable (declared .k: T.)" $IF
+expect_output "nor a field of a bound module variable, a constant" "immutable_fields.modal:29:.*'g' is immutable (a module variable bound" $IF
+expect_output "nor at the end of a 70-field chain" "immutable_fields.modal:105:.*'k' is immutable (declared .k: T.)" $IF
+expect_output "nor a field of a for's name, a copy" "immutable_fields.modal:131:.*'x' is immutable (bound with" $IF
+expect_no_output "a field declared type-first is written, whatever holds it" "immutable_fields.modal:1\(0[89]\|1[0-9]\|2[0-7]\):" $IF
 IT=$EX/errors/immutable_through.modal
-expect_output "a method that writes self is not called on a bound local" "immutable_through.modal:10:.*'v' is immutable (bound with .*'set' writes through the reference (its parameter 'self'" $IT
-expect_output "nor on a name-first parameter" "immutable_through.modal:17:.*parameter 'h' is immutable.*'set' writes through" $IT
-expect_output "a reference to an immutable is not kept in a local" "immutable_through.modal:12:.*'w' is immutable (bound with .:=.): a reference to it kept in a variable" $IT
-expect_output "nor kept in a struct literal" "immutable_through.modal:44:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
-expect_output "nor returned" "immutable_through.modal:49:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
-expect_output "a typed self is a reference too" "immutable_through.modal:38:.*'v' is immutable (bound with .*'mut' writes through the reference (its parameter 'self'" $IT
-expect_no_output "reading methods, references given to a reader, and type-first variables are legal" "immutable_through.modal:\(2[0-9]\|30\):" $IT
+expect_output "a literal that asks for a reference that writes is not given an immutable's" "immutable_through.modal:9:.*'w' is immutable (bound with .*'ask' asks for a reference that writes" $IT
+expect_output "nor a function that asks for one" "immutable_through.modal:10:.*'given' asks for a reference that writes" $IT
+expect_output "nor one that gives it to such a function" "immutable_through.modal:11:.*'on' writes through the reference" $IT
+expect_output "nor is a name-first field given to a writer" "immutable_through.modal:12:.*field 'fix' is immutable.*'put' writes through" $IT
+expect_output "a reference to an immutable is not kept in a local" "immutable_through.modal:13:.*'w' is immutable (bound with .:=.): a reference to it kept in a variable" $IT
+expect_output "nor kept in a struct literal" "immutable_through.modal:23:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
+expect_output "nor returned" "immutable_through.modal:29:.*'w' is immutable (bound with .:=.): a reference to it kept" $IT
+expect_output "an immutable array is not given to a writer" "immutable_through.modal:34:.*'a' is immutable (bound with .*'put' writes through" $IT
+expect_output "nor to a literal that writes its elements" "immutable_through.modal:36:.*'a' is immutable (bound with .*'set' writes through" $IT
+expect_no_output "readers, writers of a mutable field and copies are legal, literals too" "immutable_through.modal:\(4[0-9]\|5[0-9]\):" $IT
+IR=$EX/errors/immutable_relay.modal
+expect_output "a reference relayed through a call that gives it back is held to the writer" "immutable_relay.modal:9:.*'w' is immutable (bound with .:=.), and 'pick' may give back the reference" $IR
+expect_output "nor kept" "immutable_relay.modal:13:.*'pick' may give back the reference" $IR
+expect_output "nor through a one-line function" "immutable_relay.modal:18:.*'get' may give back the reference" $IR
+expect_output "nor kept from the arms of an if" "immutable_relay.modal:22:.*'w' is immutable (bound with .:=.): a reference to it kept in a variable" $IR
+expect_output "nor given from the arms of an if" "immutable_relay.modal:27:.*'bump' asks for a reference that writes" $IR
+expect_no_output "a reader, relayed or not, a mutable field, and type-first variables are legal" "immutable_relay.modal:\(29\|3[0-9]\):" $IR
+UN=$EX/errors/unions.modal
+expect_output "union: two sides of one type, through a name" "unions.modal:5:13.*'twice' has two sides of one type: u64 and id are u64" $UN
+expect_output "union: an error is a result's" "unions.modal:6:11.*error is not a side of a union yet" $UN
+expect_output "a type that holds itself by value" "unions.modal:7:13.*this holds a 'itself' inside a 'itself', which has no end" $UN
+expect_output "union: a value of no side" "unions.modal:13:27.*'value' is u64, text or nil, and this value is bool" $UN
+expect_output "union: a side no arm takes" "unions.modal:16:10.*no arm takes text, nil" $UN
+expect_output "union: a side taken twice" "unions.modal:17:27.*this arm never runs" $UN
+expect_output "union: an arm names a side it has not" "unions.modal:18:12.*'u32' is not a side of 'value'" $UN
+expect_output "union: an arm is a side, not a value" "unions.modal:19:12.*an arm on 'value' names a side" $UN
+expect_output "union: a side is read only inside its arm" "unions.modal:20:13.*known only when it runs: open it" $UN
+expect_output "union: no literal" "unions.modal:21:10.*'value' is a union: it is made by the value of one side" $UN
+expect_output "union: a number two sides could take" "unions.modal:22:15.*this number could be more than one of them" $UN
+expect_output "union: opened alone" "unions.modal:24:13.*a union is opened alone" $UN
+expect_output "union: a result that can fail gives its error first" "unions.modal:25:11.*take the error first, .v, e := f" $UN
+expect_output "union: an immutable one is not written through its side" "unions.modal:27:27.*'fixed' is immutable" $UN
+expect_output "a name for a type is not a value" "unions.modal:28:11.*'text' is a name for a type, \[\]u8, not a value" $UN
+expect_output "a side is named by its value's type" "unions.modal:43:38.*'text' is not the value's type, u64" $UN
+expect_output "union: taking a side takes the union" "unions.modal:33:15.*'c' was moved to a parameter of 'take'" $UN
+expect_no_output "union: assigned whole, opened in a value and nested are legal" "unions.modal:\(3[5-9]\|4[0-2]\):" $UN
 VL=$EX/errors/view_literal.modal
 expect_output "a one-line literal gives back a view of its parameter" "view_literal.modal:7:12.*the result of .g. views .a., an array local.*.g. returns a view of its parameter .x." $VL
 expect_no_output "a literal given a module string, or used in place, is legal" "view_literal.modal:\(1[0-9]\|2[0-9]\):" $VL
@@ -808,7 +1061,7 @@ expect_output "a held slice's .len: the field is mutable" "slice_words.modal:9:1
 expect_output "a held slice's .len is a u64" "slice_words.modal:13:12.*cannot assign bool to a slice's len" $SW
 IR=$EX/errors/immutable_refs.modal
 expect_output "an immutable array is not given to a writer" "immutable_refs.modal:17:11.*local 'a' is immutable.*'fill' writes through the reference" $IR
-expect_output "a bound struct is not given to a writer" "immutable_refs.modal:19:11.*'q' is immutable (bound with.*'setx' writes" $IR
+expect_output "a bound struct is not given to a writer" "immutable_refs.modal:19:11.*'q' is immutable (bound with.*'setx' asks for a reference that writes" $IR
 expect_output "a stage does not give an immutable vec to push" "immutable_refs.modal:22:5.*local 'xs' is immutable.*'push' writes through the reference the call takes of it" $IR
 expect_no_output "a reader may take a reference to an immutable" "immutable_refs.modal:20:" $IR
 expect_output "a bound module variable is not given to a writer" "immutable_refs.modal:23:11.*module variable 'g' is immutable (bound with.*'setx' writes" $IR
@@ -845,18 +1098,18 @@ expect_output "audit: recursion that grows the stack" "^  .*arrays.modal:20  fil
 expect_output "audit: a divisor the compiler cannot prove" "divide.modal:5:14: division by zero  (in d)" $EX/run/divide.modal --audit
 expect_output "audit: functions run only while compiling" "guards.modal:12  fact" $EX/run/guards.modal --audit
 expect_output "audit: an assert left for run time" "guards.modal:27:5: assert(n < 4) is false" $EX/run/guards.modal --audit
-expect_output "audit: the writes to the system" "main  9 writes" $EX/run/guards.modal --audit
+expect_output "audit: the writes to the system" "main  2 writes" $EX/run/guards.modal --audit
 if $BIN --sig $DM 2>&1 | grep -q "reads"; then
     echo "FAIL  visibility: the contract holds only what is used"
     fail=1
 else
     echo "ok    visibility: the contract holds only what is used"
 fi
-expect_output "an index out of range stops the program with its place (C)" "arrays.modal:51:12: index out of range (0 to 3)" $EX/run/arrays.modal --run
-expect_output "an index out of range stops the program with its place (native)" "arrays.modal:51:12: index out of range (0 to 3)" $EX/run/arrays.modal --backend native --run
+expect_output "an index out of range stops the program with its place (C)" "array_bounds.modal:9:12: index out of range (0 to 3)" $EX/run/array_bounds.modal --run
+expect_output "an index out of range stops the program with its place (native)" "array_bounds.modal:9:12: index out of range (0 to 3)" $EX/run/array_bounds.modal --backend native --run
 expect_output "clauses take disjoint values" "clauses_disjoint.modal:2:.*this clause takes values the clause at line 1 takes too" $EX/errors/clauses_disjoint.modal
 expect_output "a nil clause set may leave values (a warning)" "clauses_disjoint.modal:5:.*no clause takes the other values" $EX/errors/clauses_disjoint.modal --warn
-expect_no_output "an error before the bodies gives no stray '{' reports" "expected '\{' to start a block" $EX/errors/clauses_disjoint.modal
+expect_no_output "an error before the bodies gives no stray '{' reports" "expected '{' to start a block" $EX/errors/clauses_disjoint.modal
 expect_output "arms: a range with names at its ends takes values" "arm_forms.modal:51:.*this range takes no value" $EX/errors/arm_forms.modal
 expect_output "comptime_depth is configuration of the domain" "budget_ct/main.modal:3:.*nest deeper than comptime_depth = 5" $EX/errors/budget_ct/main.modal
 expect_output "configuration is a compile-time value" "ctvalues/main.modal:3:.*'version' is configuration of the domain, a compile-time value" $EX/errors/ctvalues/main.modal
@@ -908,7 +1161,7 @@ expect_output "a nil passed on keeps its value type" "nil_untaken.modal:9:.*this
 expect_output "a setting of the build is refused in mod.modal" "build_key/mod.modal:2:.*'max_ram' is the build's, not the domain's: write it in build.modal" $EX/errors/build_key/main.modal
 expect_output "bare metal needs a memory map" "bare.modal:2:.*runs without a system: its build.modal gives the memory map" $EX/errors/bare.modal --target arm64-none -o "$BM"
 expect_output "bare metal has no system output: print needs an out" "hello.modal:5:.*arm64-none has no system output" $EX/run/hello.modal --target arm64-none -o "$BM"
-expect_output "the memory map is the budget" "^memory .*ram 1376 B" $EX/board/blink.modal --target arm64-none -o "$BM" --stats
+expect_output "the memory map is the budget" "^memory .*ram 1440 B" $EX/board/blink.modal --target arm64-none -o "$BM" --stats
 rm -f "$BM"
 expect_output "an unknown target is rejected with the known ones" "unknown target 'mips'. Known targets: arm64-macos" $EX/run/hello.modal --target mips
 OUT=${TMPDIR:-/tmp}/modal-test-$$.c
@@ -953,6 +1206,141 @@ for f in main.modal calls.modal errors/calls.modal; do
         fail=1
     fi
 done
+rm -rf "$MC"
+# --cache with -o: a build like the last one, whose executable is as that build wrote it, writes
+# nothing (START-03); the executable runs as one built without the cache
+MC=${TMPDIR:-/tmp}/modal-test-cache-$$
+mkdir -p "$MC"
+if MODAL_CACHE=$MC $BIN --backend native --cache -o "$MC/a" $EX/calls.modal > /dev/null 2>&1; then
+    touch -t 200001010000 "$MC/a"
+    again=$(MODAL_CACHE=$MC $BIN --backend native --cache -o "$MC/a" $EX/calls.modal 2>&1)
+    $BIN --backend native -o "$MC/b" $EX/calls.modal > /dev/null 2>&1
+    if [ -z "$(find "$MC/a" -mmin -60)" ] &&
+        [ "$again" = "ok: $EX/calls.modal -> $MC/a (backend native)" ] && cmp -s "$MC/a" "$MC/b"; then
+        echo "ok    --cache -o: a build like the last one writes nothing"
+    else
+        echo "FAIL  --cache -o: a build like the last one writes nothing"
+        fail=1
+    fi
+fi
+rm -rf "$MC"
+# --cache under a limit: when the file called from the domain starts to write a module variable, the
+# domain's own file is skipped, and the limit still breaks, as without the cache (CACHE-02)
+MC=${TMPDIR:-/tmp}/modal-test-cache-$$
+mkdir -p "$MC"
+cp -r $EX/run/limits "$MC/app"
+APP=$MC/app
+printf 'calc := import("../calc")\nprint := import("std").io.print\n\nu64 send(u64 n) {\n    print("send", n)\n    return calc.next(n)\n}\n\nu64 half(u64 n): 100 / n\n' > "$APP/net/wire.modal"
+printf 'u64 last = 0\n\nu64 next(u64 n) {\n    return n + 1\n}\n' > "$APP/calc.modal"
+MODAL_CACHE=$MC/c $BIN --cache "$APP/main.modal" > /dev/null 2>&1
+first=$?
+printf 'u64 last = 0\n\nu64 next(u64 n) {\n    last = n\n    return n + 1\n}\n' > "$APP/calc.modal"
+plain=$($BIN "$APP/main.modal" 2>&1)
+warm=$(MODAL_CACHE=$MC/c $BIN --cache "$APP/main.modal" 2>&1)
+skipped=$(MODAL_CACHE=$MC/c $BIN --cache --stats "$APP/main.modal" 2>&1 | sed -n 's/^cache: \([0-9]*\) of .* files skipped.*/\1/p')
+if [ $first = 0 ] && [ "$plain" = "$warm" ] && [ "${skipped:-0}" -gt 0 ] && echo "$warm" | grep -q "error.*net"; then
+    echo "ok    --cache: a limit is held to the functions of skipped files"
+else
+    echo "FAIL  --cache: a limit is held to the functions of skipped files"
+    fail=1
+fi
+rm -rf "$MC"
+# --cache -o after an edit: the bodies that did not change are put back, not checked, and the
+# executable is the one a build without the cache makes (CACHE-03)
+mkdir -p "$MC"
+cp -r $EX/run/limits "$MC/app"
+if MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$APP/main.modal" > /dev/null 2>&1; then
+    sed 's/send(3)/send(5)/' $EX/run/limits/main.modal > "$APP/main.modal"
+    back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$APP/main.modal" 2>&1 |
+        sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+    $BIN --backend native -o "$MC/b" "$APP/main.modal" > /dev/null 2>&1
+    if [ "${back%% *}" = 1 ] && [ "${back##* }" -ge 2 ] && cmp -s "$MC/a" "$MC/b"; then
+        echo "ok    --cache -o: an edit checks the body edited and puts the others back"
+    else
+        echo "FAIL  --cache -o: an edit checks the body edited and puts the others back ($back)"
+        fail=1
+    fi
+fi
+rm -rf "$MC"
+# ... the bodies that use a struct a type function makes, and the clauses joined into one function, too
+# (CACHE-04)
+mkdir -p "$MC"
+printf 'print := import("std").io.print\npair(T: type): struct {\n    T a\n    T b\n}\nu64 both(u64 n) {\n    pair(u64) p = {}\n    p.b = n\n    return p.a + p.b\n}\nu64 sum(u64 0, u64 acc): acc\nu64 sum(u64 n, u64 acc): sum(n - 1, acc + n)\nmain(): u8 {\n    print(both(3), sum(9, 0))\n    return 0\n}\n' > "$MC/p.modal"
+MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$MC/p.modal" > /dev/null 2>&1
+sed 's/both(3)/both(4)/' "$MC/p.modal" > "$MC/q" && mv "$MC/q" "$MC/p.modal"
+back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$MC/p.modal" 2>&1 |
+    sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+$BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
+if [ "$back" = "1 3" ] && cmp -s "$MC/a" "$MC/b"; then
+    echo "ok    --cache -o: type functions' structs and joined clauses are put back"
+else
+    echo "FAIL  --cache -o: type functions' structs and joined clauses are put back ($back)"
+    fail=1
+fi
+rm -rf "$MC"
+# ... and a body that holds function literals, with what is made for them (CACHE-04)
+mkdir -p "$MC"
+printf 'print := import("std").io.print\nu64 over(u64 n, f: function(u64): u64) {\n    return 100 / n + f(n)\n}\nu64 both(u64 n) {\n    u64 k = n + 2\n    return over(n, x: x * k) + over(n, x: x + 1)\n}\nmain(): u8 {\n    print(both(3))\n    return 0\n}\n' > "$MC/p.modal"
+MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$MC/p.modal" > /dev/null 2>&1
+sed 's/both(3)/both(4)/' "$MC/p.modal" > "$MC/q" && mv "$MC/q" "$MC/p.modal"
+back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$MC/p.modal" 2>&1 |
+    sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
+$BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
+if [ "$back" = "1 3" ] && cmp -s "$MC/a" "$MC/b"; then
+    echo "ok    --cache -o: function literals are put back with the function that holds them"
+else
+    echo "FAIL  --cache -o: function literals are put back with the function that holds them ($back)"
+    fail=1
+fi
+rm -rf "$MC"
+# --cache: what a file's checking found is kept for this build of the compiler only: another
+# executable (a copy of this one, here) checks it again (CACHE-05)
+mkdir -p "$MC"
+cp "$BIN" "$MC/other"
+MODAL_STD=$PWD/std MODAL_CACHE=$MC/c $BIN --cache $EX/calls.modal > /dev/null 2>&1
+same=$(MODAL_STD=$PWD/std MODAL_CACHE=$MC/c $BIN --cache --stats $EX/calls.modal 2>&1 | sed -n 's/^cache: \([0-9]*\) of.*/\1/p')
+other=$(MODAL_STD=$PWD/std MODAL_CACHE=$MC/c "$MC/other" --cache --stats $EX/calls.modal 2>&1 | sed -n 's/^cache: \([0-9]*\) of.*/\1/p')
+if [ "${same:-0}" -gt 0 ] && [ "$other" = "0" ]; then
+    echo "ok    --cache: another compiler executable checks again what this one checked"
+else
+    echo "FAIL  --cache: another compiler executable checks again what this one checked ($same $other)"
+    fail=1
+fi
+rm -rf "$MC"
+# --run: a C toolchain changed in place, under the same name, builds the program again; modal-run
+# stays under 50 MB, the entries used longest ago going first, and what a stopped build left goes
+# (CACHE-05)
+mkdir -p "$MC/t/modal-run" "$MC/bin"
+printf '#!/bin/sh\necho built >> "%s/log"\nexec cc "$@"\n' "$MC" > "$MC/bin/mycc"
+chmod +x "$MC/bin/mycc"
+R=$MC/t/modal-run
+i=10
+while [ $i -lt 22 ]; do
+    n=$(printf '%016x' $i)
+    head -c 5000000 /dev/zero > "$R/$n"
+    echo c > "$R/$n.c"
+    touch -d "@$((1700000000 + i * 100))" "$R/$n" "$R/$n.c"
+    i=$((i + 1))
+done
+echo > "$R/00000000000000aa.999999999"
+echo > "$R/00000000000000bb.$$"
+touch -d "@1700000000" "$R/00000000000000aa.999999999" "$R/00000000000000bb.$$"
+run() { PATH="$MC/bin:$PATH" TMPDIR=$MC/t CC="mycc -O1" $BIN --run $EX/run/hello.modal > /dev/null 2>&1; }
+run
+run
+sleep 1
+echo "# changed" >> "$MC/bin/mycc"
+run
+builds=$(wc -l < "$MC/log" | tr -d ' ')
+size=$(du -sk "$R" | cut -f1)
+if [ "$builds" = "2" ] && [ "$size" -le 51200 ] && [ ! -e "$R/000000000000000a" ] &&
+    [ ! -e "$R/000000000000000b.c" ] && [ -e "$R/0000000000000015" ] &&
+    [ ! -e "$R/00000000000000aa.999999999" ] && [ -e "$R/00000000000000bb.$$" ]; then
+    echo "ok    --run: a C toolchain changed in place builds again, and modal-run keeps under 50 MB"
+else
+    echo "FAIL  --run: a C toolchain changed in place builds again, and modal-run keeps under 50 MB ($builds builds, $size KB)"
+    fail=1
+fi
 rm -rf "$MC"
 expect_output "bodies are not kept in memory" "nodes kept [78][0-9] " $EX/run/counter.modal --stats
 expect_output "eager mode keeps the whole tree" "nodes kept 1[0-9][0-9] " $EX/run/counter.modal --stats --eager
@@ -1159,6 +1547,92 @@ else
     echo "FAIL  a compilation stopped by SIGTERM in a long compile-time loop writes what it printed"
     fail=1
 fi
+# The loops of sums take several elements at a time on x86-64 with a system (R99): ten of the
+# fourteen here can. A bare machine may not have turned the vector registers on; arm64 waits.
+for how in "x86_64-linux 10" "x86_64-macos 10" "x86_64-none 0" "arm64-linux 0"; do
+    target=${how% *} want=${how#* }
+    got=$($BIN --backend native --target $target --stats -o "$SC/sums" "$EX/run/vector_sums.modal" 2>/dev/null | sed -n 's/^loops  *\([0-9]*\) take several.*/\1/p')
+    if [ "${got:-0}" = "$want" ]; then
+        echo "ok    $want loops of sums take several elements at a time ($target)"
+    else
+        echo "FAIL  $want loops of sums take several elements at a time ($target: ${got:-0})"
+        fail=1
+    fi
+done
+# A function with a large array keeps its other values in registers (R99): no slot past the array
+# is read or written in the loop, so it is as small as with a small array.
+for n in 16 5000; do
+    printf 'u64 start = 3\nwork(a: u64): u64 {\n  [%d]u64 t = {}\n  u64 s = a\n  for i: 0..9 { t[i] = s * 3\n s = s + t[i] / 7 }\n  return s }\nmain(): u8 { return u8(work(start)) }\n' $n > "$SC/frame$n.modal"
+    $BIN --backend native --target x86_64-linux -o "$SC/frame$n" "$SC/frame$n.modal" >/dev/null 2>&1 || : > "$SC/frame$n"
+done
+small=$(wc -c < "$SC/frame16") large=$(wc -c < "$SC/frame5000")
+if [ "$small" -gt 300 ] && [ "$large" -gt 300 ] && [ "$large" -lt $((small + 80)) ]; then
+    echo "ok    a large array in a function leaves its other values in registers"
+else
+    echo "FAIL  a large array in a function leaves its other values in registers ($small and $large bytes)"
+    fail=1
+fi
+# Long functions (PERF-01): compiling grows with the length, not with its square, and the code of
+# each line stays the same size however long the function is, on both machines.
+awk 'BEGIN { print "pt: struct { u64 x, u64 y, u64 z }\nu64 start = 12\nwork(a: u64): u64 {\n  u64 s = a";
+    for (i = 0; i < 4000; i++) printf "  pt p%d = pt{ x: s, y: %d, z: s }\n  p%d.y = s + 1\n  s = s + p%d.y + p%d.z\n", i, i, i, i, i;
+    print "  return s }\nmain(): u8 { return u8(work(start) / 1000000000000000000) }" }' > "$SC/structs.modal"
+if (ulimit -t 20; $BIN --backend native --target x86_64-linux -o "$SC/structs" "$SC/structs.modal" 2>&1) | grep -q "^ok: "; then
+    echo "ok    a function with 4,000 struct locals compiles in linear time"
+else
+    echo "FAIL  a function with 4,000 struct locals compiles in linear time"
+    fail=1
+fi
+for target in x86_64-linux arm64-linux; do
+    for n in 500 12000; do
+        awk -v n=$n 'BEGIN { print "u64 start = 12\nwork(a: u64): u64 {\n  [64]u64 t = {}\n  u64 s = a\n  for k: 0..3 { if s != 12345 {";
+            for (i = 0; i < n; i++) printf "  if s > %d { t[(s + %d) / 8000000] = s + %d }\n", i * 7, i, i;
+            print "  } }\n  return t[0] + s }\nmain(): u8 { return u8(work(start)) }" }' > "$SC/ifs$n.modal"
+        (ulimit -t 20; $BIN --backend native --target $target -o "$SC/ifs$n" "$SC/ifs$n.modal" >/dev/null 2>&1) || : > "$SC/ifs$n"
+    done
+    small=$(wc -c < "$SC/ifs500") large=$(wc -c < "$SC/ifs12000")
+    if [ "$small" -gt 10000 ] && [ "$large" -gt 1000000 ] && [ "$large" -lt $((small * 29)) ]; then
+        echo "ok    12,000 ifs take about 24 times the code of 500 ($target)"
+    else
+        echo "FAIL  12,000 ifs take about 24 times the code of 500 ($target: $small and $large bytes)"
+        fail=1
+    fi
+done
+# A body of 17 to 32 instructions is inlined where a `for` calls it, and only there (R94)
+calls=$($BIN --backend native --mir -o "$SC/for_inline" "$EX/run/for_inline.modal" 2>&1 |
+    awk '/^fn /{fn=$2} /^    call /{print fn ">" $2}' | grep -v "^main>" | tr '\n' ' ')
+if [ "$calls" = "outside>mix nested>step " ]; then
+    echo "ok    a call in a for is inlined up to the limit of a loop, and one outside is not"
+else
+    echo "FAIL  a call in a for is inlined up to the limit of a loop, and one outside is not ($calls)"
+    fail=1
+fi
+# --spans: each span once, on stderr, and the program's own output is untouched (START-01). Only a
+# beta or nightly version has it (MODAL_NIGHTLY): in a stable one it is not an option, nor in the help
+if $BIN --help 2>&1 | grep -q "^modal v2 .*-nightly$"; then
+    spans="--backend native --run|--backend native --cache --run"
+    expect_output "--spans is in the help of a nightly version" "^  --spans .*print" --help
+else
+    spans=""
+    expect_no_output "--spans is not in the help of a stable version" "spans" --help
+    check "a stable version refuses --spans" sh -c "! $BIN --spans $EX/run/hello.modal"
+fi
+IFS_WAS=$IFS
+IFS='|'
+for how in $spans; do
+    IFS=$IFS_WAS
+    MODAL_CACHE="$SC/spans-cache" $BIN $how --spans "$EX/run/hello.modal" > "$SC/spans.out" 2> "$SC/spans.err"
+    $BIN --backend native --run "$EX/run/hello.modal" > "$SC/plain.out" 2>/dev/null
+    if cmp -s "$SC/spans.out" "$SC/plain.out" && grep -q "^at main [0-9]*$" "$SC/spans.err" &&
+        grep -q "^at program [0-9]*$" "$SC/spans.err" && grep -q "^at end [0-9]*$" "$SC/spans.err" &&
+        [ -z "$(sed -n 's/^span \([^ ]*\) .*/\1/p' "$SC/spans.err" | sort | uniq -d)" ]; then
+        echo "ok    --spans says where the time went and leaves the output as it was ($how)"
+    else
+        echo "FAIL  --spans says where the time went and leaves the output as it was ($how)"
+        fail=1
+    fi
+done
+IFS=$IFS_WAS
 rm -rf "$SC"
 
 if [ $fail -eq 0 ]; then

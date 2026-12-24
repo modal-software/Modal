@@ -59,6 +59,10 @@ typedef struct
 
 void types_init(void);
 TypeId type_make(TypeKind kind, uint32_t ref);
+// The types a body asks for, in order, each once (check.c, cards): a type's number is the order it was
+// first asked for in, and a program can read it (`typeof(p).id`), so a body put back asks for them too.
+size_t types_touched_begin(void);          // where its own start
+TypeId types_touched(size_t i);            // T_NONE: past the last
 TypeId type_array(TypeId elem, uint32_t len); // [len]elem
 uint32_t type_len(TypeId t);                    // a T_ARRAY's count
 TypeKind type_kind(TypeId t);

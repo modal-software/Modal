@@ -1,8 +1,8 @@
 -- Arrays (collections, context.md §64): functions over the language's raw arrays, which have no
 -- methods (R39): a stage gives the array to them, `xs.(each(f))`. Over a pure array, taken as `xs: []T` and its
 -- length read as `xs.len`; each is made once per type, length and function given (nothing is
--- passed at run time for them, and a small function given is inlined). Written in Modal: a loop
--- is a recursion that ends with an arm on i. T, U and A are type variables (context.md §67): the
+-- passed at run time for them, and a small function given is inlined). Written in Modal: fold
+-- is a `for`, and the others are recursions that end with an arm on i. T, U and A are type variables (context.md §67): the
 -- arguments give them, `map(xs, x: x * 2)`.
 type := import("./type").type
 T := import("./type").T
@@ -28,14 +28,11 @@ nil map_into(xs: []T, out: *[]U, u64 i, f: function(T): U) {
 -- fold: one value from all the elements, f(acc, x) from the first to the last. A is acc's type
 -- (an untyped number gives none: `fold(xs, u64(0), (s, x): s + x)`).
 fold(xs: []T, acc: A, f: function(A, T): A): A {
-    return fold_from(xs, 0, acc, f)
-}
-
-fold_from(xs: []T, u64 i, acc: A, f: function(A, T): A): A {
-    return if i {
-        xs.len: acc
-        _: fold_from(xs, i + 1, f(acc, xs[i]), f)
+    A r = acc
+    for x: xs {
+        r = f(r, x)
     }
+    return r
 }
 
 -- each: f of each element, in order. `xs.(each(x: print(x)))`; with two parameters f also gets the

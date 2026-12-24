@@ -5,7 +5,7 @@
 print := import("std").io.print
 vec := import("std").vec
 point: struct { u32 x, u32 y }
-bag: struct { items: vec(u32), u32 tag }
+bag: struct { vec(u32) items, u32 tag }
 
 -- By value: the vec moves here, and this function gives its memory back.
 u64 sum_and_free(xs: vec(u32)) {

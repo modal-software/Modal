@@ -623,6 +623,75 @@ NodeId parse_params(Parser *p, int *has_self)
     return head;
 }
 
+static int token_is(const Token *t, const char *s)
+{
+    size_t n = strlen(s);
+    return t->kind == TOK_IDENTIFIER && t->len == n && memcmp(TSTART(t), s, n) == 0;
+}
+
+static int is_nil_type(const Unit *u, const AstNode *type)
+{
+    return type->kind == AST_TYPE_NAME && !type->aux && token_is(TOK(u, type->tok), "nil");
+}
+
+#define UNNAMED_SIDE \
+    "a union's side is named by its type, and this type has no name: declare one, `text: []u8`, and write `text` here"
+
+// The result after `:`. `T, error` can fail (guards.md §5) and `T, nil` is a value or nothing (U1):
+// a type and a flag. Any other list is a union with no name (U2), which can fail too
+// (`A, B, error`).
+static NodeId parse_result(Parser *p, int *fails, int *gives_nil)
+{
+    Unit *u = p->unit;
+    NodeId type = parse_type(p);
+    if (!type || p->current->kind != TOK_COMMA)
+    {
+        return type;
+    }
+    uint32_t tok = NODE(u, type)->tok;
+    NodeList sides = list_begin();
+    node_list_push(u, &sides, type);
+    while (!*fails && p->current->kind == TOK_COMMA && type_starts_at(p->current + 1))
+    {
+        parser_advance(p);
+        if (token_is(p->current, "error"))
+        {
+            parser_advance(p);
+            *fails = 1;
+            break;
+        }
+        NodeId side = parse_type(p);
+        if (!side)
+        {
+            list_abort(&sides);
+            return 0;
+        }
+        node_list_push(u, &sides, side);
+    }
+    uint32_t n = sides.count;
+    if (n == 2 && !*fails && is_nil_type(u, list_at(&sides, 1)) && !is_nil_type(u, list_at(&sides, 0)))
+    {
+        *gives_nil = 1;
+        n = 1;
+    }
+    if (n == 1)
+    {
+        list_truncate(&sides, 1);
+        return list_finish(u, &sides);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const AstNode *side = list_at(&sides, i);
+        if (side->kind != AST_TYPE_NAME || side->aux)
+        {
+            parser_error_at(p, TOK(u, side->tok), UNNAMED_SIDE);
+            list_abort(&sides);
+            return 0;
+        }
+    }
+    return node_new(u, AST_TYPE_UNION, tok, list_finish(u, &sides), 0);
+}
+
 // Everything after the method name. `flags` carries AST_F_MUT for the type-first form, in
 // which case `ret` is the type that was already parsed.
 static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t flags)
@@ -665,21 +734,7 @@ static NodeId parse_method(Parser *p, const Token *name, NodeId ret, uint8_t fla
                 parser_error_at(p, p->previous, "expected a return type after ':'");
                 return 0;
             }
-            ret = parse_type(p);
-            if (ret && p->current->kind == TOK_COMMA && p->current[1].kind == TOK_IDENTIFIER &&
-                p->current[1].len == 5 && memcmp(TSTART(p->current + 1), "error", 5) == 0)
-            {
-                parser_advance(p); // `: T, error`: it can fail (guards.md §5)
-                parser_advance(p);
-                fails = 1;
-            }
-            else if (ret && p->current->kind == TOK_COMMA && p->current[1].kind == TOK_IDENTIFIER &&
-                     p->current[1].len == 3 && memcmp(TSTART(p->current + 1), "nil", 3) == 0)
-            {
-                parser_advance(p); // `: T, nil`: a value or nothing (study, general unions)
-                parser_advance(p);
-                gives_nil = 1;
-            }
+            ret = parse_result(p, &fails, &gives_nil);
         }
         else if (!is_body_start(p->current) && !(p->current->nl) && type_starts_at(p->current))
         {
@@ -741,9 +796,74 @@ static NodeId parse_place(Parser *p)
     return n;
 }
 
+// name: A, B, nil    after its first side's type: into's last declaration becomes a union.
+// (Its place in the list, not a pointer: the sides are staged on the same stack, which may move.)
+static int parse_union(Parser *p, const Token *colon, NodeId type, NodeList *into)
+{
+    Unit *u = p->unit;
+    NodeList sides = list_begin();
+    int nil_at = -1, count = 0;
+    for (;;)
+    {
+        const Token *side = TOK(u, NODE(u, type)->tok);
+        if (token_is(side, "nil") && NODE(u, type)->kind == AST_TYPE_NAME)
+        {
+            if (nil_at >= 0)
+            {
+                parser_error_at(p, side, "a union has one `nil`");
+                list_abort(&sides);
+                return 0;
+            }
+            nil_at = count;
+        }
+        else if (NODE(u, type)->kind != AST_TYPE_NAME || NODE(u, type)->aux)
+        {
+            parser_error_at(p, side, UNNAMED_SIDE);
+            list_abort(&sides);
+            return 0;
+        }
+        else
+        {
+            NodeId f = node_new(u, AST_FIELD_DECL, NODE(u, type)->tok, type, 0);
+            NODE(u, f)->flags |= AST_F_MUT; // whoever may write the union may write the side it has open
+            node_list_push(u, &sides, f);
+        }
+        if (++count > MAX_SIDES)
+        {
+            parser_error_at(p, side, "a union has at most %d sides", MAX_SIDES);
+            list_abort(&sides);
+            return 0;
+        }
+        if (p->current->nl || !parser_match(p, TOK_COMMA))
+        {
+            break;
+        }
+        if (!type_starts_at(p->current))
+        {
+            parser_error_at(p, p->current, "expected a type: a union is `name: A, B, nil`");
+            list_abort(&sides);
+            return 0;
+        }
+        type = parse_type(p);
+        if (!type)
+        {
+            list_abort(&sides);
+            return 0;
+        }
+    }
+    NodeId word = node_new(u, AST_SIDE, tok_idx(p, colon), 0, 0);
+    node_list_push(u, &sides, node_new(u, AST_FIELD_DECL, tok_idx(p, colon), word, 0));
+    NodeId first = list_finish(u, &sides);
+    AstNode *decl = list_at(into, into->count - 1);
+    decl->kind = AST_STRUCT_DECL;
+    decl->aux = (uint16_t)(DECL_UNION | (nil_at + 1));
+    decl->a = first;
+    return 1;
+}
+
 // name: T    a, b: T    name: struct { ... }
 // The names go straight onto `into`: a grouped declaration is several elements of that list.
-static int parse_type_last(Parser *p, NodeList *into)
+static int parse_type_last(Parser *p, DeclContext ctx, NodeList *into)
 {
     Unit *u = p->unit;
     uint32_t first = into->count;
@@ -761,6 +881,7 @@ static int parse_type_last(Parser *p, NodeList *into)
         count++;
     } while (parser_match(p, TOK_COMMA));
 
+    const Token *colon = p->current;
     if (!parser_consume(p, TOK_COLON, "expected ':' and a type after the name"))
     {
         list_truncate(into, first);
@@ -797,6 +918,15 @@ static int parse_type_last(Parser *p, NodeList *into)
         list_truncate(into, first);
         return 0;
     }
+    if (ctx == DECL_TOP && count == 1 && p->current->kind == TOK_COMMA && !p->current->nl)
+    {
+        if (!parse_union(p, colon, type, into))
+        {
+            list_truncate(into, first);
+            return 0;
+        }
+        return 1;
+    }
     NodeId place = parse_place(p);
     if (place && count > 1)
     {
@@ -810,12 +940,19 @@ static int parse_type_last(Parser *p, NodeList *into)
         list_truncate(into, first);
         return 0;
     }
+    const AstNode *tn = NODE(u, type);
+    const Token *tt = TOK(u, tn->tok);
+    int alias = ctx == DECL_TOP && !init &&
+                !(tn->kind == AST_TYPE_NAME && !tn->aux &&
+                  ((tt->len == 5 && memcmp(TSTART(tt), "error", 5) == 0) ||
+                   (tt->len == 4 && memcmp(TSTART(tt), "type", 4) == 0)));
     // A grouped declaration shares one type (and initializer) node between its names.
     for (uint32_t i = first; i < into->count; i++)
     {
         list_at(into, i)->a = type;
         list_at(into, i)->b = init;
         list_at(into, i)->flags |= place ? AST_F_PLACED : 0;
+        list_at(into, i)->kind = alias ? AST_TYPE_ALIAS : AST_FIELD_DECL;
     }
     return 1;
 }
@@ -959,7 +1096,7 @@ int parse_local(Parser *p, NodeList *into)
     const Token *t = p->current;
     if (t->kind == TOK_IDENTIFIER && (t[1].kind == TOK_COLON || t[1].kind == TOK_COMMA))
     {
-        if (!parse_type_last(p, into))
+        if (!parse_type_last(p, DECL_STRUCT, into))
         {
             return 0;
         }
@@ -1275,7 +1412,7 @@ int parse_declaration(Parser *p, DeclContext ctx, NodeList *into)
     const Token *t = p->current;
     if (t->kind == TOK_IDENTIFIER && (t[1].kind == TOK_COLON || t[1].kind == TOK_COMMA))
     {
-        return parse_type_last(p, into);
+        return parse_type_last(p, ctx, into);
     }
     NodeId decl = parse_declaration_one(p, ctx);
     if (p->panic || !decl)

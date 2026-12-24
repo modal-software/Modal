@@ -1,0 +1,4 @@
+5448 34567 17777 5999
+88888 99999 23456 7 303 3
+201
+./examples/run/loop_constants.modal:94:19: index out of range (past the array's length)

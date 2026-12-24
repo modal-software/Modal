@@ -1,0 +1,22 @@
+-- A union as `self`, as a module value, and assigned through a reference (`*p = v`).
+print := import("std").io.print
+text: []u8
+value: u64, text, nil
+show(self: value): u64 {
+    return if self { u64: self + 1, text: self.len, nil: 0 }
+}
+set(self: value, v: u64) { self = v }
+start: value = 7
+value now = "abc"
+main(): u8 {
+    value v = 5
+    print(v.show())
+    v.set(10)
+    print(v.show(), now.show())
+    now = 41
+    print(now.show(), start.(u64: "n", text: "t", nil: "-"))
+    if now { u64: print(now), _: print(0) }
+    now = {}
+    print(now.show())
+    return 0
+}

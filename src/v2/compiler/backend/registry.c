@@ -62,6 +62,8 @@ void backend_list(FILE *out)
 
 // ---- streaming -------------------------------------------------------------------------------
 
+static uint32_t bodies_checked, bodies_back; // (CACHE-03)
+
 static struct
 {
     const Backend *backend;
@@ -1578,11 +1580,15 @@ void codegen_start(const struct Backend *backend, void *out_file, const char *pa
     later_free(); // (compiled again: what the stopped compilation held is not this program's)
 }
 
+static void clause_sums_reset(void);
+
 void codegen_restart(void) // the program is compiled again (main.c): the same output, from its start
 {
     if (codegen.backend)
     {
         codegen_start(codegen.backend, codegen.job.out, codegen.job.path);
+        bodies_checked = bodies_back = 0;
+        clause_sums_reset();
     }
 }
 
@@ -1594,7 +1600,9 @@ void codegen_begin(Unit *u)
         uint64_t t = opt.timing ? clock_ns() : 0;
         codegen.job.entry = u;
         module_reachable_prepare(); // what main can reach, before the first body is generated
+        Span was = span_enter(SPAN_EMIT);
         codegen.backend->begin(&codegen.job);
+        span_leave(was);
         codegen.begun = 1;
         const char *e = getenv("MODAL_EMIT");
         later.on = codegen.backend->function_mir && !opt.cache && !opt.code_cache &&
@@ -1625,7 +1633,24 @@ static int product_try(Unit *u, SymId fn);
 static int productive(Unit *u, SymId fn);
 static void rec_begin(SymId fn);
 static int rec_free_for(SymId fn);
-static void rec_end(SymId fn, const MirFunc *f, int whole);
+static int rec_holds(SymId fn);
+// What generating one function handed over. A clause with patterns may be held for the next one, which
+// is then emitted joined to it as well (mir.h): the first one's product has its MIR, and the next one's
+// the joined code, good for as long as the first one's product is the one it was made with.
+typedef struct
+{
+    uint8_t *own, *joined;
+    size_t nown, njoined;
+    uint32_t *traps;
+    uint32_t ntraps;
+    int held, refused;
+    SymId before; // the clause it was joined to
+} Emitted;
+
+static void rec_end(SymId fn, Emitted *e);
+static void rec_emitted(const MirFunc *f, Emitted *e, int joined);
+static void rec_held(Emitted *e);
+static void rec_literal(SymId lit, Emitted *e);
 static uint32_t ntraps_all(void);
 static void trap_mark_used(uint32_t n);
 
@@ -1638,18 +1663,9 @@ static void emit_mir(MirFunc *f)
     }
     audit_function(f);
     note_trap_codes(f);
-    mir_merge_observe(f);
-    if (later.on)
-    {
-        later_hold(f);
-        return;
-    }
-    uint64_t t = mir_merge_on() ? clock_ns() : 0;
+    Span was = span_enter(SPAN_EMIT);
     codegen.backend->function_mir(&codegen.job, f);
-    if (t)
-    {
-        mir_merge_generated(clock_ns() - t);
-    }
+    span_leave(was);
 }
 
 // Every backend gets the functions of every file: the program is linked as a whole (machine
@@ -1677,7 +1693,10 @@ void codegen_function(Unit *u, SymId fn)
     {
         // After an error nothing is written: lowering more would only add follow-on reports.
         // A function the cache kept, unchanged, is put back instead of generated (F2).
-        if (!cx.errors && product_try(u, fn))
+        Span was = span_enter(SPAN_CACHE);
+        int kept = !cx.errors && product_try(u, fn);
+        span_leave(was);
+        if (kept)
         {
             codegen_check_end(fn); // (put back: nothing to record)
             if (opt.timing)
@@ -1693,25 +1712,37 @@ void codegen_function(Unit *u, SymId fn)
         {
             rec_begin(fn);
         }
+        int literal = !cx.errors && rec_holds(fn); // in its function's recording
         MirFunc f;
-        int whole = 0; // emitted alone: not held for the next clause, not joined with one
+        Emitted made = {0};
+        Emitted *e = recording || literal ? &made : NULL;
         if (!cx.errors && mir_lower(u, fn, &f))
         {
-            if (!mir_clause_hold(&f)) // a clause that goes on to the next: joined with it below
+            made.refused = mir_clause_full(); // (held or not by what else is: this run's)
+            if (mir_clause_hold(&f)) // a clause that goes on to the next: joined with it below
+            {
+                rec_held(e);
+            }
+            else
             {
                 emit_mir(&f);
-                whole = 1;
+                rec_emitted(&f, e, 0);
             }
+            made.before = mir_clause_waiting(fn);
             MirFunc joined;
             for (const MirFunc *g = &f; mir_clause_merge(g, &joined); g = &joined)
             {
                 emit_mir(&joined);
-                whole = 0;
+                rec_emitted(&joined, e, 1);
             }
+        }
+        if (literal)
+        {
+            rec_literal(fn, &made);
         }
         if (recording)
         {
-            rec_end(fn, &f, whole);
+            rec_end(fn, &made);
         }
         else if (!cx.errors && f.fail_what)
         {
@@ -1734,7 +1765,9 @@ void codegen_function(Unit *u, SymId fn)
     }
     else
     {
+        Span was = span_enter(SPAN_EMIT);
         codegen.backend->function(&codegen.job, fn);
+        span_leave(was);
     }
     if (opt.timing)
     {
@@ -1749,6 +1782,7 @@ int codegen_finish(void)
         return 0; // the entry file did not get as far as being checked: nothing was emitted
     }
     uint64_t t = clock_ns();
+    Span was = span_enter(SPAN_EMIT);
     if (codegen.backend->function_mir && !cx.errors) // the routines the compiler made
     {
         MirFunc f;
@@ -1786,6 +1820,7 @@ int codegen_finish(void)
         later_free(); // an error: nothing is generated
     }
     int errors = codegen.backend->end(&codegen.job);
+    span_leave(was);
     phase_end(PHASE_EMIT, t);
     codegen.begun = 0;
     return errors;
@@ -1805,6 +1840,40 @@ int codegen_run(void)
 static char **trap_texts;
 static uint8_t *trap_used; // in the code generated (not only run by the compiler)
 static uint32_t ntraps, ctraps;
+static uint32_t *trap_index; // by the text's hash: its code, or 0 (open addressing, at most half full)
+static uint32_t ctrap_index;
+
+// Where the code of this text is, or goes, in trap_index.
+static uint32_t *trap_slot(const char *text, size_t len)
+{
+    uint32_t at = (uint32_t)hash_bytes(text, len, 0) & (ctrap_index - 1);
+    while (trap_index[at])
+    {
+        const char *have = trap_texts[trap_index[at] - 1];
+        if (strncmp(have, text, len) == 0 && !have[len])
+        {
+            break;
+        }
+        at = (at + 1) & (ctrap_index - 1);
+    }
+    return &trap_index[at];
+}
+
+static void trap_index_grow(void)
+{
+    ctrap_index = ctrap_index ? ctrap_index * 2 : 64;
+    free(trap_index);
+    trap_index = calloc(ctrap_index, sizeof(*trap_index));
+    if (!trap_index)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (uint32_t i = 0; i < ntraps; i++)
+    {
+        *trap_slot(trap_texts[i], strlen(trap_texts[i])) = i + 1;
+    }
+}
 
 // The codes a generated function carries: those go in the map.
 static void note_trap_codes(const MirFunc *f)
@@ -1833,14 +1902,16 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
         out[n] = 0;
         return n;
     }
-    for (uint32_t i = 0; i < ntraps; i++) // the same place twice (a function lowered again): one code
+    if (ntraps >= ctrap_index / 2)
     {
-        if (strlen(trap_texts[i]) == len && memcmp(trap_texts[i], text, len) == 0)
-        {
-            product_log_text(PL_TRAP, text, len, i + 1);
-            int k = snprintf(out, cap, "trap %u", i + 1);
-            return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
-        }
+        trap_index_grow();
+    }
+    uint32_t *code = trap_slot(text, len);
+    if (*code) // the same place twice (a function lowered again): one code
+    {
+        product_log_text(PL_TRAP, text, len, *code);
+        int k = snprintf(out, cap, "trap %u", *code);
+        return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
     }
     if (ntraps == ctraps)
     {
@@ -1853,6 +1924,7 @@ size_t trap_place(const char *text, size_t len, char *out, size_t cap)
     memcpy(copy, text, len);
     copy[len] = 0;
     trap_texts[ntraps++] = copy;
+    *code = ntraps;
     product_log_text(PL_TRAP, text, len, ntraps);
     int k = snprintf(out, cap, "trap %u", ntraps);
     return k < 0 ? 0 : (size_t)k >= cap ? cap - 1 : (size_t)k;
@@ -1869,6 +1941,24 @@ static void trap_mark_used(uint32_t n)
     {
         trap_used[n - 1] = 1;
     }
+}
+
+// The stack is full when fn is called (backend/stack_plan.c): the place is fn's own.
+size_t stack_panic_text(SymId fn, char *out, size_t cap)
+{
+    const Unit *u = &cx.units[SYM(fn)->unit];
+    int line, col;
+    source_pos(u->src, TSTART(TOK(u, SYM(fn)->tok)), &line, &col);
+    char place[540], shown[540];
+    int p = snprintf(place, sizeof(place), "%s:%d:%d", u->path, line, col);
+    trap_place(place, p < 0 ? 0 : (size_t)p >= sizeof(place) ? sizeof(place) - 1 : (size_t)p, shown, sizeof(shown));
+    unsigned code;
+    if (opt.trap_codes && sscanf(shown, "trap %u", &code) == 1)
+    {
+        trap_mark_used(code);
+    }
+    int n = snprintf(out, cap, "%s: the stack is full\n", shown);
+    return n < 0 ? 0 : (size_t)n >= cap ? cap - 1 : (size_t)n;
 }
 
 const char *trap_code_text(uint32_t n)
@@ -1929,8 +2019,17 @@ typedef struct
 
 typedef struct
 {
-    uint32_t nlog, ntext, ntraps, nfragment, ninline, pad;
-} ProductBlob; // then the log, the text, the trap codes, the fragment, the kept body (each to 8)
+    uint32_t nlog, ntext, ntraps, nfragment, ninline, njoined;
+    uint32_t held, nliterals; // held: the fragment is no machine code, but the MIR of a clause held for the next
+    uint64_t joined_to; // the product (product_sum) of the clause before this one that `joined` joins to it
+} ProductBlob; // then the log, the text, the trap codes, the fragment, the kept body, the joined one, the literals
+
+// A function's literals were generated in its recording, before it: their code is in its product too, each
+// as this and then its trap codes, its fragment and its kept body (each to 8).
+typedef struct
+{
+    uint32_t sym, ntraps, nfragment, ninline;
+} ProductLiteral;
 
 static struct
 {
@@ -1946,6 +2045,8 @@ static struct
     size_t seencap, nseen;
     size_t *filled; // where in seen: emptied one by one when the next function starts
     size_t nfilled, filledcap;
+    uint8_t *literals; // those of rec.fn (ProductLiteral)
+    size_t nliterals, literalscap;
 } rec;
 
 static uint32_t products_reused, products_made, products_refused, products_differ;
@@ -2048,11 +2149,12 @@ static void rec_push(LogEntry e)
     rec.log[rec.nlog++] = e;
 }
 
+static int rec_holds(SymId fn);
 void product_log(int kind, SymId sym, uint64_t a, uint64_t b)
 {
-    if (!rec.on)
+    if (!rec.on || (kind == PL_INLINE && sym && rec_holds(sym)))
     {
-        return;
+        return; // (a literal of its own is in the same product)
     }
     uint64_t w[4] = {(uint64_t)kind, sym, a, b};
     if (rec_once(hash_bytes(w, sizeof(w), 0x106)))
@@ -2089,12 +2191,13 @@ void codegen_product_counts(uint32_t *reused, uint32_t *made, uint32_t *refused)
 }
 
 // May fn have a product? Only through a backend that can give back what it emitted, and not the
-// entry's main (it starts the program: its globals, a constant program's text).
+// entry's main (it starts the program: its globals, a constant program's text), nor a literal (its
+// code is in the product of the function that holds it).
 static int productive(Unit *u, SymId fn)
 {
     CacheRef r;
     return opt.code_cache && codegen.backend->fragment_take && codegen.backend->fragment_put &&
-           codegen.backend->fragment_named &&
+           codegen.backend->fragment_named && !(SYM(fn)->flags & SYM_F_LITERAL) &&
            !(u->id == 0 && !SYM(fn)->owner && scope_find(u->scope, "main", 4) == fn) &&
            cache_ref_of(fn, &r) && r.kind == CREF_DECL;
 }
@@ -2106,6 +2209,7 @@ static void rec_begin(SymId fn)
     rec.fn = fn;
     rec.nlog = rec.ntext = rec.nseen = 0;
     rec.nsyms = 0;
+    rec.nliterals = 0;
     for (size_t i = 0; i < rec.nfilled; i++)
     {
         rec.seen[rec.filled[i]] = 0;
@@ -2136,46 +2240,162 @@ static void put_aligned(uint8_t **b, size_t *len, size_t *cap, const void *p, si
 
 // A product as bytes: the log recorded, then what it gives back (a function's machine code and
 // kept body; a value and the bodies its evaluation kept).
-static size_t blob_make(const uint32_t *traps, uint32_t ntraps, const void *frag, size_t nfrag, const void *kept,
-                        size_t nkept, uint8_t **out)
+static size_t blob_make(ProductBlob h, const uint32_t *traps, const void *frag, const void *kept, const void *joined,
+                        uint8_t **out)
 {
-    ProductBlob h = {(uint32_t)rec.nlog, (uint32_t)rec.ntext, ntraps, (uint32_t)nfrag, (uint32_t)nkept, 0};
+    h.nlog = (uint32_t)rec.nlog;
+    h.ntext = (uint32_t)rec.ntext;
+    h.nliterals = (uint32_t)rec.nliterals;
     uint8_t *b = NULL;
     size_t len = 0, cap = 0;
     put_aligned(&b, &len, &cap, &h, sizeof(h));
     put_aligned(&b, &len, &cap, rec.log, rec.nlog * sizeof(LogEntry));
     put_aligned(&b, &len, &cap, rec.text, rec.ntext);
-    put_aligned(&b, &len, &cap, traps, ntraps * sizeof(uint32_t));
-    put_aligned(&b, &len, &cap, frag, nfrag);
-    put_aligned(&b, &len, &cap, kept, nkept);
+    put_aligned(&b, &len, &cap, traps, h.ntraps * sizeof(uint32_t));
+    put_aligned(&b, &len, &cap, frag, h.nfragment);
+    put_aligned(&b, &len, &cap, kept, h.ninline);
+    put_aligned(&b, &len, &cap, joined, h.njoined);
+    put_aligned(&b, &len, &cap, rec.literals, rec.nliterals);
     *out = b;
     return len;
 }
 
-// The product of the function just emitted, as bytes (its symbols: rec.syms). 0: none.
-static size_t rec_blob(SymId fn, const MirFunc *f, uint8_t **out)
+// The sums of the products of the clauses generated or put back so far: what a joined one is good for.
+static struct
 {
-    *out = NULL;
-    uint8_t *frag = NULL, *kept = NULL;
-    size_t nfrag = codegen.backend->fragment_take(&codegen.job, &frag, ref_index);
-    if (!nfrag)
+    SymId fn;
+    uint64_t sum;
+} *clause_sums;
+static size_t nclause_sums, clause_sums_cap;
+
+static void clause_sums_reset(void)
+{
+    nclause_sums = 0;
+}
+
+static uint64_t product_sum(const uint8_t *blob, size_t len, const CacheRef *refs, uint32_t nrefs)
+{
+    uint64_t h = hash_bytes(refs, nrefs * sizeof(CacheRef), hash_bytes(blob, len, 0xC1A)); // (no padding in either)
+    return h ? h : 1;
+}
+
+static void clause_sum_set(SymId fn, uint64_t sum)
+{
+    if (nclause_sums == clause_sums_cap)
     {
-        return 0;
+        clause_sums_cap = clause_sums_cap ? clause_sums_cap * 2 : 64;
+        clause_sums = realloc(clause_sums, clause_sums_cap * sizeof(*clause_sums));
+        if (!clause_sums)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
     }
-    size_t nkept = mir_inline_export(fn, &kept);
-    uint32_t traps[64];
-    uint32_t ntraps = 0;
-    for (size_t i = 0; opt.trap_codes && i < f->nstrings && ntraps < 64; i++)
+    clause_sums[nclause_sums].fn = fn;
+    clause_sums[nclause_sums++].sum = sum;
+}
+
+static uint64_t clause_sum(SymId fn) // 0: it has no product
+{
+    for (size_t i = nclause_sums; i-- > 0;) // (the clause before is nearly always the last one)
+    {
+        if (clause_sums[i].fn == fn)
+        {
+            return clause_sums[i].sum;
+        }
+    }
+    return 0;
+}
+
+// The codes of the guards in f, which was just emitted.
+static void rec_traps(const MirFunc *f, Emitted *e)
+{
+    e->ntraps = 0; // (a joined function has the strings of both: the last one emitted has them all)
+    if (!opt.trap_codes || !f->nstrings)
+    {
+        return;
+    }
+    e->traps = (uint32_t *)realloc(e->traps, f->nstrings * sizeof(uint32_t));
+    if (!e->traps)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t i = 0; i < f->nstrings; i++)
     {
         unsigned n = 0;
         if (f->strings[i].len > 5 && memcmp(f->strings[i].bytes, "trap ", 5) == 0 &&
             sscanf((const char *)f->strings[i].bytes + 5, "%u", &n) == 1 && n >= 1 && n <= ntraps_all())
         {
-            traps[ntraps++] = n;
+            e->traps[e->ntraps++] = n;
         }
     }
-    size_t len = blob_make(traps, ntraps, frag, nfrag, kept, nkept, out);
-    free(frag);
+}
+
+static void rec_emitted(const MirFunc *f, Emitted *e, int joined)
+{
+    if (!e)
+    {
+        return;
+    }
+    e->refused |= joined && e->joined; // (a chain that joins more than two at once: not kept)
+    if (e->refused)
+    {
+        return;
+    }
+    uint8_t **out = joined ? &e->joined : &e->own;
+    size_t n = codegen.backend->fragment_take(&codegen.job, out, ref_index);
+    *(joined ? &e->njoined : &e->nown) = n;
+    e->refused |= !n;
+    rec_traps(f, e);
+}
+
+static void rec_held(Emitted *e)
+{
+    if (e)
+    {
+        e->held = 1;
+        e->nown = mir_clause_export(ref_index, &e->own);
+    }
+}
+
+// A literal of rec.fn was just generated (e: what it emitted): its code goes in that one's product.
+static void rec_literal(SymId lit, Emitted *e)
+{
+    if (!e->nown || e->refused || e->held || e->njoined)
+    {
+        rec.refused = 1;
+    }
+    else
+    {
+        uint8_t *kept = NULL;
+        ProductLiteral h = {.sym = rec_sym(lit), .ntraps = e->ntraps, .nfragment = (uint32_t)e->nown};
+        h.ninline = (uint32_t)mir_inline_export(lit, &kept);
+        put_aligned(&rec.literals, &rec.nliterals, &rec.literalscap, &h, sizeof(h));
+        put_aligned(&rec.literals, &rec.nliterals, &rec.literalscap, e->traps, e->ntraps * sizeof(uint32_t));
+        put_aligned(&rec.literals, &rec.nliterals, &rec.literalscap, e->own, e->nown);
+        put_aligned(&rec.literals, &rec.nliterals, &rec.literalscap, kept, h.ninline);
+        free(kept);
+    }
+    free(e->own);
+    free(e->joined);
+    free(e->traps);
+}
+
+// The product of the function just generated, as bytes (its symbols: rec.syms). 0: none.
+static size_t rec_blob(SymId fn, const Emitted *e, uint8_t **out)
+{
+    *out = NULL;
+    uint64_t before = e->before ? clause_sum(e->before) : 0;
+    if (!e->nown || e->refused || (e->before != 0) != (e->njoined != 0) || (e->before && !before))
+    {
+        return 0;
+    }
+    uint8_t *kept = NULL;
+    ProductBlob h = {.ntraps = e->ntraps, .nfragment = (uint32_t)e->nown, .njoined = (uint32_t)e->njoined,
+                     .held = (uint32_t)e->held, .joined_to = before};
+    h.ninline = (uint32_t)mir_inline_export(fn, &kept);
+    size_t len = blob_make(h, e->traps, e->own, kept, e->joined, out);
     free(kept);
     return len;
 }
@@ -2196,7 +2416,7 @@ typedef struct
     const LogEntry *log;
     const char *text;
     const uint32_t *traps;
-    const uint8_t *fragment, *kept;
+    const uint8_t *fragment, *kept, *joined, *literals;
 } ProductView;
 
 static int product_view(const uint8_t *b, size_t len, ProductView *v)
@@ -2207,10 +2427,10 @@ static int product_view(const uint8_t *b, size_t len, ProductView *v)
     }
     memcpy(&v->h, b, sizeof(ProductBlob));
     size_t at = (sizeof(ProductBlob) + 7) & ~(size_t)7;
-    size_t parts[5] = {(size_t)v->h.nlog * sizeof(LogEntry), v->h.ntext, (size_t)v->h.ntraps * 4, v->h.nfragment,
-                       v->h.ninline};
-    const uint8_t *where[5];
-    for (int k = 0; k < 5; k++)
+    size_t parts[7] = {(size_t)v->h.nlog * sizeof(LogEntry), v->h.ntext, (size_t)v->h.ntraps * 4, v->h.nfragment,
+                       v->h.ninline, v->h.njoined, v->h.nliterals};
+    const uint8_t *where[7];
+    for (int k = 0; k < 7; k++)
     {
         size_t padded = (parts[k] + 7) & ~(size_t)7;
         if (padded < parts[k] || padded > len - at)
@@ -2225,7 +2445,39 @@ static int product_view(const uint8_t *b, size_t len, ProductView *v)
     v->traps = (const uint32_t *)(const void *)where[2];
     v->fragment = where[3];
     v->kept = where[4];
+    v->joined = where[5];
+    v->literals = where[6];
     return at == len;
+}
+
+typedef struct
+{
+    ProductLiteral h;
+    const uint32_t *traps;
+    const uint8_t *fragment, *kept;
+} LiteralView;
+
+// The literal at *at of a product's, which moves past it. 0: no more (or not whole: *at stays before the end).
+static int next_literal(const ProductView *v, size_t *at, LiteralView *l)
+{
+    size_t left = v->h.nliterals - *at;
+    if (left < sizeof(ProductLiteral))
+    {
+        return 0;
+    }
+    const uint8_t *b = v->literals + *at;
+    memcpy(&l->h, b, sizeof(l->h));
+    size_t traps = ((size_t)l->h.ntraps * sizeof(uint32_t) + 7) & ~(size_t)7;
+    size_t fragment = ((size_t)l->h.nfragment + 7) & ~(size_t)7, kept = ((size_t)l->h.ninline + 7) & ~(size_t)7;
+    if (traps + fragment + kept > left - sizeof(l->h))
+    {
+        return 0;
+    }
+    l->traps = (const uint32_t *)(const void *)(b + sizeof(l->h));
+    l->fragment = b + sizeof(l->h) + traps;
+    l->kept = l->fragment + fragment;
+    *at += sizeof(l->h) + traps + fragment + kept;
+    return 1;
 }
 
 // The log asked again, in its order. 1: every answer is the one the product was made with.
@@ -2366,32 +2618,82 @@ static int product_resolve(const CacheRef *refs, uint32_t nrefs, ProductView *v)
     return 1;
 }
 
+// Is the clause that waits for fn, if any, the one the product's joined code was made with? A clause
+// generated anew is joined anew, for which fn is lowered.
+static int product_joins(SymId fn, const ProductView *v)
+{
+    SymId before = mir_clause_waiting(fn);
+    return before ? v->h.njoined && clause_sum(before) == v->h.joined_to : !v->h.njoined;
+}
+
 // fn's product, when there is one under fn's key now and it holds: its symbols resolved in
-// use_syms.
-static int product_ready(SymId fn, ProductView *v)
+// use_syms. *sum: the product's (product_sum), when it is a held clause's.
+static int product_ready(SymId fn, ProductView *v, uint64_t *sum)
 {
     const CacheRef *refs;
     uint32_t nrefs;
     const uint8_t *blob;
     size_t len;
-    return cache_product_find(fn, &refs, &nrefs, &blob, &len) && product_view(blob, len, v) &&
-           product_resolve(refs, nrefs, v);
-}
-
-static int product_use(SymId fn, const ProductView *v)
-{
-    if (!codegen.backend->fragment_put(&codegen.job, fn, v->fragment, v->h.nfragment, use_sym))
+    if (!cache_product_find(fn, &refs, &nrefs, &blob, &len) || !product_view(blob, len, v) || !product_joins(fn, v) ||
+        mir_clause_full() || !product_resolve(refs, nrefs, v))
     {
         return 0;
+    }
+    *sum = v->h.held ? product_sum(blob, len, refs, nrefs) : 0;
+    return 1;
+}
+
+static void traps_used(const uint32_t *traps, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++)
+    {
+        trap_mark_used(traps[i]);
+    }
+}
+
+// The literals of a body put back, before its own code, as they were generated. (One that was read
+// generated its literals itself.)
+static int literals_use(const ProductView *v)
+{
+    size_t at = 0;
+    for (LiteralView l; next_literal(v, &at, &l);)
+    {
+        SymId lit = use_sym(l.h.sym);
+        if (!lit || !codegen.backend->fragment_put(&codegen.job, lit, l.fragment, l.h.nfragment, use_sym))
+        {
+            return 0;
+        }
+        if (l.h.ninline)
+        {
+            mir_inline_import(lit, l.kept, l.h.ninline);
+        }
+        traps_used(l.traps, l.h.ntraps);
+    }
+    return at == v->h.nliterals;
+}
+
+static int product_use(SymId fn, const ProductView *v, uint64_t sum)
+{
+    SymId before = mir_clause_waiting(fn);
+    if (!(v->h.held ? mir_clause_import(fn, v->fragment, v->h.nfragment, use_sym)
+                    : codegen.backend->fragment_put(&codegen.job, fn, v->fragment, v->h.nfragment, use_sym)))
+    {
+        return 0;
+    }
+    if (v->h.held)
+    {
+        clause_sum_set(fn, sum);
+    }
+    if (before) // after fn's own, as they were emitted
+    {
+        codegen.backend->fragment_put(&codegen.job, before, v->joined, v->h.njoined, use_sym);
+        mir_clause_joined(fn);
     }
     if (v->h.ninline)
     {
         mir_inline_import(fn, v->kept, v->h.ninline);
     }
-    for (uint32_t i = 0; i < v->h.ntraps; i++)
-    {
-        trap_mark_used(v->traps[i]);
-    }
+    traps_used(v->traps, v->h.ntraps);
     cache_product_used(fn);
     products_reused++;
     return 1;
@@ -2414,15 +2716,33 @@ static SymId kept_sym(uint32_t i)
     return i < verify_nsyms ? verify_syms[i] : 0;
 }
 
-static int fragments_alike(const ProductView *now, const ProductView *kept)
+static int fragments_alike(const uint8_t *now, size_t nnow, const uint8_t *kept, size_t nkept, int held)
 {
     uint8_t *a = NULL, *b = NULL;
-    size_t na = codegen.backend->fragment_named(now->fragment, now->h.nfragment, fresh_sym, &a);
-    size_t nb = codegen.backend->fragment_named(kept->fragment, kept->h.nfragment, kept_sym, &b);
+    size_t (*named)(const uint8_t *, size_t, SymId (*)(uint32_t), uint8_t **) =
+        held ? mir_clause_named : codegen.backend->fragment_named;
+    size_t na = named(now, nnow, fresh_sym, &a);
+    size_t nb = named(kept, nkept, kept_sym, &b);
     int same = na && na == nb && memcmp(a, b, na) == 0;
     free(a);
     free(b);
     return same;
+}
+
+static int literals_alike(const ProductView *now, const ProductView *kept)
+{
+    size_t a = 0, b = 0;
+    for (LiteralView x, y; next_literal(now, &a, &x);)
+    {
+        if (!next_literal(kept, &b, &y) || fresh_sym(x.h.sym) != kept_sym(y.h.sym) || x.h.ntraps != y.h.ntraps ||
+            x.h.ninline != y.h.ninline || memcmp(x.traps, y.traps, x.h.ntraps * sizeof(uint32_t)) != 0 ||
+            memcmp(x.kept, y.kept, x.h.ninline) != 0 ||
+            !fragments_alike(x.fragment, x.h.nfragment, y.fragment, y.h.nfragment, 0))
+        {
+            return 0;
+        }
+    }
+    return a == now->h.nliterals && b == kept->h.nliterals;
 }
 
 static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
@@ -2433,7 +2753,11 @@ static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
     {
         what = "its bytes";
     }
-    else if (!fragments_alike(&now, &verify_view))
+    else if (now.h.held != verify_view.h.held || now.h.njoined != verify_view.h.njoined ||
+             !fragments_alike(now.fragment, now.h.nfragment, verify_view.fragment, verify_view.h.nfragment,
+                              (int)now.h.held) ||
+             (now.h.njoined && !fragments_alike(now.joined, now.h.njoined, verify_view.joined,
+                                                verify_view.h.njoined, 0)))
     {
         what = "its machine code or the functions it calls";
     }
@@ -2445,6 +2769,10 @@ static void verify_compare(SymId fn, const uint8_t *fresh, size_t len)
              memcmp(now.traps, verify_view.traps, now.h.ntraps * sizeof(uint32_t)) != 0)
     {
         what = "its trap codes";
+    }
+    else if (!literals_alike(&now, &verify_view))
+    {
+        what = "its literals";
     }
     if (what)
     {
@@ -2470,13 +2798,14 @@ static int product_try(Unit *u, SymId fn)
         verify = e && e[0] == '1';
     }
     ProductView v;
-    if (!product_ready(fn, &v))
+    uint64_t sum;
+    if (!product_ready(fn, &v, &sum))
     {
         return 0;
     }
     if (!verify)
     {
-        return product_use(fn, &v);
+        return product_use(fn, &v, sum);
     }
     verify_view = v; // (it points into the cache's bytes, which stay)
     verify_nsyms = use_nsyms;
@@ -2489,15 +2818,19 @@ static int product_try(Unit *u, SymId fn)
     return 0;
 }
 
-static void rec_end(SymId fn, const MirFunc *f, int whole)
+static void rec_end(SymId fn, Emitted *e)
 {
+    uint8_t *blob = NULL;
+    size_t len = rec.on && !rec.refused && !cx.errors ? rec_blob(fn, e, &blob) : 0;
+    free(e->own);
+    free(e->joined);
+    free(e->traps);
     if (!rec.on)
     {
         return;
     }
     rec.on = 0;
-    uint8_t *blob = NULL;
-    size_t len = whole && !rec.refused && !cx.errors ? rec_blob(fn, f, &blob) : 0;
+    CacheRef *refs = len && e->held ? (CacheRef *)malloc((rec.nsyms + 1) * sizeof(CacheRef)) : NULL;
     for (uint32_t i = 0; len && i < rec.nsyms; i++) // each symbol it names must outlive this run
     {
         CacheRef r;
@@ -2507,7 +2840,16 @@ static void rec_end(SymId fn, const MirFunc *f, int whole)
             blob = NULL;
             len = 0;
         }
+        else if (refs)
+        {
+            refs[i] = r;
+        }
     }
+    if (len && refs)
+    {
+        clause_sum_set(fn, product_sum(blob, len, refs, rec.nsyms));
+    }
+    free(refs);
     if (!len)
     {
         products_refused++;
@@ -2580,7 +2922,7 @@ size_t product_finish(int keep, const void *value, size_t nvalue, const void *ke
     values_made++;
     *syms = rec.syms;
     *nsyms = rec.nsyms;
-    return blob_make(NULL, 0, value, nvalue, kept, nkept, out);
+    return blob_make((ProductBlob){.nfragment = (uint32_t)nvalue, .ninline = (uint32_t)nkept}, NULL, value, kept, NULL, out);
 }
 
 int product_accept(const CacheRef *refs, uint32_t nrefs, const uint8_t *blob, size_t len, const uint8_t **value,
@@ -2631,10 +2973,80 @@ void codegen_value_counts(uint32_t *reused, uint32_t *made, uint32_t *refused)
 // (the compiler running a function), nor inside another's recording.
 void codegen_check_begin(Unit *u, SymId fn)
 {
+    bodies_checked++;
     if (!rec.on && !cx.errors && !cx.quiet && codegen.backend && productive(u, fn))
     {
         rec_begin(fn);
     }
+}
+
+// ---- a body not read (CACHE-03) ------------------------------------------------------------------
+
+size_t codegen_card(Unit *u, SymId fn, const uint32_t **words)
+{
+    int code;
+    if (!opt.put_back || !codegen.begun || cx.errors || rec.on || !productive(u, fn))
+    {
+        return 0;
+    }
+    size_t n = cache_card_find(fn, words, &code);
+    return code || !module_reachable(fn) ? n : 0;
+}
+
+int codegen_put_back(SymId fn)
+{
+    ProductView v;
+    uint64_t sum;
+    if (!module_reachable(fn))
+    {
+        cache_product_used(fn);
+    }
+    else if (!product_ready(fn, &v, &sum))
+    {
+        return 0;
+    }
+    else if (!literals_use(&v) || !product_use(fn, &v, sum))
+    {
+        if (v.h.nliterals)
+        {
+            diag_again(); // (some of their code is out already)
+        }
+        return 0;
+    }
+    cache_body_kept(fn);
+    bodies_back++;
+    return 1;
+}
+
+// The card of the function just checked: with its product, or alone when no code was to be made.
+void codegen_card_keep(SymId fn, const uint32_t *words, size_t n)
+{
+    if (!codegen.begun || cx.errors || !n || !productive(&cx.units[SYM(fn)->unit], fn))
+    {
+        return;
+    }
+    if (!module_reachable(fn))
+    {
+        cache_product_keep(fn, NULL, 0, NULL, 0);
+    }
+    const uint32_t *was;
+    int code;
+    size_t k = product_verifying() ? cache_card_find(fn, &was, &code) : 0;
+    if (k && (k != n || memcmp(was, words, n * sizeof(uint32_t)) != 0))
+    {
+        int nl;
+        const char *name = symbol_name(fn, &nl);
+        fprintf(stderr, "cache verify: %.*s (%s): the kept card differs from a fresh one\n", nl, name,
+                cx.units[SYM(fn)->unit].path);
+        products_differ++;
+    }
+    cache_card_keep(fn, words, n);
+}
+
+void codegen_body_counts(uint32_t *checked, uint32_t *back)
+{
+    *checked = bodies_checked;
+    *back = bodies_back;
 }
 
 // fn's check is over: a recording its generation did not end (no code made) is dropped.
@@ -2644,6 +3056,12 @@ void codegen_check_end(SymId fn)
     {
         rec.on = 0;
     }
+}
+
+// Is fn a literal of the function being recorded?
+static int rec_holds(SymId fn)
+{
+    return rec.on && rec.fn && sema_literal_owner(fn) == rec.fn;
 }
 
 // No recording under way, or fn's own.

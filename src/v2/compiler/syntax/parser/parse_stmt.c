@@ -160,6 +160,25 @@ static int is_builtin_type(const Token *t)
 static int declaration_shape(const Token *t)
 {
     const Token *k = t + 2;
+    if (is_builtin_type(t)) // `u64: *p + 1`: a union's side (a type names no local)
+    {
+        return 0;
+    }
+    if (k->kind == TOK_STAR) // `p: *point = &q`, not `limit: *p + 1,`: what follows the type tells
+    {
+        while (k->kind == TOK_STAR)
+        {
+            k++;
+        }
+        if (k->kind != TOK_IDENTIFIER)
+        {
+            return 1; // `*[4]u8`
+        }
+        for (k++; k->kind == TOK_DOT && k[1].kind == TOK_IDENTIFIER; k += 2)
+        {
+        }
+        return k->nl || k->kind == TOK_EQ || k->kind == TOK_LPAREN || k->kind == TOK_RBRACE;
+    }
     if (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_LPAREN && !k[1].nl) // `p: pair(u8) = {}`: `=` after the
     {                                                                       // call makes it a local, not an arm
         int depth = 0;
@@ -180,8 +199,7 @@ static int declaration_shape(const Token *t)
         return x->kind != TOK_EOF && x[1].kind == TOK_EQ && !x[1].nl;
     }
     return (k->kind == TOK_IDENTIFIER && k[1].kind == TOK_EQ) || is_builtin_type(k) ||
-           (k->kind == TOK_LBRACKET && type_starts_at(k)) ||
-           k->kind == TOK_STAR || k->kind == TOK_STRUCT;
+           (k->kind == TOK_LBRACKET && type_starts_at(k)) || k->kind == TOK_STRUCT;
 }
 
 // One pattern's tokens from t: how many (0: not a pattern).

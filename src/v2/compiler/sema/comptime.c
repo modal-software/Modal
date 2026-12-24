@@ -64,14 +64,14 @@ static uint8_t *fold_notes;
 static size_t fold_notes_cap;
 
 // For the cache's products (F1): per unit, its module level computed (comptime_unit_hash); the
-// functions lowered to run while a value's product records (their kept bodies go with it); every
-// byte ever printed while compiling (an evaluation that prints is not kept: no replay yet, §5.3).
+// functions lowered to run while a value's product records; its final output in the VM journal.
 static uint8_t *unit_done;
+static uint64_t *unit_hash; // comptime_unit_hash of each done file; 0: not asked yet
 static size_t unit_done_cap;
 static SymId *lowered;
 static uint32_t nlowered, lowered_cap;
 static int watching;
-static uint64_t printed;
+static size_t value_output;
 static uint32_t units_done;
 
 // A new compilation (modules_link): what the arena held is gone with it.
@@ -415,6 +415,7 @@ typedef struct
     uint8_t trapped;  // stopped by a trap: its text is in trap_text
     struct CtFrame *frames; // the interpreter's own call stack (no C recursion per Modal call)
     uint32_t frames_cap;
+    uint64_t *fork; // the block of the fork whose branch runs (MIR_TRAP_OPEN)
     char trap_text[400];
     int trap_len;
     char why[512];    // the reason it stopped
@@ -425,6 +426,8 @@ typedef struct
         const void *from; // the literal it was made from: made once, read only
     } blocks[64]; // strings made at compile time (their address is a value)
     int nblocks;
+    const uint8_t **kept; // the messages its forks keep (`fork_message := "all"`)
+    uint32_t nkept, kept_cap;
 } Vm;
 
 static int stop(Vm *vm, SymId fn, const char *what)
@@ -572,6 +575,115 @@ static int reachable(const Vm *vm, uint64_t p, uint64_t n)
     return 0;
 }
 
+// The text of a trap, or of a part of one, whose address is `at`; NULL: the evaluation has none
+// there. *n: its length; *top: the top byte of its length word (a panic's number, or FORK_MADE).
+static const uint8_t *trap_bytes(const Vm *vm, uint64_t at, uint64_t *n, uint32_t *top)
+{
+    uint64_t word;
+    int known = 0;
+    for (uint32_t i = 0; i < vm->nkept && !known; i++)
+    {
+        known = (uint64_t)(uintptr_t)vm->kept[i] == at;
+    }
+    if (!known && !reachable(vm, at, 8))
+    {
+        return NULL;
+    }
+    memcpy(&word, (const void *)(uintptr_t)at, 8);
+    *top = (uint32_t)(word >> 56);
+    *n = word & (FORK_OWNED - 1);
+    return known || reachable(vm, at + 8, *n) ? (const uint8_t *)(uintptr_t)(at + 8) : NULL;
+}
+
+// Puts a message, or a part of one, in the block of a fork: the first failure only, as build.modal's
+// `fork_message` says (mir.h, MIR_TRAP_OPEN; the program does the same: stencils.c, rt_fork_hold).
+static void fork_hold(Vm *vm, uint64_t *fork, uint64_t at, const uint8_t *bytes, uint64_t n, uint32_t panic)
+{
+    uint64_t keep = build_fork_message();
+    if (fork[0])
+    {
+        return;
+    }
+    if (!keep)
+    {
+        if (panic == 0 || panic == FORK_MADE >> 56)
+        {
+            if (!fork[3] && !fork[4])
+            {
+                if (panic)
+                {
+                    memcpy(&fork[4], bytes - 16, 8); // the word before its length word
+                }
+                else
+                {
+                    fork[3] = at;
+                }
+            }
+            return;
+        }
+        fork[4] = fork[4] ? fork[4] : at;
+    }
+    else if (keep == FORK_MESSAGE_ALL)
+    {
+        uint64_t len = 0;
+        uint32_t none;
+        const uint8_t *have = fork[3] ? trap_bytes(vm, fork[3], &len, &none) : NULL;
+        uint64_t word = (len + n) | FORK_OWNED | (uint64_t)panic << 56;
+        uint8_t *more = (uint8_t *)arena_alloc(8 + len + n);
+        memcpy(more, &word, 8);
+        if (have)
+        {
+            memcpy(more + 8, have, (size_t)len);
+        }
+        memcpy(more + 8 + len, bytes, (size_t)n);
+        if (vm->nkept == vm->kept_cap)
+        {
+            uint32_t cap = vm->kept_cap ? 2 * vm->kept_cap : 16;
+            const uint8_t **list = (const uint8_t **)arena_alloc(cap * sizeof(*list));
+            for (uint32_t i = 0; i < vm->nkept; i++)
+            {
+                list[i] = vm->kept[i];
+            }
+            vm->kept = list;
+            vm->kept_cap = cap;
+        }
+        vm->kept[vm->nkept++] = more;
+        fork[3] = (uint64_t)(uintptr_t)more;
+    }
+    else
+    {
+        uint64_t len = fork[3] & ((1ull << FORK_CAP) - 1);
+        n = n > keep - len ? keep - len : n;
+        memmove((uint8_t *)(fork + 4) + len, bytes, (size_t)n);
+        fork[3] = (len + n) | (panic ? (uint64_t)panic << 56 : keep << FORK_CAP);
+    }
+    fork[0] = panic != 0;
+}
+
+// The text of a trap, or of a part of one, at `at`: to the message the evaluation ends with, or to
+// the block of the fork that keeps it. `panic`: its number; 0 and not a part: the text has it, and
+// it is given back.
+static void trap_gather(Vm *vm, uint64_t at, uint64_t *fork, uint32_t *panic)
+{
+    uint64_t n;
+    uint32_t top;
+    const uint8_t *bytes = trap_bytes(vm, at, &n, &top);
+    if (!bytes)
+    {
+        return;
+    }
+    *panic = *panic || top == FORK_MADE >> 56 ? *panic : top;
+    if (fork)
+    {
+        fork_hold(vm, fork, at, bytes, n, top == FORK_MADE >> 56 ? top : *panic);
+        return;
+    }
+    int room = (int)sizeof(vm->trap_text) - 1 - vm->trap_len;
+    int take = n < (uint64_t)room ? (int)n : room;
+    memcpy(vm->trap_text + vm->trap_len, bytes, (size_t)take);
+    vm->trap_len += take;
+}
+
 // A caller waiting for its callee: the interpreter keeps these itself, so a Modal call is not a
 // C call and comptime_depth is not bounded by the compiler's own stack.
 struct CtFrame
@@ -580,6 +692,7 @@ struct CtFrame
     const CtFunc *f;
     size_t fp, k; // its frame, and the call it is at
     uint8_t guard; // the call is a boundary (MIR_CALL_GUARD): its var, + 1 (0: an ordinary call)
+    uint64_t *fork; // a call in a branch of a fork (MIR_CALL_FORK): the fork's block
 };
 
 // What an evaluation prints is kept in a journal until its attempt is the last one: when the
@@ -593,7 +706,6 @@ static int ct_journal_depth; // evaluations under way (one may start while anoth
 
 static void ct_out(const void *bytes, size_t n)
 {
-    printed += n;
     if (!ct_journal_depth)
     {
         fwrite(bytes, 1, n, COMPILE_OUT);
@@ -869,7 +981,8 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
                 vm->frames_cap = cap;
             }
             vm->frames[depth++] =
-                (struct CtFrame){sym, f, fp, k, (uint8_t)(in->sub == MIR_CALL_GUARD ? (in->var & 0xff) + 1 : 0)};
+                (struct CtFrame){sym, f, fp, k, (uint8_t)(in->sub == MIR_CALL_GUARD ? (in->var & 0xff) + 1 : 0),
+                                 in->sub == MIR_CALL_FORK ? vm->fork : NULL};
             sym = callee;
             f = g;
             fp = callee_fp;
@@ -914,7 +1027,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
                 return stop(vm, sym, "makes more strings than the compiler keeps");
             }
             uint8_t *b = (uint8_t *)arena_alloc(str->len + 8);
-            uint64_t len = str->len;
+            uint64_t len = str->len | (uint64_t)str->panic << 56;
             memcpy(b, &len, 8);
             memcpy(b + 8, str->bytes, str->len);
             vm->blocks[vm->nblocks].at = b;
@@ -955,41 +1068,33 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             return stop(vm, sym, "uses a mutable module variable (in the compiler it has only its first value)");
         case MIR_TRAP:
         {
+            if (in->sub == MIR_TRAP_OPEN)
+            {
+                vm->fork = (uint64_t *)(uintptr_t)s[in->a];
+                break;
+            }
+            uint32_t panic = (uint32_t)in->imm; // (0 with no part: what a fork kept, its number in the text)
+            if (in->sub == MIR_TRAP_KEEP)
+            {
+                trap_gather(vm, s[in->a], vm->fork, &panic);
+                break;
+            }
             // The text the program would print: its parts gather until the final trap. A
-            // division by zero says so; any other (a failed assert) is given as it is.
-            int seen = 0;
-            for (int b = 0; b < vm->nblocks; b++)
-            {
-                if ((uint64_t)(uintptr_t)vm->blocks[b].at == s[in->a])
-                {
-                    int room = (int)sizeof(vm->trap_text) - 1 - vm->trap_len;
-                    int n = (int)vm->blocks[b].n < room ? (int)vm->blocks[b].n : room;
-                    memcpy(vm->trap_text + vm->trap_len, vm->blocks[b].at + 8, (size_t)n);
-                    vm->trap_len += n;
-                    seen = 1;
-                    break;
-                }
-            }
-            uint64_t part;
-            if (!seen && reachable(vm, s[in->a], 8) && (memcpy(&part, (const void *)(uintptr_t)s[in->a], 8), 1) &&
-                reachable(vm, s[in->a] + 8, part)) // a []u8 part, copied after its length (lower.c, trap_text)
-            {
-                int room = (int)sizeof(vm->trap_text) - 1 - vm->trap_len;
-                int n = (int)part < room ? (int)part : room;
-                memcpy(vm->trap_text + vm->trap_len, (const void *)(uintptr_t)(s[in->a] + 8), (size_t)n);
-                vm->trap_len += n;
-            }
-            int caught = -1; // the nearest boundary: the panic goes back to it (guards.md §5)
+            // division by zero says so; any other (a failed assert) is given as it is. The nearest
+            // boundary takes it (guards.md §5), and it says nothing; or the fork it is in a branch of.
+            int caught = -1;
             for (int d = (int)depth - 1; d >= 0 && caught < 0; d--)
             {
-                caught = vm->frames[d].guard ? d : -1;
+                caught = vm->frames[d].guard || vm->frames[d].fork ? d : -1;
+            }
+            uint64_t *kept = caught >= 0 ? vm->frames[caught].fork : NULL;
+            if (caught < 0 || kept || !panic)
+            {
+                trap_gather(vm, s[in->a], kept, &panic);
             }
             if (in->sub == MIR_TRAP_PART)
             {
-                if (caught >= 0)
-                {
-                    vm->trap_len -= vm->trap_len; // (it says nothing: the boundary takes it)
-                }
+                vm->trap_len = caught >= 0 ? 0 : vm->trap_len;
                 break;
             }
             if (caught >= 0)
@@ -1001,13 +1106,18 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
                 fp = back->fp;
                 k = back->k;
                 s = vm->stack + fp;
+                vm->trap_len = 0;
+                if (kept)
+                {
+                    kept[2] = 1;
+                    break;
+                }
                 uint32_t nv = (uint32_t)((back->guard - 1) >> 1);
                 for (uint32_t i = 0; i < nv; i++)
                 {
                     s[f->frame_size + i] = 0;
                 }
-                s[f->frame_size + nv] = in->imm; // the panic's number is the error
-                vm->trap_len = 0;
+                s[f->frame_size + nv] = panic; // the panic's number is the error
                 break;
             }
             vm->trapped = 1;
@@ -1032,7 +1142,7 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
             {
                 return stop(vm, sym, "divides by zero");
             }
-            if (in->imm == PANIC_UNHANDLED && len >= 5 && memcmp(text, "gets ", 5) == 0)
+            if (panic == PANIC_UNHANDLED && len >= 5 && memcmp(text, "gets ", 5) == 0)
             {
                 return stopf(vm, 0, "%.*s", len, text); // an error with nowhere to go (a module-level value)
             }
@@ -1047,6 +1157,14 @@ static int run(Vm *vm, SymId sym, const CtFunc *f, size_t fp)
 // ---- module-level initializers --------------------------------------------------------------------
 
 // An initializer the backends already take as it is: a literal, an import, a function.
+static int run_timed(Vm *vm, SymId fn, const CtFunc *f)
+{
+    Span was = span_enter(SPAN_VM);
+    int ok = run(vm, fn, f, 0);
+    span_leave(was);
+    return ok;
+}
+
 static int written_out(const Unit *u, NodeId init)
 {
     uint8_t k = NODE(u, init)->kind;
@@ -1082,6 +1200,7 @@ static void vm_ready(Vm *vm, const Unit *u)
     vm->steps = 0;
     vm->why[0] = 0;
     vm->nblocks = 0;
+    vm->nkept = 0;
     vm->overflow = 0;
     vm->trapped = 0;
     vm->trap_len = 0;
@@ -1098,7 +1217,16 @@ static int evaluate(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, const ch
     int ok = evaluate_value(vm, u, expr, type, s, why);
     if (--ct_journal_depth == 0) // the outermost: what its last attempt printed is published
     {
-        fwrite(ct_journal, 1, ct_journal_len, COMPILE_OUT);
+        // value_done consumes these bytes before the next outer evaluation.
+        if (watching)
+        {
+            value_output = ct_journal_len;
+        }
+        if (ct_journal_len)
+        {
+            cache_output(ct_journal, ct_journal_len);
+            fwrite(ct_journal, 1, ct_journal_len, COMPILE_OUT);
+        }
         ct_journal_len = 0;
     }
     evaluating = outer;
@@ -1129,7 +1257,7 @@ static int evaluate_value(Vm *vm, Unit *u, NodeId expr, TypeId type, SymId s, co
         if (top.uses + 1 <= vm->cap)
         {
             memset(vm->stack, 0, (top.uses + 1) * 8);
-            if (run(vm, 0, &top, 0))
+            if (run_timed(vm, 0, &top))
             {
                 return 1;
             }
@@ -1287,17 +1415,17 @@ static int statement(Vm *vm, Unit *u, NodeId d)
 // a struct's slots and strings) or, for a statement, that it ran; the log of what the evaluation
 // asked of the whole program (registry.c); and the bodies its evaluation lowered and kept for
 // inlining, which a cold build would have. Its key is what the file's module level reaches
-// (cache.c). An evaluation that printed, made a symbol or failed is not kept.
+// (cache.c). An evaluation that made a symbol or failed is not kept.
 
 typedef struct
 {
     uint32_t kind; // 1 a number, 2 a struct or string (its slots), 3 a statement that ran
     uint32_t k;    // slots
+    uint64_t nout; // committed bytes immediately after this header, padded to 8
 } ValueHead;
 
 typedef struct
 {
-    uint64_t printed;
     uint32_t syms;
     int on;
 } ValueWatch;
@@ -1305,7 +1433,7 @@ typedef struct
 static void value_watch(ValueWatch *w)
 {
     w->on = product_begin();
-    w->printed = printed;
+    value_output = 0;
     w->syms = (uint32_t)cx.syms.size;
     nlowered = 0;
     watching = w->on;
@@ -1338,14 +1466,18 @@ static void value_done(ValueWatch *w, const Unit *u, NodeId d, SymId s, uint32_t
     // A type it made (checking a function it ran) is made again by whoever needs it: a type's
     // number is never in the program, as products of functions, which skip the lowering that made
     // types, show. A symbol it made (a specialization) could be: none may be made.
-    int keep = ok && printed == w->printed && cx.syms.size == w->syms;
+    int keep = ok && cx.syms.size == w->syms;
     uint8_t *value = NULL, *kept = NULL;
     size_t nvalue = 0, vcap = 0, nkept = 0, kcap = 0;
     if (keep)
     {
         const ComptimeAggregate *a = kind == 2 ? aggregates[s] : NULL;
-        ValueHead h = {kind, a ? a->n : 1};
+        ValueHead h = {kind, a ? a->n : 1, value_output};
         put_bytes(&value, &nvalue, &vcap, &h, sizeof(h));
+        if (value_output)
+        {
+            put_bytes(&value, &nvalue, &vcap, ct_journal, value_output);
+        }
         if (kind == 1)
         {
             put_bytes(&value, &nvalue, &vcap, &values[s], 8);
@@ -1395,8 +1527,19 @@ static void value_done(ValueWatch *w, const Unit *u, NodeId d, SymId s, uint32_t
     free(kept);
 }
 
+// A value's product used, or (MODAL_CACHE_VERIFY=1) found and then computed again: what it held,
+// to compare. 1: the evaluation is not needed.
+typedef struct
+{
+    int found;
+    uint8_t known;
+    uint64_t value;
+    const uint8_t *out;
+    size_t nout;
+} ValueCheck;
+
 // The value at d, from its product, when one holds now: 1, and it is in values/aggregates for s.
-static int value_kept(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t k)
+static int value_kept(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t k, ValueCheck *c)
 {
     const CacheRef *refs;
     uint32_t nrefs;
@@ -1414,10 +1557,13 @@ static int value_kept(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t 
     }
     memcpy(&h, value, sizeof(h));
     size_t at = sizeof(h);
-    if (h.kind != kind || (kind == 2 && h.k != k))
+    if (h.kind != kind || (kind == 2 && h.k != k) || h.nout > nvalue - at || nvalue % 8)
     {
         return 0;
     }
+    c->out = value + at;
+    c->nout = h.nout;
+    at += (c->nout + 7) & ~(size_t)7;
     if (kind == 1)
     {
         if (nvalue < at + 8)
@@ -1488,21 +1634,20 @@ static int value_kept(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t 
     return 1;
 }
 
-// A value's product used, or (MODAL_CACHE_VERIFY=1) found and then computed again: what it held,
-// to compare. 1: the evaluation is not needed.
-typedef struct
-{
-    int found;
-    uint8_t known;
-    uint64_t value;
-} ValueCheck;
-
 static int value_reuse(const Unit *u, NodeId d, SymId s, uint32_t kind, uint32_t k, ValueCheck *c)
 {
-    c->found = value_kept(u, d, s, kind, k);
-    if (!c->found || !product_verifying())
+    c->found = value_kept(u, d, s, kind, k, c);
+    if (!c->found)
     {
-        return c->found;
+        return 0;
+    }
+    if (!product_verifying())
+    {
+        if (c->nout)
+        {
+            fwrite(c->out, 1, c->nout, COMPILE_OUT);
+        }
+        return 1;
     }
     c->known = s && s < values_cap ? known[s] : 0;
     c->value = c->known == 1 ? values[s] : c->known == 2 ? sema_comptime_aggregate_hash(s) : 0;
@@ -1517,7 +1662,8 @@ static void value_compare(const Unit *u, NodeId d, SymId s, const ValueCheck *c)
     }
     uint8_t k = s && s < values_cap ? known[s] : 0;
     uint64_t v = k == 1 ? values[s] : k == 2 ? sema_comptime_aggregate_hash(s) : 0;
-    if (k != c->known || v != c->value)
+    if (k != c->known || v != c->value || c->nout != value_output ||
+        (c->nout && memcmp(c->out, ct_journal, c->nout) != 0))
     {
         int line, col;
         source_pos(u->src, TSTART(TOK(u, NODE(u, d)->tok)), &line, &col);
@@ -1532,6 +1678,10 @@ uint64_t comptime_unit_hash(uint32_t unit)
     if (unit >= unit_done_cap || !unit_done[unit])
     {
         return 0;
+    }
+    if (unit_hash[unit])
+    {
+        return unit_hash[unit]; // (what a done file's values are does not change)
     }
     Unit *u = &cx.units[unit];
     uint64_t h = 0x7A1u;
@@ -1550,7 +1700,7 @@ uint64_t comptime_unit_hash(uint32_t unit)
         uint64_t w[3] = {d, known[s], known[s] == 1 ? values[s] : sema_comptime_aggregate_hash(s)};
         h = hash_bytes(w, sizeof(w), h);
     }
-    return h ? h : 1;
+    return unit_hash[unit] = h ? h : 1;
 }
 
 void comptime_unit(Unit *u)
@@ -1564,10 +1714,13 @@ void comptime_unit(Unit *u)
         }
         unit_done = (uint8_t *)realloc(unit_done, cap);
         memset(unit_done + unit_done_cap, 0, cap - unit_done_cap);
+        unit_hash = (uint64_t *)realloc(unit_hash, cap * sizeof(uint64_t));
+        memset(unit_hash + unit_done_cap, 0, (cap - unit_done_cap) * sizeof(uint64_t));
         unit_done_cap = cap;
     }
     comptime_unit_values(u);
     unit_done[u->id] = 1;
+    unit_hash[u->id] = 0;
     units_done++;
 }
 
@@ -1591,7 +1744,12 @@ static void comptime_unit_values(Unit *u)
                 continue;
             }
             value_watch(&w);
-            value_done(&w, u, d, 0, 3, statement(&vm, u, d));
+            int ok = statement(&vm, u, d);
+            value_done(&w, u, d, 0, 3, ok);
+            if (ok)
+            {
+                value_compare(u, d, 0, &vc);
+            }
             continue;
         }
         NodeId init = n->kind == AST_FIELD_DECL ? n->b : n->kind == AST_DEFINE ? n->a : 0;
@@ -1626,7 +1784,12 @@ static void comptime_unit_values(Unit *u)
             }
             value_watch(&w);
             // no value: it runs here for what it does (its output, its asserts)
-            value_done(&w, u, d, 0, 3, statement(&vm, u, init));
+            int ok = statement(&vm, u, init);
+            value_done(&w, u, d, 0, 3, ok);
+            if (ok)
+            {
+                value_compare(u, d, 0, &vc);
+            }
             continue;
         }
         if (type == T_INT_LIT)
@@ -1871,7 +2034,7 @@ int comptime_fold_call(SymId fn, const uint64_t *args, uint32_t nargs, uint64_t 
     int nested = mir_nest_begin();
     int outer = evaluating;
     evaluating = 0; // a fold computes a call of the program: its output stays the program's
-    int ok = nested && run(vm, fn, g, 0);
+    int ok = nested && run_timed(vm, fn, g);
     evaluating = outer;
     if (nested)
     {

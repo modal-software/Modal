@@ -44,8 +44,28 @@ overloaded). Names group the same way in both positions: `a, b: u32` are two imm
 `u32 a, b` two mutable ones (a local group starts at zero; a name between two types, as `b` in
 `(u32 a, b, c: u8)`, is an error). A parameter may have a default, a literal: `u64 i = 4`,
 `sep: []u8 = ", "`; a call that leaves it out gets it, and the parameters after it need one too
-(for now only calls in the definition's own file use them). The position also decides *when* code runs (`docs/comptime.md`): module level
-is the compiler.
+(for now only calls in the definition's own file use them).
+
+**Each name answers for itself.** An immutable name is never given another value, and a field
+follows its own declaration, whatever holds it (study R82):
+
+```
+holder: struct { u32 k, fix: u32 }
+w := holder{ k: 1, fix: 2 }
+w.k = 9                              -- k is mutable: fine
+w = holder{ k: 3, fix: 4 }           -- error: w is immutable
+w.fix = 5                            -- error: fix is immutable
+
+get := (h: *holder) { h.k = 9 }      -- h is not changed, k is: `get(&w)` is fine
+ask := (*holder h) { h.k = 9 }       -- asks for a reference that writes: `ask(&w)` is an error
+own := (holder h) { h.k = 9 }        -- its own copy: `own(w)` is fine, and w stays as it was
+```
+
+An element is its array's: with `a: [3]u32`, `a[0] = 1` is an error, and so is giving `&a` to a
+function that writes it. `xs: vec(u8)` does not receive `push`. A module-level `g := ...` is a
+constant: its fields are not written either. The position also decides *when* code runs (`docs/comptime.md`): module level
+is the compiler. A module-level `print` writes to the build log once per compilation, even
+with a warm `--cache`. Running the resulting executable by itself does not repeat that output.
 
 ## 3. Declarations
 
@@ -94,6 +114,9 @@ main(): u8 {
   takes the type it meets and must fit it. Comparisons are the exception: two integers of any
   widths and signs compare by value, exactly (`i32 -1 < u32 0` is true; `xs.len` is a u64 and
   compares with a u32 index), and so does a name pattern (`if i { xs.len: ... }`).
+- **A name for a type:** `text: []u8` at module level, with no value, names the type (a constant is
+  always given one: `limit: u64 = 5`). It is the type, not a new one, and it can be imported.
+- **References:** `*p` reads what `p` refers to and `*p = v` writes all of it.
 - **Arithmetic:** `+ - *` wrap in their type, by design. `/` traps on zero
   (`docs/guards.md`). `== != < <= > >=` compare (ordering is for numbers only), `and or !`
   combine bools.
@@ -118,8 +141,10 @@ val (file as f, print as p): import(std).io
 - **`build.modal`**, beside the entry file, is the build's, in Modal: its values are computed
   while compiling and nothing of it is in the program. A value named as a setting sets it
   (`stack := 64 * 1024`); a value of `build.domain(...)` limits what a domain's functions may do:
-  - `stack`, `output_buffer`
+  - `stack` (native: what a recursion may use; past it the program stops with `panic.stack`),
+    `output_buffer`
   - `max_code`, `max_ram`
+  - `fork_message`: how much of a failed branch's message a fork keeps (§5d)
   - `flash_origin`, `flash_size`, `ram_origin`, `ram_size`
   - `comptime_steps`, `comptime_depth`
   - `net := build.domain("net").allow("prints")`, with `build := import("std").build`
@@ -222,8 +247,36 @@ m := find(5).(nil: 1)                         -- 10 goes on
 
 - `n := find(3)` alone, `n, e := find(3)` and `error:` on it are errors: nil is not an error,
   nothing about it goes up.
-- A value of `T, nil` lives only where it is called (no local holds both sides yet), and the
-  second side is `error` or `nil`: `A, B` of any two types is the next step (study.md §6).
+- A value of `T, nil` lives only where it is called. To keep one, name the union (below).
+
+**Unions.** Any other list of sides is a union. It has a name when a field, a parameter or a local
+holds it, and none in a result, where the same sides are the same type wherever they are written:
+
+```
+text: []u8                             -- a side is named by its type, so `[]u8` gets a name
+value: u64, text, nil                  -- a union; its zero value is its first side, 0
+setting: struct { value now, u64 changes }
+
+u64 weight(value v): if v {            -- opened: inside an arm, v is that side
+    u64: v + 1
+    text: v.len
+    nil: 0
+}
+read(u64 k): u64, text, nil {          -- no name: `return "one"` picks the side by the type
+    if k { 0: return nil, 1: return "one", _: return k }
+}
+n := read(3).(u64: double, text: size, nil: 0)
+
+clear(*value v) { *v = nil }
+touch(*value v) { if *v { u64: *v = 9, _: { } } }   -- opened by reference: v is a reference to the side
+```
+
+- Every side must be taken, by its arm or by `_:`, in a statement too.
+- Two sides of one type are an error, and so is a number that fits two of them (`u64(5)` says which).
+- A side exists only inside its arm: `v.u64` and `value{ ... }` are errors.
+- An owner inside moves with the union: giving the open side away takes the whole of it.
+- `f(...): u64, text, error` can fail too. Take the error first, `v, e := f(...)`, then open v.
+- A union is as large as its sides together plus one word. `==` and `print` of one wait.
 
 ## 5d. A fork: several stages of one value, into a struct
 
@@ -242,6 +295,17 @@ summary t = text.{ size, lines: count_lines }   -- the same: summary is t's type
 r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 9`, util.modal:2
 ```
 
+When a branch fails, the others still run, and then the first failure in the text goes on, with its
+message. The fork keeps that message meanwhile, as `fork_message` in build.modal says:
+
+| `fork_message :=` | What is kept | What it costs |
+|---|---|---|
+| `1024` (the default), or any number up to 65536 | that many bytes of the text | as many bytes of the function's frame |
+| `0` | the kind of failure and the text written in the program: the first part and the last. What was made while it ran is gone | 40 bytes of the frame |
+| `"all"` | the whole text | 32 bytes of the frame, and memory from the system only when a branch fails. An error on bare metal, and in native code for macOS |
+
+What `n, e := f()` receives is the same with each.
+
 ## 6. Known gaps (what to expect)
 
 - **Control flow:** pattern clauses, arms (`if value { ... }`, a body of arms), `if` / `else`,
@@ -253,7 +317,8 @@ r := q.pair{ a: fill, b: first }   -- error when fill writes through q: `p[0] = 
   too (`family: []u8 = if target.arch { "arm64": "arm", _: "other" }`: the compiler picks).
   A recursion is a loop too: a clause that calls its function again as its last act (`u64 sum(u64 n, u64 acc):
   sum(n - 1, acc + n)`): that call is a jump, so it runs in constant stack on every backend, and
-  in registers on native. A call that is not the last act (`n + sum(n - 1)`) takes a frame per turn.
+  in registers on native.
+  A struct, a union or an array of the function's own does not change that, unless a reference to it goes with the call. A call that is not the last act (`n + sum(n - 1)`) takes a frame per turn.
 - **Arrays:** fixed width `[N]T` only (std.md §9). **No** slice operations, casts, floats, `%`, bitwise operators or shifts, if we want support array we wan to have 
 several modalities to working with it. fixed-width arrays, 0 to k with T[..], grow-only, shrink-only, grow-n-shrink. in those modalities im accepting design suggestions to design. because our core philosophy its developer have control,safety but without taking hand-off perfomance.   
 - **Overloads** are chosen by argument count and types: the first definition, in the order

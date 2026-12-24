@@ -1,4 +1,4 @@
-// elfrun.c (v2 tool): runs a Linux executable written by the native backend on macOS, for tests.
+// elfrun.c (v2 tool): runs native ELF tests on macOS and simulates MMIO on Linux.
 //
 // It loads the file the way the kernel does (the PT_LOAD segment, then a jump to e_entry with
 // an aligned stack) and replaces only the two Linux system calls, which macOS does not have:
@@ -22,9 +22,6 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <unistd.h>
-#if defined(__aarch64__) || defined(__arm64__)
-#include <libkern/OSCacheControl.h>
-#endif
 
 static uint64_t rd64(const uint8_t *p)
 {
@@ -273,7 +270,7 @@ int main(int argc, char **argv)
         return 2;
     }
 #if defined(__aarch64__) || defined(__arm64__)
-    sys_icache_invalidate(mem, size);
+    __builtin___clear_cache((char *)mem, (char *)mem + size);
 #endif
     fflush(stdout);
     void *start = mem + (entry - vaddr);

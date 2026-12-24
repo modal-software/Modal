@@ -2,16 +2,19 @@
 
 **Base examinada.** `feat/vars`, commit `ca251295e3a249293a3b3b75195de3ea6a6b5a7d`. As medições usam o compilador dessa cópia em Linux x86-64, num AMD Ryzen 3 3200G. As comparações de execução C usam GCC 16.2.1 e Clang 23.1.5 onde indicados. Os exemplos marcados como propostas descrevem sintaxe ou semântica futura. Os projetos externos contribuíram com fonte, especificação ou documentação dos autores, conforme indicado. As medições identificam o compilador, o programa e a configuração de cada ensaio. A seção 2.5 inclui uma execução da VM de Par e comparações do Zig gerado por Koru. A árvore do compilador permaneceu intacta. [Snapshot do Modal][modal]
 
-**O estudo e a implementação.** As seções 1 a 6 e os apêndices descrevem a revisão `ca25129`. Desde então, as etapas de §6 foram implementadas no branch `study/proofs` (ver [Implementação](#implementação)). Onde uma afirmação sobre o Modal mudou, a seção traz uma nota **Estado no `study/proofs`** com o commit e a prova; o texto original fica como registro do que foi medido.
+**O estudo e a implementação.** A base das seções 1 a 6 e dos apêndices é a revisão `ca25129`. A seção 5.12 mede a árvore de 14/12/2026 com R77. Desde então, as etapas de §6 foram implementadas no branch `study/proofs` (ver [Implementação](#implementação)). Onde uma afirmação sobre o Modal mudou, a seção traz uma nota **Estado no `study/proofs`** com o commit e a prova; o texto original fica como registro do que foi medido.
 
 ## Como navegar
 
+- [Fila de trabalho e critérios de fechamento](issues.md) · consultar primeiro ao continuar o projeto
+- [Partida fria, medições e proposta de execução](#512-partida-fria-e-reutilização-de-código)
 - [Provas executáveis](#provas-executáveis): cada afirmação sobre o Modal e o programa que a verifica
 - [Implementação](#implementação): o que já foi feito no branch `study/proofs`
   - [Estado por etapa](#estado-por-etapa)
   - [Decisões de Claude à espera de revisão](#decisões-de-claude-à-espera-de-revisão), [à espera do dono: o tipo array da std](#à-espera-do-dono-o-tipo-array-da-std), [U2](#à-espera-do-dono-u2) e [obrigações lineares](#à-espera-do-dono-obrigações-lineares)
   - [O que falta e o caminho proposto](#o-que-falta-e-o-caminho-proposto)
   - [Desempenho: diferenças medidas, a resolver depois](#desempenho-diferenças-medidas-a-resolver-depois)
+  - [Modelos de execução além de AOT e JIT](#modelos-de-execução-além-de-aot-e-jit): medidas, decisão e o roadmap da vx-lang
 - [1. Pipes e UFCS](#1-pipes-ufcs-e-o-custo-de-uma-cadeia)
   - [1.6 Pipes paralelas, tipos lineares e junção](#16-pipes-com-execução-paralela-e-junção)
 - [2. Efeitos, capacidades e falhas](#2-efeitos-capacidades-falhas-e-memória)
@@ -26,9 +29,17 @@
   - [5.9 Junções, promoção de slots e seleção no QBE e no Modal](#59-o-que-a-mesma-junção-revela-no-qbe-e-no-modal)
   - [5.10 Reentrada e ambientes de wires no Modal e no Koru](#510-a-mesma-reentrada-no-modal-e-no-koru)
   - [5.11 Dumps de otimização em LLVM, Go e LuaJIT](#511-o-que-os-dumps-exigem-de-uma-otimização-no-modal)
+  - [5.12 Partida fria, arquiteturas e reúso](#512-partida-fria-e-reutilização-de-código)
 - [6. Sequência de pesquisa](#6-sequência-de-pesquisa-e-critérios-de-avanço)
   - [6.1 Especificações para os alvos](#61-especificações-que-faltam-para-compilar-a-mesma-pipe-em-todos-os-alvos)
   - [6.2 Decisões sobre tipos, domínios, macros e otimização](#62-decisões-que-atravessam-tipos-domínios-macros-e-otimização)
+- [7. Desempenho além do -O3: emissão, link, MIR e execução](#7-desempenho-além-do--o3-emissão-link-mir-e-execução)
+  - [7.2 Onde o tempo vai hoje](#72-onde-o-tempo-vai-hoje-medida-de-17122026): a emissão é 71% do build, e metade dela gera código que o `shake` descarta
+  - [7.4 Emissão e lowering](#74-emissão-e-lowering-experimentos): emitir só o que sobra (E8), o fold que enxerga o código morto (E9)
+  - [7.6 Execução além do -O3](#76-execução-além-do--o3): os corpos inline sem registradores (X0, até 8,9x), o que o GCC ganha com a pureza (X1)
+  - [7.7 Controle do hardware pelo programador](#77-controle-do-hardware-pelo-programador): a melhor ordem do laço muda com o tamanho e o backend (H1)
+  - [7.9 Ordem proposta](#79-ordem-proposta)
+- [8. Pesquisa: assentamento, entre o AOT e o JIT](#8-pesquisa-assentamento-um-tempo-de-execução-entre-o-aot-e-o-jit): versões provadas, escolha medida na máquina, colheita no build, emissão em dois níveis e layout estável por conteúdo
 - [Referências diretas do código do Modal](#referências-diretas-do-código-do-modal)
 - [Apêndices: referências comparadas de linguagem e compilador](#apêndices-de-pesquisa)
   - [Casos de aceitação e leitura cruzada](#casos-de-aceitação-e-leitura-cruzada)
@@ -82,15 +93,17 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 | `type-each` | §4.3, §6 E2 | `type.each(point, F: regra)` é uma struct com os campos de `point` (nomes, ordem, mutabilidade) e o tipo de cada um dado pela regra (`F: F`, `F: u64`, `F: []u8`); de outro arquivo, por nome importado, encadeada e com método, mesma saída em GCC, Clang, ELF e stencils; não-struct, bloco de registradores e chamada num corpo são erros; com `--cache`, tirar um campo de `point` acha o erro. Um campo array, como no exemplo de E2 (`F: [1024]F`), é a prova `array-field`. |
 | `array-field` | §4.3, §6 E2 | Um campo array numa struct roda: ler e escrever `g.x[i]` (por `*grid`, por `self`, numa variável de módulo), um array de structs como campo, um campo array dentro de outro, o literal que recebe um array (de um local, de um parâmetro, de uma chamada, de outro campo) e o campo como valor (ligado, devolvido, passado, `.len`). O exemplo de E2, `type.each(point, F: [1024]F)`, dá `-2 1021 253 11253 0 21504`. Mesma saída em GCC, Clang, ELF e stencils. Antes, ler o campo era recusado nos backends e escrever nele, na checagem. |
 | `comptime-inputs` | §4.4, §6 E1, E3 | `config := embed("data/a.txt")` dá os bytes do arquivo nos três backends, só de pasta que o `build.modal` declara (`build.read("data")`); fora dela, absoluto, `..`, sem `build.modal` ou num corpo é erro. Com `--cache`: editar `data/b.txt` (não lido) deixa os mesmos arquivos pulados; editar `data/a.txt` faz `main` checar de novo e o `assert` de módulo achar `6 == 25`; editar o `build.modal` checa tudo. |
-| `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching`: 826/962, 1.510/2.110, 3.270/6.070 e 5.114/8.202 bytes; os executáveis concordam; só `loops` diverge da fixture. |
-| `junction` | §5.9 | `choose` dá `9 4` em quatro caminhos, com ELF de 974 e 1.270 bytes; com efeito por braço, `9 1` e `4 11`. |
+| `native-sizes` | §5.7 | ELF de `generic_loop`, `loops`, `map_fold` e `matching` com registradores e stencils. Os quatro exemplos produzem a saída prevista. |
+| `junction` | §5.9 | `choose` dá `9 4` em quatro caminhos, com ELF de 930 e 1.286 bytes (R100); com efeito por braço, `9 1` e `4 11`. |
 | `reentry` | §5.10 | `outer 97 → inner 105 → outer 98 → inner 105` em GCC, Clang, ELF e stencils; o ELF arm64 é gerado. |
 | `method-receiver` | §5.11 | Um método altera a struct global ou o campo de uma local que o chama, inlinado ou não (`17 17 7 1 7 237`). Um método que também usa a mesma global pelo nome dá 111 em todos os caminhos; globais aninhadas, `&g.campo` e cópias inteiras rodam com stencils. |
 | `build-settings` | §6 C | `comptime_depth := 2 + 3` no `build.modal` limita a avaliação da entrada; `max_code := 10 * 2` limita o código nativo; `max_ram` no `mod.modal` é recusado com a indicação do `build.modal`; um nome que não é configuração nem limite é erro. Sem `build.modal`, valem os padrões. |
 | `optional-result` | §6 uniões | `find(u64 k): u64, nil`: o valor, o nil, `return find(k)` passado adiante, um valor struct e um valor de módulo calculado na compilação, com a mesma saída em GCC, Clang, ELF e stencils; o nil sem braço, a chamada sem estágio, `error:` e `n, e :=` sobre ela são erros. |
 | `cache-relocate-size` | §6 F3, F4 | O projeto copiado com o `.modal-cache` para outra pasta continua acertando (`--stats`: 2 de 2 arquivos pulados, sem medir tempo); com 60 MB de caches antigos na pasta, ao salvar sobram ≤ 50 MB, saem os mais antigos e o do programa fica. |
 | `cache-code` | §5.3, §6 F2 | Com `--cache -o` no nativo, quente, nenhuma função é gerada de novo e o executável é idêntico ao de um build sem cache; editar um corpo gera de novo só a função e quem a alcança; linhas deslocadas, um erro novo no topo, um arquivo danificado ou cortado dão o executável de um build sem cache; `MODAL_CACHE_VERIFY=1` não acusa diferença. |
-| `cache-measure` | §6 F5 | 62 programas de `examples/run` sobre uma cópia da std (22 carregam a std): quente, nenhum checa o próprio arquivo de novo; o corpo de `fold_from` editado faz checar 4 de 22; o de `assert`, 22 de 22 (`type.at` o chama); uma declaração nova, 22 de 22. |
+| `cache-comptime` | §5.3 F1 | Valores persistíveis e saída reaproveitados, verificação sem duplicar o texto e invalidação após edição. |
+| `cache-output` | §4.2, §5.3 | A checagem e o build imprimem os mesmos bytes na ordem original, inclusive após uma tentativa descartada da VM. |
+| `cache-measure` | §6 F5 | 106 programas de `examples/run`, 43 carregam a std. Na segunda checagem, nenhum repete a análise do próprio arquivo. |
 | `interner-lengths` | Apêndice | Ao quadruplicar as structs, a fase `check` cresce ≤ 8× com comprimentos distintos e fica ≤ 3× do caso com o mesmo comprimento. Antes, crescia 16×. |
 
 **O que a consolidação acrescentou.** Rodar as provas em vez de descrever as sondagens deu quatro fatos novos, todos já corrigidos (ver [Implementação](#implementação)):
@@ -104,7 +117,7 @@ Cada afirmação deste estudo sobre o compilador Modal tem um programa que a ver
 
 ## Implementação
 
-As etapas de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) são implementadas no branch `study/proofs`, na ordem A, B, D, C, uniões gerais, F, E e G. Esta seção descreve o branch até `d9f6525` (2026-12-06), o último commit que muda o compilador: o estado de cada etapa, o que mudou commit a commit, os defeitos achados no caminho, o que fica por escolha de desenho e as decisões, tanto as do dono quanto as que esperam a revisão dele. Cada correção transformou a prova do defeito numa prova do comportamento corrigido, que falha com o compilador anterior.
+As etapas de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) são implementadas no branch `study/proofs`, na ordem A, B, D, C, uniões gerais, F, E e G. As revisões abaixo chegam a `f84b22c`, a R77 local e à validação da fila de 14/12/2026. Cada verificação histórica vale para o commit indicado. A seção registra o estado de cada etapa, o que mudou commit a commit, os defeitos achados no caminho, o que fica por escolha de desenho e as decisões, tanto as do dono quanto as que esperam a revisão dele. Cada correção transformou a prova do defeito numa prova do comportamento corrigido, que falha com o compilador anterior.
 
 **Verificação do compilador de `e3383aa`**, numa cópia limpa do branch (`fd7fe11`, cujos commits depois de `e3383aa` só mudam a documentação). As 33 provas valem (`make study`; relatório em [study-proofs.md](study-proofs.md)). `make test` mantém as 38 falhas da linha de base, com 433 casos passando. `make fuzz` testou 71 programas (de 100 gerados, 5 com trap) sem divergência entre os backends. Nas etapas A, B e D, depois de cada commit, `make test` manteve as 38 falhas e `make fuzz` (C, ELF com registradores e ELF com stencils) não mostrou divergência; com `make asan`, a suíte, as provas e o fuzzer rodaram sem relatório de AddressSanitizer ou UBSan, exceto vazamentos.
 
@@ -112,18 +125,42 @@ As etapas de [§6](#6-sequência-de-pesquisa-e-critérios-de-avanço) são imple
 
 **Verificação de `9062ec1`, `28dec05`, `6c75705`, `8fa5549` e `d9f6525`** (a chamada de sistema, a leitura de arquivo e os três defeitos achados no caminho), na árvore de trabalho de cada commit; a de `6c75705` foi verificada junto com `8fa5549`. As 41 provas valem, com `sys-call`, `domain-face-call`, `struct-result`, `imported-constants` e `file-read` novas, e as cinco falham com o compilador de `e314989` (com a std daquele commit). `make test` mantém as 38 falhas da linha de base; o fuzzer testou 140 programas (de 200 gerados, 11 com trap) sem divergência; o teste de solidez do cache não achou diferença entre `--cache` e sem cache; com `make asan`, as cinco provas novas rodaram sem relatório. Custo no `big` do bench (`--repeat 30`): 84,9 ms contra 85,7 ms do compilador de `e314989`, dentro do ruído; a máquina estava mais carregada que nas medições anteriores. As provas de tempo `cache-unrelated-edit` e `interner-lengths` oscilam com a máquina carregada; rodadas sozinhas, valem.
 
+### Validação da fila em 14/12/2026
+
+Na árvore local de `study/proofs` sobre `f84b22c` com R77, o [teste geral](../src/v2/tests/run.sh) passou de 712 acertos e 37 falhas para **754 acertos e zero falhas** no Linux x86-64. O total aumentou em cinco verificações. O novo programa de limite roda em três caminhos e o ELF passou a cobrir também `equal_reprint` e `slice_unread`. [Medições e limites dos ensaios](context.md#73-regression-suite-and-compile-time-output-2026-12-14). As mudanças ainda estão sem commit.
+
+**QA-01 e QA-02.** Cada linha abaixo conta verificações da suíte original. Nos nove programas repetidos, cada divergência aparecia em C, nativo em memória e ELF. A comparação agora verifica também o status do processo antes de passar a saída a `cmp`. No ELF, a saída de compilação antecede a do programa e o mapa de traps restitui o arquivo, a linha e a coluna.
+
+| Causa | Verificações | Evidência e critério |
+|---|---:|---|
+| Programa de entrada | 2 | [main](../examples/main.modal) voltou a importar os aliases de `new` e `add_normal`. A função local recebe texto e a saída numérica usa a seleção importada. O checker aceita o exemplo e o AST contém `new as make_john`. A recusa do backend C para o exemplo continua testada separadamente. |
+| Expectativas de saída | 9 | [output](../examples/run/output.modal) passa 43 e retorna 7. [pipes](../examples/run/pipes.modal) imprime `inicio de main` no build e `digito: 20` no programa. [captures](../examples/run/captures.modal) imprime o prefixo `aa:` e a soma 3 + 4. |
+| Programas de laço, braços e cláusulas | 9 | [loops](../examples/run/loops.modal) mantém dez milhões de chamadas e imprime apenas as três últimas contagens. [arms](../examples/run/arms.modal) conserva o resultado genérico 11 e volta a testar classificação, sinais, divisão e contagem. Em [clauses_nil](../examples/run/clauses_nil.modal), 9 fica sem cláusula e a execução continua até `end`. |
+| Expectativa sobre acesso protegido | 5 | [arrays](../examples/run/arrays.modal) devolve zero para 4 e prossegue. As duas verificações de localização agora usam [array_bounds](../examples/run/array_bounds.modal), que lê 200 em 3 e para em 4 com status 1 na linha 9, coluna 12. |
+| Programas de erro e panic | 6 | [errors](../examples/run/errors.modal) lê o erro tratado e, em outra chamada, deixa `h` sem leitura. [panics](../examples/run/panics.modal) recupera as falhas esperadas, conserva o valor do chamador e termina em divisão sem recuperação. Ambos saem com 1 no local indicado pela fixture. |
+| Expectativas de posição | 2 | Em [arena_errors](../examples/run/arena_errors.modal), `--audit` explica o rollback de `build(0)` em 52:18 e a retenção de `count(0)` em 56:18. |
+| Emissão de C | 2 | QA-03 corrigiu o preâmbulo comum a `counter` e `device`. |
+| Ambiente de execução dos testes | 2 | QA-03 passou a executar `device` e `blink` no simulador de memória do projeto também no Linux. |
+| **Total** | **37** | **Todas as causas reproduzidas.** |
+
+**QA-03.** O [emissor C](../src/v2/compiler/backend/c/emit.c) delimita os condicionais de `m_unany` e `M_DIV`, só declara as funções estáticas de nomes de erro quando as define e marca os auxiliares opcionais do runtime. GCC e Clang aceitaram os dois fontes com `-std=c99 -Wall -Wextra -Werror`. No Linux, o executor vazio dos ELFs comuns fazia o shell tentar executar `--device` ou `--ram`. O [elfrun](../src/v2/tools/elfrun.c) mapeia a memória e executa o código x86-64. `device` gravou `ef be` em 0x24 e `70` em 0x2c. `blink` deixou `0a` no registrador de dados e saiu com 42. Não houve execução em placa física nem em arm64.
+
+**CACHE-01.** Com `MODCHE8`, a checagem reproduz o texto da tentativa final da VM na fase original de cada arquivo. Em [compile_print](../examples/run/compile_print.modal), o segundo `--cache` pula os quatro arquivos e imprime 11 uma vez. O build nativo guarda os bytes com os valores persistíveis. Se a avaliação criar símbolos que precisam ser reconstruídos, como a especialização desse exemplo, ela ainda roda. O backend C também reavalia. A prova [cache-output](study-proofs.md#cache-output) falha na versão anterior e cobre checagem, build, execução, edição, mudança de diretório, escrita parcial e repetição por crescimento da pilha. [cache-comptime](study-proofs.md#cache-comptime) confere o reúso e [cache-late-errors](study-proofs.md#cache-late-errors) compara a saída com o diagnóstico tardio. A diferença no contador de declarações permanece em CACHE-06.
+
 ### Estado por etapa
+
+A tabela acompanha o escopo original de cada etapa. A [fila de pendências](issues.md) inclui os problemas encontrados depois, critérios de entrega e estudos de desempenho. As 43 provas de R77 passaram. Antes de QA-01 a QA-03, a suíte geral mantinha 712 acertos e 37 falhas no Linux x86-64, com os mesmos testes falhando em `f84b22c`. A paridade dos executáveis com e sem cache em 105 exemplos verifica o reúso de código. A correção das saídas esperadas é uma verificação separada.
 
 O escopo de C, F, E e G é o das decisões do dono (C1–C4, F1–F5, E1–E4, G1–G7), mais estreito que a entrega listada em §6 para cada etapa. A coluna *Falta* diz também o que de §6 ficou de fora.
 
 | Etapa | Feito | Provas | Falta |
 |---|---|---|---|
-| A. Correção verificável | Braços de uma cadeia, ordem de avaliação, capturas, aridade de genéricos, VM (descritores e saída do retry), cache depois de editar um corpo. | `arms-count`, `arms-quadratic`, `eval-order`, `captures`, `generic-arity`, `vm-descriptors`, `vm-retry-output`, `cache-stale-comptime`, `cache-kinds` | Nada. |
-| B. Custo previsível | Interner com `len` no hash, chaves de cache numa passada, índices de unidades, pastas, manifestos e entradas, chave de Merkle sobre os imports. | `interner-lengths`, `cache-warm-linear`, `unit-ceiling`, `cache-unrelated-edit` | Nada. |
+| A. Correção verificável | Braços de uma cadeia, ordem de avaliação, capturas, aridade de genéricos, VM (descritores e saída do retry), cache depois de editar um corpo. | `arms-count`, `arms-quadratic`, `eval-order`, `captures`, `generic-arity`, `vm-descriptors`, `vm-retry-output`, `cache-stale-comptime`, `cache-kinds` | Fora do escopo inicial, ver [P0](issues.md#p0-correção-e-segurança) para memória e falhas no garfo. Suíte, pilha (R78) e saída do cache estão resolvidas nesta árvore. |
+| B. Custo previsível | Interner com `len` no hash, chaves de cache numa passada, índices de unidades, pastas, manifestos e entradas, chave de Merkle sobre os imports. | `interner-lengths`, `cache-warm-linear`, `unit-ceiling`, `cache-unrelated-edit` | Reavaliar MIR, memória por função e estabilidade das medições em PERF-01–04. |
 | D. Ergonomia | `.(+ 2)` e `else:`. | `proposals` | De §6: o codec em std, o perfil de plataforma e o tipo nominal com ABI testada não começaram. |
-| C. Contratos comuns | Ficha de efeitos por função e por especialização (C1, C4), com o efeito `system` desde G5 (R22); limites por domínio no `build.modal` (C2, C3), que veem também uma função ligada no `mod.modal` de um domínio; as configurações do build no `build.modal`. | `effect-card`, `effect-limit`, `build-settings`, `domain-face-call` | A ficha no cache: com limites de domínio, o cache desliga. De §6: plano de chamada, proveniência e exportação estruturada de um domínio não começaram. |
-| Uniões gerais | U1: `F, nil`. | `optional-result` | U2, a união como tipo, que depende de [três escolhas de sintaxe](#à-espera-do-dono-u2). |
-| F. Escala de produção | F1 nos produtos corpo, corpo inline e valor de comptime (R76); F2 (código de máquina por função no nativo, R75); F3 (sem caminhos absolutos); F4 (50 MB, sai o usado há mais tempo); F5 (o projeto de medição). | `cache-body-product`, `cache-relocate-size`, `cache-code`, `cache-comptime`, `cache-measure` | De F1, repetir o que uma avaliação imprime; de F2, especializações e pular a checagem no build. |
+| C. Contratos comuns | Ficha de efeitos por função e por especialização (C1, C4), com o efeito `system` desde G5 (R22); limites por domínio no `build.modal` (C2, C3), que veem também uma função ligada no `mod.modal` de um domínio; as configurações do build no `build.modal`. | `effect-card`, `effect-limit`, `build-settings`, `domain-face-call` | A checagem não pula arquivos com limites de domínio. Falta persistir as fichas (CACHE-02). De §6: plano de chamada, proveniência e exportação estruturada de um domínio não começaram. |
+| Uniões gerais | U1: `F, nil`. U2: a união como tipo, com nome e em resultado (R84). | `optional-result`, `examples/run/unions` | `field(v, i)` sobre os lados; `==` e `print`. |
+| F. Escala de produção | F1 nos produtos corpo, corpo inline e valor de comptime (R76); F2 (código nativo por função e especialização, R75 e R77); F3 (sem caminhos absolutos); F4 (50 MB, sai o usado há mais tempo); F5 (o projeto de medição); o arquivo compactado (R101); o build igual que não faz nada (START-03, R102); as fichas no cache (CACHE-02, R106) e o corpo que não é lido de novo no build (CACHE-03, R107); as structs de função de tipo e as cláusulas (R110); os literais de função (R111). | `cache-body-product`, `cache-relocate-size`, `cache-code`, `cache-comptime`, `cache-output`, `cache-measure`, `cache-program`, `cache-cards`, `cache-bodies`, `cache-made`, `cache-literals`, `cache-traps` | O que ainda não tem chave estável: descritores, reflexão, `local_take` (CACHE-04). |
 | E. Metaprogramação | `type.each` (E2), com campos array (`F: [1024]F`); `embed` e `build.read`, com os bytes lidos na chave de cache (E1, E3); orçamentos que dizem onde estava o trabalho (E4). | `type-each`, `array-field`, `comptime-inputs`, `comptime-budget-where` | `type.make`, a segunda primitiva de E2. |
 | G. Paralelismo do programa | O garfo em struct, em série: a referência (G6, G7), com e sem o tipo escrito e com um nome que é método do valor como ramo. O checker prova que os ramos só leem o que compartilham (G1, primeira metade). O pré-requisito de G5, código Modal fazer uma chamada de sistema (`std.sys.call`), e sobre ele a leitura de arquivo em std (`std.file.read`, a decisão «Arquivos»). | `fork-struct`, `fork-reads`, `par-serial`, `sys-call`, `file-read` | O executor de green threads (G5) e a ponte com as threads do sistema, a prova de sobreposição real e, de G1, a escrita em partes provadamente separadas. |
 
@@ -150,7 +187,7 @@ O caminho proposto para o que falta está em [O que falta](#o-que-falta-e-o-cami
 | C | As configurações do build saem do `mod.modal` para o `build.modal`, como valores calculados em Modal; o `build.modal` é checado antes de todos os arquivos. A imagem bare-metal de `examples/board` ficou idêntica. | `build-settings` | `e7f2ba1` |
 | U1 | `F, nil`: o primeiro passo das uniões gerais, com a representação de `T, error` (o valor e uma palavra, 0 ou 1) e nada subindo. O nil tem de ser tomado onde a função é chamada. Decisões: [R2–R4](#decisões-de-claude-à-espera-de-revisão). | `optional-result` | `eee465c` |
 | F1 | Cache por produto, no produto corpo: a chave cobre o próprio texto e as declarações do que o arquivo importa; a entrada guarda o hash de cada corpo de outro arquivo que ele alcança por chamadas, e as chamadas que viu (também as dos genéricos que especializou). Decisões: R5–R7. | `cache-body-product`, `cache-measure` | `cb1f67c`, `aa15a93` |
-| F2 | O código de máquina de cada função é o produto `codegen(função, alvo, perfil)` no mesmo `.cache`, com o corpo inline (resto de F1): chave de Merkle sobre o grafo de chamadas, log das perguntas globais validado antes do uso. Decisões: R75, R76. | `cache-code` | `d2baa55`, `5b8f41c`, `604fe3b`, `1f3fc82`, `e49ca45`, `2e909dd` |
+| F2 | O código de máquina de cada função é o produto `codegen(função, alvo, perfil)` no mesmo `.cache`, com o corpo inline (resto de F1): chave de Merkle sobre o grafo de chamadas, log das perguntas globais validado antes do uso. Cada especialização com argumentos identificáveis entre execuções tem seu próprio produto. Decisões: R75, R76, R77. | `cache-code` | `d2baa55`, `5b8f41c`, `604fe3b`, `1f3fc82`, `e49ca45`, `2e909dd` |
 | F1 (valor) | Um valor de módulo calculado em compile-time é o produto `comptime(declaração)`: valor, log validado e corpos deixados para inline. A chave do código de uma função leva os valores do fecho de imports, não o que os calculou (corte antecipado). Decisões: R76. | `cache-comptime` | `1944a65` |
 | F3, F4 | Sem caminhos absolutos (relativos à pasta de trabalho ou à std); no máximo 50 MB, saem os arquivos usados há mais tempo; entradas de arquivos que o programa não carrega mais saem. Decisão: R8. | `cache-relocate-size` | `3cca53d` |
 | F5 | O projeto de medição: `examples/run` sobre uma cópia da std; `--stats` diz quantos arquivos o cache pulou. | `cache-measure` | `90516b3` |
@@ -188,12 +225,12 @@ Os tetos de representação que o estudo encontrou foram removidos (`6ad9035`, `
 
 - **Um teto de arquivos, alto.** 1.048.576 arquivos: o `Symbol` guarda o arquivo em 20 bits para continuar com 24 bytes. A tabela de arquivos é espaço de endereçamento reservado (`MAP_NORESERVE`, sem huge pages), e só o que carrega é tocado: a partida não ficou mais lenta.
 - **Um arquivo com `import` num corpo não entra no cache**, nem quem depende dele: seu corpo pode depender de arquivos que nenhuma declaração nomeia. A std não tem nenhum.
-- **O que se checa de novo é o arquivo inteiro.** Desde F1, editar um corpo só invalida os arquivos que o alcançam por chamadas, mas um arquivo invalidado é checado por inteiro. Valor de comptime e corpo inline ainda não são produtos com chave própria (o resto de F1).
-- **Com limites de domínio no `build.modal`, o cache desliga**, porque a ficha de efeitos não está no cache. Sem limites, o cache vale, e o texto do `build.modal` entra em toda chave.
+- **O que se checa de novo é o arquivo inteiro.** Desde F1, editar um corpo só invalida os arquivos que o alcançam por chamadas, mas um arquivo invalidado é checado por inteiro. R75 restaurou o corpo inline junto com o produto da função. R76 tornou o valor de comptime persistível quando a avaliação é elegível.
+- **O cache da checagem vale com `build.modal`.** Antes da R106, um corpo de função ou o nome `domain` nele desligava `opt.cache`, porque faltavam as fichas. Agora as fichas ficam no cache e o limite é conferido contra elas. O cache do build usa `opt.code_cache` e inclui na chave o `build.modal` e tudo o que ele importa.
 - **A prova de G1 é por função e conservadora.** Um local alcança o que qualquer valor dele alcança, em qualquer ordem; um local ligado de outro jeito (o valor de um braço) alcança todos os parâmetros; uma função que o checker não conseguiu checar escreve tudo o que recebe; a escrita dentro de um literal de função conta para a função em volta. Escrever numa variável de módulo é erro num ramo mesmo que nenhum outro ramo a leia: a análise não separa uma variável da outra (R16).
 - **Um array de `[]u8` existe desde o R74** (local, parâmetro, resultado, campo, `type.each` com campo `[]u8`). **Uma variável de módulo array** (`[2]u8 g`) ainda não existe, de nenhum tipo: uma struct de módulo com um campo array é o caminho por enquanto.
 - **`std.sys.call` é a chamada crua.** O compilador não conhece os números nem confere os argumentos: o código Modal escreve os números de cada arquitetura (a std os escolhe por `target.arch`). Só Linux: o macOS não publica os números das chamadas, o Windows ainda não é alvo e bare metal não tem sistema. O ELF arm64 é gerado, mas não rodou aqui (não há emulador). Num ramo de garfo é erro até o executor de G5 dizer a ordem (R23).
-- **`std.file.read` lê até encher o buffer, a partir do byte pedido** (`file.read(path, &buf, from)`, R74). Não há arquivo aberto como valor (escrita, posição guardada). Um buffer que não é de bytes (`[4]u32`) é erro na chamada (R27). Num alvo que não é Linux, o erro aponta a chamada de sistema dentro de `std/file.modal`, não a linha que chamou `file.read`.
+- **`std.io.file.read` lê até encher o buffer, a partir do byte pedido** (`file.read(path, &buf, from)`, R74). Não há arquivo aberto como valor (escrita, posição guardada). Um buffer que não é de bytes (`[4]u32`) é erro na chamada (R27). Num alvo que não é Linux, o erro aponta a chamada de sistema dentro de `std/file.modal`, não a linha que chamou `file.read`.
 
 ### Decisões do dono
 
@@ -223,11 +260,11 @@ Aprovadas em 2026-12-06.
 | G6 | O garfo nunca muda o resultado, só o tempo. Em bare metal, roda como green threads num núcleo. |
 | G7 | Sintaxe: **o garfo em struct**, `bytes.{ crc: crc32, linhas: contar_linhas }` (o tipo pode vir escrito: `bytes.resumo{ ... }`). Cada campo é um estágio: um nome sozinho é uma função que recebe o valor, e uma expressão é calculada. `nome:` dentro de `.{ }` é sempre campo, nunca braço. Sem palavra-chave `par`. |
 
-**Uniões gerais** (aprovadas; logo depois de C). O resultado de dois lados que já existe (`parse(s): u64, error`, consumido com `.(u64: ..., error: ...)`) passa a aceitar tipos quaisquer: `A, B`, e mais de dois. O opcional é `F, nil`, sem operador novo (`achar(3).(u64: usar, nil: 0)`), e `field(v, i)` percorre os lados. Antes de U1, o parser recusava tudo que não fosse `T, error`; hoje aceita também `F, nil`.
+**Uniões gerais** (aprovadas; logo depois de C). O resultado de dois lados que já existe (`parse(s): u64, error`, consumido com `.(u64: ..., error: ...)`) passa a aceitar tipos quaisquer: `A, B`, e mais de dois. O opcional é `F, nil`, sem operador novo (`achar(3).(u64: usar, nil: 0)`), e `field(v, i)` percorre os lados. Antes de U1, o parser recusava tudo que não fosse `T, error`; U2 aceita o resto (R84).
 
 **Arquivos: duas coisas diferentes, as duas em std** (aprovado). A **leitura de arquivo** (`io.read`) é I/O em tempo de execução, escrita em Modal sobre as chamadas de sistema; pede o mesmo pré-requisito de G5, código Modal pedir operações ao sistema (abrir, ler, fechar), e hoje só existe `std.sys.put`. O **`embed`** roda na compilação: os bytes do arquivo viram uma constante do programa, como já acontece com uma string que o compilador calcula. O desenho aprovado punha no compilador só um porteiro na VM de compilação, ao lado do diário de saída (`ct_out`), que aceita só arquivos declarados no `build.modal`, anota cada um como entrada da avaliação (para o cache) e recusa ambiente e relógio. A implementação (`365c833`) cumpre as três regras por outro caminho, descrito em R9. A leitura em tempo de execução está feita como `std.io.file.read` (`d9f6525`, `2caab92`; R26, R27, R35, R38), sobre `std.sys.call` (`9062ec1`).
 
-**`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, `stack`, `output_buffer`, os orçamentos `max_code`, `max_ram`, `comptime_steps` e `comptime_depth`, o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`) e, quando existirem, o tamanho do cache (hoje fixo, R8) e o executor (G5). O `mod.modal` fica com o que é do domínio: os arquivos que formam a sua face, `implicit_self`, `nil_return`, `profile` (C2) e `version`. Um `mod.modal` que define uma configuração do build é erro, com a indicação do `build.modal` (`config_keys` em `module.c`).
+**`build.modal`** (C2; os limites estão feitos, `3296ae2`). É código Modal executado em compilação, com a API `std.build`: o mínimo no compilador, o resto em Modal. Recebe as configurações que são do build: limites de efeitos por domínio, `stack`, `output_buffer`, os orçamentos `max_code`, `max_ram`, `comptime_steps` e `comptime_depth`, o mapa de memória (`flash_origin`, `flash_size`, `ram_origin`, `ram_size`), o que um garfo guarda da mensagem de um ramo que falha (`fork_message`, R105) e, quando existirem, o tamanho do cache (hoje fixo, R8) e o executor (G5). O `mod.modal` fica com o que é do domínio: os arquivos que formam a sua face, `implicit_self`, `nil_return`, `profile` (C2) e `version`. Um `mod.modal` que define uma configuração do build é erro, com a indicação do `build.modal` (`config_keys` em `module.c`).
 
 **Iteração e ergonomia** (aprovado em 2026-12-06, a partir de `examples/run/euler.modal`). O índice como parâmetro de uma recursão expõe o estado do loop na interface da função, e um chamador pode passar um valor errado sem erro de tipo: não é o caminho para loops com controle de índice.
 
@@ -324,6 +361,42 @@ Com o trabalho autônomo aprovado (2026-12-06), onde o dono não tinha decidido,
 | R74 | Limites atacados (pedido do dono, 2026-12-07) | Feito por Claude, sem agentes, um commit por limite. Antes de cada um, a linha de base: 38 FAILs; cada commit terminou com 37 (um teste antigo passou a valer), fuzz 0 diferenças, 41/41 provas. (1) **Sem `--target`, o alvo é a máquina** (§«Desempenho» 5): no Linux o nativo escrevia Mach-O, `target.os` dizia `macos` em todo backend e `std.sys.call` era recusado; agora o padrão é `target_host()`, `--backend x86_64`/`arm64` tomam o sistema da máquina e o `--run` do nativo roda em memória um programa Linux como rodava um macOS (`write` e `exit` do próprio compilador). O teste antigo «a binary written with -o carries no source» passou a valer. (2) **O compilador roda numa pilha própria de 128 MB reservada** (`MAP_NORESERVE`, páginas pequenas, página de guarda), trocada em poucas instruções (`call_on_stack`, x86-64 e arm64, só Linux; anotada para o ASan como fibra). Medido por Claude: uma segunda thread custava ~100 µs de um processo de ~300 µs (o processo vira multithread) e o `swapcontext` faz o ASan avisar a cada troca; esta troca fica no ruído (tempo de CPU por processo, ordem alternada). Uma cadeia de 1.990 `+` em 499 `else if` compila com `ulimit -s 1024` (antes: sinal 11), e a suíte do asan roda com 8 MB, sem `ulimit -s 65536` (R71). (3) **Um padrão de parâmetro vale para quem chama de outro arquivo** (I6; antes, erro): o token do literal é copiado para os tokens de quem chama e continua apontando o texto do arquivo de origem (`off` é de `token_base`); num corpo, sai com os nós do corpo; fora, fica, e a folga do maior corpo é preservada (`DEFAULT_TOKENS` = 64 a mais por arquivo). `examples/run/defaults_import` em C, nativo e stencils, com `--eager` e `--cache`. (4) **`file.read(path, &buf, from)`**: lê a partir do byte `from` (`pread64`), 0 se omitido; um arquivo maior que o buffer é lido em partes. Prova `file-read` estendida. (5) **`--run` do C compila com `-O1`** (§«Desempenho» 1), salvo `$CC`: o laço da tabela, 183 → 32 ms; o `cc` leva 9 a 31 ms a mais, pagos uma vez por versão do programa (cache do `--run`); de ponta a ponta, 227 → 89 ms na primeira vez e 33 ms com cache. (6) **Array de `[]u8`** (antes: «not supported yet»): local, parâmetro, resultado, campo, cópia e `type.each(point, F: [N]F)` com campo `[]u8`; mesma saída em C, stencils e ELF (`examples/run/word_arrays`). **Furo achado no caminho, de antes**: a análise de views seguia uma view guardada numa struct, não num array, e `r[0] = buf[..1]; return r` (também com um array de structs que guardam o `[]u8`, que já rodava) devolvia memória morta. `kept_view` passa a ver um array que guarda uma view e o elemento de um array guardado por valor; uma cópia do array guarda o próprio fim e nomeia o que os elementos veem (`examples/errors/word_array_views`). **Já resolvidos antes, só a documentação estava atrasada**: o buffer não-byte de `file.read` é erro na chamada (`3c9fcba`, R27) e uma cadeia de 300.000 `+` é erro (R71). **Decisões de Claude**: `-O1` e não `-O2` no `--run` (o `-O2` roda o laço em 11 ms, mas custa até 50 ms a mais de `cc` a cada edição); a pilha própria só no Linux (no macOS não há como testar aqui; lá vale a da thread principal, como antes); 64 tokens de folga por arquivo para padrões de outros arquivos (além disso, a chamada pede o argumento). **Achados, abertos**: uma variável de módulo array (`[2]u8 g`) não existe em nenhum backend, embora a mensagem de views a recomende; o backend C recusa um valor de módulo de arquivo importado. Uma especialização dentro de outra da mesma função lê o corpo de novo na folga de tokens do arquivo, que cabe um corpo: num corpo de tokens densos que seja o maior do arquivo, pode dar «token array overflow» (de antes, não reproduzido). | efbace9, 283a105, 6edb9b8, f185aab, 38500b2, 41c20b2 |
 | R75 | F2 (pedido do dono: seguir o desenho do §5.3) | Feito por Claude, sem agentes. Uma primeira versão (cache de código num arquivo à parte, chave pelo MIR final de cada função) foi revertida a pedido do dono por fugir do estudo (`28f5f61`, `c83b09d`). **Como ficou**: com `--cache` e `-o` ou `--run` no nativo, o código de máquina de cada função é o produto `codegen(função, alvo, perfil)` do §5.3, no mesmo `<hash>.cache` que a checagem usa. (1) **Chave**: uma árvore de Merkle sobre o grafo de chamadas que o build anterior anotou, com a função identificada pelo nó da declaração (R5), traduzida por caminho na persistência, e um ciclo como um nó só. Cada nó leva o contexto de declarações do arquivo, o corpo e a linha e coluna da declaração (a mensagem de um trap traz `arquivo:linha:coluna`); arestas implícitas ligam a função ao módulo dela e o módulo aos imports e ao `mod.modal`. O perfil é o compilador (versão e data do build), o alvo, `--eager`, os códigos de trap, `MODAL_REGS` e o `build.modal`. O grafo guardado permite achar as chaves antes de checar. (2) **Log validado**: o produto guarda o que a função perguntou ao programa inteiro enquanto era gerada (slot de global e código de trap, numerados na ordem em que os lowerings perguntam; valor de constante; número de erro e conjunto de erros, que dependem de SymId; layout de struct e fatos de campo; o corpo guardado de cada função que ela inline, pelo hash; as rotinas de saída que ela cria). Antes de usar, cada pergunta é feita de novo, na mesma ordem, o que também faz o que o lowering faria (o global ganha o slot, a rotina é criada); qualquer resposta diferente e a função é gerada. Num acerto, a função não passa pelo lowering, pelo otimizador nem pela emissão. (3) **Corpo inline** (resto de F1): o corpo guardado volta com o produto, e quem o inline pergunta pelo hash dele: um corpo editado com o mesmo resultado (early cutoff) não gera de novo quem o chama. (4) **Fragmento relocável** (§5.3, último item): o código do nativo não tem endereço absoluto; o produto guarda os bytes e as chamadas por símbolo, e é posto onde a emissão o poria. **Medido por Claude**: 105 programas de `examples/run` dão, quente, o executável byte a byte de um build sem cache (338 de 473 funções reaproveitadas); 934 edições reproduzidas (comentário, função, erro e global novos no topo, linha em branco num corpo, número num corpo, as mesmas na std) dão o executável de um build sem cache, também com `MODAL_CACHE_VERIFY=1`; `reached.modal` (54.000 funções): 298 ms sem cache, ~390 ms frio, 210 ms quente (emissão 190 → 62 ms), cache de 13,7 MB; 712 ok e as mesmas 37 FAILs de antes; 42/42 provas; asan limpo. Prova: `cache-code`. **Decisões de Claude**: a linha e a coluna da declaração entram na chave em vez de tirar o lugar do texto do trap (o texto é o que o usuário vê); as perguntas globais são validadas em vez de entrar na chave (elas dependem da ordem de geração, que muda com qualquer edição); cada produto leva uma soma e um produto danificado é um erro de cache (código de máquina é executado); `MODAL_CACHE_VERIFY=1` gera tudo e acusa produto diferente (status 3); `--mir` e `--audit` desligam o cache de código; só o nativo, que tem os ganchos `fragment_take`/`fragment_put`. **Abertos**: especializações, o `main` da entrada, cláusulas retidas ou juntadas e funções que usam descritores são geradas sempre (os símbolos delas não têm nome entre execuções); o build ainda checa todos os corpos (pular a checagem e repor os produtos dos arquivos pulados é o passo seguinte); o valor de comptime ainda não é produto (só é validado; produto no R76); unidades carregadas depois das chaves (estágios) erram o cache. | d2baa55 |
 | R76 | F1, valor de comptime (pedido do dono: «faz a 1», depois de apontar que o F2 veio antes do F1) | Feito por Claude, sem agentes. O R75 ficou; o que faltava de F1 foi feito por cima dele. **Como ficou**: com `--cache` e `-o` ou `--run` no nativo, um valor de módulo calculado pelo compilador é o produto `comptime(declaração)` do §5.3, no mesmo `.cache`, com a chave do nó do módulo do arquivo (o contexto de declarações e os imports). O produto guarda o log do que a avaliação perguntou ao programa (o mesmo log validado do R75), o valor (número, agregado ou instrução) e os corpos das funções que a avaliação baixou, para o inline. Quente, o log é perguntado de novo e, se vale, a avaliação não roda. **Corte antecipado**: a chave do código de uma função deixou de depender do nó do módulo dela; depende do hash dos valores que o fecho de imports do arquivo calculou, tomado quando a função é checada. Editar o corpo de quem calcula um valor sem mudar o valor calcula de novo só o valor e gera de novo só a função editada; um valor novo dá o executável de um build sem cache. **Furos de F2 achados no caminho, corrigidos antes, cada um num commit**: (a) o build com `-o` não anotava as chamadas de cada corpo, e a edição de quem é chamado não chegava à chave de quem chama: o executável quente trazia a dobra velha (`5b8f41c`); (b) os símbolos de um produto eram nomeados no save, quando os de rotinas já tinham sumido (`604fe3b`); (c) `MODAL_CACHE_VERIFY` acusava diferença pela ordem dos símbolos (`1f3fc82`); (d) o log começava no lowering, mas a checagem do corpo já grava no código respostas do programa (valor de constante no tamanho de array, `typeof(T).size`); agora começa com a checagem do corpo. E `typeof(T).id` é o número do tipo internado, que um build quente numera de outro jeito: quente, `examples/run/any.modal` imprimia `0 0 0` em vez de `7 7 0`. O que lê a descrição de um tipo ou um descritor não é guardado (`e49ca45`); (e) o valor de um campo que não é constante vinha de memória nunca zerada, e o log e o digest da struct nunca mais valiam: 12 programas de `examples/run` geravam tudo a cada build quente (`2e909dd`). **Medido por Claude**: 105 programas, quente, dão o executável byte a byte de um build sem cache (379 de 473 funções reaproveitadas; 351 antes de (e)); 934 edições, 0 falhas; 43/43 provas; 712 ok e as mesmas 37 FAILs; asan limpo frio e quente em `examples/run`. Um valor de 120.000 chamadas recursivas: 10 ms sem cache, 2 ms quente. `reached.modal` (54.000 funções): 348 ms sem cache, 471 ms frio, ~250 ms quente, cache de 16 MB (o (a) custa a anotação das chamadas). Prova: `cache-comptime`, e `cache-code` estendida com (a), (d) e (e) (cada caso falhava sem a correção). **Decisões de Claude, para revisão**: uma avaliação que imprime não é guardada (o §5.3 pede repetir a saída, e isso não existe ainda), nem uma que cria símbolos ou falha; tipos criados na avaliação são aceitos (a numeração dos tipos não chega ao programa, salvo por `typeof(T).id`, que é recusado); constantes do tipo erro ficam fora do hash do arquivo (o número delas depende de SymId e já é perguntado no log de quem lê); `--stats` mostra os contadores do valor. **Abertos**: repetir o que uma avaliação imprime; o valor de um arquivo carregado depois das chaves (estágios) não é produto. | 5b8f41c, 604fe3b, 1f3fc82, e49ca45, 2e909dd, 1944a65 |
+| R77 | F2, identidade das especializações | A chave distingue a declaração genérica e seus argumentos em ordem. Tipos primitivos têm números fixos. Para os demais, a chave registra os construtores, comprimentos e declarações dos tipos nominais. Valores entram pelo conteúdo e callbacks pela declaração. Cada especialização guarda seu código separadamente e compartilha o nó de dependências do genérico, por isso uma edição pode invalidar várias delas. Um literal local ou uma declaração gerada sem identidade estável continua fora do cache. O formato `MODCHE7` guarda o nó no cabeçalho do produto. O primeiro build descarta o formato anterior. A prova `cache-code` inverte a ordem das chamadas, edita o genérico e um callback e compara os executáveis com builds sem cache. | Nesta árvore |
+| R78 | RT-01, `panic.stack` | **Decisão do dono (2026-12-14): comparar a pilha, e não contar chamadas.** Todo backend para antes de estourar, com a mesma mensagem e a mesma recuperação, mas a profundidade máxima depende do backend: C usa a pilha do sistema, o nativo usa `stack` do `build.modal`. Isso muda o item 2 de [guards §3](guards.md), que pedia a mesma profundidade em todos. **Como ficou**: só um programa com recursão que cresce ganha a checagem, e só na entrada das funções por onde a recursão volta ([stack_plan.c](../src/v2/compiler/backend/stack_plan.c), comum aos dois backends). O nativo compara a pilha de valores e, quando ela pode acabar depois da pilha da máquina, as duas. **Decisões de Claude**: (1) o local do erro é a declaração da função que não coube; (2) a ficha de efeitos só chama de laço a cauda que os dois backends garantem como salto, então `--sig` pode anunciar `panic.stack` onde o nativo faria um laço, e nunca o contrário; (3) `stack` acima de 7 MB num sistema hospedado dá aviso. **Custo**: `fib(40)` nativo 0,750 → 0,764 s; no C com `gcc -O2`, 0,172 → 0,441 s, porque o GCC embutia vários níveis da recursão. **O custo no C caiu na R81.** **Não coberto**: arm64 foi conferido só por desmontagem, sem execução; no C o frame é uma estimativa por cima; a VM de comptime continua com erro de compilação próprio. Um programa sem recursão gera os mesmos bytes de antes. | Nesta árvore |
+| R79 | Emissão direta e laços no nativo (EXP-01, EXP-05, PERF-03) | Primeiros passos da [decisão de 15/12](compilation-experiments.md#compilação-seletiva-e-layout-incremental), todos dentro do Modal, sem LLVM. (1) Soma, subtração e multiplicação no x86-64 calculam no registrador de destino, sem passar por RAX. (2) Na MIR, o argumento de um laço é calculado no próprio parâmetro quando ninguém ainda lê o valor antigo. (3) O teste do laço é repetido no fim da volta. **Decisões de Claude**: os três são o padrão, porque não pioraram a compilação nem o tamanho total; a troca de `imul` por `shl` foi descartada por piorar um dos laços em cerca de 23%. [Medições e limites](compilation-experiments.md#emissão-direta-e-laços). | Nesta árvore |
+| R80 | MEM-02 (parte), referências a imutáveis | Incorporada a branch local `r7-a` (2026-12-07), que estava pronta e fora de `study/proofs`. O checker aceitava escrever num imutável quando a referência passava por uma chamada que a devolve (`bump(pick(0, &w))`), pelos braços de um `if` ou por um literal de função. Agora são erros. A recusa de qualquer literal que recebesse `&w` caiu na R82. Exemplo: [immutable_relay](../examples/errors/immutable_relay.modal). | Nesta árvore |
+| R81 | Custo de `panic.stack` no C (a pedido do dono) | O dono não aceitou o custo da R78 no C e pediu a mesma segurança com o máximo de desempenho. O mecanismo continua o que ele escolheu, comparar a pilha. Mudou onde e como se checa: (1) checa quem **faz** a chamada que cresce a pilha, e só no caminho que chama, então um caso base não paga; (2) a pilha é lida num registrador global, sem `asm` no meio da função, e o caminho raro fica fora dela, o que devolve ao GCC a fusão de vários níveis; (3) se um nome de função aparece antes do ponto escolhido, a checagem volta para a entrada. **Furo da R78 corrigido:** a estimativa do frame não via arrays declarados dentro de braços, e o C com `-O0` terminava em falha de segmentação com um array de 400.000 bytes. **Custo contra o C sem checagem** (R78 → agora): `fib(40)` com `gcc -O2` +152% → +10%, com `clang -O2` +75% → +14%. [Tabela completa e limites](compilation-experiments.md#checagem-da-pilha-no-c). | Nesta árvore |
+| R82 | Regra de escrita em referências (decisão do dono, 2026-12-15) | O dono deu três casos com `w := holder{ k: 1 }` e `u32 k`: `(*holder h) { h.k = 9 }` com `&w` é **erro** (o parâmetro pede um endereço que escreve, e `w` é imutável); `(holder h) { h.k = 9 }` com uma cópia de `w` **compila**; `(h: *holder) { h.k = 9 }` com `&w` **compila** (não muda `h`, muda `k`, que é mutável). A regra que sai deles: **um nome imutável nunca recebe outro valor, e cada campo segue a própria declaração**. Substitui o item 2 da R73 e a recusa de literais da R80. **Decisões de Claude a revisar:** (1) a mesma regra vale sem referência: `w.k = 9` direto também compila quando `k` é mutável; (2) um elemento é do seu array, então `a: [3]u32` continua inteiro imutável, e `xs: vec(u8)` continua sem receber `push` (decisão do dono depois da R51); (3) um `g := ...` de módulo é uma constante, e os campos dele não são escritos; (4) um campo `fix: T` não é escrito nem quando quem o guarda é mutável, também por `&r.fix` (antes passava); (5) dentro de um `for x: a`, `x.k = 3` continua erro, porque `x` é uma cópia e a escrita se perderia; (6) uma função que repassa `h: *holder` a quem pede `*holder` também pede; (7) a cópia se escreve `get(w)`: `*w` sobre um valor que não é ponteiro segue sendo erro. **Literais** agora têm fatos próprios: um que só lê, ou só escreve campos mutáveis, recebe `&w`. Teste: [field_rules](../examples/run/field_rules.modal), igual no C, no nativo (`MODAL_REGS` 0, 1 e 2) e na versão com os mesmos nomes declarados mutáveis. Erros: [immutable_fields](../examples/errors/immutable_fields.modal), [immutable_through](../examples/errors/immutable_through.modal), [immutable_relay](../examples/errors/immutable_relay.modal). | Nesta árvore |
+| R83 | Custo de `panic.stack` de volta ao nível sem checagem (a pedido do dono, 2026-12-15) | O mecanismo não mudou: compara a pilha. Mudou quantas vezes e a que preço. (1) **Reserva de 128 KB**: quem precisa de menos compara `rsp` direto com o limite, sem conta nem registrador. (2) **Uma checagem por volta**: num ciclo de funções, só checa quem recebe a aresta de volta (duas funções que se chamam: uma checa); se a volta precisar de mais de 256 KB, todas checam, como antes. (3) **Cópia sem checagem** de uma função pequena que se chama duas vezes no mesmo caminho: cada uma chama a outra, uma checagem a cada duas voltas. (4) As pequenas do ciclo são `inline`, para o GCC voltar a juntar níveis. **Custo contra o C sem checagem** (R81 → agora): `gcc -O2` fib +11% → −7%, Ackermann +18% → +2 a +6%, recursão mútua +171% → −5%, três estilos +128% → −12%; `clang -O2` fib +16% → −16%, Ackermann +34% → 0 a +3%. **O que sobra:** Ackermann no `clang -O3` (+25%), fib no `gcc -O3` (+8 a +11%), hanoi no `gcc -O2` (+23%), e casos em que o GCC apagava a recursão por saber que a função é pura (um laço de 60 milhões de voltas: 16 → 30 ms; três funções no `-O3`: 22 → 93 ms). No nativo a checagem já custava de 0 a 2% e não mudou. **Teste:** [stack_turns](../examples/run/stack_turns.modal), igual em 7 níveis de otimização de cada compilador C, com ASan inclusive. Detalhes: [compilation-experiments](compilation-experiments.md). | Nesta árvore |
+| R84 | U2, uniões (design aprovado pelo dono, 2026-12-15) | `text: []u8` em nível de módulo dá nome a um tipo; `valor: u64, text, nil` declara a união, usada em campo, parâmetro, local e array; `: A, B, nil` num resultado é a união sem nome, o mesmo tipo onde quer que a lista se repita. Um lado é nomeado pelo tipo, e dois lados do mesmo tipo são erro. Para os backends, a união é uma struct com um campo por lado e a palavra do lado no fim. **Decisões de Claude a revisar:** (1) todo lado precisa ser tomado, também quando o `if v { ... }` é um comando; (2) um número vai para o único lado inteiro em que cabe, e é erro quando cabe em dois; (3) dentro do braço, o nome aberto **é** o lado, e atribuir a ele escreve o lado; (4) com `if *b { ... }`, `b` é uma referência ao lado (o próprio valor, se o lado já é referência ou fatia); (5) `*p = v` passou a existir, sob a regra da R82, porque sem ela não há como trocar o lado por referência; (6) entregar o lado de um dono move a união inteira; (7) `v.u64` e `valor{ ... }` são erros; (8) com `, error` no resultado, o erro é tomado antes (`v, e := f(...)`); (9) até 60 lados com nome e 8 num resultado. **Corrigido no caminho, anterior à união:** um `match` dentro de um braço fazia um `_:` seguinte ser recusado, e uma struct que se contém por valor só falhava no compilador C. **Falta:** `field(v, i)`, `==` e `print` de uma união, e sobrepor os lados na memória. Testes: [unions](../examples/run/unions.modal), [union_results](../examples/run/union_results.modal), [union_values](../examples/run/union_values.modal), [type_names](../examples/run/type_names.modal), [references_write](../examples/run/references_write.modal), [erros](../examples/errors/unions.modal); [context §79](context.md#79-unions-2026-12-15). | Nesta árvore |
+| R85 | Chamada em cauda com locais no nativo (2026-12-15) | O nativo desligava toda chamada em cauda de uma função que tirasse o endereço de um local, e uma recursão com local struct ou união enchia a pilha, embora o guia prometa salto em todo backend. **Decisão de Claude a revisar:** a chamada vira salto quando o endereço não sai do frame (`address_leaves`, em `mir/lower.c`). A análise segue a ordem do código: um slot guarda um endereço só até a próxima escrita, e num rótulo vale o que qualquer caminho traz. Assim, o caso com array indexado por um valor também vira salto (PERF-06). Na dúvida, mantém a chamada comum. **Validação:** suíte com 821 ok. Asan, provas e custo de compilação: R87. Teste: [tail_locals](../examples/run/tail_locals.modal). | Nesta árvore |
+| R86 | O lado de `T, nil` e `T, error` pelo alias do tipo (2026-12-15) | O fuzz com uniões mostrou que `make(4).(num: add, nil: 0)`, com `num: u64`, era recusado, embora um braço de união aceite o alias. **Decisão de Claude a revisar:** o braço aceita qualquer nome do tipo do valor (alias ou struct), e o nome de outro tipo é erro. **Corrigido no caminho:** (1) com os dois lados já tomados, o C ainda emitia um `else` que convertia uma struct ou fatia em inteiro, e o GCC recusava o programa; (2) `_: 5` sobre um valor que não é inteiro dava ao 5 o tipo desse valor. **Validação:** C e nativo (`MODAL_REGS` 0, 1 e 2) iguais no teste novo; suíte, asan e fuzz na R87. Testes: [side_names](../examples/run/side_names.modal), [erro](../examples/errors/unions.modal). | Nesta árvore |
+| R87 | Custo de compilação da chamada em cauda com locais; fecha PERF-06 e QA-05 (2026-12-15) | Medido com uma função de N `if` que escrevem num array indexado, N de 500 a 8.000, com e sem chamada em cauda. **Achado:** a cauda custava 2,5 vezes o tempo (N = 2.000: 1,70 s contra 0,66 s; N = 4.000: 7,0 s contra 2,8 s). A causa não era `address_leaves`: a chamada a si mesma faz da função inteira um laço, e o nativo sem registradores relia esse laço para cada valor (`to_acc`). **Agora:** 0,71 s contra 0,66 s em N = 2.000. (1) `to_acc` decide antes pelo trecho reto e pela contagem de leitores do slot, e desiste depois de 1.024 instruções. (2) `address_leaves` só roda se houver uma candidata, guarda só os slots que chegam a ter endereço, e o conjunto de um rótulo vive do primeiro salto até ele; só o de um laço fica. Memória de pico em N = 8.000: 78 → 48 MB com cauda, 73 → 43 MB sem. **Código gerado:** idêntico com `MODAL_REGS` 1 e 2 em todos os `examples/run`, e de 16 a 248 bytes menor em 18 deles com 0. **Decisão de Claude a revisar:** o limite de 1.024 instruções, depois do qual o valor passa pelo slot. **Fora daqui:** `mir_optimize` é quadrático com ou sem cauda (PERF-01). **Validação:** 825 ok na suíte e 825 com asan; fuzz com asan em `mix`, `union`, `pressure` e `struct`, e com `MODAL_REGS` 0 e 2, sem diferença; 44 de 44 provas, com [study-proofs](study-proofs.md) gerado de novo (`map_fold`: 3150 e 6006 bytes). | Nesta árvore |
+| R88 | O garfo quando um ramo falha, G2 a G4 na referência serial; fecha FORK-01 (2026-12-15) | O primeiro ramo que falhava parava os outros. **Agora** todos rodam, a saída sai na ordem do fonte, e depois a falha do primeiro no texto segue como sairia sem o garfo: erro declarado, divisão, índice, `panic`, as partes do `assert`, a mensagem e o local. Vale para ramo que é chamada ou expressão, garfo dentro de garfo e tempo de compilação, no C, no nativo e na VM. **Como:** um ramo que pode falhar anota a falha num bloco do frame e vai para o próximo; a chamada que pode falhar tem um ponto de volta próprio (`MIR_CALL_FORK`, e um `setjmp` por garfo no C). **Decisões de Claude a revisar:** (1) a mensagem guardada tem até 1.024 bytes, e o resto é cortado; (2) o bloco ocupa 1 KB do frame, só onde um ramo que não é o último pode falhar; (3) o contexto do programa ganhou uma palavra, o que soma 16 B à entrada de todo programa, também em bare metal (`blink`: 1.424 → 1.440 B de RAM); (4) os stencils foram gerados de novo com clang 23.1.5. **Custo sem falha**, em 50 milhões de garfos de dois ramos: se nenhum pode falhar, nada (762 B e 0,05 s, como antes); se os dois podem, 0,37 → 1,19 s no nativo e 0,19 → 0,36 s no C com GCC -O2. Teste: [fork_failures](../examples/run/fork_failures.modal). | Nesta árvore |
+| R89 | Ordem de avaliação igual em todo backend; fecha EVAL-01 (2026-12-15) | **Três defeitos.** (1) No C, a ordem de dois operandos, e a dos campos de um literal, ficava com o compilador C: `(a / b) / (c / d)` apontava a coluna errada, e `pt{ y: f(), x: g() }` chamava na ordem da struct. (2) No nativo, um número local lido antes de uma chamada que escreve nele por referência era lido depois: `two(k, inc(&k))` dava 15001, e não 5001. (3) Num laço, um `i8` local escrito por referência era relido sem o sinal. O C também não compilava um literal cujo campo sem leitor vinha de uma chamada e não era o único. **Agora** vale em todo lugar a ordem da §1.3, da esquerda para a direita, e os campos na ordem escrita. O C usa temporários só quando a ordem aparece: uma chamada ao lado de algo que lê, chama ou para, ou dois que podem parar. O nativo põe o local na memória antes da leitura se o resto da expressão, ou o laço, toma o endereço dele. **Decisões de Claude a revisar:** (1) uma atribuição calculava o valor antes do lugar: o dono decidiu o contrário, e a R95 mudou isso; (2) duas chamadas sozinhas numa conta, `f(n - 1) + f(n - 2)`, ficam como se leem no C, porque GCC e Clang chamam a da esquerda antes, embora o padrão não garanta. **Tamanho do nativo:** +0,12% somando os exemplos que mudaram. **Validação da R88 e da R89:** suíte e asan com 831 ok; fuzz com asan em 194 programas, e mais 99 com `MODAL_REGS` 0 e 2, sem diferença; `make study` 44 de 44. Teste: [eval_order](../examples/run/eval_order.modal), também em GCC e Clang de -O0 a -O3. | Nesta árvore |
+| R90 | Laços no nativo, parte escalar de PERF-03 (2026-12-15) | (1) A conta do endereço (`base + i * tamanho`) entra na própria carga ou gravação, em x86-64 e arm64. (2) O que um teste provou sobre um índice vale depois dele, também na volta do laço, quando todo caminho até ali prova o mesmo; a segunda checagem de limite some. (3) Divisão e resto com sinal por constante viram multiplicação. (4) Um desvio testa direto o valor ou a comparação, e saltos e rótulos mortos saem. **Medido** nos [quatro laços](compilation-experiments.md#segunda-rodada-r90): a soma com `for` caiu de 0,058 para 0,029 s e a recursão em cauda de 0,084 para 0,022 s. O C com `gcc -O2` faz os mesmos laços em cerca de 0,009 s. **Decisões de Claude a revisar:** (a) o teste repetido no fim da volta só é invertido quando o desvio sai do laço, porque inverter sempre piorou os laços em que se entra pelo desvio; (b) `dyn_arrays` cresceu 380 B, ao que parece porque uma função ficou pequena o bastante para ser copiada no lugar da chamada; o total dos exemplos caiu. **Aberto:** vetorização, e o `fold` da std, que conserva a checagem de limite porque percorre por índice; escrevê-lo com `for x: xs` a tiraria. **Limite:** as instruções novas do arm64 foram conferidas pelo desmontador, não executadas. Teste: [loop_math](../examples/run/loop_math.modal). | Nesta árvore |
+| R91 | Referência a um local não sobrevive a ele; fecha MEM-02 (2026-12-16) | **O furo.** A análise de vistas (R66, R69, R72) só seguia arrays. `return &h`, com `h` um número ou uma struct local, compilava nos dois backends e devolvia um endereço morto. O mesmo valia por `let`, campo, braço, `pick(0, &h)`, método que devolve `self`, `*any`, literal que lê a referência, e por uma função que a guarda. Também escapava uma vista de array por braço de união (`.(text: f)`), por `.(nil: ...)`, por `v, e := f()`, por `load` e por uma captura. **Agora** são erros, que nomeiam o local e a chamada. **Como:** a análise passou a separar o endereço recebido do que se lê por ele. Cada função tem uma segunda máscara, dos parâmetros cujo próprio endereço o resultado pode ser. Por isso `pick(0, &h)` é recusado e `name(&h)`, que devolve um texto guardado em `h`, continua valendo. `p := &b` consulta o que `b` guarda na hora do uso, então um valor posto em `b` depois também é visto. **Origem desconhecida:** o resultado de uma chamada sem corpo conhecido conta como vista de tudo o que ela recebeu. Um endereço convertido em número (`xs.at`, `sys.call`) sai da análise: é a saída explícita para memória manual. **Já recusados antes, conferidos:** `&w` devolvido por `pick`, guardado em campo ou passado por braço, e `hs[0].k = 7` num parâmetro só de leitura. Array de referências ainda não existe na linguagem. **Decisões de Claude a revisar:** (1) a regra vale para todo local, não só arrays; (2) escrever `p.f = &a` é aceito quando `p := &b` e `b` é local, e recusado quando `p` pode apontar para outra coisa; (3) uma união sem nome cujo braço não seja um texto literal conta como se o braço devolvesse o valor. **Limites:** o que está guardado atrás de duas referências é seguido só pelos locais ainda em escopo, e acima de 32 origens numa expressão duas se fundem, o que pode nomear o local errado. **Custo:** medido contra o build anterior, com os dois binários gravados da mesma forma. Num programa só de funções que repassam referências, a checagem foi de 104,0 para 125,4 ms (21%). Com R92 e R93 incluídas, o de 16.384 funções foi de 77,5 para 79,1 ms (2%), `arms` ganhou 0,02 ms, `vec_moves` 0,045 ms, e `hello` e `pipes` ficaram iguais. Testes: [reference_escapes](../examples/errors/reference_escapes.modal) e [reference_uses](../examples/run/reference_uses.modal). | Nesta árvore |
+| R92 | Onde vai o tempo de um processo; fecha START-01 (2026-12-16) | `--spans` imprime em stderr o tempo exclusivo de cada fase em nanossegundos, do `main` à gravação do cache, e os instantes de entrada, início do programa e fim. Usa o relógio monotônico do sistema, que o processo pai também lê. [spans.py](../src/v2/tools/spans.py) mede de fora: primeira execução, repetição e edição, com nativo, F2, C e ELF pronto, arquivos frios ou não. **Achado:** em `hello`, as fases do compilador somam cerca de 0,15 ms de 0,62. O resto é criar o processo, criar a thread e sair dele. **Segundo achado:** o mesmo binário parte em 617 µs quando foi gravado em pedaços de 4 KB, como faz o linker, e em 533 µs quando foi gravado de uma vez. Comparar dois builds sem igualar isso inventa diferenças de 3% a 14%. **Decisão de Claude a revisar:** a opção é pública e aparece na ajuda. **Limite:** só Linux x86-64; bytes são os das chamadas de leitura e escrita, não o tráfego do disco. Números em [§5.12](#onde-vai-o-tempo-de-um-processo-r92). | Nesta árvore |
+| R93 | Não regravar o cache igual; fecha START-02 (2026-12-16) | O build que reaproveitava tudo regravava o arquivo inteiro com o mesmo conteúdo. Agora o arquivo guarda no fim uma soma das chamadas que a checagem viu. Se todo produto guardado foi usado, nenhum foi feito e a soma é a mesma, nada é ordenado nem gravado. A data de uso continua renovada, para a remoção por tamanho. O formato passou a `MODCHEA`: o primeiro build descarta o cache anterior. **Ganho na repetição:** 2,11 ms de 16,0 com 4.096 funções e 0,16 ms de 1,60 com 256. A edição paga 0,13 ms a mais com 4.096, da soma. **Não feito:** escolher quais produtos guardar, porque nesta carga a escolha não tem o que economizar. Contas e limites em [§5.12](#quando-guardar-compensa-r93). Prova: [cache-publish](study-proofs.md#cache-publish). | Nesta árvore |
+| R94 | O teto de um perfil, e o inline dentro do `for` (EXP-01, 2026-12-16) | Antes de coletar um perfil, medi o máximo que cada decisão dele poderia render, fazendo a escolha à mão no fonte. Juntar as funções quentes rende no máximo 0,3%, e num caso piora 4,3%. Pôr primeiro o lado usual de um teste não rende. Escrever uma chamada quente no lugar rende 17%. **Mudou:** o limite maior do inline (corpo de até 32 instruções, em vez de 16) valia só em função que chama a si mesma. Agora vale também no corpo de um `for`, pelo mesmo motivo: a chamada é paga a cada volta. Dois laços com corpos nessa faixa ficaram 23% e 27% mais rápidos, com o ELF 64 B menor, e nenhum exemplo da árvore mudou de tamanho. A compilação não mudou além do ruído: +0,39 ms em 79 no programa de 16.384 funções. **Decisões de Claude a revisar:** (1) a regra é estática e não usa perfil; (2) ordem de funções e de ramos por perfil ficam descartadas até aparecer um programa que mostre ganho. **Limite:** um corpo chamado em muitos `for` é copiado em cada um. [Medidas](compilation-experiments.md#o-teto-de-um-perfil-r94). Teste: [for_inline](../examples/run/for_inline.modal). | Nesta árvore |
+| R95 | Uma atribuição acha o lugar antes de calcular o valor (2026-12-16) | **Decisão do dono** sobre a R89: «vamos checkar o lugar antes». `ps[f()].x = g()` chama `f`, confere o limite, e só então chama `g`. `t[inc(&k)] = k` lê `k` depois de `inc`. Um índice fora do limite para o programa antes de o valor rodar. Vale igual no C, no nativo, na VM e no ELF. **O caso perigoso:** em `xs[0] = cresce(&xs)`, a chamada pode dar ao array outra memória, e o endereço achado antes seria de memória morta. Quando o valor chama algo e o array do lugar está em memória que uma chamada alcança (o campo de um `vec`, uma variável do módulo), o lugar é achado de novo antes de gravar, com os mesmos índices e a mesma referência, que são calculados uma vez só, e o limite é conferido outra vez. Se o array encolheu, o programa para. **Como:** a regra de quando a ordem aparece saiu do emissor C para [order.c](../src/v2/compiler/sema/order.c), que os dois backends usam. Quando a ordem não aparece, o código continua como era. **Também corrigido:** no C, `ps[f()].campo = v` com um campo que ninguém lê não chamava `f`. **Decisões de Claude a revisar:** (1) conferir o limite duas vezes só nesse caso; (2) uma referência (`p.x = ...`) é lida uma vez, antes do valor, e se ela aponta para dentro de um `vec` que cresce, continua sendo o problema de MEM-01. **Custo:** nos exemplos, −0,1% com registradores e −0,1% sem, fora os dois testes desta regra; `map_fold` 3.086 → 3.034 B. O laço de um `map` ficou igual dentro do ruído (0,125 e 0,128 s) e 10% mais lento com `MODAL_REGS=0`. **Validação:** suíte e asan com 860 ok, fuzz com asan em 193 programas e mais 89 com `MODAL_REGS` 0 e 2, sem diferença; GCC e Clang de -O0 a -O3. Testes: [assign_place](../examples/run/assign_place.modal) e [eval_order](../examples/run/eval_order.modal). | Nesta árvore |
+| R96 | O `fold` da std com `for x: xs` (2026-12-16) | **Decisão do dono** sobre a R90: «o fold passa a usar for x: xs». Os dois, de [array](../std/array.modal) e de [bytes](../std/bytes.modal), eram uma chamada em cauda com índice; viraram um laço, e `fold_from` saiu. **O que faltava:** o de `[]u8` ainda conferia o índice a cada volta, porque o laço compara com uma cópia do tamanho e a checagem com o tamanho da fatia. Agora, se nada no corpo dá outro valor à fatia, o laço usa o tamanho dela, e `known_bounds` aprendeu que `i < tamanho` vale enquanto nem `i` nem o tamanho são escritos. Se o corpo troca a fatia (`xs = xs[1..]`), tudo continua como era: o número de voltas é o do começo e cada elemento é conferido. O otimizador também passou a tirar a escrita num slot que nenhuma instrução da função lê; antes ela ficava quando vinha um desvio depois. **Defeito antigo corrigido:** o nativo apagava a leitura de um registrador de dispositivo quando ninguém usava o valor (`st := port.sr`, o gesto comum para limpar um estado). O C, com `volatile`, sempre a manteve. **Medido** (30.000 passadas em 4.096 elementos, antes → depois): `u64`, 0,094 → 0,063 s no nativo e 0,017 → 0,014 s no `gcc -O2`; bytes, 0,363 → 0,127 s no nativo, com o `gcc -O2` em 0,096 s. Os exemplos somam 224.834 → 221.182 B com registradores (−1,6%) e 365.894 → 361.326 B sem (−1,2%); `map_fold` 3.034 → 2.746 B. **Decisão de Claude a revisar:** uma função que encolhe pode passar a caber no limite do inline, de 16 instruções, e o programa cresce: em `slices`, sem registradores, 6.114 → 7.754 B. O limite não mudou. Testes: [fold_kinds](../examples/run/fold_kinds.modal), [for_slice_len](../examples/run/for_slice_len.modal) e, em `run.sh`, a leitura de dispositivo e a checagem ausente. | Nesta árvore |
+| R97 | Compilar uma função grande custa em proporção ao tamanho; fecha a parte medida de PERF-01 (2026-12-16) | **Pedido do dono** na R87: resolver o custo quadrático. Eram quatro, não um. (1) **`mir_optimize`:** `dead_stores` relia a função inteira para cada endereço. Agora a lê uma vez e guarda, por slot, quem escreve, quem lê e que blocos o contêm (`unread_structs`). `known`, `frame_fields` e `mark_addressed` limpavam ou percorriam todos os slots a cada rótulo ou endereço; usam uma época. (2) **O número de cada falha** (`trap N`) era procurado comparando com todos os textos anteriores; agora há um índice pelo hash. Era quase todo o tempo de `lower`. (3) **O alocador de registradores** dava um bit por bloco a todo nome, até aos que morrem no próprio bloco: 70 MB com 2.000 `if`. Só os que atravessam blocos têm bit. (4) **Por causa de (3), ele desistia acima de 50.000 instruções**, e o código de cada `if` saltava de 212 para 448 B. O limite passou para o do otimizador, 1.048.576. No arm64, um desvio com condição alcança 1 MB; numa função acima de 50.000 instruções ele vira a condição oposta sobre um desvio simples, que alcança 128 MB. **Medido** ([tabela](compilation-experiments.md#funções-grandes-r97)): 4.000 structs locais, 50,8 → 0,051 s; 8.000, mais de 60 s → 0,10 s; 8.000 `if` com índice, 0,32 → 0,076 s e 3,59 → 1,70 MB de código. De 500 a 8.000 o tempo cresce no máximo na proporção do tamanho. **O código não mudou:** os 375 executáveis dos exemplos, com `MODAL_REGS` 0, 1 e 2, saíram iguais byte a byte. **O limite de 1.024 instruções da R87 basta:** sem limite nenhum, os exemplos saem iguais byte a byte, e seis funções de 4.000 blocos, do mesmo tamanho. Um slot acima de 4.096 não ganhava registrador, e daí cada struct local passava de 178 para 270 B de código; a R99 tirou esse limite no x86-64. Testes em `run.sh`: 4.000 structs em menos de 20 s, e 12.000 `if` com código proporcional ao de 500, em x86-64 e arm64. O arm64 foi conferido só pelo desmontador. | Nesta árvore |
+| R98 | `--spans` só em beta e nightly; o `modal` gravado de uma vez (2026-12-16) | **Decisões do dono** sobre a R92: a opção não é pública, «somente nessa versão do compilador que está sendo distribuida beta/nightly», e regravar o binário é «uma oportunidade boa». **O mecanismo mais simples que serve:** `MODAL_NIGHTLY` fica ao lado de `MODAL_VERSION`, em [scanner.h](../src/v2/compiler/syntax/scanner.h), e muda à mão quando a versão é feita. Com 1, a versão se chama `0.0.4-nightly` e tem a opção. Com 0, `--spans` não existe, não aparece na ajuda, e as medições somem do código compilado. A alternativa, uma opção do `make`, não recompila sozinha quando muda, e uma versão estável poderia sair com a opção. **O binário:** o `make` liga em `modal.new`, grava outra vez numa escrita só e troca de nome no fim; um `make` interrompido não deixa um `modal` pela metade. **Medido**, 401 execuções intercaladas de `hello`: mediana de 679 → 635 µs, 6% menos (a R92 tinha medido 14%). **Validação:** a suíte passa nas duas formas, 872 ok na nightly e 871 na estável; `run.sh` confere a ajuda e, na estável, a recusa. | Nesta árvore |
+| R99 | Laços de soma com vários elementos por vez; fecha PERF-03 no x86-64 (2026-12-16) | **Pedido do dono** na R94: achar um ganho de pelo menos 100%. Um laço que só soma o que lê (`for x: xs { s = s + x }`, o `fold` com soma) ganha, antes dele, outro que pega 32 bytes por volta com SSE2, que todo x86-64 tem. **Por que o resultado é o mesmo:** [vector.c](../src/v2/compiler/backend/native/vector.c) só aceita o laço quando nada nele grava na memória, chama, para o programa ou sai antes do teste. Então ler adiante lê só o que o laço já leria, e não há falha para apontar no lugar errado. Somas de inteiros dão a volta, então a ordem não muda o total. O laço escalar continua, sem alteração, e sempre faz pelo menos o último elemento. Vale para todos os tipos inteiros, somas mais largas que o elemento (`u8`, `u32` e `i32`), dois arrays, duas somas, e `x + k` com `k` fixo. **No caminho, três ganhos que valem para qualquer programa:** (1) uma função com mais de 4.096 slots, o que um array local de 32 KB já dá, era gerada inteira sem registradores; no x86-64 o limite saiu. (2) `for i: 0..99 { a[i] }` conferia o índice a cada volta; agora o otimizador prova que `i` não passa do fim do intervalo. (3) Uma chamada não faz mais esquecer o que se sabe de um índice que ela não alcança. **Medido** ([tabela](compilation-experiments.md#somas-com-vários-elementos-por-vez-r99)): de 6 a 37 vezes mais rápido que antes em 4.096 elementos, e perto do `gcc -O2` ou melhor (de 20% pior em `u32` a 4 vezes melhor em `u8`). O ELF desses programas ficou menor, menos um, que empatou. **Tamanho:** o laço novo custa de 90 a 170 B; mesmo com ele, os exemplos somam menos que antes desta rodada. **Decisões de Claude a revisar:** (1) desenrolar por 2, e não 4: até 80 B menor e quase tão rápido; (2) **AVX2 não foi feito:** o processador desta máquina (Zen+) parte cada instrução de 256 bits em duas, e o `gcc -O3 -march=native` não ganhou nada aqui, então não há como medir se paga o despacho; (3) arm64 fica escalar porque não há máquina para executar; (4) em `x86_64-none` também, porque ninguém garante que os registradores vetoriais foram ligados. **Validação:** suíte e asan com 880 ok e nenhuma falha; fuzz de 8 lotes sem diferença, um deles só de laços (60 programas, 28 que param por índice). Testes: [vector_sums](../examples/run/vector_sums.modal), com 41 tamanhos por tipo; em `run.sh`, a contagem por alvo; e `FUZZ_KIND=loop` no fuzz. `--stats` diz quantos laços foram. | Nesta árvore |
+| R100 | Nove ganhos pequenos no nativo; fecha a lista da R94 (2026-12-16) | **Pedido do dono** na R94: «pequenos ganhos com pequenas features». Primeiro medi o teto: onze programas curtos contra o `gcc -O2`, e só entrou o que tinha ganho medido. **O que entrou:** (1) quando faltam registradores, fica fora deles o valor menos usado, contando cada laço em volta como 8 usos; antes era o de vida mais longa, muitas vezes o contador do laço. (2) Uma constante escrita antes de um laço continua conhecida dentro dele e depois de uma chamada. (3) `for i, x: xs` com tamanho conhecido não confere mais o índice em `ys[i]` do mesmo tamanho. (4) `for` de intervalo com um desvio por volta, e não dois. (5) Um valor que ninguém lê não é gerado, e o endereço de um local vira parte da leitura ou da gravação. (6) Desvio curto no x86-64: 2 bytes em vez de 5 ou 6. (7) O texto de uma falha fica depois da chamada que não volta, sem desvio por cima dele; dentro de um laço, a falha inteira vai para o fim da função. (8) Um laço de até 64 bytes começa onde caiba numa linha de cache; o espaço fica antes da função, nunca dentro. (9) `print` de um número divide por 10 com uma multiplicação. **Medido** ([tabela](compilation-experiments.md#ganhos-pequenos-r100)): de 3 a 6 vezes mais rápido em quatro dos onze programas, de 1,1 a 1,8 vez em quatro, e igual em três. Os executáveis dos exemplos somam 4,9% menos, e o tempo de compilação não mudou. **Por que a constante no laço é correta:** ela só continua conhecida se todo desvio que entra no laço, no começo ou no meio, sai de depois de onde ela foi escrita, e se nada no laço escreve nela. Endereço tomado nunca entra. **Decisões de Claude a revisar:** (1) o espaço do item 8 custa até 63 B por função que tem laço curto; nos exemplos, 0,2% do total; sem ele o mesmo laço varia até 45% conforme o lugar em que cai; (2) `print` de número custa 16 B a mais no executável; (3) os itens 6, 7 (o texto) e 8 são só do x86-64, porque não há máquina arm64 para executar. **Ficou para depois, com o teto:** laços que gravam, contam ou guardam o maior com vários elementos por vez (até 3,8 vezes em `map`, 2,7 em `count`); argumentos em registrador nas chamadas (cerca de 1,2 vez em `fib`; o resto da distância para o `gcc` é inline da recursão); montar o texto da falha na hora, sem repetir (3,7% dos executáveis). **Defeito achado no caminho:** um caractere inválido no corpo de uma função era dito duas vezes, e quem a chamava recebia outro erro, falso, de que ela guardava o argumento. **Validação:** suíte e asan com 883 ok e nenhuma falha antes dessa última correção, e suíte com 884 depois dela; fuzz de 8 lotes sem diferença, e depois mais 6 lotes maiores, 1.469 programas, sem diferença. Testes: [loop_constants](../examples/run/loop_constants.modal), [body_unread](../examples/errors/body_unread.modal). | Nesta árvore |
+| R101 | Cache 8 a 22 vezes menor; primeira parte da R93 (2026-12-16) | **Pedido do dono** na R93: «Precisamo melhorar e muito esse cache porque ele vai comeca a ocupar espaco a medida que o programa cresce». **O que ocupava espaço:** o código de máquina e o registro de cada função em campos de 8 bytes quase vazios, e o mesmo caminho de arquivo e os mesmos começos de função repetidos em cada produto. Antes de escrever código, simulei quatro codificações nos caches reais: campo a campo, cada produto compactado sozinho, o arquivo inteiro compactado e zlib. **Como ficou** (§5.8.10: compactar os fragmentos juntos, e não um a um): o arquivo é gravado em blocos de 256 KB, cada um compactado por um empacotador LZ próprio ([pack.c](../src/v2/compiler/sema/pack.c), cerca de 150 linhas, sem nada de fora). Uma soma única do arquivo substitui a soma de 8 bytes de cada produto: um arquivo danificado não é usado, e o programa é compilado como se não houvesse cache. O formato passou a `MODCHEB`: o primeiro build descarta o cache anterior. **Medido:** 4.096 funções curtas, 1.342.688 → 167.098 B (8,0×); 4.096 funções longas, 4.291.808 → 194.297 B (22×); 256 funções, 83.168 → 11.582 B (7,2×); os 118 programas de `examples/run`, 404.760 → 161.304 B (2,5×). Compactar 1,3 MB custa 0,8 ms e só acontece quando o arquivo é regravado. Nos builds, o tempo ficou igual dentro do ruído com 256 e 4.096 funções curtas, e de 1,5 a 2,2 ms menor nos builds quentes das funções longas. O build sem cache das funções longas variou até 3,7 ms entre dois binários do compilador que diferem só na posição do código, sem passar pelo cache. **Decisão de Claude a revisar:** blocos de 256 KB, e não o arquivo de uma vez: a gravação usa no máximo 0,6 MB a mais, e a soma é conferida antes de descompactar; o arquivo fica de 1 a 3% maior. **Ensaios:** 200 mil sequências de ida e volta (aleatórias, repetidas, vazias, longas) com asan, cada uma também danificada e cortada; 180 caches danificados ou cortados de três programas, todos com o executável de um build sem cache. As 13 provas `cache-*` valem sem mudança. **Validação, com a R102:** suíte e asan com 885 ok e nenhuma falha, fuzz de 8 lotes sem diferença, 46 de 46 provas. | Nesta árvore |
+| R102 | Build igual ao anterior não faz nada; START-03, segunda parte da R93 (2026-12-16) | **Pedido do dono** na R93: «os ganhos tao sendo minusculos». **Medido antes:** com `--cache` e `-o`, todo arquivo é checado inteiro; o cache só pula lowering, otimização e emissão. Com 4.096 funções, repetir o build custava 21,0 ms contra 24,2 sem cache (13% menos), e editar uma função, 24,1 ms (nada menos). **Como ficou** (START-03: «reutilização do programa inteiro quando todas as entradas forem idênticas»): o build guarda no cache, antes dos blocos compactados, a lista do que leu. Entram cada arquivo aberto com a soma do conteúdo, cada caminho procurado e não achado (um import é procurado em vários lugares), a linha de comando, a pasta de trabalho, o compilador (versão, data, tamanho e data do executável) e as variáveis de ambiente que o compilador lê. Entra também o executável, pela soma do que o próprio build escreveu, com tamanho e permissão. O build seguinte confere a lista e, se tudo bate e o executável no disco é o mesmo, imprime a mesma linha `ok` e termina. Qualquer diferença e o build é feito inteiro. Um build que imprimiu algo além da última linha (aviso, mesmo só contado; saída de uma avaliação em compile-time; erro) não deixa lista. **Medido** (mediana de 200, preso a uma CPU): `hello`, 0,29 ms, contra 0,25 ms só para abrir o compilador; 4.096 funções, 0,39 ms contra 21,0 ms (54×); 4.096 funções longas, 0,76 ms contra 40,2 ms (53×). A lista ocupa algumas centenas de bytes (344 B com 4.096 funções). O arquivo conferido é mapeado, não copiado: copiar custava o dobro. **Por que não esperou CACHE-02:** o estudo pôs START-03 depois de CACHE-02, mas aqui nada é reaproveitado em parte: ou todas as entradas são iguais, ou o build é inteiro. As fichas de efeitos só fazem falta para pular parte da checagem. **Decisões de Claude a revisar:** (1) só no nativo com `-o`: `--run` não guarda o executável, e guardá-lo dobraria o espaço que a R101 tirou; (2) as opções que imprimem (`--sig`, `--stats`, `--time`, `--ast`, `--syms`, `--audit`, `--mir`) e `MODAL_CACHE_VERIFY` fazem o build inteiro; `--spans` não; (3) a soma do executável é a do que o build escreveu, não uma releitura: dois builds ao mesmo tempo no mesmo `-o` não deixam o seguinte aceitar o executável do outro; (4) a soma é a mesma de 64 bits do resto do cache, que acha mudanças mas não é criptográfica; (5) um arquivo com outra data e os mesmos bytes continua valendo. **Não muda:** editar uma função custa o mesmo de antes. O que sobra, medido com 4.096 funções: a checagem, 8,4 ms de 24 (CACHE-02 e CACHE-03), e `main` gerado de novo a cada build, cerca de 4 ms porque ele faz 4.096 chamadas (CACHE-04). Prova: [cache-program](study-proofs.md#cache-program), com 40 passos, a corrida e o ganho de 4,8 vezes contra o build que reaproveita cada função, com 400 funções. Teste em `run.sh`. **Validação:** suíte e asan com 885 ok e nenhuma falha, fuzz de 8 lotes sem diferença, 46 de 46 provas; 25 rodadas de dois programas no mesmo `-o` ao mesmo tempo sem executável errado. **Achado no caminho, sem correção** (está em [issues](issues.md#retomada-em-15122026)): `pick := count`, com `count` do próprio programa, passa na checagem e para nos dois backends. | Nesta árvore |
+| R103 | Nomes do C gerado não colidem mais; parte de ABI-01 (2026-12-16) | Uma função do programa virava `m_<nome>` no C, o mesmo espaço dos nomes do runtime e dos temporários: um programa com uma função `index`, `ret`, `panic`, `fork` ou `i1`, ou uma struct `str` ou `dyn`, passava na checagem e no nativo, e o compilador C recusava. Também colidiam `holder_get` com o método `get` de `holder`, `u2_f` com `f` do arquivo 2, `twice__s1` com a primeira especialização de `twice`, e a struct `holder_size` com a conferência de tamanho de `holder`. **Como ficou:** o que distingue dois nomes do programa (arquivo, especialização, número de parâmetros, cláusula, tamanho do nome do dono) vai antes do primeiro `_`, onde nome do Modal nenhum chega, e o prefixo do programa passou a `p`, que o runtime não usa: `p_main`, `p2_f`, `ps1_twice`, `pa1_put`, `p_6_holder_get`. Os nomes do runtime não mudaram. Teste: [c_names](../examples/run/c_names.modal), que com o compilador de antes não passava pelo C. **Validação:** suíte e asan com 888 ok e nenhuma falha, fuzz de 8 lotes sem diferença, 46 de 46 provas. | Nesta árvore |
+| R104 | A análise de vistas só conta o parâmetro que a função devolve; correção da R91 (2026-12-16) | **Pedido do dono:** «temos que consertar esse problemas». Um parâmetro que a função chamada não devolve não pode prender o resultado a ele. A análise já descartava esse parâmetro numa chamada direta, e errava em quatro formas. **Corrigido:** (1) uma função nomeada num braço (`v.(text: f, nil: g)`) contava como se devolvesse o valor; agora vale o que ela devolve mesmo; (2) o mesmo para o braço de uma união sem nome; (3) uma cadeia com mais de 6 chamadas, ou com mais de 32 origens, era aproximada e recusava; agora vai a 255 chamadas e 256 origens; (4) uma struct só de números contava como vista: `first(ps: [2]point): point { return ps[0] }` era recusada. **Furo achado e fechado no caminho:** quando nenhum braço pega o valor, o próprio valor é o resultado, e `s.("": "vazio")` devolvia a vista de um array local sem erro. **«Origem desconhecida»**, a outra aproximação da R91, foi medida em todos os exemplos e na std: só `load`, `typeof` e a conversão de `*any` caem nela, e nenhum programa correto recusado por isso foi achado. **Custo:** no programa feito só de funções que repassam referências, 54,95 → 59,32 ms (8%); com 4.096 funções comuns, 10,43 → 10,56 ms; `hello`, 0,88 → 0,89 ms. **Limites:** do 30º parâmetro em diante, os parâmetros dividem um bit, e a função pode ser recusada sem precisar; a regra separada dos parâmetros imutáveis ainda guarda só 6 chamadas. Testes: [view_unused](../examples/run/view_unused.modal) (aceitos) e [view_given_back](../examples/errors/view_given_back.modal) (recusados). **Validação (R104 e R105 juntas):** suíte e asan com 939 ok e nenhuma falha, fuzz de 8 lotes sem diferença, 46 de 46 provas. | Nesta árvore |
+| R105 | `fork_message` no `build.modal`: quanto da mensagem o garfo guarda; fecha a R88 (2026-12-16) | **Aprovado pelo dono:** «pode implementar». `fork_message := 1024` é o padrão e dá o mesmo texto de antes; `N`, até 65.536, guarda N bytes; `0` não guarda texto; `"all"` não corta. **Como:** com N, o texto fica no frame. Com `0`, o bloco do garfo tem 5 palavras e guarda só o endereço da primeira parte e da última, que já estão no programa; o que foi montado em execução não aparece, e se a mensagem começa por ele sai `arquivo:linha:coluna: assert is false` ou `panic`. Com `"all"`, o bloco tem 4 palavras e a memória é pedida ao Linux (`mmap`) só quando um ramo falha, e devolvida quando a falha chega a uma fronteira ou passa ao garfo de fora; no C, `realloc` e `free`. O tipo da falha (`panic.index`) é igual nos três modos. **Erros de compilação:** outro valor, mais de 65.536, `"all"` sem sistema (bare metal) e `"all"` no nativo para macOS, que não tem chamadas de sistema públicas. **Corrigido no caminho:** no nativo, um `panic` com texto montado em execução era cortado em 600 bytes, mesmo fora de garfo; agora sai inteiro, como no C. **Medido** no programa do teste, com dois garfos aninhados: pilha de valores de 5.856 B com 1.024, 3.848 com `0` e 3.808 com `"all"`; código de 3.486, 3.622 e 3.886 B (no build anterior, 3.466). Programa sem garfo não muda. 400 mil falhas seguidas com `"all"` não aumentam a memória. **Tempo sem falha**, em 50 milhões de garfos de dois ramos que podem falhar, o menor de 7: no nativo, 1,206 s antes e 1,253 com 1.024 (4% a mais), 1,222 com `0`, 1,178 com `"all"`; no C com GCC -O2, 0,421 s antes e 0,417, 0,432 e 0,435. **Na prova `cache-measure`**, a conta supunha que todo programa que abre a std abre também o arquivo editado; agora ela conta quem o carrega mesmo. **Decisões de Claude, aprovadas pelo dono em 16/12, com o erro do `"all"` no nativo para macOS:** (1) com `0`, as partes do meio de um `panic` de várias partes somem, mesmo as escritas no programa; (2) o teto de 65.536, porque o texto fica no frame; (3) se o sistema negar memória no `"all"`, fica o que já estava guardado. **Limites:** um texto passado à mão como `site` continua cortado em 600 bytes no nativo; uma falha durante a compilação mostra até 400 bytes, em qualquer modo. Teste: [fork_message](../examples/fork_message/main.modal), com cada valor, em C e nativo. **Validação (R104 e R105 juntas):** suíte e asan com 939 ok e nenhuma falha, fuzz de 8 lotes sem diferença, 46 de 46 provas. | Nesta árvore |
+| R106 | Fichas das funções no cache; CACHE-02 (2026-12-16) | Um arquivo pulado não tem corpo checado, e nada se sabia do que as funções dele fazem. Por isso um `build.modal` com limite ou com função desligava o cache da checagem, e um `if e` ou um empréstimo podia ser conferido contra nada: o compilador de antes aceitava, com o cache quente, programas que a checagem limpa recusa. **Como ficou** (§2.1 e §5.3): cada arquivo guarda no cache a ficha de cada função, uma por especialização: o que ela faz (imprime, para, aloca, escreve variável), os erros que dá, o que escreve, guarda e devolve dos parâmetros, e quem ela chama. A ficha tem só os fatos do próprio corpo; o fecho sobre as chamadas é refeito em toda execução, e por isso ciclos e mudanças no arquivo chamado valem sem invalidar quem chama. As dependências negativas (um arquivo da std procurado por nome e ainda não carregado) também entram. Uma ficha que não dá para nomear faz o arquivo ser checado. O cache da checagem (`opt.cache`) não é mais desligado pelo `build.modal`; o do build (`opt.code_cache`) é a R107. **Defeito antigo corrigido no caminho:** um valor do `build.modal` calculado por função de outro arquivo não entrava na chave; agora entram todos os arquivos que o `build.modal` importa. **Medido** (800 arquivos, 20.000 funções, só checagem): frio 153 → 159 ms, quente 15,4 → 17,4 ms, cache 160 → 625 KB. **Decisões de Claude:** (1) `--warn` e as listagens checam todos os arquivos, porque um aviso nasce de ler o corpo; (2) a linha `ok:` conta só as declarações do texto, e não as especializações, para ser igual com e sem cache. **Limite conhecido:** nomes e chamadas da linha `ok:` ainda podem ser contados duas vezes para uma especialização que um arquivo pulado fez primeiro. **Validação:** 1.160 edições aleatórias com limite e 750 sem, saída igual à de uma checagem limpa; o compilador de antes falha nelas. Prova `cache-cards` e um teste na suíte, que o de antes também não passa. | Nesta árvore |
+| R107 | O build nativo não lê de novo um corpo que não mudou; CACHE-03 (2026-12-16) | Com `--cache` e `-o`, uma edição checava todos os corpos, e o cache só poupava a geração de código. **Como ficou:** se o produto de uma função vale, sua ficha (R106) e seu código são repostos, e o checker não passa pelo corpo. A ficha do build guarda também as especializações e os tipos que o corpo pede, na ordem, para que os números de tipo e o executável sejam os de um build limpo. `--stats` mostra `check: N function bodies checked, M put back without being read`. **Quando o corpo é lido mesmo assim:** se a checagem dele avisou, carregou arquivo, imprimiu durante a compilação, checou um literal de função, ou se ele tem memória local do heap. **Medido:** 4.096 funções, editando o `main`: 26,4 → 14,1 ms (sem cache, 86), com 1 corpo checado e 4.096 repostos; build frio 99,7 → 104,0 ms; cache 202 → 323 KB. 800 arquivos em cadeia de imports, 20.000 funções: 284 → 204 ms, frio 661 → 718 ms, cache 1,04 → 1,91 MB. Cerca de metade do que sobra nesse caso é a conta das dependências entre arquivos (`value_closure`, `comptime_unit_hash`), que já existia e cresce com o quadrado da cadeia: ficou em CACHE-04. **Decisões de Claude:** (1) um erro depois de um corpo reposto não é impresso: o programa é compilado de novo com todos os corpos checados, e os diagnósticos são os do build limpo (um build com erro custa até duas checagens); (2) um build com erro não grava o cache, que fica como o último build bom deixou; (3) `--warn`, `--sig`, as listagens e `MODAL_CACHE_VERIFY` checam tudo. O formato passou a `MODCHEC`: o primeiro build descarta o cache anterior. **Validação (R106 e R107 juntas):** suíte e asan com 945 ok e nenhuma falha (com os seis testes novos da R106 à R108), fuzz com 239 programas sem diferença, 48 de 48 provas. 212 programas compilados sem cache, com cache frio e com cache quente, com `MODAL_REGS` 0, 1, 2 e `leaf`: mesmos executável, traps, status e erros. 328 edições aleatórias no build, 8 delas com asan, iguais às de um build limpo; mudar a pasta de lugar dá o mesmo executável. Prova `cache-bodies` e um teste na suíte, que o compilador de antes não passa. | Nesta árvore |
+| R108 | Um array inteiro dado a uma fatia mutável também é uma vista; fecha MEM-05 (2026-12-16) | **Furo de segurança antigo, achado ao testar a R106.** Com `stash([]u8 s) { kept = s }` e um array local `a`, `stash(a)` passava na checagem e a variável do módulo ficava com memória morta: um programa de teste imprimia 0 no C e 7 no nativo. Também passavam devolver (`return same(a)`) e guardar numa struct do chamador (`put(b, a)`). `stash(a[0..])` e o parâmetro `s: []u8` já eram recusados. **Causa:** a análise de vistas olhava só o tipo do argumento e supunha que um array dado a um parâmetro mutável é copiado; isso só vale quando o parâmetro também é um array. **Como ficou:** ela olha o tipo do parâmetro. Um parâmetro `[4]u8 xs` continua sendo cópia, e ler, medir ou guardar por menos tempo que o array continua legal. O compilador passa a recusar programas que aceitava; nenhum exemplo nem a std foi afetado. Teste: [view_whole](../examples/errors/view_whole.modal), que o compilador de antes aceita sem erro nenhum. **Validação:** suíte e asan com 945 ok, 213 programas iguais com e sem cache com `MODAL_REGS` 0, 1 e 2, fuzz com 248 programas sem diferença, 48 de 48 provas. | Nesta árvore |
+| R109 | A conta das dependências do cache em cadeias longas de imports; parte de CACHE-04 (2026-12-16) | Para a chave de cada função, o build com cache soma os valores de módulo de todos os arquivos que o dela importa, direta ou indiretamente. Para cada arquivo, ele relia os nós de todos os outros, somava de novo os valores de cada um e ordenava a lista. **Como ficou:** a soma dos valores de um arquivo é guardada quando ele termina de ser calculado; a lista de imports das declarações, quando as chaves dele são feitas; e a soma final não depende da ordem, então não há o que ordenar. O percurso continua quadrático numa cadeia, com um custo por passo bem menor. **Medido** (800 arquivos em cadeia, 20.000 funções, o menor de 20): editar o `main`, 204 → 77 ms (255 a 284 antes da R107; 430 a 440 sem cache); build frio, 718 → 538 ms. Com 4.096 funções num arquivo nada muda (13,4 ms). **Validação:** num compilador de teste, a soma guardada foi comparada com uma recalculada em 213 programas e 40 edições aleatórias, sem diferença; depois, 130 edições no build (10 com asan) e 300 na checagem iguais às de um build limpo; suíte e asan com 945 ok, 213 programas com `MODAL_REGS` 0, 1 e 2, fuzz com 244 programas, 48 de 48 provas. **Prova ajustada:** `cache-program` compara dois tempos, e falhou uma vez (2,8x para um mínimo de 3x) porque com 400 funções o build pulado dura cerca de 1 ms e o ruído pesa. O mínimo não mudou; o programa passou a 2.000 funções, e a razão fica entre 10x e 16x, também com a máquina carregada. | Nesta árvore |
+| R110 | Structs de função de tipo, uniões sem nome e cláusulas por padrão no cache; parte de CACHE-04 (2026-12-16) | Uma função que citava `vec([]u8)`, `pair(T)` ou uma união sem nome, e toda função escrita em cláusulas, era checada e gerada de novo em cada build, porque essas coisas não tinham nome fora do processo. **Structs e uniões:** a identidade é a função de tipo e os tipos dados, como a das especializações (R77). A ficha do corpo diz como fazer a struct na primeira vez que um tipo dela aparece; ao repor o corpo, ela é feita nesse ponto, na mesma ordem. **Cláusulas:** o produto de uma cláusula que espera a próxima guarda o MIR dela. O da próxima guarda o próprio código e o código já junto, que só vale enquanto o produto da anterior for o mesmo; senão as duas são juntadas de novo. **Medido nos 213 exemplos, no segundo build:** corpos repostos 636 → 826, checados 927 → 737. As recusas por struct feita caíram de 113 para 0, e as por cláusula, de 76 para 0. O custo não mudou (4.096 funções: edição 13,4 e 13,6 ms, frio 104,7 e 104,1, cache +0,1%; 800 arquivos: frio 539 nos dois; a edição que estava aqui, de 80 ms, não editava nada: a medida certa está na R111). **Defeito antigo corrigido no caminho:** uma função com mais de 64 verificações, reposta do cache, perdia linhas do `.traps` (ficavam 64 de 181); a lista não tem mais limite. **O que ainda é gerado de novo:** 21 produtos que pedem para não ser guardados (descritores, reflexão, laços de comptime) e 17 que citam algo sem nome estável (literal de função, especialização para um literal, `local_take` da std, um campo de `type.each`). Outras 43 fichas são recusadas: corpo com literal de função, que carrega arquivo, que tem memória local do heap ou que avisou. **Decisões de Claude:** (1) uma struct feita por um método continua sem identidade, e a função que a cita é gerada de novo; (2) a cláusula que espera é guardada como MIR, e não só o código final, para que editar uma cláusula não obrigue a checar as outras; (3) o formato passou a `MODCHED`, e o primeiro build descarta o cache anterior. **Limite conhecido:** com `MODAL_CACHE_VERIFY=1`, `bytes_slices` acusa uma diferença na ficha de `word` (um tipo a mais no segundo build). O compilador de antes faz o mesmo, e o executável é igual. **Validação:** 213 programas sem cache, com cache frio e com cache quente, com `MODAL_REGS` 0, 1, 2 e `leaf`: mesmos executável, traps, status e erros. Mais de 2.000 edições aleatórias no build (50 com asan) iguais às de um build limpo; na checagem, 800 edições iguais, das quais 479 eram de programas com erro. Suíte e asan com 946 ok, fuzz com 208 programas sem diferença, 50 de 50 provas. As provas `cache-made` e `cache-traps` e um teste novo na suíte não passam no compilador de antes. **Prova ajustada:** `cache-body-product` media cada tempo uma vez e falhou numa rodada com a máquina ocupada; o compilador de antes também passava do limite assim. Ela usa agora o menor de cinco tempos, com os mesmos limites. | Nesta árvore |
+| R111 | Literais de função no cache; fecha CACHE-04 (2026-12-17) | Uma função com um literal de função (`map(xs, x: x * 2)`), e tudo o que era especializado para ele, era checada e gerada de novo em cada build. O dono aprovou o desenho («Pode implementar»). **Identidade:** o literal é a função que o contém mais o número de ordem dele nela. O código e a ficha dele ficam no produto dessa função. O que foi especializado para um literal tem na chave também a chave da função que o contém, e por isso editar o corpo dela refaz tudo junto. **A função e o que foi feito para os literais dela voltam juntos, ou não voltam:** se uma parte não vale mais (por exemplo, o número de uma guarda mudou), o programa é compilado de novo lendo só as funções com literais; se ainda falhar, lendo todas. **Medido nos 213 exemplos, no segundo build:** corpos repostos 826 → 869, checados 737 → 694. Com 2.000 funções de dois literais cada, a edição do `main` caiu de 143,7 para 44,7 ms. **Custo:** nesse programa o build frio subiu de 142,8 para 172,8 ms e o cache de 58 kB para 1 MB, porque antes quase nada dele era guardado. Nos programas sem literais, o build sem cache e o frio não mudaram, e a edição ficou de 1% a 2% mais lenta (800 arquivos: 95,1 → 96,8 ms; 4.096 funções: 16,9 → 17,2). **Correção da R110:** a medida de edição com 800 arquivos não editava nada. Refeita, a R110 custou de 1% a 3% (93,9 → 95,1 ms). **Defeitos achados pelas edições aleatórias e corrigidos antes de fechar:** uma função de uma linha com literal dava um executável diferente, embora correto; e todas as funções que usavam o mesmo genérico com literais eram refeitas quando uma delas mudava. **Decisões de Claude:** (1) uma função de uma linha com literal é sempre lida, porque o compilador pode executá-la enquanto compila; o código dela é reaproveitado; (2) o recomeço custa uma segunda passada, mas nunca dá um resultado errado; (3) um literal nunca chamado, com parâmetro de tipo desconhecido, deixa a função fora do cache. **O que ainda é gerado de novo:** nos exemplos, 21 produtos que pedem para não ser guardados (descritores, reflexão), 1 que cita um campo sem nome estável e 32 fichas recusadas. **Validação:** 213 programas sem cache, com cache frio e quente, com `MODAL_REGS` 0, 1, 2 e `leaf`: mesmos executável, traps, status e erros. 2.150 edições aleatórias no build (50 com asan) e mais 400 com perdas forçadas no cache: todas iguais às de um build limpo. Suíte e asan com 947 ok, fuzz com 191 programas sem diferença, 51 de 51 provas (`cache-literals` é nova e falha no compilador de antes). | Nesta árvore |
+| R112 | O compilador e a toolchain C nas chaves do cache; retenção de `modal-run`; parte de CACHE-05 (2026-12-17) | **Furo achado:** a chave do que a checagem de um arquivo achou (`--cache` sem `-o`) levava só a versão do compilador (`0.0.4`). Um compilador refeito com uma regra nova e a mesma versão pulava o arquivo e não dava o erro: reproduzido com uma variante que recusa uma função `zz_bad` (sem cache, 1 erro; com o cache do compilador de antes, `ok`). Os produtos (R75) levavam a data e a hora do build de `cache.c`, que não separam dois builds no mesmo segundo. **Como ficou:** uma só identidade do compilador nas três chaves (o que a checagem achou, os produtos e o programa inteiro da R102): versão, data e hora do build e o executável pelo tamanho, data, inode e dispositivo (`/proc/self/exe`, ou `argv[0]` onde não há `/proc`). No `--run` do C, a chave de `$TMPDIR/modal-run` passa a levar também o `cc` achado como o shell acharia (no `PATH` quando não tem `/`), por tamanho, data e arquivo: um `cc` trocado no lugar com o mesmo nome compila de novo. `modal-run`, que crescia sem limite, ganhou a regra de F4: no máximo 50 MB, sai o usado há mais tempo, o programa e o C dele juntos; um acerto marca o programa como usado agora. As duas pastas (`MODAL_CACHE` e `modal-run`) são contadas e cortadas cada uma por si, pelo mesmo código (`cache_trim`). O arquivo que um build parado no meio deixa (`<nome>.<pid>`) sai quando o processo não existe mais e tem um minuto. **Medido** (mediana de 200): `--run` com acerto 1,25 → 1,26 ms; checagem com cache sem diferença. **Decisões de Claude:** (1) o executável entra pelo `stat`, não pela soma do conteúdo: uma cópia byte a byte do compilador checa tudo de novo (somar 6 MB custaria mais que o build igual da R102, 0,29 ms); (2) do `cc` só o executável do comando é olhado, não `cc1`, `as` nem `ld`; e não se chama `cc --version`, que custaria um processo em cada `--run`; (3) o limite continua fixo em 50 MB por pasta, como a R8 decidiu; nenhuma variável de ambiente nova; (4) a retenção de `modal-run` roda só depois de um build, que é quando a pasta cresce. **Falta de CACHE-05:** CPU e ABI não entram porque a geração de código não depende da CPU da máquina (x86-64 base, R99); entram quando houver despacho por CPU. **Validação:** suíte e asan com 948 ok (a falha `import alias` vem da edição do dono em `examples/main.modal`), fuzz com 82 programas sem diferença, 51 de 51 provas. Os dois testes novos em `run.sh` falham no compilador de antes. | Nesta árvore |
 
 ### À espera do dono: o tipo array da std
 
@@ -404,6 +477,8 @@ Sugestões de Claude, à espera do dono:
 
 ### À espera do dono: U2
 
+**Decidido em 2026-12-15:** o dono aprovou as três recomendações abaixo, porque uma constante sem valor não faz sentido na linguagem, e `text: []u8` fica livre para nomear um tipo. Implementação: R84.
+
 U1 (`F, nil`) não precisou de forma nova. `A, B` quaisquer precisa de três escolhas que ficam na linguagem, e por isso esperam o aval do dono:
 
 1. *Como um braço nomeia um lado cujo tipo não é um nome.* Um padrão é um nome ou um literal: `u64:` e `point:` funcionam, `[]u8:` não tem como ser escrito. Recomendação: um lado é nomeado pelo nome do seu tipo; um tipo sem nome ganha um (`text: []u8`, um apelido) e o braço usa `text:`.
@@ -425,7 +500,9 @@ O Modal já é afim para donos (R60). Uma sondagem em `12283ed` mostrou o que is
 
 ### O que falta e o caminho proposto
 
-**F: o resto de F2 e de F1.** O código de máquina por função (R75) e o valor de comptime (R76) já são produtos no cache, com o corpo inline e o corte antecipado. Falta, nesta ordem: dar às especializações uma identidade que sobreviva entre execuções (hoje são geradas sempre); no build, pular a checagem dos arquivos cujos produtos acertam e repor os produtos deles; e repetir o que uma avaliação de compile-time imprime, para guardar também essas.
+A ordem operacional está em [issues.md](issues.md). As notas a seguir explicam as dependências de projeto. **O garfo** exige atenção antes do executor. A pilha está resolvida (RT-01, R78). G2 a G4 valem na referência serial (R88): os outros ramos rodam, e a falha do primeiro no texto segue. A prova `fork-struct` cobre a composição bem-sucedida e os diagnósticos de forma; o teste `fork_failures` cobre as falhas. Falta o executor (FORK-03).
+
+**F: o resto de F2 e de F1.** O cache já guarda o código de cada função (R75), os valores de comptime (R76) e as especializações com identidade estável (R77). A [validação local](#validação-da-fila-em-14122026) cobre a saída das avaliações (CACHE-01). As fichas e dependências (CACHE-02, R106) e o build que não lê de novo um corpo que não mudou (CACHE-03, R107) foram feitos em 16/12. Antes da correção, na checagem de `compile_print.modal` com `--cache`, o primeiro processo imprimiu 11 e o seguinte pulou os quatro arquivos e não imprimiu nada. No build nativo a avaliação voltou a rodar e imprimiu 11 nas duas vezes.
 
 **E: `type.make`.** Um tipo com nomes vindos de dados, `type.make(embed("config.json"))`, pede que o compilador rode código Modal antes de checar os arquivos (o leitor de JSON, escrito em Modal, na std), e hoje a avaliação só acontece depois da checagem. O caminho proposto: uma função da std devolve o texto dos campos (`"u64 port, host: []u8"`), o compilador a roda primeiro, só com o que ela alcança na std, e escreve a struct como em `type.each`; cada campo guarda a origem (arquivo e posição no JSON) para o diagnóstico.
 
@@ -435,11 +512,13 @@ A ordem que o estudo do Par sugere para G ([§1.6](#modos-de-uso-e-segurança-do
 
 **Linearidade, atravessando C, D, E, F e G** ([§2.6](#26-linearidade-no-modal-modos-de-uso-fatos-e-custos); escolhas [à espera do dono](#à-espera-do-dono-obrigações-lineares)). Em ordem: (1) **C:** a vista morre quando a memória do dono muda (`free`, `push` que cresce), com as três linhas no diagnóstico; fecha o travamento da sondagem (prova `view-after-free`). (2) **C:** `--audit` lista os donos que chegam ao fim do escopo (`owner-leak-audit`). (3) **C e G:** obrigação linear opcional, seguida por caminho (`obligation-paths`). (4) **C e D:** capacidades e dispositivos como valores afins; o perfil de plataforma lista os dispositivos (`device-once`). (5) **F:** «consome o parâmetro» entra na interface e na chave; mover em vez de copiar no último uso (`move-not-copy`), medido contra a tabela «Desempenho». (6) **E:** valores presos ao scratch de comptime (`stage-bound`). (7) **U2 e D:** leitor e encoder com estado no tipo (`reader-states`). Os contadores que medem cada passo dizem a unidade: por função, por instância ou por compilação.
 
-**Uniões gerais: U2**, à espera do dono ([acima](#à-espera-do-dono-u2)).
+**Uniões gerais: U2** feita (R84). Falta `field(v, i)` sobre os lados.
 
 **D e C, o resto de §6.** O codec em std, o perfil de plataforma e o tipo nominal com ABI testada (D), e o plano de chamada, a proveniência e a exportação estruturada de um domínio (C), ficaram fora das decisões do dono e não têm etapa marcada.
 
 ### Desempenho: diferenças medidas, a resolver depois
+
+**Atualização de 15/12/2026.** Os itens 2 e 3 começaram a ser resolvidos (R79). A tabela abaixo é a de 06/12 e não foi remedida; os laços novos estão em [Emissão direta e laços](compilation-experiments.md#emissão-direta-e-laços).
 
 O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu que as diferenças de desempenho ficassem documentadas para depois, porque o foco agora é outro (R26, R27). Medidas em 2026-12-06, na máquina do dono (x86-64, Linux, 4 núcleos, GCC 16.2), commit `599e39f`. Cada número é o melhor de 3 execuções. "C -O2" é a saída do backend C compilada com `gcc -O2`; "nativo" é `--backend native --target x86_64-linux`.
 
@@ -454,7 +533,7 @@ O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu 
 
 `--run` do backend C, de ponta a ponta: 227 ms (`for`) e 491 ms (`fold`); do nativo, 77 ms e 136 ms. Caminho proposto: `--run` com `-O1` ou `-O2` quando o programa é grande ou roda muito, ou o nativo como padrão do `--run`, que não chama toolchain.
 
-**2. O nativo é de 8 a 12 vezes mais lento que o C -O2 em laços.** Nos três laços da tabela, o C -O2 vetoriza e desenrola, e o nativo (cópia e remendo de stencils) faz uma volta por elemento, com o índice e a soma em slots. O índice de um array no `for` já não tem checagem de limite (R33). O que falta está na MIR: promover o índice e o acumulador a registradores ao longo do laço, tirar do laço a carga do endereço-base, e um stencil de soma de array.
+**2. O nativo é de 8 a 12 vezes mais lento que o C -O2 em laços.** Nos três laços da tabela, o C -O2 vetoriza e desenrola, e o nativo (cópia e remendo de stencils) faz uma volta por elemento, com o índice e a soma em slots. O índice de um array no `for` já não tem checagem de limite (R33). Medido de novo em 2026-12-16 (`f84b22c`): com um `[..]u32` recebido como parâmetro, a checagem ainda aparece na MIR do nativo ([Modelos de execução](#modelos-de-execução-além-de-aot-e-jit)). O que falta está na MIR: promover o índice e o acumulador a registradores ao longo do laço, tirar do laço a carga do endereço-base, e um stencil de soma de array.
 
 **3. No nativo, `fold` e a recursão custam 1,5 vez o `for`** (131 e 133 ms contra 89 ms). O literal passado a `fold` não é inlinado no laço do nativo, e cada volta da recursão em cauda ainda move os argumentos pelos slots da janela de chamada. No C -O2 os três empatam: o GCC inlina e transforma a cauda em laço.
 
@@ -469,6 +548,105 @@ O dono notou lentidão ao escrever o Euler (`examples/run/euler.modal`) e pediu 
 **8. Ganhos que dependem de fatos de posse, ainda não medidos.** Os itens 2 e 3 pedem que o nativo saiba mais sobre os valores do laço. Parte disso vem da posse ([§2.6](#fatos-que-a-linearidade-dá-e-o-ganho-que-cada-um-pode-trazer-etapa-f-e-desempenho)): dono único permite atualizar no lugar; último uso permite mover um `[N]T` em vez de copiá-lo; sem alias, o C gerado pode levar `restrict` e a MIR pode reordenar loads. A medida usa os mesmos laços desta seção, com um array passado por valor e com dois acessos que o compilador hoje precisa supor que se sobrepõem.
 
 Para reproduzir os laços: os três programas `it_*.modal` estão descritos na tabela; compilar com `./modal --backend c -o x.c` e depois `gcc -O2 -x c x.c`, ou com `./modal --backend native --target x86_64-linux -o x`.
+
+### Modelos de execução além de AOT e JIT
+
+O dono pediu (2026-12-15) um estudo de modelos de execução que reduzam memória, tirem o custo de partida e deem o máximo de vazão, com uma tecnologia de compilação própria e sem LLVM. Esta seção registra o que foi medido, o que a literatura mede e a decisão proposta. Inclui o roadmap da [vx-lang](#5829-vx), que o dono trouxe para a comparação.
+
+**Conclusão.** O executável nativo já parte no piso do sistema e usa o mínimo de memória. Snapshots, checkpoint e restauração, imagens mapeadas e JITs em camadas resolvem custos que ele não tem. O que sobra é vazão, e a maior diferença está nos laços sobre arrays: no laço medido, o nativo leva 4 vezes o tempo do `gcc -O2`, e o GCC sem vetorização dá o mesmo tempo. A proposta é otimizar os laços escalares na MIR antes de qualquer outro modelo.
+
+#### Medidas
+
+Base `f84b22c` (`study/proofs`), Linux x86-64, máquina virtual com 4 núcleos (Xeon a 2,30 GHz), GCC 13.3. Partida: o processo é criado com `fork` + `execv` 2.000 vezes, e vale o melhor tempo e o pico de RSS do filho (`wait4`). Vazão: melhor de 3 a 5 execuções.
+
+| programa | tamanho | até sair (melhor) | pico de RSS | faltas de página |
+|---|---|---|---|---|
+| assembly que só chama `exit` (o piso) | 4,7 KB | 147 µs | 304 KiB | 22 |
+| hello do Modal, nativo | 234 B | 144 µs | 304 KiB | 22 |
+| hello em C, `gcc -O2 -static` | 785 KB | 737 µs | 516 KiB | 48 |
+| 54.000 funções, todas chamadas uma vez | 3,0 MB | 2,1 ms | 2.988 KiB | 32 |
+
+O hello do Modal não se distingue do piso: não tem relocação, libc nem segmento de dados (um `PT_LOAD`). No programa de 3 MB, o RSS é quase todo página de arquivo compartilhada e descartável, e as faltas de página são as mesmas do piso mais 10. O tempo a mais é execução fria espalhada pelo código, que a ordem pelo grafo de chamadas (`study-order.md`, no PR 7) já ataca.
+
+| laço | nativo | `gcc -O2` | razão |
+|---|---|---|---|
+| somar 4.096 `u32` × 20.000 com `for x: xs` | 95 ms | 24 ms | 4,0x |
+| o mesmo, `gcc -O2 -fno-tree-vectorize` | | 24 ms | 4,0x |
+| 400 milhões de voltas com `*` e `/` de 64 bits | 1.372 ms | 1.369 ms | 1,0x |
+
+O C é a saída do backend C do mesmo programa. Num ensaio anterior, em outra máquina virtual (commit `dd80725`), o laço aritmético deu 2,12 s contra 1,64 s (1,29x), com 14 `mov` entre registradores num corpo de 22 instruções. Nesta máquina ele empata, provavelmente porque a divisão domina; a diferença do laço sobre array se repetiu nas duas (95 contra 25 ms lá).
+
+#### O que a MIR do laço mostra
+
+`./modal --mir --backend native --target x86_64-linux` no `sum(xs: [..]u32)` com `for x: xs { s = s + u64(x) }`:
+
+```
+    copy d=s4 a=s1          ; o for guarda uma cópia do comprimento
+    s5 = ge.u64 s3, s4
+    jnz a=s5 imm=1
+  L0:
+    s6 = lt.u64 s3, s1      ; checagem de limite do índice
+    jnz a=s6 imm=2
+    trap imm=2
+  L2:
+    s8 = mul.u64 s3, 4      ; endereço recalculado a cada volta
+    s9 = add.u64 s0, s8
+    load d=s5 a=s9 .u32
+    norm d=s6 a=s5 .u64
+    s2 = add.u64 s2, s6
+    s3 = add.u64 s3, 1
+    s5 = lt.u64 s3, s4
+    jnz a=s5 imm=0
+```
+
+São oito instruções por elemento. A R33 diz que o índice de um array no `for` dispensa a checagem de limite, e o item 2 de [Desempenho](#desempenho-diferenças-medidas-a-resolver-depois) repete isso. Neste caso, um `[..]u32` recebido como parâmetro, a checagem continua na MIR do nativo. O laço compara com a cópia `s4`, a guarda compara com `s1`, e `known_bounds` não liga uma à outra no rótulo `L0`. A multiplicação por 4 e a soma ao endereço-base são o que um ponteiro que avança, ou um modo de endereçamento escalado, faria de graça.
+
+#### Os modelos e o que cada um daria ao Modal
+
+Os números externos foram medidos pelos autores, em outras máquinas e linguagens; servem para ordem de grandeza.
+
+| modelo | o que as referências medem | custo | para o Modal |
+|---|---|---|---|
+| Pré-inicialização em build (Wizer, image heap do GraalVM) | instanciação mais inicialização 1,35x a 6,0x mais rápida no Wizer | imagem maior; no GraalVM o heap vira memória privada | já é regra: `docs/comptime.md`. Falta só o primeiro valor de uma variável mutável, ainda escrito por instruções no começo do `main` |
+| Checkpoint e restauração (CRaC, CRIU) | Spring Boot de ~4 s para 40 ms até a primeira operação | arquivo do processo; fechar e reabrir recursos | não compensa: não há partida cara nem aquecimento |
+| Avaliação parcial (weval) | 2,17x sobre o interpretador do SpiderMonkey no Octane | build de 44 s em 12 núcleos; módulo de 8 para 52 MiB | o interpretador de MIR do comptime já é isso no build; o que falta é especializar por valor com guarda (experimento 2) |
+| Copy-and-patch (Xu e Kjolstad, Deegen) | compilação duas ordens de grandeza mais rápida que LLVM `-O0` | código limitado pelas fronteiras entre stencils (2,38x mais lento que `-O0`, medido no artigo do TPDE) | já existe: é o backend nativo |
+| Imagem mapeada (JEP 483) | partida 42% menor no JDK | cache de 11 a 130 MB | já existe, sem cache: o ELF é mapeado como está |
+| Perfil e código persistentes (JEP 515, HHVM Jump-Start) | 90 para 73 ms; 54,9% menos aquecimento e +5,4% em regime no HHVM | perfil precisa representar a produção | F2 já guarda `codegen(função, alvo, perfil)`; falta o perfil dentro do F2 (PR 7 já usa o perfil na ordem e no inlining) |
+| Superinstruções e quickening (Ertl e Gregg, PEP 659) | até 4x num interpretador | mais memória por instrução | não se aplica: o programa não roda num interpretador |
+
+#### O roadmap da vx-lang, item a item
+
+Pelo relatório técnico da Vx, o compilador baixa um fluxo plano para um dialeto MLIR próprio e dele para o LLVM. Na CPU, chama `mlir-translate`, `opt`, `llc` e `clang` como processos separados, sem JIT no processo; o código de GPU sai na compilação. O relatório não traz medidas de partida, memória ou vazão.
+
+| item | vx-lang | no Modal | decisão |
+|---|---|---|---|
+| baixar direto para a IR | feito | feito: a AST vira MIR, a única IR | já existe |
+| JIT heterogêneo | marcado como feito | não há, por decisão | não se aplica; um alvo de GPU seria gerado no build |
+| dialeto para topologia de hardware | feito | `--target` e bare metal; o perfil de plataforma (D) não começou | junto com D e os dispositivos afins (§2.6) |
+| LICM e desenrolamento | por fazer | não há em `opt.c` | primeiro passo (A) |
+| vetorização automática | por fazer | não há; stencils escalares | depois de A: o GCC escalar já é 4x mais rápido no laço medido |
+| eliminação de código morto | por fazer | `dce` na MIR, o shake e gerar só o que a entrada alcança (PR 7) | já existe |
+
+A vx-lang chega a essas otimizações pelo LLVM. O que se aproveita dela é a ordem: primeiro o laço escalar, depois SIMD.
+
+#### Decisão proposta
+
+| opção | ganho esperado | evidência | risco | onde mexe |
+|---|---|---|---|---|
+| **A.** laços escalares na MIR: limite repetido, LICM do endereço-base, variável de indução, acumulador em registrador | até 4x em laços sobre arrays (teto: o GCC sem vetorização) | a tabela acima; Desempenho 2 e 3 | médio; não toca em `registry.c` | `opt.c`, `emit.c` |
+| **B.** coalescer cópias e vivacidade numa passada | parte do 1,29x do ensaio anterior; compilação mais rápida | 14 `mov` em 22 instruções; `study-tpde.md` (PR 7) | médio | `regalloc.c`, `emit.c` |
+| **C.** perfil no F2 e especialização por valor com guarda | desconhecido; o perfil já deu -11% (ordem) e -7% (inlining) | `study-pgo.md` (PR 7) | alto; mesmos arquivos do PR 7 | `registry.c`, `sema/cache.c` |
+| **D.** vetorização | só depois de A | GCC com e sem vetorização empatam aqui | alto; stencils SIMD e fatos de alias da §2.6 | stencils, `opt.c` |
+| **E.** desenrolamento | pequeno depois de A | nenhuma medida | baixo; código maior | `opt.c` |
+
+Não entram: checkpoint e restauração, JIT residente e interpretador especializado. Os três resolvem partida e aquecimento, que o Modal não tem, e trariam memória privada ou runtime ao executável. O rumo continua um AOT em estágios: o que um JIT aprenderia em execução vem de análise no build e, depois, de uma execução de treino guardada no F2.
+
+**Experimento 1, o laço do `for` sem trabalho repetido.** Num passo de `opt.c` que reconheça o laço pelo salto para trás: (1) tirar a checagem `i < len` quando o próprio `for` já testou `i <` uma cópia de `len` que não muda no laço; (2) trocar `mul i, 4` + `add base` por uma variável de indução que soma 4 por volta. Cada um num commit, medido à parte, nos três laços de [Desempenho](#desempenho-diferenças-medidas-a-resolver-depois) e no laço desta seção, com `examples/run` e o fuzzer para a igualdade de saída. Critério proposto: o laço do `for` cai ao menos 25% (de 95 para 71 ms ou menos), sem mudar saída nenhuma e sem custo de compilação mensurável no programa de 54.000 funções. Não depende do PR 7.
+
+**Experimento 2, perfil de valores só observando** (depois da revisão do PR 7, porque mexe em `registry.c` e no perfil). Estender `MODAL_PROFILE_GEN` para gravar, por função, o valor mais visto dos quatro primeiros parâmetros inteiros e quantas chamadas o repetiram; num passo à parte, rodar `opt.c` com o parâmetro fixo e contar as instruções de MIR que somem. Critério proposto: funções com ao menos 20% das entradas têm um parâmetro estável em 90% das chamadas, e o clone perde ao menos 15% das instruções. Se der negativo, a especialização por valor sai da lista. Os limites dos dois experimentos são propostas para decidir com os números na mão.
+
+**Fontes.** [Copy-and-Patch Compilation](https://arxiv.org/abs/2011.13127) · [weval](https://arxiv.org/html/2411.10559v1) · [Deegen](https://arxiv.org/html/2411.11469v2) · [Wizer](https://github.com/bytecodealliance/wizer) · [GraalVM Native Image](https://docs.oracle.com/en/graalvm/jdk/25/docs/reference-manual/native-image/basics) · [JEP 483](https://openjdk.org/jeps/483) · [JEP 515](https://openjdk.org/jeps/515) · [HHVM Jump-Start](https://engineering.fb.com/2021/03/03/developer-tools/hhvm-jump-start/) · [Java on CRaC](https://www.azul.com/blog/superfast-application-startup-java-on-crac/) · [PEP 659](https://peps.python.org/pep-0659/) · [PEP 744](https://peps.python.org/pep-0744/) · [Ertl e Gregg](https://www.complang.tuwien.ac.at/andi/papers/dotnet_06.html) · [Vx, relatório técnico](https://arxiv.org/pdf/2611.32217). Os artigos foram lidos pelo resumo e pelos resultados, não por inteiro.
 
 ## 1. Pipes, UFCS e o custo de uma cadeia
 
@@ -537,7 +715,7 @@ O lowering produz duas listas distintas. Uma ordena as avaliações; a outra org
 
 ### 1.3 Paridade de avaliação entre backends
 
-**Estado no `study/proofs`.** Corrigido na etapa A (`23d8bf7`): quando mais de um valor é calculado e um deles pode chamar algo, o C emitido guarda cada um num temporário, na ordem do fonte, e GCC, Clang e ELF dão `left right 5` e `12` (prova `eval-order`). A correção ficou no emissor C; o plano por chamada e a passagem única em `lower_call`, propostos abaixo, não foram feitos.
+**Estado no `study/proofs`.** Corrigido na etapa A (`23d8bf7`): quando mais de um valor é calculado e um deles pode chamar algo, o C emitido guarda cada um num temporário, na ordem do fonte, e GCC, Clang e ELF dão `left right 5` e `12` (prova `eval-order`). A correção ficou no emissor C; o plano por chamada e a passagem única em `lower_call`, propostos abaixo, não foram feitos. Depois a ordem passou a valer em toda expressão (R89), e uma atribuição acha o lugar, com o limite conferido, antes de calcular o valor (R95).
 
 O mesmo C gerado de `pair(left(), right())` imprimiu **`left`, `right`, `5`** com Clang e **`right`, `left`, `5`** com GCC. O ELF nativo seguiu a ordem do fonte. Na forma `head().(pair(left(), right()))`, os três começam em `head`. A diferença reaparece dentro da chamada. Também testei dependência de memória: `pair(p.v, change(&p))`, com `p.v = 1`, `change` gravando `9` e devolvendo `2`, e `pair(a,b) = 10*a + b`. Clang e ELF devolveram **12**. GCC devolveu **92**. O emissor C põe as expressões diretamente como argumentos. C oferece um ponto de sequência antes de entrar na função, com ordem entre seus argumentos deixada à implementação. [Emissão de argumentos C](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/backend/c/emit.c#L1326-L1382) · [Lowering dos argumentos no MIR](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/src/v2/compiler/mir/lower.c#L3572-L3617) · [C11, §6.5.2.2](https://www.open-std.org/jtc1/sc22/wg14/www/docs/n1570.pdf) · [Prova `eval-order`](study-proofs.md#eval-order)
 
@@ -1243,11 +1421,11 @@ Compilei quatro exemplos da branch com o backend nativo padrão, com `MODAL_REGS
 | Exemplo | Nativo padrão | Nativo com stencils | C com `-O2` | Saída versus fixture |
 |---|---:|---:|---:|---|
 | `generic_loop` | 826 B | 962 B | 16.224 B | Igual |
-| `loops` | 1.510 B | 2.110 B | 16.192 B | Divergência comum aos três |
+| `loops` | 1.466 B | 2.022 B | 16.192 B | Igual |
 | `map_fold` | 3.270 B | 6.070 B | 16.400 B | Igual |
-| `matching` | 5.114 B | 8.202 B | 20.416 B | Igual |
+| `matching` | 4.970 B | 8.074 B | 20.416 B | Igual |
 
-Em `loops`, o fonte contém uma impressão incondicional de `sum` dentro de `count(n)`. Com dez milhões de iterações, os três caminhos produziram 40.000.056 bytes. A fixture contém só a soma, o teste de paridade e as três linhas `left`. Para esse caso, o resultado experimental é a concordância entre backends, com uma divergência entre fonte e fixture. A redução de tamanho do nativo padrão já justifica mantê-lo como referência de densidade nestas cargas. Estudos sobre custo dos stencils precisam medir também latência de emissão, número de fixups e a proporção de funções que usa esse caminho por necessidade. [Fonte de `loops`](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/examples/run/loops.modal) · [Fixture de `loops`](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/examples/run/loops.expected)
+Tabela atualizada em 14/12/2026. Em `loops`, a impressão incondicional de `sum` em `count(n)` levava a saída a 40.000.056 bytes. QA-02 retirou essa impressão e manteve as dez milhões de iterações. Os compiladores anterior e atual, com o mesmo fonte corrigido, geram os mesmos ELFs de 1.466 e 2.022 bytes e os 56 bytes da fixture. A redução de tamanho do nativo padrão já justifica mantê-lo como referência de densidade nestas cargas. Estudos sobre custo dos stencils precisam medir também latência de emissão, número de fixups e a proporção de funções que usa esse caminho por necessidade. [Fonte de `loops`](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/examples/run/loops.modal) · [Fixture de `loops`](https://github.com/modal-software/Modal/blob/ca251295e3a249293a3b3b75195de3ea6a6b5a7d/examples/run/loops.expected)
 
 #### Decisões de implementação por ponto do pipeline
 
@@ -1720,6 +1898,317 @@ Para o Modal, uma struct local sem endereço observado é um piloto de escalariz
 
 O padrão que os ensaios sugerem para o Modal é medir cada fronteira usando a mesma função em um caso positivo e um controle negativo. A prova de bounds usa o mesmo laço com índice alterado. A eliminação de carga usa o mesmo CFG com um contrato de chamada alterado. A substituição por campo usa o mesmo tipo com escape alterado. O dump de uma transformação deve explicar guarda, clobber, escape ou restrição de operando, com origem do fato. Assim, a proposta de otimização pode começar pelo passe atual em C e crescer quando a próxima fronteira de correção estiver descrita.
 
+### 5.12 Partida fria e reutilização de código
+
+**Pergunta do projeto, 14/12/2026.** Quanto trabalho podemos tirar da primeira execução, quanto vale guardar para a próxima e quanto custa obter mais desempenho depois? O programa precisa manter a mesma saída, status, falhas e garantias de memória. O desenvolvedor deve poder escolher um executável independente, usar o fonte diretamente ou limitar a persistência. A fila de experimentos está em [START-01 a START-05](issues.md#p1-partida-e-custo-por-execução).
+
+**Para ir direto aos resultados.** [Ciclo de edição](#o-custo-de-repetir-e-editar-o-mesmo-programa) · [Regravação do cache](#quanto-custa-publicar-o-mesmo-cache) · [Trabalhos relacionados](#o-que-os-trabalhos-de-reúso-mudam-na-proposta) · [Política experimental](#hipótese-testável-para-a-escolha-de-produtos)
+
+#### O que acontece hoje
+
+| Caminho | Trabalho antes de executar o programa | O que sobrevive ao processo |
+|---|---|---|
+| `./modal --run arquivo.modal` | O padrão é C. O driver gera o fonte C, compara o conteúdo e a toolchain com o cache e, quando necessário, chama `cc -O1` se `CC` estiver ausente. Executa outro processo. | C e executável em `$TMPDIR/modal-run` ou `/tmp/modal-run`, inclusive sem `--cache`. |
+| `./modal -b native --run arquivo.modal` | O compilador checa, baixa e emite antes da entrada. Copia código para um mapeamento gravável, resolve referências, muda a proteção para leitura e execução e inicia uma thread com tratamento de sinais. | Sem `--cache`, o código gerado em memória termina com o processo. |
+| Mesmo comando com `--cache` | Revalida produtos F1/F2. Um acerto evita etapas de geração daquela função. Ainda há checagem dos corpos, composição final, carga e entrada. | Produtos versionados por programa. A gravação em `cache_save` pode ocorrer **depois** da saída do programa. |
+| `./modal -b native -o prog arquivo.modal` e depois `./prog` | A compilação AOT é paga na preparação. Nas chamadas seguintes o sistema carrega o executável diretamente. | Executável do alvo e, quando solicitado, mapa de traps. |
+
+Fontes locais para conferir a classificação. [Seleção de backend](../src/v2/compiler/backend/registry.c), [driver, build_and_run e cache_save](../src/v2/main.c), [carregador em memória](../src/v2/compiler/backend/native/run.c), [cache de produtos](../src/v2/compiler/sema/cache.c).
+
+Em sentido amplo, o caminho nativo em memória compila imediatamente antes de executar. No caminho medido não há intérprete aquecendo, contador de chamadas promovendo funções ou recompilação especulativa durante o programa. A VM de comptime atende à compilação. A primeira pergunta para uma queixa de latência é se a pessoa rodou o fonte, o código em memória ou um binário já pronto. Um atraso de um serviço depois de entrar em `main` exige outra medição.
+
+#### Onde gastar o primeiro milissegundo
+
+Há três decisões independentes. **Quando** gerar código (build, carga, primeira chamada ou depois de observar uso), **o que** levar de uma execução à seguinte (fatos, MIR, fragmentos ou executável) e **onde** pagar pela otimização (processo atual ou próximo build). Um ELF pode ser produzido por um compilador rápido que usa stencils. Um JIT pode receber antecipadamente um perfil sem receber um único byte de código de máquina. A sigla do backend diz pouco sobre qual trabalho saiu do caminho crítico.
+
+| Sintoma observado | Experimento que separa as causas | Quando abandonar a ideia |
+|---|---|---|
+| Só o primeiro comando C é lento | Comparar um erro e um acerto em `build_and_run`, com tempo do processo de `cc` separado. Manter o nativo direto como controle. | Otimizar a VM de comptime ou a thread nativa não explica tempo consumido no compilador externo. |
+| Até o nativo sem cache demora para iniciar | Separar custo comum do frontend e custo das funções emitidas. Em duas versões do mesmo programa, chamar 1% ou 100% das rotinas antes da primeira resposta, mantendo todas estaticamente alcançáveis. | Se a economia máxima de adiar a emissão ficar abaixo do custo de reentrada, da retenção de IR e da indireção, parar antes de implementar um JIT sob demanda. |
+| A repetição sem mudanças é lenta | Comparar F2, ELF direto e o validador de START-03 em modo de observação. Incluir o tempo do validador também quando ele recusa a imagem. | Se as dependências custarem tanto para revalidar quanto para recompilar, manter `-o` explícito para revisões imutáveis. |
+| O serviço inicia rápido e demora a atingir vazão estável | Medir primeira resposta, tempo por janela de pedidos e CPU acumulada até um volume fixo. Alternar entradas de treino e de teste. | Se o ganho só existir nos pedidos de treino ou desaparecer ao cobrar a coleta, descartar o perfil. |
+
+**Onde medir em v2.** [O checker](../src/v2/compiler/sema/check.c) chama [`codegen_function`](../src/v2/compiler/backend/registry.c) durante a checagem. Após o filtro de alcançabilidade, um acerto em `product_try` restaura o fragmento, o corpo para inline quando presente e as marcas de traps. Um erro de cache segue para [`mir_lower`](../src/v2/compiler/mir/lower.c), que pode chamar `mir_optimize`, e para o [emissor](../src/v2/compiler/backend/native/emit.c). Assim, `--time` agrega trabalho diferente sob `emit` nos dois casos. O total das fases também deixa de fora a publicação final. A vantagem potencial de adiar emissão se limita ao que sobrou **depois** do filtro de alcançabilidade.
+
+Em START-01, usar um relógio monotônico comum e intervalos aninhados. Cobrar a cada fase seu tempo exclusivo, descontando as chamadas filhas, inclusive se uma otimização entrar na VM e baixar outra função. Registrar tentativas descartadas por `cache_restart` e a emissão repetida. Fazer uma rodada com contadores e outra sem eles. Para a execução em memória, marcar `codegen_finish`, fim da cópia e relocação, proteção RX, início da thread, entrada no código gerado e retorno. Distinguir a entrada gerada da função `main` do usuário. Para um servidor, usar um cliente externo até uma resposta válida. Para um CLI, publicar também o término após `cache_save`. O tempo do pai inclui criação e espera. Somar a ele o tempo do filho contaria o mesmo intervalo duas vezes.
+
+#### Ensaio reproduzível
+
+Linux x86-64, Ryzen 3 3200G, GCC 16.2.1, Python 3.14.10, build de `f84b22c` com as mudanças locais de R77. Rodar da raiz.
+
+```sh
+make
+python3 -I src/v2/tools/startup.py -n 51
+```
+
+O [programa de medição](../src/v2/tools/startup.py) abre um processo por amostra, embaralha a ordem com semente fixa e descarta uma rodada de preparação. Usa pastas temporárias isoladas para o cache C e F2, novas por amostra fria e estáveis por cenário quente. Retira `CC` e opções `MODAL_*` do ambiente do filho. Confere o status zero e cada byte de stdout com as fixtures ou com a soma esperada. Um caso errado interrompe o ensaio. O controle AOT usa um executável preparado antes da amostra. A linha de build mede a emissão isolada, sobrescrevendo o destino.
+
+**Frio nesta tabela significa processo novo e, onde indicado, cache da aplicação vazio.** O cache de páginas do Linux continuou ativo. Os tempos incluem agendamento, criação do processo e observação pelo Python. O primeiro byte é o primeiro byte de stdout visto pelo pai. O buffering do programa pode atrasá-lo até a saída. Nenhum dos três exemplos imprime durante a compilação. Este teste não mede diretamente a entrada em `main`, o primeiro pedido de um servidor nem uma máquina recém-ligada.
+
+Cada célula traz **p50 / p95 em ms até o primeiro byte**, com 51 observações por célula e p95 pelo posto 49. `hello` é um programa constante, `type_vars` exercita funções genéricas, structs e coleções, e `fanout256` chama 256 funções a partir de uma variável global mutável.
+
+| Caminho | hello | type_vars | fanout256 |
+|---|---:|---:|---:|
+| C, cache vazio | 47,455 / 65,838 | 78,523 / 113,990 | 76,540 / 99,763 |
+| C, executável reaproveitado | 1,239 / 2,177 | 2,085 / 3,203 | 2,468 / 4,280 |
+| Nativo em memória, sem cache | 0,732 / 2,872 | 1,646 / 2,839 | 1,974 / 3,737 |
+| Nativo, F2 vazio | 0,773 / 2,139 | 1,844 / 3,317 | 2,250 / 4,228 |
+| Nativo, F2 após uma execução | 0,764 / 1,575 | 1,838 / 2,617 | 1,911 / 5,292 |
+| ELF pronto | 0,344 / 0,915 | 0,424 / 0,835 | 0,386 / 0,730 |
+
+**Custo até o fim do processo**, em ms, p50 / p95. Inclui o trabalho depois da primeira saída. O build não executa o programa.
+
+| Caminho | hello | type_vars | fanout256 |
+|---|---:|---:|---:|
+| C, cache vazio | 47,653 / 66,056 | 79,076 / 114,209 | 76,816 / 100,085 |
+| C, executável reaproveitado | 1,492 / 2,403 | 2,308 / 3,791 | 2,804 / 4,631 |
+| Nativo em memória, sem cache | 0,898 / 3,454 | 1,882 / 3,078 | 2,187 / 4,220 |
+| Nativo, F2 vazio | 0,911 / 2,723 | 2,202 / 3,825 | 2,773 / 5,023 |
+| Nativo, F2 após uma execução | 0,949 / 1,776 | 2,225 / 3,329 | 2,339 / 5,865 |
+| Preparar ELF com `-o` | 0,834 / 2,827 | 1,840 / 3,655 | 2,135 / 4,200 |
+| Executar ELF pronto | 0,360 / 0,951 | 0,468 / 0,859 | 0,425 / 0,779 |
+
+**Espaço e trabalho evitado.** Tamanhos lógicos dos arquivos mantidos após a execução, em bytes, sem contar blocos do filesystem, fonte original, std ou instalação das ferramentas. As colunas são alternativas. Os contadores de `--stats` foram lidos fora do trecho cronometrado.
+
+| Programa | Cache C | F2 | ELF | Funções reaproveitadas por F2 | Pico pedido ao sistema pelo compilador, sem cache / F2 quente | RAM estimada do programa nativo |
+|---|---:|---:|---:|---:|---:|---:|
+| hello | 21.422 | 0 | 246 | 0 | 56 / 56 KB | 64 B |
+| type_vars | 29.470 | 4.472 | 4.238 | 10 | 152 / 148 KB | 528.784 B |
+| fanout256 | 77.182 | 55.328 | 7.734 | 256 | 356 / 356 KB | 368 B |
+
+Os contadores internos não medem o RSS do processo ou de seus filhos. Em `type_vars`, 524.288 B da estimativa são orçamento de pilha de valores porque `map_into` é recursiva. Medir páginas tocadas antes de reduzir o orçamento. Em `hello` não há produto para acertar. O pequeno intervalo entre as duas linhas F2 nesse caso dá uma noção do ruído.
+
+**Leitura dos resultados.** Neste corpus, o maior custo da primeira execução pelo comando padrão aparece no caminho que precisa invocar a toolchain C. O nativo direto já elimina essa etapa. Para `type_vars`, reaproveitar dez funções não compensou o restante do trabalho em mediana. Para `fanout256`, a mediana até o primeiro byte caiu 0,063 ms com cache quente, mas o p95 e o tempo total pioraram nesta rodada. A diferença pequena pede repetições em condições controladas. R75 mediu vantagem em um build de 54 mil funções. Não há justificativa aqui para habilitar persistência indiscriminada, trocar o backend padrão ou prometer ganhos em laços longos.
+
+#### Quando vale preparar um artefato
+
+Para uma revisão imutável usada N vezes, comparar o custo total de repetir o nativo direto com o de preparar uma vez e executar N vezes. Se a diferença por execução for positiva, a preparação compensa em tempo quando
+
+```text
+N × (tempo_direto − tempo_ELF) > custo_de_preparação + custo_de_validação_total
+```
+
+No uso manual de `-o` com o mesmo binário, a validação pelo compilador em cada chamada é zero. Usando as medianas de término, `type_vars` custa aproximadamente 3,764 ms em duas execuções diretas e 2,776 ms em um build e duas execuções do ELF. O ponto de equilíbrio estimado também cai na segunda execução em `hello` e `fanout256`. Trata-se de uma projeção sobre medianas, sem edição. Um comando que resolve imports, valida um manifesto e depois inicia o ELF paga essas etapas a cada chamada. O orçamento para **todo** esse caminho extra em `hello` é só 0,538 ms por execução antes de anular a vantagem, mesmo amortizando o build. Medir a sequência inteira antes de investir em um carregador próprio.
+
+#### O custo de repetir e editar o mesmo programa
+
+**Resultado principal.** O F2 perdeu para o nativo direto com 2.048 funções curtas e ganhou com apenas 256 funções de corpo mais caro. Nos dois casos a repetição acertou todos os produtos contados. A decisão de persistir depende do custo que cada acerto evita e da frequência com que uma edição invalida o conjunto.
+
+O [ensaio com edições](../src/v2/tools/startup_edits.py) usa um processo por comando. Cada sequência começa em pasta privada vazia e executa quatro passos na mesma ordem. A cada passo, confere status zero e a soma impressa contra uma conta em Python.
+
+1. **A, primeira execução.** Uma global mutável vale 1. Cada uma das N funções devolve `shift(x) + i`, com `shift(x) = x + 1`. O programa soma os N resultados. Na variante com mais cálculo, cada corpo aplica oito vezes `v = (3v + 7) / 2`, com divisão inteira, antes de devolver o resultado.
+2. **A, repetição.** Nenhuma escrita no fonte. Os N corpos e `shift` são reutilizáveis.
+3. **B, edição local.** Trocar o termo 0 de `f0` por 1. O restante do arquivo conserva posição, tipo e conteúdo. O F2 reaproveitou N produtos e gerou um.
+4. **C, edição compartilhada.** Manter B e mudar `shift` para somar 2. Os N + 1 produtos foram gerados novamente. Isso mede dependência de corpo compartilhado, não mudança de ABI.
+
+O **direto** usa `-b native --run`. **F2** acrescenta `--cache`. **ELF** usa `-b native -o` em A inicial, B e C, e executa o binário nos quatro passos. **ELF + F2** acrescenta `--cache` aos três builds. Os dois últimos sabem quando houve edição. São controles para um usuário que escolhe quando reconstruir. Um comando automático ainda precisaria pagar pela validação. A gravação do fonte pelo ensaio fica fora do tempo em todos os casos.
+
+**Reprodução.** Mesma máquina e versões do primeiro ensaio, cópia isolada de `f84b22c` com R77 local (`MODCHE7`, SHA-256 de `sema/cache.c` começando em `cd648ea9b796`). Compilador estático, `/tmp` em tmpfs e afinidade na CPU lógica 2. Escolher uma CPU disponível na máquina de teste. Os tamanhos abaixo valem para esse formato. Rodar três lotes, cada um com os dois comandos.
+
+```sh
+make
+TMPDIR=/tmp taskset -c 2 python3 -I src/v2/tools/startup_edits.py -n 51
+TMPDIR=/tmp taskset -c 2 python3 -I src/v2/tools/startup_edits.py -n 51 --deep --sizes 256
+```
+
+O ensaio embaralha os modos por rodada com semente 77, descarta uma rodada e conserva 51 sequências por modo e por lote. Soma os tempos até o término dos comandos **dentro de cada sequência** antes de calcular os percentis. Para CPU, usa a diferença de tempo de usuário e sistema dos filhos já encerrados, via `getrusage`. Cada número abaixo é a mediana dos três valores por lote, em ms. O p95 é o posto 49 de cada lote e não um percentil conjunto de 153 amostras. O cache de páginas ficou ativo. A afinidade não garante exclusividade de CPU.
+
+| Corpos | Caminho | Primeira p50 | Repetição p50 | Local p50 | Compartilhada p50 | Sequência p50 / p95 | CPU total p50 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 256 curtos | Direto | 2,311 | 2,312 | 2,320 | 2,310 | 9,231 / 10,641 | 7,752 |
+| | F2 | 2,875 | 2,376 | 2,387 | 2,990 | 10,535 / 12,379 | 9,014 |
+| | ELF | 2,629 | 0,285 | 2,573 | 2,546 | **8,096 / 9,216** | 6,103 |
+| | ELF + F2 | 3,165 | 0,289 | 2,689 | 3,270 | 9,432 / 10,894 | 7,313 |
+| 2.048 curtos | Direto | 11,794 | 11,828 | 11,816 | 11,810 | 47,282 / 49,103 | 45,460 |
+| | F2 | 15,520 | 12,266 | 12,286 | 16,888 | 57,053 / 60,087 | 55,004 |
+| | ELF | 12,183 | 0,289 | 12,137 | 12,148 | **36,766 / 38,254** | 34,415 |
+| | ELF + F2 | 15,816 | 0,294 | 12,536 | 17,176 | 45,833 / 47,858 | 43,385 |
+| 256 com oito passos | Direto | 10,829 | 10,824 | 10,803 | 10,803 | 43,298 / 45,847 | 41,596 |
+| | F2 | 11,793 | 3,675 | 3,774 | 12,055 | 31,251 / 38,279 | 29,583 |
+| | ELF | 11,175 | 0,299 | 11,142 | 11,119 | 33,751 / **36,472** | 31,527 |
+| | ELF + F2 | 12,108 | 0,298 | 4,041 | 12,340 | **28,784** / 37,328 | 26,571 |
+
+**O que mudou com a edição.** No último grupo, ELF + F2 economizou cerca de 7,1 ms na edição local em relação ao ELF simples. Na repetição, ambos iniciaram o binário em cerca de 0,3 ms. O F2 encareceu a primeira execução e a mudança compartilhada. Seu ganho veio de B. A vantagem na mediana não se repetiu no p95 da sequência. A cauda oscilou entre lotes e pede mais amostras. Comparando F2 em memória ao direto na mesma rodada, as medianas das diferenças da sequência variaram de +1,461 a +1,505 ms nos 256 curtos, de +9,713 a +9,827 ms nos 2.048 curtos e de −12,064 a −11,946 ms nos 256 com oito passos. São faixas observadas, sem estimativa de confiança. Os programas são sintéticos e de arquivo único.
+
+#### Quanto custa publicar o mesmo cache
+
+Em R77, [`product_used_at`](../src/v2/compiler/sema/cache.c) marca `changed` ao reaproveitar um produto para gravar o grafo novamente. No fim, [o driver](../src/v2/main.c) chama `cache_save`, que pode escrever um temporário e substituir o arquivo. Na sequência de inspeção com `--stats`, fora das amostras, o inode mudou na repetição e a comparação byte a byte deu igualdade nos três grupos e nos três lotes. Os arquivos tinham 84.184 B, 671.960 B e 293.080 B, na ordem da tabela. Isso demonstra substituição de conteúdo idêntico em tmpfs. Esses tamanhos não medem tráfego físico no SSD. Uma verificação curta, com duas rodadas por modo em uma cópia local já com `MODCHE8`, reproduziu a substituição por conteúdo idêntico nos três grupos. Os tempos das tabelas são de R77.
+
+**Experimento de controle.** Em uma cópia descartável de R77, substituir só a chamada final `cache_save();` em `src/v2/main.c` por `if (!getenv("RESEARCH_SKIP_SAVE")) cache_save();`. Compilar essa cópia, chamar o binário de `modal-variant` e executar o comando abaixo por três lotes. A variável existe apenas na cópia experimental. O ensaio usa o mesmo binário nos dois braços, ativa a variável somente na repetição do segundo e confere se o inode foi mantido. A primeira execução e as duas edições continuam gravando normalmente.
+
+```sh
+TMPDIR=/tmp taskset -c 2 python3 -I src/v2/tools/startup_edits.py -n 51 --probe ./modal-variant
+```
+
+| Repetição sem edição | F2 p50 / p95 (ms) | Sem salvar p50 / p95 (ms) | Economia pareada p50 (ms) | CPU p50 antes → depois (ms) |
+|---|---:|---:|---:|---:|
+| 256 curtos | 2,408 / 2,763 | 2,159 / 2,382 | 0,257 | 2,010 → 1,805 |
+| 2.048 curtos | 12,238 / 14,221 | 10,663 / 11,799 | 1,547 | 11,718 → 10,213 |
+
+A economia pareada usa a diferença dentro da rodada. O controle retira também preparação do grafo, serialização e política de retenção. Ele estima o tempo disponível para uma solução que ainda terá de reconhecer a igualdade. Como a publicação acontece depois do retorno do programa, a economia observada é no **término do comando**. Não há evidência de antecipação do primeiro byte.
+
+**Próximo teste de START-02.** Separar “produto lido” de “estado persistido mudou”. Comparar a versão atual, uma que compara a serialização em memória antes de publicar e uma que detecta mudanças por seção. Cobrar a comparação e a memória temporária também nas falhas. Revalidar grafo, produtos removidos, saídas de comptime, diagnósticos e metadados de retenção. Rodar A → A → B → C → A com comparação contra build limpo, inclusive quando muda uma dependência sem mudar os bytes de máquina. Testar dois escritores e uma interrupção. Pular gravação apenas por contar acertos perderia a atualização do grafo em casos que o ensaio não cobre.
+
+**Resultado em 16/12/2026.** Feito em R93, com uma quarta alternativa: uma soma do grafo em vez de comparar a serialização. As duas seções abaixo trazem as medidas.
+
+#### Onde vai o tempo de um processo (R92)
+
+Mesma máquina, governador `schedutil`, processo preso à CPU 2, 51 rodadas por caso (41 com 4.096 funções), ordem aleatória, `/tmp` em tmpfs. Tempos em ms, do `posix_spawn` ao `wait4`, sem `--spans`.
+
+```sh
+taskset -c 2 python3 src/v2/tools/spans.py -n 51 --sizes 0,256
+taskset -c 2 python3 src/v2/tools/spans.py -n 41 --sizes 4096 --modes native,cache,built
+TMPDIR=$HOME/.cache taskset -c 2 python3 src/v2/tools/spans.py -n 21 --sizes 0,4096 --modes native,cache,built --cold
+```
+
+| Programa | Modo | Primeira p50 / p95 | Repetição p50 / p95 | Edição p50 / p95 | CPU, repetição | Pico, KB | Falhas de página | Lido / gravado na primeira, B |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `hello` | nativo | 0,626 / 0,799 | 0,611 / 0,733 | 0,618 / 0,687 | 0,49 | 2.188 | 113 | 2.272 / 0 |
+| `hello` | F2 | 0,643 / 0,774 | 0,628 / 0,795 | 0,661 / 0,741 | 0,52 | 2.212 | 122 | 2.272 / 0 |
+| `hello` | C | 40,9 / 43,7 | 0,998 / 1,113 | 41,4 / 43,5 | 0,88 | 2.112 | 188 | 1.199.422 / 22.238 |
+| `hello` | ELF pronto | 0,188 / 0,210 | 0,185 / 0,222 | — | 0,09 | — | 5 | — |
+| 256 funções | nativo | 1,999 / 2,186 | 1,994 / 2,288 | 2,013 / 2,287 | 1,84 | 2.428 | 181 | 17.850 / 0 |
+| 256 funções | F2 | 2,491 / 2,802 | 1,566 / 1,721 | 1,863 / 1,989 | 1,41 | 2.656 | 238 | 17.850 / 77.384 |
+| 256 funções | C | 68,1 / 70,7 | 2,319 / 2,580 | 68,2 / 73,0 | 2,17 | 2.476 | 299 | 1.349.053 / 89.125 |
+| 256 funções | ELF pronto | 0,210 / 0,249 | 0,199 / 0,224 | — | 0,10 | — | 5 | — |
+| 4.096 funções | nativo | 20,68 / 21,17 | 20,69 / 21,31 | 20,72 / 21,26 | 20,49 | 5.476 | 1.013 | 265.674 / 0 |
+| 4.096 funções | F2 | 27,33 / 28,57 | 14,41 / 15,69 | 16,91 / 17,95 | 14,30 | 8.348 | 1.920 | 265.675 / 1.258.664 |
+| 4.096 funções | ELF pronto | 0,258 / 0,275 | 0,238 / 0,287 | — | 0,12 | — | 6 | — |
+
+Pico e falhas são os da repetição. Construir o ELF custa 0,58 ms, 1,96 ms e 20,6 ms nos três programas.
+
+Tempo exclusivo na repetição, p50 em µs:
+
+| Intervalo | `hello` nativo | 256 nativo | 256 F2 | 4.096 nativo | 4.096 F2 |
+|---|---:|---:|---:|---:|---:|
+| Antes do `main` (criação, carga) | 257 | 280 | 286 | 314 | 318 |
+| Opções e driver | 42 | 45 | 45 | 49 | 54 |
+| Leitura | 8 | 14 | 12 | 116 | 115 |
+| Análise sintática | 27 | 209 | 206 | 2.914 | 2.888 |
+| Checagem | 40 | 416 | 444 | 5.865 | 6.426 |
+| MIR | 15 | 356 | 25 | 5.235 | 80 |
+| Otimização | 3 | 103 | 5 | 1.540 | 14 |
+| Emissão | 14 | 328 | 33 | 4.673 | 250 |
+| Cache, sem a gravação | 2 | 8 | 258 | 107 | 3.801 |
+| Carga e permissões | 5 | 6 | 6 | 31 | 30 |
+| Thread | 64 | 50 | 51 | 88 | 93 |
+| Programa | 9 | 13 | 14 | 33 | 34 |
+| Gravação do cache | 0 | 0 | 7 | 0 | 123 |
+| Saída | 166 | 201 | 209 | 412 | 552 |
+
+**O custo da medição.** Pares de execuções com e sem `--spans`, 301 por caso (101 com 4.096): 38 µs em `hello`, quase todos depois da última marca, portanto contados em «Saída». Em `hello`, o primeiro byte não mudou. Com 256 funções são 84 µs e com 4.096 são 0,70 ms, 3,5% do total, porque cada função entra e sai de várias fases. Os tempos por fase carregam esse custo. Os totais da primeira tabela não.
+
+**Frio.** Com as páginas dos arquivos descartadas antes de cada execução, em btrfs sobre SSD, `hello` nativo foi a 10,5 ms, dos quais 9,5 antes do `main`: é a leitura do próprio compilador. Com 4.096 funções, 30,9 ms no nativo e 25,7 no F2. O ELF pronto ficou em 0,22 e 0,54 ms. O dispositivo e os metadados podem ter o próprio cache, então isto não é uma máquina recém-ligada.
+
+**O que os números dizem.**
+
+- Em programas pequenos, acelerar fases do compilador quase não muda a partida: elas somam 0,15 ms de 0,61.
+- START-04 pode economizar no máximo cerca de 70 µs em `hello`, 11%: thread, carga e permissões. Em 4.096 funções, 0,6%. Só vale no uso de programas pequenos.
+- A saída é o segundo maior intervalo em `hello`, perto de 130 µs sem o custo da medição. Sua causa não foi investigada.
+- O `cc` é 97% da primeira execução pelo backend C.
+
+**A forma de gravar o binário muda a partida.** Os mesmos bytes, 301 execuções intercaladas de `hello`: 617 µs e 113 falhas de página quando gravados em pedaços de 4 KB, 543 µs e 102 em pedaços de 128 KB, 533 µs e 98 de uma vez. O `modal` que o linker deixa na árvore se comporta como o primeiro (624 µs). A explicação provável é o tamanho dos blocos no cache de páginas do Linux. Não foi confirmada, e o efeito deve sumir quando as páginas são descartadas. As tabelas acima usam o binário do linker. Toda comparação entre dois builds deve gravar os dois da mesma forma. As comparações anteriores deste estudo não controlaram isso.
+
+#### Quando guardar compensa (R93)
+
+Pares do build anterior e do atual, ambos gravados da mesma forma, diferença mediana e intervalo de 95% por reamostragem:
+
+| Programa | Caso | Antes → depois, ms | Diferença, µs |
+|---|---|---:|---:|
+| `hello` | F2, repetição | 0,555 → 0,553 | −2 (−7 a +3) |
+| 256 funções | F2, repetição | 1,604 → 1,440 | −162 (−172 a −154) |
+| 256 funções | F2, edição | 1,712 → 1,724 | +11 (−3 a +19) |
+| 4.096 funções | F2, repetição | 16,005 → 13,872 | −2.106 (−2.152 a −2.078) |
+| 4.096 funções | F2, edição | 16,065 → 16,230 | +128 (+107 a +162) |
+
+O modo nativo, que a mudança não toca, variou entre −24 e −125 µs. Esse é o erro que sobra entre dois builds, e a piora na edição é da mesma ordem. O primeiro byte não mudou: a gravação acontece depois do programa.
+
+**Contra compilar sempre.** Pela primeira tabela, com 4.096 funções F2 custa 6,7 ms a mais na primeira vez, economiza 6,3 por repetição e 3,8 por edição: paga-se na segunda repetição ou na segunda edição. Com 256, custa 0,49 ms e economiza 0,43 ou 0,15: segunda repetição ou quarta edição. Em `hello` não há função nem valor a guardar, nada é gravado, e abrir o cache custa cerca de 0,02 ms. Quem repete sem editar deve usar o ELF pronto, 0,24 ms contra 14,4.
+
+**Guardar só o que será reaproveitado.** Estimativa, sem implementação. Com 4.096 funções, uma edição refaz só a função mudada e quem a alcança. Deixar de guardar essas poucas pouparia microssegundos, porque o custo é regravar o arquivo inteiro: 2,4 ms para 1,26 MB. Nesta carga, prever o reúso não ajuda. O próximo ganho seria gravar só as partes que mudaram, o que exige outro formato de arquivo e as garantias de escrita que a substituição atômica dá hoje. Uma carga em que cada edição invalide grande parte dos produtos pode mudar a conclusão e não foi medida.
+
+**Igualdade.** A soma não depende da ordem das chamadas e conta as repetidas. Contagem diferente só causa uma gravação a mais. Duas listas diferentes com a mesma soma de 64 bits deixariam o grafo antigo no arquivo. É o mesmo tipo de risco que as chaves do cache já aceitam. A prova cobre A → A → B → C → A, dependência editada sem mudar o código de máquina, dois builds ao mesmo tempo e doze builds mortos no meio.
+
+**Depois (R101 e R102).** O formato de arquivo novo que o parágrafo anterior pedia veio por outro lado: em vez de gravar só as partes que mudaram, o arquivo inteiro foi compactado em blocos (R101), de 8 a 22 vezes menor, e regravá-lo custa o mesmo de antes. E o build que repete tudo deixou de checar: confere a lista do que o build anterior leu e o executável no disco (R102), 0,39 ms contra 21,0 com 4.096 funções. A edição continua pagando a checagem inteira.
+
+#### O que testar a partir de outros compiladores
+
+**Decisão de 15/12/2026.** [Otimização e layout no backend nativo](compilation-experiments.md#compilação-seletiva-e-layout-incremental) combinam emissão inspirada no TPDE, estratégias de -O3 sobre a MIR do Modal, PGO próprio, especialização persistente em F2 e decisões de layout inspiradas em Propeller e BOLT. As ferramentas externas servem apenas como referências e benchmarks opcionais nessa proposta.
+
+[Compilar uma família de funções uma vez](compilation-experiments.md) investiga como reduzir trabalho já no primeiro build. O ensaio com 512 constantes reduziu o ELF de 153.578 para 25.198 bytes ao mudar o fonte. A execução longa não teve ganho consistente. EXP-04 exige medir o mesmo fonte antes de atribuir ganho ao compilador. O [controle de EXP-05](compilation-experiments.md#controle-local-dos-emissores) compara registradores e stencils no mesmo fonte e documenta as alternativas de TPDE, Wasmi e SafeJIT.
+
+| Referência primária | Mecanismo e limite | Experimento no Modal |
+|---|---|---|
+| [Xu e Kjolstad, Copy-and-Patch Compilation](https://arxiv.org/abs/2011.13127) | Combinar trechos de código pré-compilados e preencher lacunas reduz o trabalho da emissão. Mais variantes também ocupam espaço. | O Modal já usa stencils e emissão direta. Medir custo de compilar e executar uma família de laços com e sem variantes antes de aumentar a biblioteca. |
+| [Erlang/OTP, BeamAsm](https://www.erlang.org/docs/26/apps/erts/beamasm.html) | A conversão para código nativo ocorre ao carregar BEAM. As transformações disponíveis dependem da informação preservada até a carga. | Comparar o custo de materializar um fragmento com o de validar e mapear o mesmo trecho pronto. Um formato intermediário novo teria de pagar a própria decodificação. |
+| [V8, Sparkplug](https://v8.dev/blog/sparkplug) | Um compilador rápido entre interpretação e otimização reaproveita o trabalho do frontend e simplifica a primeira geração. | Medir quanto cada passe de MIR custa e quanto poupa. Só experimentar um percurso mais curto para passes opcionais, mantendo checagens e diagnóstico. |
+| [.NET, ReadyToRun](https://learn.microsoft.com/en-us/dotnet/core/deploying/ready-to-run) | Código antecipado reduz trabalho inicial, mas reter representação intermediária e nativa aumenta tamanho. Métodos frequentes podem ganhar outra versão durante a execução. | Comparar uma cópia executável mais índice de fragmentos com duas cópias completas. Medir o custo de guardar versões e o ganho real por função. |
+| [Wasmtime, pré-compilação](https://docs.wasmtime.dev/examples-pre-compiling-wasm.html) e [contrato de desserialização](https://docs.wasmtime.dev/api/wasmtime/struct.Module.html#method.deserialize) | Separar compilação e execução ajuda em alvos pequenos. Artefatos nativos pré-compilados exigem uma origem confiável. | Preservar binário independente e compilador fora do dispositivo. Separar detecção de corrupção de autenticação e compatibilidade. |
+| [JDK 25, AOT Cache](https://docs.oracle.com/en/java/javase/25/docs/specs/man/java.html) e [Clang, perfil temporal](https://clang.llvm.org/docs/UsersManual.html) | A JVM pode antecipar trabalho observado em treinamento. O Clang usa a ordem das primeiras chamadas para melhorar a disposição de código em páginas. | Coletar por opção apenas ordem de primeira chamada e contagens. No build seguinte, aproximar código inicial e separar rotinas frias. Medir faltas de página também com cache do SO frio. |
+| [Holmes et al., Spice, OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/holmes) | O estudo de snapshots para funções serverless separa layout físico de restauração virtual e propõe suporte do kernel. O custo depende de quanta inicialização se pode evitar. | Em um serviço real medir da entrada até o primeiro pedido. Só estudar snapshots quando inicialização de dados dominar. Evitar persistir heap, descritores, segredos e estado de tarefas no cache do compilador. |
+
+#### O que os trabalhos de reúso mudam na proposta
+
+**Qual representação guardar?** [Pečimúth, Leopoldseder e Tůma, ECOOP 2025](https://doi.org/10.4230/LIPIcs.ECOOP.2025.25) registram consultas do compilador e as reproduzem para validar especializações e realocar referências em IR otimizada. Nas quatro suítes com GraalVM, as reduções médias por suíte foram de 23,6–36,8% no tempo de compilação e 13,1–21,2% no aquecimento. São métricas distintas. O paralelo com R75 é o log de perguntas. O produto de F2 já contém código nativo. Só vale interpor MIR persistida se ela sobreviver a mudanças que invalidam o código final e a economia cobrir leitura, reconstrução e nova emissão. Testar uma mudança na alocação de registradores com MIR equivalente. Recusar o reúso se layout, ABI ou uma consulta ao alvo já tiverem afetado o lowering.
+
+**Quais versões são realmente distintas?** [Mehta et al., OOPSLA 2023](https://janvitek.org/pubs/oopsla23.pdf) associam funções compiladas a contextos de especialização e avaliam consolidar versões fora da execução. [Cranelift](https://docs.wasmtime.dev/api/src/cranelift_codegen/incremental_cache.rs.html) separa chave, serialização e reconstrução do produto e permite recompilar para conferir o acerto. No Modal, começar contando quantos produtos de R77 têm texto de máquina igual. Depois comparar referências simbólicas, relocações, ABI, pilha e traps. Duas especializações podem compartilhar armazenamento de bytes e ainda exigir identidades, endereços observáveis e diagnósticos próprios. Comparar com a deduplicação já feita pelo emissor. Contar a economia líquida depois do índice. Usar `MODAL_CACHE_VERIFY=1` fora do trecho cronometrado.
+
+**O que a primeira chamada passa a pagar?** No [LLVM ORC](https://llvm.org/docs/ORCv2.html#laziness), uma entrada indireta pode resolver o destino no primeiro uso e encaminhar chamadas posteriores ao corpo materializado. Antes de implementar isso, medir quanto custou emitir funções alcançáveis que sequer foram chamadas até a resposta. Esse tempo é um teto otimista para a economia inicial. Para o tempo total só contam como trabalho evitado as funções nunca usadas. As demais mudam de lugar na linha do tempo. Testar duas threads chegando juntas, recursão mútua, endereço de função e um erro de geração num ramo tardio. Se o programa puder produzir efeitos antes de um diagnóstico que hoje impede a execução, a variante falhou. Um primeiro protótipo pode adiar apenas a materialização de código já validado.
+
+**Qual execução aproveita o perfil?** O [ART](https://source.android.com/docs/core/runtime/configure) combina interpretação, JIT e AOT orientado por perfil. O [JEP 515](https://cr.openjdk.org/~heidinga/leyden/JVMLS-2025.pdf) antecipa perfis de métodos para que o JIT possa decidir mais cedo. O [perfil temporal do Clang](https://clang.llvm.org/docs/UsersManual.html) registra a ordem do primeiro uso para orientar layout. No Modal, uma função de inicialização chamada uma vez pode merecer a primeira página e nenhuma otimização cara. Um laço executado milhões de vezes depois da primeira resposta pode merecer o inverso. Separar ordem de entrada, frequência das arestas de retorno dos laços e custo por iteração. Uma contagem de chamadas a funções não distingue esses casos.
+
+**Quem paga a infraestrutura?** O [JITServer, USENIX ATC 2022](https://www.usenix.org/conference/atc22/presentation/khrabrov) amortiza código entre instâncias de JVM. O [cache de imagens de Julia](https://docs.julialang.org/en/v1/devdocs/pkgimg/) inclui dados e código por pacote, exige link e depende do carregador de Julia. Para o Modal, o controle de distribuição é um ELF que roda sozinho. Um serviço compartilhado só entraria na comparação com várias instâncias, contabilizando CPU, memória, espera e transporte do servidor. Para um único desenvolvedor, começar com arquivos locais e processo descartável.
+
+#### Proposta de pesquisa para o Modal
+
+**Hipótese.** Usar a mesma análise de dependências para escolher a menor unidade de trabalho que precisa ser refeita. Em vez de manter um otimizador residente em todo programa, uma execução pode fornecer evidência opcional para o próximo build. A contribuição a demonstrar seria obter tempo de partida próximo ao de um executável pronto nos usos repetidos, mantendo a primeira execução barata e limitando o armazenamento por projeto. Os mecanismos individuais têm precedentes. A combinação ainda não foi validada.
+
+1. **Primeira execução a partir do fonte.** Manter o caminho nativo direto como controle. Sem persistência solicitada, nenhum artefato adicional. Medir quanto tempo se gasta para preparar a primeira função útil. Remover trabalho redundante comprovado antes de introduzir compilação sob demanda.
+2. **Repetição sem edição.** Experimentar um manifesto compacto que inclua build do compilador, alvo, ABI, recursos de CPU, opções, fontes, std, configuração, entradas declaradas e dependências negativas da resolução. Validar o que deixaria de ser observado ao pular o frontend, inclusive saída de comptime e diagnósticos. Usar o programa pronto somente quando for semanticamente equivalente. Em modo de inspeção, produzir os relatórios pedidos ou executar o percurso completo.
+3. **Edição local.** Se o manifesto mudar, usar os produtos de F1/F2 que continuem válidos. Prototipar um índice que referencie faixas imutáveis do código, com relocations e informação de origem à parte. Comparar bytes únicos persistidos contra um ELF mais o cache atual. Após uma edição, mostrar quais funções voltaram a ser geradas e por quê.
+4. **Execução longa.** Testar perfis opt-in com identificadores estáveis, sem persistir valores do usuário. No próximo build aplicar otimização seletiva apenas às regiões cujo ganho cobre o custo. Um perfil orienta decisões de custo. Eliminar uma guarda exige prova, e uma hipótese de tipo precisa de caminho seguro. Um processo que roda uma vez por horas pode justificar otimização durante a execução. Comparar antes de introduzir compilação concorrente, troca de código e desotimização.
+5. **Entrega e controle.** Conservar `-b c`, `-b native`, `--cache` e `-o` explícitos. Não exigir coletor, serviço residente, telemetria externa ou código gravável durante a execução de um binário AOT. Permitir ao usuário fixar o orçamento de disco e inspecionar tempo, bytes, decisões e motivos de recusa. Os controles adicionais são propostas.
+
+**Invariantes de segurança.** Tratar código persistido como executável. Uma soma detecta dano acidental e não estabelece autoria. Restringir reúso a armazenamento local de confiança, verificar versão e limites antes da leitura, publicar atomicamente e manter páginas de código sem escrita durante a execução. Falta de prova de compatibilidade, conflito de entradas ou CPU sem o recurso necessário exigem recompilação segura ou caminho de base. Manter despacho de AVX2 em tempo de execução. O programa pronto deve iniciar com globais e recursos novos em cada processo.
+
+**Critério para seguir.** Comparar o candidato com a melhor opção existente para cada uso. Incluir uma execução sem cache, duas sem edição, uma após editar uma folha, outra após mudar um contrato, um serviço até a primeira resposta, laço longo e build grande. Medir p50 e p95, tempo total de CPU, throughput, pico RSS do conjunto de processos, bytes no disco e escritos por edição, consumo do índice e número de comandos exigidos. Repetir lotes independentes em x86-64 e arm64. Rejeitar divergência de semântica ou perda de desempenho sustentado. Se validar uma imagem custar mais que recompilar diretamente, manter o caminho direto naquele cenário. As medições desta seção são a linha de base para decidir o que merece um protótipo.
+
+#### Hipótese testável para a escolha de produtos
+
+**Contribuição candidata.** Usar o grafo de dependências para estimar quanto tempo cada produto costuma sobreviver às edições e combinar essa informação com o custo de regeneração. O resultado seria uma política local que escolhe **o que guardar** sob orçamento explícito. O perfil de execução responde a outra pergunta, **o que otimizar**. Separar as duas permite guardar uma função cara de compilar e pouco executada, ou otimizar um laço barato de compilar que domina o tempo de execução.
+
+Para uma janela fixa de comandos futuros, estimar em microssegundos, por grupo de produtos.
+
+```text
+saldo = acertos_válidos_esperados × (gerar − restaurar)
+      − tentativas_esperadas × consultar
+      − publicações_esperadas × publicar
+      − custo_de_coleta
+```
+
+`consultar` inclui busca e validação em acertos e falhas. `restaurar` começa depois da validação. `gerar` conta só o trabalho que um acerto remove. Em R77 a checagem comum aos dois caminhos fica fora da diferença. A gravação inicial entra em `publicar`. Contar custo fixo de abrir e substituir o arquivo uma vez pelo conjunto, sem multiplicá-lo por função. Tratar ciclos como unidade. Uma imagem válida já evita o frontend e a geração das funções cobertas, então só há ganho adicional de F2 nos comandos em que a imagem falha. Somar os dois ganhos na mesma execução superestimaria o retorno.
+
+**Primeiro protótipo, sem mudar a execução.** Registrar em memória, por amostragem, tamanho do produto, instruções MIR, tempo exclusivo de geração ou restauração e causa da invalidação. Estimar o custo ausente em builds de controle separados. Agrupar por faixas de custo e por dependência compartilhada. Sem histórico, começar pelo modo explícito do usuário. Simular três políticas sobre a mesma sequência de edições, respeitando a ordem temporal.
+
+| Política | Decisão a cada build | Pergunta |
+|---|---|---|
+| Controle | Nada, F2 integral, ELF ou ambos, cada modo fixo por sequência | Qual o melhor caminho disponível hoje para esse uso? |
+| Seletiva | Com persistência autorizada, ordenar grupos por saldo marginal positivo por byte e recalcular o custo comum ao incluir um grupo | O histórico supera um simples corte por tamanho do corpo? |
+| Referência com conhecimento do futuro | Em sequências pequenas, enumerar os subconjuntos que cabem no orçamento usando as edições já conhecidas | Mesmo a melhor escolha possível economizaria o suficiente para pagar o seletor? |
+
+A ordenação é uma heurística. O limite de bytes inclui índice, perfis e duplicação temporária na publicação. Testar orçamento zero, uma fração do conjunto e o limite atual de F4. CPU, RSS, disco e latência são restrições independentes. Publicar os casos em que poupar uma delas piorou outra. Reservar projetos e edições inteiros para teste, sem ajustar a política com esses resultados. Incluir alteração de contrato, import novo em raiz anterior, deslocamento de linhas, mudança no genérico e troca de alvo. Verificar saída, status, diagnósticos e traps contra builds limpos. A simulação serve para descartar hipóteses. Só uma implementação medida de ponta a ponta demonstra economia.
+
+**Otimização de execução, EXP-01.** Escolher um laço de PERF-03, fixar a mesma transformação e medir quatro versões com entradas idênticas. Comparar nativo atual, AOT com a transformação sempre aplicada, transformação selecionada pelo perfil do build anterior e uma versão experimental que a ativa no processo. Começar na próxima entrada da função, preservando os frames em andamento. Um laço chamado uma única vez não se beneficia dessa troca. Para esse caso, medir separadamente a necessidade de substituir um frame ativo (OSR), incluindo reconstrução dos valores vivos e estado de recuperação de panic.
+
+```text
+ganho no processo = iterações restantes após ativação × economia por iteração
+                  − coleta − custo de ativação − atraso de compilação no caminho crítico
+```
+
+Cobrar também a CPU do compilador concorrente, mesmo quando a espera é zero. No build seguinte, trocar o número de iterações restantes pelo volume previsto antes da próxima invalidação e cobrar o build extra. Testar um processo longo sem repetição, muitos processos curtos e uma inversão da carga após o treino. Descartar a variante se o ganho exigir remover guardas sem prova ou se perder para a versão estática sob o mesmo orçamento.
+
+**Ordem sugerida.** Primeiro medir START-01 e o custo de detectar igualdade em START-02. Em paralelo, simular a seleção com o histórico de edições. Depois de CACHE-01, CACHE-02 e CACHE-05, medir o manifesto de START-03 em modo de observação. Só investir em START-04 se a carga ocupar uma parte relevante do tempo até a entrada. A escolha do backend padrão continua em START-05. Nenhum dos ensaios acima demonstra paridade de alvos ou ganho de vazão sustentada.
+
 ## 6. Sequência de pesquisa e critérios de avanço
 
 | Etapa | Entrega para validação | Pergunta para revisão |
@@ -1776,6 +2265,567 @@ Para os consumidores inspirados no Koru, acrescente ao contrato exportado a cate
 | 5 | Paralelismo para trabalho com benefício comprovado | Usar entradas imutáveis e saídas por campo no primeiro fork/join. Comparar uma passagem fundida, duas passagens seriais e dois trabalhadores. Adicionar disjunção de fatias e protocolos lineares à medida que suportarem um caso real. [Bend][a-bend3] · [Futhark][a-futh2] · [Par][a-par2] |
 
 As fases 1 e 2 preservam a distinção mais importante para o usuário. Uma pipe curta transforma um sujeito e um *wire* distribui eventos que o produtor define. A fase 5 entrega concorrência com junção para o caso em que todas as computações são necessárias. A primeira prova de ausência de corrida nesse recorte vem de acesso compartilhado somente de leitura e publicação sincronizada de resultados. Escolher fusão ou dois núcleos é uma decisão posterior, orientada pelo perfil e pela semântica dos callbacks.
+
+## 7. Desempenho além do -O3: emissão, link, MIR e execução
+
+**Pedido do dono (2026-12-17).** Só estudo, nada de implementação. O pedido é um conjunto de propostas, apoiadas em compiladores já validados em produção, para três metas: compilar muito mais rápido, sobretudo na emissão, a etapa mais dolorosa; ligar e baixar a MIR mais rápido; e tirar do programa mais velocidade do que o `-O3` do GCC e do Clang tira.
+
+**A tese.** O `-O3` de um compilador C está perto do teto *do que o C deixa provar*. O C compila um arquivo por vez, supõe que dois ponteiros podem apontar para o mesmo lugar, fixa a convenção de chamada pela ABI, fixa o layout pela ordem dos campos e não sabe se uma função externa imprime ou escreve. O Modal compila o programa inteiro, decide a ABI de tudo o que não é exportado, conhece a posse dos valores (§2.6), tem uma ficha de efeitos por função (C1, C4) e prova limites de índice. **A velocidade além do `-O3` vem desses fatos, e não de passes mais espertos.** Do lado da compilação, a tese é que o custo por função da emissão deve cair até ficar abaixo do da checagem. No programa de §7.2 a emissão custa quatro vezes a checagem, mas metade desse trabalho gera código que o `shake` descarta (E8).
+
+Cada experimento abaixo segue o padrão da R94 e da R100: **primeiro o teto, medido à mão** (no fonte, no C gerado ou num programa escrito para isso), e só depois o desenho. Um teto pequeno encerra a ideia antes de qualquer código. As referências externas foram lidas pela documentação, pelo artigo ou pelo relato de engenharia dos autores. Os números delas valem para a máquina e a carga delas.
+
+### 7.1 O que o study já tem e o que esta seção acrescenta
+
+| Conceito | Onde está | Estado | O que §7 acrescenta |
+|---|---|---|---|
+| Copy-and-patch e stencils | [Modelos de execução](#modelos-de-execução-além-de-aot-e-jit), §5.7 | É o backend nativo | Superotimizar os stencils offline (X4) |
+| Encoders no estilo do TPDE | [compilation-experiments](compilation-experiments.md#tpde-e-a-emissão-a-partir-da-ir-existente) | Proposto | Escrever direto no lugar final do arquivo (E3, L1) |
+| Laços escalares (A), cópias (B), perfil (C), SIMD (D), desenrolar (E) | [Decisão proposta](#decisão-proposta) | A e D em parte (R79, R90, R99, R100) | SIMD garantido pela linguagem, e não pela sorte do otimizador (H2) |
+| Fragmentos relocáveis, soma prefixada, mold | §5.3 item 4, §5.5 «Emissão e link», EXP-02 | Proposto | Layout antes do código e link que desaparece (L1), remendo no lugar (L2) |
+| Ordem por perfil (Propeller, BOLT, hfsort) | [O teto de um perfil (R94)](compilation-experiments.md#o-teto-de-um-perfil-r94) | **Medido sem ganho** até 1,2 MB | Nada; fica fora até aparecer um programa que mostre ganho |
+| Fatos de posse para o otimizador | §2.6, item 8 de [Desempenho](#desempenho-diferenças-medidas-a-resolver-depois) | Não medido | Teto pelo backend C com `restrict`, `const` e programa inteiro (X1) |
+| Ficha de efeitos para CSE | [Alien, 3](#alien), PERF-09 | Proposto | Faz parte de X1 |
+| Paralelismo da emissão | §5.3 item 5, [Alien, 5](#alien), EXP-02 | Depende do estado global | Ordem: depois de E1 a E3, porque divide um custo que antes precisa cair |
+| Cache por função (F2) | R75, R101, R102 | Feito | Cache compartilhado entre máquinas (E6) |
+| Rodadas de `mir_optimize` | §5.7 (até oito rodadas) | Existe | Otimizar no momento em que a instrução nasce (E1) |
+| Inline de corpos pequenos (R94) | [O teto de um perfil (R94)](compilation-experiments.md#o-teto-de-um-perfil-r94) | Feito | Os corpos inline ficam sem registradores numa função que chama (X0); as funções que somem no inline ainda são emitidas (E8) |
+| Dobra de chamadas por comptime (B5) | [p.md](p.md), `comptime_fold_call` | Feita | Lembrar as dobras que estouram o orçamento (E1) e seguir os desvios depois do inline (E9) |
+| Checagem da pilha no C | R78, R81, R83, PERF-07 | Feita, com sobras | Medido que ela impede o GCC e o Clang de provar pureza; o dono decidiu observar a pilha de outro jeito, e a página de guarda devolve a pureza (X1) |
+
+### 7.2 Onde o tempo vai hoje (medida de 17/12/2026)
+
+Árvore local sobre `3f1cb4d`, com as mudanças ainda sem commit (R106 a R111). Linux x86-64, AMD Ryzen 3 3200G, 4 núcleos. O programa tem 16.384 funções de quatro linhas (uma multiplicação, um teste e dois retornos), mais um `main` que chama cada uma uma vez. São 2,1 MB de fonte. Três execuções de `./modal --backend native --target x86_64-linux -o big --time big.modal`, todas dentro de 3% uma da outra:
+
+| Fase | ms | por função | parte |
+|---|---:|---:|---:|
+| scan | 3,9 | 0,24 µs | 1,7% |
+| parse | 20,0 | 1,2 µs | 8,6% |
+| declare + link de nomes | 1,2 | 0,07 µs | 0,5% |
+| check | 42,0 | 2,6 µs | 18,0% |
+| **emit**, sendo: | **166,7** | **10,2 µs** | **71,3%** |
+| · lowering para MIR (`--spans`) | 44,8 | 2,7 µs | |
+| · otimização da MIR | 49,8 | 3,0 µs | |
+| · registradores, bytes e ELF | 71,8 | 4,4 µs | |
+| total | 233,8 | | 9,0 MB/s de fonte |
+
+O ELF tem 687 KB e o pico de memória é de 49 MB.
+
+**O que a tabela esconde.** As 16.384 funções têm até 16 instruções e entram inline no `main` pela regra da R94. O `main` vira uma função de cerca de 200 mil instruções de MIR, e as 16.384 ficam sem chamador. O emissor gera o código de todas assim mesmo, e o `shake` joga fora 769 KB dos 1.456 KB emitidos (53%). A coluna «por função» divide por 16.384 um custo que é, em boa parte, de uma função só e de código que ninguém usa. Uma cópia do compilador com contadores de `rdtsc`, feita só no scratchpad, separa as duas coisas. O ELF dela é igual byte a byte ao do compilador normal (`cmp`):
+
+| Parte da emissão | Total (ms) | Só o `main` (ms) | Cada uma das outras (µs) |
+|---|---:|---:|---:|
+| Passes de `mir_optimize` (11 regras, 15 chamadas por rodada) | 45,2 | ≈ 12 | ≈ 2,0 |
+| `regalloc` | 35,3 | 18,2 | 1,05 |
+| Bytes (`emit_regs`) | 18,4 | 7,6 | 0,66 |
+| Desvios curtos (`x_shorten`) | 2,5 | 1,4 | 0,07 |
+| `shake`, `native_end`, ELF e ICF | 3,2 | | |
+
+Quatro coisas aparecem nos contadores:
+
+1. **Uma rodada só, que não muda nada.** Cada uma das 16.384 funções roda uma rodada de `mir_optimize`, e essa rodada não muda instrução alguma. O custo são as 11 regras (15 chamadas) passando sobre 21 instruções, cerca de 130 ns por chamada, e não a repetição de rodadas.
+2. **A vivacidade roda duas vezes por função** (uma sobre os slots e outra sobre os nomes), com duas voltas em cada. A segunda volta só confirma a primeira, porque a função não tem laço.
+3. **Bytes em pedaços pequenos.** São 73 chamadas a `put_bytes` por função, com 1,37 B por chamada. O emissor escreve 1.636.561 B para um código final de 686.781 B, 2,4 vezes mais. O encurtamento de desvios explica 1,12 vez (tira 180.220 B). As funções que o `shake` descarta explicam o resto, 2,1 vezes.
+4. **O link é pequeno.** `shake`, `native_end`, o escritor do ELF e a fusão de funções iguais somam 3,2 ms, 1,5% do build.
+
+**Outros programas.** A forma de `big` exagera o desperdício. As outras medidas abaixo usam o mesmo compilador, com o mesmo método:
+
+| Programa | Funções | Total | Emissão | Código emitido → mantido | O que se vê |
+|---|---:|---:|---:|---:|---|
+| `big` | 16.385 | 234 ms | 71% | 1.456 → 687 KB (47%) | Tudo inline no `main` |
+| `bigx`, corpos de 7 linhas, grandes demais para o inline | 16.385 | 429 ms | 78% | 2.080 KB → 50 B | O fold por comptime calcula o `main` inteiro em compilação: 185 ms numa só passada de `fold` |
+| `reached` de `bench.sh` | 54.001 | 315 a 375 ms | 58% | 2.834 → 2.599 KB (92%) | 533 funções fundidas por ICF; `shake` + `native_end` + ICF somam 24 ms (6%) |
+| `examples/run`, os 80 que geram executável nativo | 761 | | | 202 → 189 KB (94%) | `arm_search` guarda 13%, `literals` 24%, `hello` 41% |
+
+**O caso `bigx`.** As funções têm 7 linhas, passam do limite de 16 instruções e não entram inline. Os argumentos de todas as chamadas são constantes. Então o `fold` roda cada chamada na VM de comptime (B5), e o resultado de uma é o argumento da próxima. O `main` inteiro vira um `print` de uma constante, como o `gcc -O2` fez com `big`. O executável tem 250 B, mas o preço é alto:
+
+- 185 ms numa única chamada de `fold`, cerca de 11 µs por chamada dobrada;
+- cada uma das 16.384 funções baixada e otimizada duas vezes, uma para a VM e outra para o código;
+- 2 MB emitidos e jogados fora.
+
+**O Modal já calcula o programa inteiro em compilação, mas só quando não faz inline.** Com inline (`big`), o `fold` para depois da segunda chamada (E9).
+
+**`examples/run`, 130 programas e 761 funções.**
+
+- **Rodadas que não mudam nada.** 52% das funções saem de `mir_optimize` sem nenhuma mudança. Das rodadas, 57% não mudam nada. Por número de rodadas até parar, as funções ficam assim: 399 com uma, 221 com duas, 100 com três, 30 com quatro, 3 com cinco e 8 com seis.
+- **`dead_stores`** gasta cerca de 11% do tempo de otimização e mudou uma função, uma vez.
+- **`fold` é a regra mais cara** (8,97 ms). O custo se concentra em `deep_tail`, `tail_locals`, `eval_order` e `loops`.
+- **Funções pequenas.** 331 funções têm um bloco só e 183 têm até 4 instruções.
+- **Dobras de chamada que falham.** O `fold` de chamadas por comptime tentou 180 vezes:
+  - 76 vezes a memória de resultados já tinha a resposta;
+  - 45 deram certo (0,15 ms);
+  - 22 foram recusadas;
+  - 37 estouraram o orçamento de passos: 740.099 passos jogados fora, 4,73 ms.
+
+  São 97% do tempo das dobras gastos em fracassos, cerca de 4,6% da compilação de todos os exemplos. O pior é `deep_tail`: 2,0 ms com 20 estouros. `fold_note` já grava o estouro por função (`FOLD_NOTE_BUDGET`), mas nada consulta essa nota antes de tentar de novo.
+
+**Perfil do compilador.** Uma cópia com `-pg`, feita só no scratchpad, compilou a versão de 65.536 funções (gprof amostra a cada 10 ms; meio segundo de amostras):
+
+| Função | Tempo próprio | Observação |
+|---|---:|---|
+| `mir_optimize` | 19,6% | Inclui o `main` com 65.536 corpos inline |
+| `regalloc` | 13,7% | Mais 3,9% em `live_reads` |
+| `scan_into` | 7,8% | |
+| `check_expr` | 5,9% | |
+| `plan_binop`, `parse_infix`, `type_map_put` | 3,9% cada | |
+
+Na versão de 131.072, o `main` passa do limite de 2^20 instruções, e o otimizador e o alocador pulam a função. O perfil fica plano, sem nada acima de 10%. As contagens de chamadas por função valem nas duas versões e apontam trabalho fixo, que não depende do tamanho da função:
+
+- 58 chamadas a `region_push`, 40 a `inst_reads` e 42 a `token_name` (nomes procurados pelo texto durante o lowering);
+- 21 a `std_bytes_function` e 21 a `begin_arm64` num alvo x86-64;
+- **32 a `const_value`**, 26 delas vindas de `lower_expr`. O lowering recalcula fatos de constante que a checagem já conhecia: cerca de 4% a 7% do tempo (E10);
+- 16 a `plan_binop` e 15 a `check_expr`.
+
+<details><summary>Gerar os programas de medida e a sonda</summary>
+
+```python
+# big.modal: 16.384 funções de 4 linhas, todas pequenas o bastante para o inline
+N = 16384
+out = ['print := import("std").io.print\n\n']
+for i in range(N):
+    out.append(f"u64 f{i}(u64 a, u64 b) {{\n    u64 x = a * {i%7+1} + b\n"
+               f"    if x > {i} {{ return x - b }}\n    return x + {i}\n}}\n\n")
+calls = "\n".join(f"    s = f{i}(s, {i})" for i in range(N))
+out.append("main() {\n    u64 s = 1\n" + calls + "\n    print(s)\n}\n")
+open("big.modal", "w").write("".join(out))
+
+# bigx.modal: o mesmo, com 7 linhas por função (acima das 16 instruções do inline)
+out = ['print := import("std").io.print\n\n']
+for i in range(N):
+    out.append(f"u64 g{i}(u64 a, u64 b) {{\n    u64 x = a * {i%7+1} + b\n    u64 y = x * 3 + a\n"
+               f"    u64 z = (y + x) * 5 + b\n    u64 w = (z / 2) * 7 + y\n    u64 v = (w + z) * 9 + x\n"
+               f"    if v > {i} {{ return v - b }}\n    return w + {i}\n}}\n\n")
+calls = "\n".join(f"    s = g{i}(s, {i})" for i in range(N))
+out.append("main() {\n    u64 s = 1\n" + calls + "\n    print(s)\n}\n")
+open("bigx.modal", "w").write("".join(out))
+```
+
+A sonda é uma cópia do compilador com contadores em volta de cada regra de `mir_optimize`, de `regalloc`, de `emit_regs`, de `x_shorten`, do `shake`, de `native_end`, do escritor do ELF e de `comptime_fold_call`. Cada contador acumula `__rdtsc()` e o maior valor de uma chamada. Ela imprime tudo na saída quando `MODAL_PROBE=1`. Foi compilada com `gcc -O2 -flto` e os mesmos fontes do `makefile`. Antes de usar os números, conferir com `cmp` que o ELF é o mesmo do compilador normal. Uma forma só de função não representa um programa real: por isso `bigx`, `reached` e `examples/run` estão ao lado. O `specs.modal` de `bench.sh` não compila mais (`unknown type 'T'`, sintaxe antiga) e precisa ser refeito antes de entrar na comparação.
+
+</details>
+
+### 7.3 O que já foi validado em produção
+
+| Técnica | Quem usa | O que os autores relatam | Lição para o Modal |
+|---|---|---|---|
+| Compilador de um passe, sem IR, da representação de entrada direto aos bytes | V8 [Sparkplug](https://v8.dev/blog/sparkplug) (bytecode → máquina) e [Liftoff](https://v8.dev/blog/liftoff) (Wasm) | Compilação muito mais rápida que o otimizador, com código melhor que o interpretador; o otimizador entra só no código quente | Um nível sem MIR para funções simples (E2) |
+| Backend de um passe com alocação de registradores no mesmo passe | [TPDE](https://arxiv.org/abs/2505.22610) (TU Munique, 2025) | Sobre o SPECint 2017, compila LLVM-IR de 8 a 24 vezes mais rápido que o `-O0` do LLVM, com código de desempenho parecido. Contra o `-O1`, o código fica 1,54 vez mais lento no x86-64 | O teto de um caminho direto (E2), e a prova de que alocar no mesmo passe basta para código de `-O0` |
+| Trocar um grafo de nós por um CFG simples | V8, [deixando o Sea of Nodes](https://v8.dev/blog/leaving-the-sea-of-nodes) pelo Turboshaft | Compilação mais rápida e código do compilador mais fácil de manter | A MIR linear do Modal está no caminho certo; não migrar para grafo |
+| Otimizar ao construir: cada instrução passa pelas regras quando nasce | LuaJIT (`lj_opt_fold.c`), Go ([regras em `_gen`](https://github.com/golang/go/tree/master/src/cmd/compile/internal/ssa/_gen)), Cranelift ([aegraph, RFC 27](https://github.com/bytecodealliance/rfcs/pull/27)) | O Cranelift trocou os passes independentes da máquina por um e-graph acíclico com regras aplicadas na inserção. No protótipo, os autores mediram 23% a mais de tempo de compilação pelo e-graph, contra 10% das otimizações escritas à mão. A maior parte ia na construção inicial | E1. O e-graph não é de graça: o modelo barato é o do LuaJIT e do Go |
+| Propagação de constantes que segue os desvios | Wegman e Zadeck, «Constant propagation with conditional branches» (TOPLAS, 1991), o SCCP; está no GCC, no LLVM e no HotSpot | Um passe linear acha as constantes e os blocos que nunca rodam ao mesmo tempo, e por isso acha mais que a propagação e a remoção de código morto em separado | E9 |
+| SSA construída direto da AST, sem calcular dominância | [Braun et al., CC 2013](https://c9x.me/compile/bib/braun13cc.pdf); usado no libFirm e em vários backends rápidos | Construção em um passe, com qualidade igual à do algoritmo clássico | E4 |
+| Alocação de registradores sobre SSA, sem iterar a vivacidade | Hack, Grund e Goos (CC 2006); [regalloc2](https://cfallin.org/blog/2022/06/09/cranelift-regalloc2/) no Cranelift | Alocação em tempo linear sobre SSA; o regalloc2 trouxe compilação mais rápida e código melhor | E5 |
+| Varredura linear com divisão de intervalos | Wimmer e Mössenböck (VEE 2005); Wimmer e Franz, [«Linear Scan Register Allocation on SSA Form»](https://cgo-conference.github.io/cgo2010/talks/cgo10-ChristianWimmer.pdf) (CGO 2010), no compilador cliente do HotSpot | Um intervalo é partido onde a pressão aperta, em vez de ir inteiro para a memória. Sobre SSA, o alocador ficou mais simples e mais rápido, com código igual ou um pouco melhor | X0 e o laço de E5: hoje um valor que não cabe perde o registrador na função inteira |
+| Backend próprio no lugar do LLVM para builds de desenvolvimento | Zig, [backend x86-64 próprio](https://ziglang.org/download/0.15.1/release-notes.html) como padrão em Debug desde a 0.15.1 | As notas da versão falam em compilação de Debug cinco vezes mais rápida | Confirma o rumo do Modal (já sem LLVM) |
+| Compilação incremental que remenda o executável no lugar | Zig, [compilação incremental](https://ziglang.org/download/0.14.0/release-notes.html#Incremental-Compilation) | Uma edição reescreve só os bytes afetados do binário | L2 |
+| Linker paralelo e determinístico | [mold](https://github.com/rui314/mold), [Wild](https://github.com/davidlattimore/wild) | Ligação várias vezes mais rápida que `ld` e `lld`; o Wild mira link incremental | L1, L3 |
+| Superotimização | [STOKE](https://stoke.stanford.edu/) (busca estocástica), [Souper](https://github.com/google/souper) (SMT sobre o LLVM) | O STOKE iguala ou vence o `gcc -O3` em kernels pequenos; o Souper achou regras que entraram no LLVM | X4 |
+| Autoajuste à máquina | [FFTW](https://www.fftw.org/fftw-paper-ieee.pdf) (planner), ATLAS | Medir variantes na máquina real vence código ajustado à mão pelo fabricante | X5 |
+| Algoritmo separado do escalonamento | [Halide](https://halide-lang.org/), [Exo](https://exo-lang.dev/) (PLDI 2022) e Exo 2 | O [Exo 2](https://www.csail.mit.edu/node/13280) relata, com uma biblioteca de escalonamentos de cerca de 2.000 linhas, mais de 80 kernels iguais ou melhores que MKL, OpenBLAS e BLIS | H1 |
+| SPMD explícito | [ISPC](https://ispc.github.io/) | Vetorização previsível, perto do número de lanes em código que o autovetorizador não pega | H2 |
+| Programa inteiro sem ABI interna | [MLton](http://mlton.org/), GHC, LTO do LLVM e do GCC | Achatamento de dados, desfuncionalização e convenções internas | X1, X2, X3 |
+| Endereçamento por conteúdo | [Unison](https://www.unison-lang.org/docs/the-big-idea/), cache remoto do Bazel | Uma definição compilada uma vez é reusada por toda máquina | E6 |
+| Perfil para ordem de funções | hfsort (Ottoni e Maher, CGO 2017), BOLT, Propeller | Ganhos em binários de centenas de MB | **Medido no Modal sem ganho (R94).** Não repetir |
+
+### 7.4 Emissão e lowering: experimentos
+
+**E8. Emitir só o que sobra.** Hoje cada função vira bytes logo depois do lowering, antes de se saber se alguém ainda a chama. O inline (R94) e o fold por comptime tiram chamadas depois disso, e o `shake` descarta o código no fim. **Teto medido (§7.2):**
+
+- `big`: 53% do código emitido é descartado. Só o `regalloc` e os bytes dessas funções custam cerca de 29 ms dos 205 ms da sonda, 14%.
+- `bigx`: 99,998% é descartado.
+- `reached`: 8,3%.
+- `examples/run`: 6,2%, e mais da metade em 3 programas.
+
+**Desenho:** uma função pequena o bastante para o inline (até as 32 instruções de `INLINE_LOOP_MAX`, sem endereço tomado e sem exportação) guarda a MIR otimizada, que `keep_if_small` já guarda, e não emite logo. No fim, o compilador emite as que ainda têm referência. O mesmo vale para uma função cuja chamada foi dobrada pela VM.
+
+**Custo:** guardar a MIR de funções pequenas, menos de 1 KB cada. O ELF fica igual byte a byte, porque o `shake` já descartava essas funções. Por isso a única prova necessária é o `cmp` dos exemplos. **Desistir se:** a ordem de emissão mudar o ICF ou o layout de forma que o ELF não fique igual.
+
+**E1. Otimizar menos, e no momento certo.** As contagens de §7.2 mudam o desenho original. O custo de `mir_optimize` não está na repetição de rodadas: está nas 11 regras passando sobre funções em que nenhuma muda nada. Isso acontece com todas as funções de `big`, com 3.101 das 3.103 de `wide` e com 52% das funções dos exemplos. Quatro passos, do mais barato ao mais caro:
+
+1. **Portão por regra.** Uma regra só roda se a função tem as instruções que ela trata. `known_bounds` só roda com acesso indexado, `dead_stores` só com escrita no quadro e `merge_output` só com escrita de saída. O lowering já sabe quais instruções emitiu e pode guardar esse conjunto.
+2. **Lista de trabalho no lugar das rodadas.** Depois da primeira rodada, roda de novo só a regra cuja entrada mudou. A rodada que só confirma, 57% das rodadas nos exemplos, deixa de existir.
+3. **Lembrar as dobras que falham.** Antes de tentar `comptime_fold_call`, consultar a nota `FOLD_NOTE_BUDGET` da função chamada e não tentar de novo uma função que já estourou o orçamento com argumentos de mesma forma. Teto: 4,7 ms dos 4,9 ms de dobras nos exemplos, cerca de 4,6% da compilação deles.
+4. **O desenho original:** o construtor de instruções é o otimizador, como no LuaJIT e no Go. `emit_bin(op, w, a, b)` consulta constantes, cópias e uma tabela de valores já calculados, e devolve o valor que já existe. O laço do `step` inline em `soa` (X0) calcula `i * 8` três vezes e o mesmo endereço duas vezes por volta, porque nada numera valores.
+
+**Medir:** a fase de otimização de `big`, de `reached` e dos exemplos, com o ELF igual byte a byte depois dos passos 1 a 3. **Desistir de 4 se:** 1 a 3 já trouxerem a otimização abaixo de 0,5 µs por função pequena.
+
+**E9. O fold que enxerga o código morto.** Quando o `fold` descobre que um desvio é sempre tomado, ele apaga o desvio, mas o braço que não roda continua no lugar, logo depois de um `jump`. No label seguinte, o `fold` junta o caminho vivo com esse braço morto, e o fato se perde. Com três chamadas inline encadeadas:
+
+```modal
+u64 f(u64 a, u64 b) {
+    u64 x = a * 3 + b
+    if x > 5 { return x - b }
+    return x + 5
+}
+main() {
+    u64 s = 1
+    s = f(s, 1)
+    s = f(s, 2)
+    s = f(s, 3)
+    print(s)
+}
+```
+
+As duas primeiras viram constantes, e a terceira fica para a execução. A MIR otimizada tem `jump L3`, `const s3 = 34` (o braço morto da segunda chamada) e `L3:`, e depois desse label a conta da terceira roda inteira. É por isso que `big` não vira uma constante e `bigx` vira.
+
+- **Desenho barato:** no mesmo passe, apagar o que vem depois de um `jump`, `ret` ou `trap` até o próximo label, e descontar o desvio apagado da contagem de quem chega ao label (`comes`), para que o label guarde os fatos. Sem isso, cada rodada avança uma chamada só.
+- **Desenho completo:** SCCP (Wegman e Zadeck), que trata constantes e blocos alcançáveis juntos e também resolve os labels em que todos os caminhos dão a mesma constante.
+
+**Medido (17/12).** O desenho barato foi montado num protótipo, na cópia de estudo, fora do repositório. O `fold` ganhou uma variável de ambiente e duas versões: apagar o braço morto no começo da rodada seguinte, ou no mesmo passe, contando quantos desvios ainda chegam a cada label.
+
+| Medida | Sem E9 | E9 na rodada seguinte | E9 no mesmo passe |
+|---|---:|---:|---:|
+| `examples/run`, 130 programas: código depois do `shake` | 356.781 B | 349.470 B (−2,0%) | 349.470 B |
+| `examples/run`: ELF somado | 429.500 B | 421.172 B (−1,9%) | 421.172 B |
+| `examples/run`: instruções de MIR depois de otimizar | 33.884 | 33.038 (−2,5%) | 33.038 |
+| `big`: ELF | 687.238 B | 687.030 B | 250 B |
+| `big`: compilação (CPU, melhor de 5) | 259 ms | | 162 ms (−37%) |
+| `two.modal` (acima): ELF | 706 B | 234 B | 234 B |
+
+- **Nos exemplos,** 76 dos 130 programas têm código entre um `jump`, `ret` ou `trap` e o próximo label. O código de 51 encolhe, e o de nenhum cresce. Os que mais caem são `compare_widths` (−89%), `arm_edges` (−51%), `pipes` e `reflect` (−50%) e `conditions` (−42%). Saída, erro e status ficam iguais nos 130.
+- **No tempo de compilação,** os exemplos não mudam além do ruído (±10%). `bigx` também não muda (453 ms), porque ali quem dobra as chamadas é a VM de comptime.
+- **O mesmo passe é necessário.** Apagando na rodada seguinte, cada rodada avança poucas chamadas inline, e as 8 rodadas não chegam ao fim de `big`. Nos exemplos, as duas versões dão o mesmo código.
+
+O protótipo mostrou dois cuidados:
+
+1. **O `ret` final fica.** `keep_if_small` só guarda para o inline um corpo que termina em `ret`. Apagar o `ret` morto depois do `trap` de `assert` tirou o inline de `assert` em `guards` e `field_use`, e os dois programas cresceram.
+2. **O label que perde todos os desvios precisa esquecer de onde eles vinham.** `keep_constants` decide pelo primeiro desvio para o label (`comes`), contado antes do passe. Quando o `fold` apaga esse desvio, o registro fica velho e o fato se perde. Zerar o registro quando a contagem do label chega a zero foi o que levou `big` a uma constante.
+
+O SCCP continua sendo o desenho completo, mas a versão barata já resolve os casos medidos.
+
+**E2. Um nível sem MIR para funções simples (o Sparkplug do Modal).** Uma função sem laço, sem agregado e com poucas instruções vai da AST checada aos bytes num passe, com registradores escolhidos na hora (pilha de valores virtual, como no Liftoff e no TPDE). As funções com laço e as chamadas num `for` continuam pelo caminho completo. A diferença com o caminho de stencils (`MODAL_REGS=0`) é que este nível não passa pela MIR. **Contagem já feita:** nos exemplos, 183 das 761 funções têm até 4 instruções, e 331 têm um bloco só.
+
+**Medido (17/12),** com uma sonda em volta do lowering e da emissão de cada função, separando pela forma depois de otimizar:
+
+| Forma da função | `examples/run`: funções | Parte do lowering e da emissão | `reached`: funções | Parte |
+|---|---:|---:|---:|---:|
+| Até 4 instruções | 292 | 4,8% | 540 | 0,8% |
+| Sem laço, de 5 a 16 instruções | 378 | 25,2% | 52.920 | 96,9% |
+| Um bloco, mais de 16 instruções | 83 | 25,0% | 541 | 2,2% |
+| O resto (laços e corpos grandes) | 416 | 45,1% | 0 | 0 |
+
+Nos exemplos, as funções que E2 cobriria (sem laço e com até 16 instruções) são 57% das funções e 30% do tempo. O critério de 60% não se cumpre: mesmo de graça, o caminho direto faria a geração dos exemplos cair só 1,4 vez. Em `reached`, quase tudo é pequeno e o teto é alto, mas `reached` é um programa feito para isso. **E2 desce de posição:** E8, E9 e E1 tiram o mesmo custo sem um segundo caminho. E o caminho de stencils (`MODAL_REGS=0`) já é um nível rápido: 0,45 µs por função em `reached`, com código 2,1 vezes maior (§8.4).
+
+**Risco:** dois caminhos que precisam dar a mesma saída, os mesmos traps e o mesmo `panic.stack`. O fuzzer diferencial com `MODAL_REGS` já é a ferramenta para isso. **Desistir se:** o código desse nível rodar mais de 1,5 vez mais devagar nos exemplos, porque uma função simples também é chamada em laço.
+
+**E3. Escrever cada byte uma vez, no lugar final.** A medida de §7.2 corrige a hipótese original. A razão entre bytes escritos e bytes finais é 2,4, mas 2,1 vezes vêm das funções descartadas (E8). Sobram 1,12 vez do encurtamento de desvios e o custo fixo de 73 chamadas a `put_bytes` por função, com 1,37 B em cada. **Desenho:** encoders que escrevem num cursor (TPDE), sem chamada por pedaço; tamanhos conhecidos antes do layout (L1); e o arquivo de saída mapeado em memória, com cada função escrita direto no seu offset. **Teto medido (17/12):** um laço que escreve o mesmo volume de `big` (1,2 milhão de pedaços, 1,64 MB) leva 2,85 ms com `put_bytes` fora de linha, como no build (o LTO o deixa como função à parte). Com um cursor que confere a capacidade uma vez por instrução, leva 0,57 ms. São cerca de 2,3 ms em 230 ms, 1%. Somado ao encurtamento de desvios (2,5 ms), E3 vale cerca de 2% do build e **não se paga sozinho**. Fica como parte de L1, se L1 for feito.
+
+**E4. SSA direto do lowering.** Pelo algoritmo de Braun, o lowering já sai em SSA para os valores escalares sem endereço tomado, com os fios de cada bloco ligados quando ele é selado. Isso traz três ganhos:
+
+- a vivacidade quase de graça (E5);
+- as regras de E1 sem tabela de cópias;
+- um formato que o lowering do laço (A) já espera.
+
+**Teto:** medir quanto de `regalloc` e de `live_reads` vem de reconstruir nomes que o lowering conhecia. **Risco:** a MIR também é a entrada da VM de comptime e do cache F2. O SSA pode ficar só dentro da emissão nativa, e a MIR publicada continua como é.
+
+**E5. Registradores sem iterar a vivacidade.** A vivacidade roda duas vezes por função, sobre slots e depois sobre nomes, e cada uma dá pelo menos duas voltas, a última só para confirmar. Uma função de um bloco, que é o caso de 331 das 761 funções dos exemplos e de todas as 54.001 de `reached`, paga as matrizes de bits e as voltas sem ter laço. **Primeiro passo:** num bloco só, a vivacidade é uma varredura de trás para a frente, sem ponto fixo. **Depois:** sobre SSA (E4), um passe pelos blocos em ordem inversa serve para todas as funções. **Teto:** o `regalloc` de `reached` (38,8 ms, 0,72 µs por função) contra uma varredura única.
+
+**E10. Fatos de constante guardados pela checagem.** `const_value` é chamada 32 vezes por função, 26 delas por `lower_expr`. O lowering pergunta de novo se uma expressão é constante e qual é o valor, coisa que a checagem já decidiu. Guardar esse fato por nó, numa tabela ao lado de `u->types`, tira cerca de 4% a 7% do tempo. **Medido (17/12):** o tempo de `const_value` no lowering (só a chamada de fora, sem as recursivas) é 1,8% da geração nos exemplos, 3,5% do build de `reached`, 5,5% do de `big` e 18,6% do de `bigx`, que baixa cada função duas vezes. Entre 83% e 89% das chamadas respondem que a expressão não é constante, então a tabela precisa guardar também a resposta negativa. Vale nos programas grandes e quase nada nos pequenos.
+
+**E6. Fragmentos endereçados por conteúdo, entre máquinas.** O F2 já guarda o código de máquina por função, com chave de dependências. Se a chave for o hash da MIR canônica mais alvo, opções e versão, duas máquinas (ou o CI e o desenvolvedor) compartilham fragmentos. Um clone novo compila só o que ninguém compilou. **Teto:** num histórico de commits, a parte das funções cuja MIR canônica não muda entre commits vizinhos. **Cuidado:** CACHE-05 (confiança e validação) precisa estar pronto antes, porque um fragmento alheio é código executável.
+
+**E7. Um compilador que fica no ar.** O processo não custa nada para partir (§5.12). O que um servidor guardaria é o estado checado: interfaces, corpos, MIR e fragmentos na memória, de uma edição para a outra, ligados ao LSP (TOOLS-01). Com isso a compilação começa enquanto a pessoa digita, e salvar já encontra o executável pronto. **Teto:** o tempo de `--cache` quente (R106 a R111: 14,1 ms com 4.096 funções) menos o tempo de ler e validar o arquivo de cache. Essa diferença é o que o servidor tiraria. Se for menos de metade, o cache em disco já basta.
+
+### 7.5 Link
+
+**L1. O link que desaparece.** O compilador conhece todos os símbolos do programa. Se cada função souber seu tamanho máximo antes de ser emitida (o encoder conhece o pior caso de cada instrução), o layout pode vir antes da emissão. Uma soma prefixada dos tamanhos dá o endereço final de cada função, e uma chamada direta já sai com o deslocamento certo, sem relocação. Sobram as chamadas para funções de tamanho ainda desconhecido e os dados. **O conflito:** o desvio curto do x86-64 (R100, item 6) só é escolhido depois de saber a distância. A saída clássica é emitir, medir e só então pôr em ordem, que é o que o mold faz. A alternativa é aceitar folga por função. **Teto medido:** o lado do link (`shake`, `native_end`, ELF e ICF) custa 1,5% em `big` e 6% em `reached`. **L1 não se paga pelo próprio tempo.** Ele vale como base de E3 e de L2.
+
+**L2. Remendar o executável no lugar.** Como no Zig incremental, cada função recebe folga no arquivo, e uma edição reescreve só os bytes dela. Uma função que cresce além da folga vai para o fim do arquivo, e as chamadas para ela são remendadas. O grafo de chamadas já existe na tabela de arestas da ficha de efeitos; falta o índice no sentido inverso, de quem chama. **Meta proposta:** uma edição de corpo vira executável em menos de 1 ms, sem reescrever o arquivo. **Teto:** com o cache de hoje, o que sobra do tempo quente depois de tirar a checagem do corpo editado é o custo de recompor e gravar o ELF inteiro; L2 tira essa parte. **Custo:** um arquivo maior por causa da folga e um executável que não é byte a byte igual ao de um build limpo. Por isso L2 é um modo de desenvolvimento, e o build de distribuição continua limpo e reproduzível.
+
+**L3. Relocações e ICF em paralelo.** Depois de E1 a E3 e de separar o estado global (EXP-02): cada trabalhador aplica as relocações de uma faixa exclusiva da saída, como no mold. Fica por último porque divide um custo que já é pequeno (L1).
+
+### 7.6 Execução além do `-O3`
+
+As medidas abaixo são de 17/12/2026, num AMD Ryzen 3 3200G, em tempo de CPU (usuário mais sistema), melhor de 5 execuções, com a saída conferida igual entre as variantes. «Nativo» é o backend do Modal; «C» é o C que o Modal gera, compilado pelo GCC 16.2 ou pelo Clang 23.1. Para o GCC não calcular tudo em compilação, as variantes em C leem a semente de uma variável `volatile`. O Modal não tem `%`: os programas usam `a - (a / b) * b`.
+
+**X0. Registradores para os corpos inline numa função que chama.** É o achado de maior efeito da seção, e a correção é pequena.
+
+- **O mecanismo.** O inline põe os slots do corpo na janela de chamada (`SLOT_WIN`, em `splice`, `lower.c`). A janela é o lugar onde começaria o quadro de quem é chamado. O alocador só dá registrador a um slot abaixo de `frame_size` quando a função tem alguma chamada: `ok[s] = s < reach && (!calls || s < f->frame_size)`, em `regalloc.c`. O `main` quase sempre chama algo, como `local_take` e `local_give` para os arrays. Então todo laço que entra inline no `main` roda pela memória.
+- **O que isso faz no `soa`.** O laço de dentro de `xs[i] = xs[i] + v` ocupa 254 bytes. Por elemento, faz cerca de 29 acessos ao quadro para 3 acessos aos arrays.
+- **O teto, medido.** Bastou pôr o laço de fora numa função pequena, sem outra chamada:
+
+| Programa | Nativo, laço inline no `main` (ms) | Nativo, laço numa função sem chamadas (ms) | Ganho | C, `gcc -O3` (ms) |
+|---|---:|---:|---:|---:|
+| `soa`: 8 arrays de 65.536 `u64`, 2.000 voltas somando um no outro | 806 | 90,7 | 8,9x | 31,2 |
+| `map`: um array calculado de outro | 4.134 | 547 | 7,6x | 386 |
+| `aos`: o mesmo que `soa`, com uma struct de 64 B | 816 | 197,8 | 4,1x | 186,9 |
+
+**Desenho:** um slot da janela recebe registrador quando a faixa dele não atravessa uma chamada e ele não é argumento nem resultado de chamada. O teste de faixa que atravessa chamada (`crosses`) já existe para os registradores preservados. A alternativa é o inline dar ao corpo slots do quadro quando a função tem chamadas, o que custa só quadro maior. **Verificação:** a suíte com `MODAL_REGS` 0, 1 e 2, o fuzz diferencial e o tamanho dos exemplos. **Desistir se:** nenhum dos dois desenhos mantiver os traps e o `panic.stack` iguais.
+
+**X1. O teto dos fatos que o C não tem.** O plano tinha quatro camadas editadas à mão no C gerado. As medidas mudaram o peso de cada uma:
+
+1. **Programa inteiro:** já existe. O backend C põe tudo num arquivo só, com `static`.
+2. **`restrict`** nos ponteiros que a posse prova sem alias: **nenhum ganho** em `map` no `gcc -O3` nem no `clang -O3`. O GCC não vetoriza esse laço em nenhuma das variantes (`-fopt-info-vec`: «no vectype for stmt»), então o alias não era o que o segurava.
+3. **`const` e `pure` da ficha de efeitos:** é onde está o ganho, mas preso à checagem da pilha (PERF-07). Os dois programas recursivos abaixo usam entrada lida de uma variável `volatile`.
+4. **Checagem de índice apagada** onde a prova existe: **nenhum ganho** em `map`, nos dois compiladores.
+
+| Programa | Nativo | C, `gcc -O3` | C, `clang -O3` | C sem checar a pilha, `gcc` / `clang` | C com `__attribute__((const))`, `gcc` / `clang` |
+|---|---:|---:|---:|---:|---:|
+| `fib(35)` recursivo | 68,6 ms | 14,7 a 17,9 ms | 34,8 ms | 0,6 a 0,8 ms / 1,4 ms | |
+| `pure`: uma função pura chamada num laço com argumento que não muda | 1.389 ms | 326 ms | 502 ms | 78 ms / 0,6 ms | 148 ms / 0,6 ms com a checagem; 15,6 ms / 0,6 ms sem |
+
+**O mecanismo do `fib`, conferido por opções do GCC sobre o C sem checagem.**
+
+- **Inline.** É a maior parte: sem ele (`-fno-inline`), 34,2 ms.
+- **Pureza.** O GCC precisa inferir que a função é pura: sem essa inferência (`-fno-ipa-pure-const`), 9,1 ms.
+- **O resultado.** Com as duas, ele abre a recursão em vários níveis e junta as chamadas iguais. O desmontador mostra somas de chamadas com `n-5` a `n-10`. A árvore exponencial vira quase linear, e o tempo cai ao custo de partir o processo.
+- **O que não importa.** A alocação de registradores entre funções (`-fno-ipa-ra`) não muda nada (13,8 → 13,7 ms no `-O2`), e PRE, FRE e GCSE desligados também não.
+
+É a combinação de PERF-08 (o corpo da recursão copiado em si mesmo) com PERF-09 (chamadas puras repetidas eliminadas), medida no melhor otimizador. O Modal tem os dois fatos de que o GCC precisa: a ficha de efeitos diz que `fib` é pura, e o peel de um nível já existe no backend C.
+
+**Decisão do dono (17/12).** A pergunta «`panic.stack` conta como efeito observável?» estava mal posta. O dono pediu um jeito melhor de observar a pilha do que checá-la em cada chamada. A proposta tira a checagem de dentro das funções e deixa a pilha ser observada pelo hardware e por provas:
+
+1. **Página de guarda.** A pilha termina numa página sem acesso, e no nativo a pilha de valores também. Quem toca essa página recebe `SIGSEGV`. Um handler numa pilha alternativa (`sigaltstack`, que `run.c` já usa) confere que o endereço é o da guarda, acha a função que estourou pela posição do código e escreve a mesma mensagem, `arquivo:linha:coluna: the stack is full`, com o mesmo status. Um quadro maior que uma página precisa tocar cada página na entrada, como faz o `-fstack-clash-protection`, para não pular a guarda. É o desenho do Rust (`stack_overflow.rs`) e da JVM.
+2. **Checagem içada por prova.** Numa recursão cuja profundidade a checagem prova (`fib(n)` desce no máximo `n` níveis), basta uma checagem antes da primeira chamada, que compara `n × quadro` com o espaço que sobra. A recursão roda sem checar. Onde não há prova, vale a página de guarda.
+3. **A regra.** `panic.stack` acontece quando o código que roda esgota a pilha. Uma chamada pura que o compilador juntou ou apagou não roda, e não esgota nada. Já é assim entre os backends de hoje: o tamanho do quadro muda com `MODAL_REGS` e com o C, e a profundidade em que a pilha enche nunca foi a mesma.
+
+**Medido (17/12),** num protótipo em C sobre o C que o Modal gera para `fib`, em CPU, melhor de 7:
+
+| Variante | `fib(35)`, `gcc -O3` | `fib(35)`, `clang -O3` |
+|---|---:|---:|
+| Checagem em cada chamada (`M_STACK`, hoje) | 17,8 ms | 28,9 ms |
+| Sem checagem nenhuma | 1,1 ms | 3,3 ms |
+| Página de guarda e handler | 0,6 ms | 2,1 ms |
+
+Uma recursão funda, que o GCC não transforma em laço, para nos dois desenhos com `fib.modal:5:5: the stack is full` e status 1. Com a guarda, o GCC prova sozinho que a função é pura. A camada 3 de X1 sai então sem `__attribute__((const))` e sem mudar o que o programa imprime. A mesma regra libera a junção de chamadas puras na MIR do nativo (PERF-09).
+
+**Cuidados.** No Linux, a pilha da thread principal cresce até `RLIMIT_STACK`, e o handler precisa calcular a guarda a partir desse limite. Os ramos do garfo e as green threads (G5) precisam de uma guarda por pilha. **Desistir se:** a mensagem não puder nomear a função em algum alvo; no macOS, alguns alvos do Rust não têm o handler. O risco já estava registrado em [compilation-experiments](compilation-experiments.md#terceira-rodada-r83), sem a medida.
+
+**X2. Especializar entre funções o que é constante.** O `gcc -O2` reduziu `big` a 480 B porque propagou as constantes pelas chamadas. O Modal faz o mesmo quando a função chamada não entra inline (`bigx`, §7.2), porque roda cada chamada na VM de comptime, mas a 11 µs por chamada. Quando a função entra inline, o `fold` perde o fato no segundo label (E9). Proposta: num passe sobre o grafo de chamadas, uma função chamada só com argumentos constantes (ou com um argumento sempre igual) ganha uma versão especializada, com o limite de tamanho da R94. É o Experimento 2 de [Decisão proposta](#decisão-proposta), mas estático: sem perfil, só com o que o fonte mostra. **Ordem:** E9 primeiro, porque com ele o fold sobre o corpo inline já cobre o caso de `big` sem rodar nada na VM. **Teto:** contar nos exemplos as chamadas com argumento constante e o que `opt.c` apaga num clone feito à mão.
+
+**X3. Convenção de chamada por função.** Toda função que não é exportada pode ter a sua própria: argumentos nos registradores que o corpo usa e, no lugar dos registradores salvos da ABI, só os que ela realmente estraga. Isso é o IPRA do LLVM, que lá fica restrito por causa da compilação separada. **Teto medido no `fib`:** o nativo leva 68,6 ms, e o C sem inline (`gcc -O2 -fno-inline`) leva 44,2 ms. A diferença, 1,55 vez, é o teto de X3 para chamadas sem inline. A chamada nativa faz quatro coisas que o C não faz:
+
+- checa a pilha;
+- empilha `rbx` e `r14`;
+- passa o argumento e o resultado pela janela na memória, e não em registrador;
+- empilha e desempilha uma palavra em volta de cada chamada.
+
+No GCC, o IPRA não muda nada no `fib`, que chama só a si mesmo. A R100 já tinha medido cerca de 1,2 vez com argumentos em registrador.
+
+**X4. Superotimizar os stencils e as regras de seleção, uma vez, offline.** Um stencil é pequeno, fixo e aparece em todo programa compilado. Uma busca cara (no estilo do STOKE, ou exaustiva para sequências de até 4 instruções) paga o custo uma vez, no build do compilador. A equivalência é provada por SMT ou, nas larguras pequenas, testada em todas as entradas. O mesmo vale para regras da MIR: minerar nos exemplos as sequências de 2 a 4 instruções mais frequentes e pedir ao superotimizador a forma mais curta (o método do Souper). **Teto:** pegar os 20 stencils mais usados nos exemplos e comparar o tamanho e a latência (pela tabela do [uops.info](https://uops.info/)) com a melhor sequência conhecida. **Mantém** a determinação: o resultado da busca é uma tabela versionada no repositório, não algo que roda a cada compilação.
+
+**X5. O plano da máquina (FFTW aplicado a um compilador).** A R100 mostrou que o mesmo laço varia até 45% conforme o lugar em que cai. Essa dependência da CPU nenhuma heurística fixa resolve. Proposta: `modal --tune` roda uma vez por máquina um conjunto de microbenchmarks e grava um **plano** com chave do modelo da CPU. Os microbenchmarks cobrem alinhamento de laço, fator de desenrolamento, largura SIMD, divisão por constante e as instruções que a CPU tem.
+
+A emissão consulta o plano, e o plano é uma entrada explícita do build: `--plan arquivo` dá o mesmo executável em qualquer máquina, e sem plano vale a escolha de base. A chave do F2 já tem o alvo, e CACHE-05 pede que tenha também a CPU.
+
+- **Um sinal medido a favor.** No GCC, `-march=native` deixou o produto de matrizes `ikj` mais lento (44 → 79 ms, H1). O que a máquina tem não diz sozinho qual código é melhor.
+- **Teto:** para três decisões, medir a melhor e a pior escolha em duas CPUs diferentes. Se a melhor escolha for a mesma nas duas, o plano não se paga.
+
+**X6. Layout de dados decidido pelo compilador.** Um tipo que não é exportado não tem ABI. O compilador pode reordenar campos para encolher a struct, separar campos frios dos quentes e, num array de structs percorrido campo a campo, guardar cada campo num array próprio (AoS para SoA). Isso tudo sem o programador mudar o fonte. O Modal já apaga campos que o programa nunca lê e campos lidos mas nunca escritos.
+
+**Teto medido** com uma struct de 8 campos `u64` (64 B) e um laço que soma um campo no outro:
+
+- no C, `gcc -O3`, AoS leva 194 ms e SoA 31 ms, 6,3 vezes;
+- no nativo, depois de X0, AoS leva 197,8 ms e SoA 90,7 ms, 2,2 vezes.
+
+**X6 vale a pena, mas só depois de X0**, porque antes os dois layouts empatam em cerca de 810 ms, presos à memória do quadro. Tipo nominal com ABI testada (D) continua com o layout declarado. **Risco:** `field(v, i)`, reflexão e `type.make` observam o layout. A reflexão lógica precisa ficar separada do layout físico, como META-02 já pede.
+
+**X7. A qualidade do laço no nativo.** O produto de matrizes `ikj` (H1) mostra o que falta num laço que já tem registradores. O laço de dentro, `c[i*n+j] = c[i*n+j] + x * b[k*n+j]`, tem 29 instruções por elemento no nativo:
+
+- três multiplicações de valores que não mudam no laço (`i * n` duas vezes e `k * n`);
+- três checagens de índice, duas delas iguais (a leitura e a escrita de `c[i*n+j]`);
+- uma multiplicação por 8 que caberia no modo de endereçamento;
+- seis leituras do quadro (`k`, `x`, `n`, ponteiro e tamanho de `b`, ponteiro de `c`). No x86-64 o alocador tem só 10 registradores, 6 preservados e 4 de rascunho, para cerca de 12 valores vivos no ninho.
+
+As técnicas são as clássicas: tirar do laço o que não muda (LICM), calcular uma vez o mesmo índice (E1, passo 4), checar o índice uma vez por linha em vez de uma vez por elemento (como a eliminação de checagens do HotSpot) e trocar o índice multiplicado por um ponteiro que anda. Também entram aqui os laços que gravam, contam e guardam o maior (PERF-03, [Alien, 2](#alien)), o prefetch e o software pipelining. **Decisão do dono (17/12): liberar.** `rdi` (a janela), `rsi` (o contexto), `rax` e `rcx` (rascunho dos stencils) saem da reserva num laço sem chamada. Lá ninguém usa a janela nem o contexto, e mantê-los reservados só obriga a ler e gravar o quadro, o que também aumenta o binário. Com os quatro, o alocador passa de 10 para 14 registradores no x86-64, o bastante para os cerca de 12 valores vivos do ninho de `ikj`. O desenho precisa salvar `rdi` e `rsi` antes do laço e repô-los na saída e em todo trap, porque o caminho do trap lê o contexto. Os stencils usados dentro do laço também não podem contar com `rax` e `rcx` livres.
+
+### 7.7 Controle do hardware pelo programador
+
+O Modal quer ser explícito. Os dois itens abaixo dão ao programador controle do hardware sem perder a garantia de que o programa continua o mesmo. É a parte mais nova da proposta e a que menos depende de vencer o GCC no jogo dele.
+
+**H1. Escalonamento separado do algoritmo.** O programador escreve o laço de forma simples. Ao lado, um escalonamento em comptime diz como ele roda: dividir em blocos de 64, vetorizar o laço de dentro em 8 lanes, desenrolar 4 vezes, fazer prefetch 2 voltas à frente, dividir entre ramos do garfo. O compilador **confere** que cada transformação preserva o resultado, os traps e a ordem dos efeitos, e recusa a que não preserva, mostrando o motivo. No Halide e no Exo, escalonamentos assim alcançam bibliotecas ajustadas à mão. No Modal o escalonamento seria um valor de comptime comum, com a mesma linguagem, sem DSL separada. **Ligações:** comptime (§4), garfo (§1.6, FORK-02), metaprogramação (META-01).
+
+**Teto medido.** O mesmo produto de matrizes `u64`, n × n, em três ordens escritas à mão: `ijk` (como se escreve), `ikj` (o laço de dentro anda pelas linhas) e `ikj` em blocos de 64. Os valores estão em ms:
+
+| n | Ordem | C, `gcc -O3` | C, `clang -O3` | C, `gcc -O3 -march=native` | Nativo do Modal | C do Modal, `gcc -O3` |
+|---:|---|---:|---:|---:|---:|---:|
+| 512 | `ijk` | 734 | 781 | 730 | 455 | 744 |
+| 512 | `ikj` | 44 | 69 | 79 | 233 | 59 |
+| 512 | `ikj` em blocos de 64 | 91 | 80 | 98 | | |
+| 500 | `ijk` | 80,5 | | | 163 | |
+| 500 | `ikj` | 42,2 | | | 225 | |
+
+O que a tabela mostra:
+
+1. **A melhor ordem muda com o tamanho.** Com n = 512, a linha tem 4 KB, e cada leitura de `b` na mesma coluna cai no mesmo conjunto da cache. Por isso `ijk` leva 9 vezes mais tempo com 512 do que com 500.
+2. **A melhor ordem muda com o backend.** `ikj` é 16,7 vezes melhor que `ijk` no GCC com n = 512. No nativo do Modal com n = 500, `ikj` perde para `ijk` (225 contra 163 ms), porque o laço de dentro de `ikj` lê e grava `c` com duas checagens (X7).
+3. **A heurística fixa do GCC não age.** `-floop-interchange` e o Graphite deixam `ijk` em 730 ms: o GCC não troca a ordem desse ninho, mesmo quando pedido. A vetorização também não é a causa da vantagem: sem ela, `ikj` dá 44,9 ms.
+
+**A varredura de n (17/12).** O mesmo produto, com n de 256 a 768, em ms (melhor de 3 até 520 e uma execução acima):
+
+| n | `gcc` `ijk` | `gcc` `ikj` | `gcc` em blocos | `clang` `ijk` | `clang` `ikj` | Nativo `ijk` | Nativo `ikj` |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 256 | 31 | 6 | 12 | 44 | 9 | 31 | 29 |
+| 384 | 51 | 20 | 38 | 48 | 28 | 88 | 97 |
+| 448 | 63 | 31 | 58 | 60 | 46 | 108 | 165 |
+| 496 | 83 | 42 | 82 | 81 | 65 | 156 | 243 |
+| 500 | 82 | 42 | 84 | 79 | 63 | 151 | 228 |
+| 504 | 84 | 46 | 87 | 83 | 65 | 152 | 221 |
+| 508 | 80 | 44 | 88 | 76 | 66 | 164 | 221 |
+| 512 | 737 | 46 | 94 | 761 | 67 | 358 | 261 |
+| 516 | 83 | 53 | 94 | 81 | 70 | 190 | 293 |
+| 520 | 94 | 48 | 94 | 92 | 71 | 179 | 306 |
+| 528 | 100 | 52 | 101 | 101 | 78 | 193 | 267 |
+| 576 | 140 | 69 | 140 | 139 | 99 | 238 | 429 |
+| 640 | 319 | 108 | 181 | 327 | 141 | 494 | 521 |
+| 768 | 1.164 | 246 | 303 | 1.160 | 265 | 1.357 | 927 |
+
+- **No GCC e no Clang, `ikj` vence em todos os n.** `ijk` tem picos onde as leituras de uma coluna caem sempre nos mesmos conjuntos da cache: em 512 leva 16 vezes o tempo de `ikj`, em 640 leva 3 vezes e em 768, 4,7 vezes. Os blocos de 64 nunca vencem `ikj` até 768.
+- **No nativo, a melhor ordem troca quatro vezes:** empate em 256, `ijk` de 384 a 508, `ikj` em 512, `ijk` de 516 a 640 e `ikj` em 768. Escolher a melhor em cada n soma 3.330 ms, contra 3.859 com `ijk` sempre e 4.208 com `ikj` sempre: 1,16 vez sobre a melhor escolha fixa.
+- **Saber n ao compilar não muda nada.** Com `n` constante no fonte, o `gcc -O3` dá os mesmos tempos que com `n` lido na execução, em 256, 500 e 512, nas duas ordens. O que vale é a ordem escolhida, não o valor de `n`. É o dado que orienta §8.
+
+Isso é o argumento de H1 e de X5 juntos: a ordem certa depende do tamanho, da máquina e do backend, e só uma medida no alvo acha a ordem. Um escalonamento escrito pelo programador, conferido pelo compilador e escolhido por medida, vence a heurística que não dispara. **Falta:** o mesmo produto escrito em Modal com o escalonamento como dado de comptime, quando X7 deixar o laço de dentro bom.
+
+**H2. Vetorização garantida.** Hoje o SIMD aparece quando o otimizador reconhece a forma (`vector.c`, R99). Uma construção explícita, por exemplo `for lanes x: xs`, **obriga** a vetorizar. Quando não consegue, dá erro de compilação com o motivo: dependência entre voltas, chamada que não tem versão em lanes ou sobreposição possível. É o contrato do ISPC, com a diferença de que a sobreposição pode ser provada pela posse e não só testada antes do laço. **Teto:** os mesmos laços de PERF-03, escritos à mão com intrínsecos no C, contra o `gcc -O3`. **Um cuidado medido:** a multiplicação `u64` não tem instrução vetorial no AVX2. O `ikj` do GCC é escalar, e foi o código escalar dele que venceu.
+
+### 7.8 O que não fazer
+
+- **Ordem de funções e de ramos por perfil:** medido sem ganho até 1,2 MB (R94). Não volta sem um programa que mostre o contrário.
+- **JIT, checkpoint e interpretador especializado:** não resolvem custo que o Modal tenha ([Decisão proposta](#decisão-proposta)). O assentamento de §8 não é JIT: não põe compilador nem IR no processo.
+- **Trocar a MIR por um grafo de nós:** o V8 fez o caminho oposto.
+- **Multiplicar ganhos de artigos:** cada número de §7.3 vale para a carga dos autores. Só o teto medido aqui decide.
+- **Perder a reprodutibilidade:** o plano da máquina (X5) e os fragmentos compartilhados (E6) são entradas explícitas do build. Sem eles, o executável é o de base, byte a byte.
+- **Medir a compilação só com `big`:** metade do que ele emite é descartado, e o `main` sozinho pesa como milhares de funções. Toda decisão de §7.4 precisa de `reached`, `bigx` e `examples/run` ao lado. O `specs` de `bench.sh` precisa ser refeito antes.
+- **`restrict` e checagem de índice apagada no C como ganho:** medidos sem efeito no `gcc -O3` e no `clang -O3` (X1).
+
+### 7.9 Ordem proposta
+
+| Ordem | Item | Por que nesta posição | Teto medido ou custo de medir |
+|---:|---|---|---|
+| 1 | **X0**, registradores nos corpos inline | Maior ganho medido da seção, com correção local | De 4,1 a 8,9 vezes nos laços inline em função que chama |
+| 2 | **E9**, fold que enxerga o código morto, no mesmo passe | Medido com protótipo: corrige o fold depois do inline e é base de X2 | `big` vira constante (build de 259 para 162 ms, ELF de 687 KB para 250 B); exemplos com 2,0% menos código |
+| 3 | **E8**, emitir só o que sobra | Tira trabalho jogado fora sem mudar um byte do ELF | 14% em `big`, 8% em `reached` e 6% nos exemplos; com E9, `big` já não descarta quase nada |
+| 4 | **X1 pela página de guarda** e PERF-08 + PERF-09 | Decidido pelo dono: a pilha observada pelo hardware e por provas, não por checagem em cada chamada (PERF-13) | `fib` de 17,8 para 0,6 ms no `gcc`, sem mudar o que o programa imprime |
+| 5 | **E1**, passos 1 a 3 (portão, lista de trabalho, falhas lembradas) | O otimizador gasta quase tudo em funções em que nada muda | 4,6% dos exemplos só nas dobras que falham; o resto falta medir |
+| 6 | **X7**, qualidade do laço, com `rdi`, `rsi`, `rax` e `rcx` liberados nos laços sem chamada | Decidido pelo dono; depois de X0, é o que separa o nativo do GCC | `ikj`: 29 instruções por elemento contra cerca de 8; de 10 para 14 registradores |
+| 7 | **E5 + E4 + E10**, vivacidade, SSA e fatos de constante | Segundo maior custo por função | E5: 0,72 µs por função de um bloco em `reached`; E10: de 3,5% a 5,5% nos programas grandes e 18,6% em `bigx` |
+| 8 | **X3, X6, X2** | Convenção por função, layout e especialização | X3: 1,55 vez no `fib`; X6: 2,2 vezes depois de X0 |
+| 9 | **H1, H2** e o assentamento (§8) | A aposta maior; depende de X7, PERF-03 e comptime | A melhor ordem muda com o tamanho e o backend; 3,6 vezes no GCC e 1,16 vez no nativo, escolhendo por n |
+| 10 | **X4, X5** | Ferramentas offline e o plano da máquina | Tempos a medir |
+| 11 | **L1, L2, E6, E7, L3** e o layout estável (§8.5) | O link custa de 1,5% a 6%; o resto depende de CACHE-05 e EXP-02 | |
+| — | **E2, E3** | Medidos abaixo do critério: E2 cobre 30% da geração nos exemplos, E3 cerca de 2% do build | Descem; E2 vira a emissão em dois níveis de §8.4 |
+
+**Meta de compilação proposta, para discutir.** Uma função pequena custa hoje cerca de 2,0 µs de otimização, 1,05 µs de alocação e 0,73 µs de bytes, mais o lowering. A meta é que E8, E1 e E5 levem essa soma para menos de 1 µs. Com E9, o `main` de `big` também some: o protótipo já levou o build de `big` de 259 para 162 ms. Com E8 e E1, o total cairia para perto de 100 ms antes de qualquer paralelismo. **Meta de execução:** X0 é a primeira, porque é medida e local. Depois dela, a pergunta de X1 tem resposta parcial: o Modal passa o `gcc -O3` do C equivalente onde a ficha de efeitos e o programa inteiro valem, como no `fib` e no `pure`, com a pilha observada pela página de guarda (X1). Nos laços simples, o teto é o GCC, e X7 é o caminho.
+
+
+## 8. Pesquisa: assentamento, um tempo de execução entre o AOT e o JIT
+
+O pedido do dono (17/12/2026) foi um conceito próprio para três coisas: uma execução além do JIT e do AOT (melhor em recursos, custo e desempenho), uma emissão nova e um linker muito eficiente. Esta seção é pesquisa: nada nela está implementado. Cada proposta traz o teto que já foi medido no Modal, o que falta medir e quando desistir.
+
+### 8.1 O que os números de §7 dizem sobre o problema
+
+1. **Especializar valores quase não rende.** O JIT clássico ganha porque vê os valores na execução e compila para eles. No produto de matrizes, o `gcc -O3` com `n` constante no fonte dá o mesmo tempo que com `n` lido na execução, em 256, 500 e 512, nas duas ordens (H1). O que rende de 3,6 a 16 vezes é **a decisão**, isto é, a ordem dos laços. E a melhor ordem muda com o tamanho, a máquina e o backend.
+2. **O que o Modal sabe, o JIT precisa adivinhar.** A ficha de efeitos prova a pureza, a posse prova a falta de alias e a checagem prova os limites. Um JIT especula esses fatos e desotimiza quando erra. Onde o GCC recebeu a prova de pureza, o `fib` caiu de 17,8 para 0,6 ms (X1).
+3. **Emitir é barato quando não se decide nada.** O caminho de stencils do Modal (`MODAL_REGS=0`) emite `reached` a 0,45 µs por função, com código 2,1 vezes maior. O caminho com registradores custa cerca de 2,8 µs por função só de alocação e bytes, medido na sonda. Copiar e remendar é rápido. O que custa é decidir registradores e otimizar.
+4. **O link já é pequeno.** Ele custa de 1,5% a 6% do build (§7.5). O ganho do link está na edição e na entrega, não no build frio.
+
+Daí a tese desta seção: **o binário leva decisões já provadas e escolhe entre elas medindo, em vez de levar um compilador para descobrir fatos que o Modal já sabe.**
+
+### 8.2 O que existe e o que falta em cada um
+
+| Sistema | O que faz | Número publicado | O que falta para o Modal |
+|---|---|---|---|
+| Dynamo (HP, PLDI 2000) | Reotimiza o código nativo enquanto ele roda, sem fonte nem compilador | Binários `-O` chegam perto do `-O4` sem Dynamo; no pior caso, quase empata | Acha os traços quentes interpretando o binário; não tem nenhum fato provado |
+| HotSpot, V8 (JIT em níveis) | Interpreta, perfila, compila o que é quente e desotimiza quando a suposição falha | | Compilador e IR no processo, aquecimento a cada execução, páginas graváveis e executáveis |
+| ART (Android 7 em diante) | JIT com perfil; compila AOT o código quente com o aparelho parado; perfis da nuvem e perfis de base na instalação | Perfis de base: cerca de 30% mais rápido desde a primeira execução (número do Google) | O perfil diz o que é quente, não qual versão é melhor nesta máquina |
+| HHVM Jump-Start (CGO 2021) | Servidores de uma fase da implantação perfilam e passam o perfil aos outros | −54,9% de capacidade perdida no aquecimento e +5,4% em regime | Perfil de JIT, preso a uma frota; sem prova de equivalência |
+| Leyden (JEP 483 e 515, JDK 24 e 25) | Uma execução de treino grava classes ligadas e perfis de método num cache AOT | | Também perfil, não decisão; o JIT continua no processo |
+| BOLT, Propeller | Reorganizam o binário pronto com perfil amostrado | BOLT: de 2% a 6% em binários do Google e até 15% no Clang; Propeller: de 30% a 70% menos memória que o BOLT | Só layout; o Modal mediu layout por perfil sem ganho até 1,2 MB (R94) |
+| OCOLOS (MICRO 2022) | O BOLT aplicado ao processo que roda, sem reiniciar | Até 1,41 vez no MySQL e 2,2 vezes no Verilator | Troca código vivo num programa multithread; de novo, só layout |
+| Cópia e remendo (Xu e Kjolstad, OOPSLA 2021); JIT do CPython 3.13 | Stencils binários prontos, copiados e remendados | No WebAssembly, código de 39% a 63% mais rápido que o do Liftoff | O Modal já emite assim; falta usar isso na execução |
+| ATLAS, FFTW | Medem versões do mesmo núcleo na máquina e guardam a melhor | O ATLAS iguala ou passa o BLAS do fabricante em quase todos os casos | Vale para uma biblioteca só; o planejador é escrito à mão para o domínio |
+| Unison | Código endereçado pelo hash da definição, com um cache que nunca invalida | | O hash não chega ao código de máquina; o Modal já tem o F2 |
+| Zig (remendo no lugar), Wild, mold | Linker junto ao compilador, que remenda só a declaração mudada; linkers paralelos | Zig: compilação incremental em milissegundos no x86-64 Linux | Os endereços dependem da história das edições; o Wild ainda não tem o modo incremental |
+
+O vazio é este: **nenhum combina versões provadas equivalentes, escolha medida na máquina e um resultado que volta ao build como entrada explícita.** ATLAS e FFTW fazem a segunda parte, mas para um domínio só. Jump-Start e Leyden fazem a terceira, mas com perfis. Nenhum faz a primeira, porque nenhum desses compiladores tem uma ficha de efeitos e uma posse para provar a equivalência.
+
+### 8.3 O conceito: assentamento
+
+**Assentamento** é um terceiro tempo, entre o build e a execução normal.
+
+1. O build (AOT) gera, para cada núcleo quente, algumas versões que ele **prova** equivalentes.
+2. Na máquina e com os tamanhos reais, o programa mede essas versões com trabalho útil e **assenta** na melhor.
+3. A escolha volta ao cache como produto. No build seguinte, a vencedora é a única versão emitida.
+
+São cinco peças.
+
+**A1. Versões provadas, não especulação.** O compilador gera de 2 a 4 versões de um laço quente. Elas variam a ordem dos laços (H1), a largura SIMD (H2), os blocos, o desenrolamento ou a convenção de chamada (X3). Cada versão passa pela mesma prova de H1: mesmo resultado, mesmos traps e mesma ordem de efeitos. Por isso qualquer uma pode ser escolhida a qualquer momento, sem guarda de valor e sem desotimização. Um JIT não pode fazer isso: ele especula porque não tem a prova.
+
+**A2. Medir com trabalho útil.** Nas primeiras chamadas de cada classe de tamanho (por exemplo, a potência de 2 do tamanho dos arrays), o seletor roda uma versão diferente a cada chamada, sobre os dados de verdade, e mede o tempo. Como as versões são equivalentes, o resultado vale: a exploração não joga trabalho fora. Ela só gasta, uma vez, o tempo a mais da versão lenta.
+
+Depois da escolha, o seletor grava o endereço da melhor versão numa tabela e deixa a tabela só de leitura (`mprotect`). Nenhuma página é gravável e executável ao mesmo tempo: o programa não gera código, só escolhe um ponteiro.
+
+**A3. Fatos de fase.** O Modal é explícito. Um valor marcado como fixo depois da inicialização (por exemplo, a configuração lida na partida) pode virar um buraco de stencil, preenchido uma vez no assentamento por cópia e remendo. É o único ponto em que se gera código na execução, e é opcional. A marcação é desenho de linguagem e é do dono. **O dado de H1 manda medir antes:** no GCC, `n` constante não rendeu nada. A3 fica para quando houver um programa em que um valor fixo renda.
+
+**A4. Colheita.** A escolha, a classe de tamanho e o modelo da CPU voltam ao cache F2 como produto, com a chave da função. No build seguinte com o mesmo plano (`--plan`, X5), o compilador emite só a vencedora, sem seletor. É o que fazem o Jump-Start e os perfis da nuvem do ART, com duas diferenças:
+
+- o que viaja é uma decisão, não um perfil;
+- a decisão é uma entrada explícita do build, então o executável é reproduzível.
+
+Para passar a escolha entre máquinas, a colheita depende de CACHE-05 (E6).
+
+**A5. A pilha pelo hardware.** A página de guarda de X1 faz parte do assentamento. Sem checagem em cada chamada, as versões ficam puras para o compilador e para a junção de chamadas.
+
+**Comparação com o que existe.**
+
+| | JIT | AOT (`-O3`) | AOT com PGO | Assentamento |
+|---|---|---|---|---|
+| Compilador no processo | Sim | Não | Não | Não (A3 é cópia e remendo, e opcional) |
+| Aquecimento | A cada execução | Nenhum | Nenhum | Primeiras chamadas de cada classe de tamanho; nenhum depois da colheita |
+| Conhece a máquina | Sim | Não | Só a do treino | Sim, medindo |
+| Conhece os tamanhos reais | Sim | Não | Os do treino | Sim, por classe |
+| Desotimização | Sim | Não | Não | Não: as versões são provadas |
+| Páginas graváveis e executáveis | Sim | Não | Não | Não, sem A3 |
+| Mesmo executável a cada build | Não | Sim | Só com o mesmo perfil | Sim, com o mesmo plano |
+| Custo em tamanho | O código do compilador | | | De 2 a 4 versões, só dos núcleos quentes |
+
+**Teto, pelo que já foi medido.**
+
+- **No nativo,** a varredura de H1 dá 1,16 vez sobre a melhor ordem fixa e 1,26 vez sobre a pior.
+- **No GCC,** um programa escrito em `ijk` e assentado em `ikj` cai de 3.111 para 853 ms na soma da varredura, 3,6 vezes. É o ganho de escolher a ordem que a heurística do GCC não escolhe: `-floop-interchange` não age nesse ninho.
+
+**Desistir se:** em programas além do produto de matrizes, a melhor versão for a mesma em todas as máquinas e tamanhos medidos (então basta escolher no build), ou se a exploração custar mais de 1% da execução típica.
+
+### 8.4 Emissão em dois níveis, decidida pela colheita
+
+Hoje o programa inteiro passa pelo caminho completo (otimizador, alocador e bytes) ou inteiro pelo caminho de stencils (`MODAL_REGS`). A colheita (A4) diz quais funções rodam. **Proposta:** o build usa o caminho completo só nas funções quentes e nas que o inline consome, e o de stencils no resto.
+
+**Medido em `reached` (54.001 funções, na sonda):**
+
+- **Caminho de stencils:** 24,5 ms de emissão (0,45 µs por função), com 5,4 MB de código.
+- **Caminho com registradores:** cerca de 153 ms de alocação e bytes, com 2,6 MB.
+
+Num programa com 90% das funções frias, a emissão cairia perto de 5 vezes. O código frio fica maior, mas fora do caminho quente. É o nível em camadas do JIT (Sparkplug, Liftoff, TPDE) levado para o build. A diferença é que a decisão vem da execução medida, e não da primeira chamada.
+
+**Riscos:** os dois caminhos precisam dar a mesma saída, os mesmos traps e o mesmo `panic.stack`, e o fuzz diferencial com `MODAL_REGS` já confere isso. Um programa sem colheita usa o caminho completo, como hoje. **Desistir se:** o código frio maior custar mais em cache de instruções do que a emissão economiza, medido nos exemplos e em `reached`.
+
+### 8.5 Link: layout estável por conteúdo
+
+O F2 já dá a cada função um produto com chave de conteúdo. **Proposta:** o lugar de cada função no executável sai do hash dela e do tamanho, em faixas por classe de tamanho, como um alocador de pares sobre o segmento de texto. Uma função que não mudou fica no mesmo endereço de um build para o outro. Com isso:
+
+- **O link incremental vira escrever só os fragmentos que mudaram,** mais remendar as chamadas para os que mudaram de faixa. É o L2 sem folga por função: a folga é a da faixa.
+- **A entrega fica pequena:** a diferença entre dois executáveis é proporcional às funções editadas, porque o resto não se move.
+- **O ICF sai de graça:** dois fragmentos com o mesmo hash são o mesmo.
+
+O Zig também remenda no lugar, mas aloca na ordem em que as declarações chegam. Aqui o endereço não depende da história das edições: dois builds do mesmo fonte dão o mesmo arquivo. O preço é o espaço vazio nas faixas. Por isso o build de distribuição continua sem faixas, compacto, como hoje.
+
+**Teto a medir:** nas 934 edições da prova de cache (R75), a fração das funções cujo endereço ficaria igual e o tamanho da diferença entre os executáveis. **Desistir se:** o espaço vazio passar de 30% do texto, ou se mais de 10% das chamadas precisarem de remendo numa edição de corpo.
+
+### 8.6 Experimentos, em ordem
+
+| Ordem | Experimento | O que mede | Desistir se |
+|---:|---|---|---|
+| 1 | Pilha por página de guarda no C e no nativo (X1, PERF-13) | O tempo de `fib`, `pure`, hanoi e Ackermann; a mensagem e o status em todos os testes de `panic.stack` | A mensagem não nomear a função em algum alvo |
+| 2 | Seletor de versões, escrito à mão, no produto de matrizes nativo (A1 e A2, EXP-13) | O tempo da varredura de H1 com o seletor, contra a melhor escolha em cada n | O seletor ficar mais de 5% acima dessa escolha, ou custar mais de 1% |
+| 3 | Colheita como produto do F2 (A4, EXP-13) | Se o build seguinte emite só a vencedora, e se o ELF é igual com o mesmo plano | O plano não ser reproduzível entre duas máquinas iguais |
+| 4 | Emissão em dois níveis (§8.4, EXP-14) | A emissão e a execução de `reached` e dos exemplos com 90% das funções frias | O código frio maior custar mais do que a emissão economiza |
+| 5 | Layout estável por conteúdo (§8.5, EXP-15) | Os endereços iguais e a diferença em bytes nas 934 edições | Espaço vazio acima de 30% |
+| 6 | Fatos de fase (A3) | Um programa real com um valor fixo na partida | Nenhum programa render mais de 10% |
+
+### 8.7 O que este conceito não é
+
+- **Não é JIT:** não há compilador, IR nem desotimização no processo. Só A3 escreve código, e A3 é opcional.
+- **Não é PGO:** o perfil não muda o que o compilador acha provável. O que volta ao build é a escolha entre versões já provadas, e o build com plano é reproduzível.
+- **Não é ajuste automático de biblioteca:** vale para qualquer laço do programa que um escalonamento de H1 descreva, e não só para BLAS ou FFT.
 
 ## Referências diretas do código do Modal
 
@@ -2914,6 +3964,28 @@ Uma consulta desse tipo precisa separar valor semântico de testemunhas que se d
 Implemente em C com ID estável por consulta, fingerprint de saída e ranges em um vetor de leituras. Detecte ciclo de consulta onde a reentrada ocorreria, com política para assinatura e para valor. Um grafo pequeno e instrumentado já permite comparar granularidade e retenção sem adotar toda a infraestrutura de outro compilador.
 
 O roteiro mínimo compara três edições, trivia, corpo privado e alteração do alcance de uma condição de comptime. Para cada uma, preveja quais consultas podem permanecer válidas e confira as previsões com build frio. Registre o primeiro motivo de invalidação e a memória retida depois de repetir a edição.
+
+#### Alien
+
+O dono trouxe do Alien sete ideias, em ordem de valor para o Modal: cinco para o otimizador e o compilador, e duas para o garfo. Nenhuma está implementada. Cada uma diz abaixo o que o Modal já tem, o que falta e o que medir antes.
+
+**1. Inline de um nível da recursão (self-recursive peel).** A função que chama a si mesma recebe, no lugar de uma das chamadas, uma cópia do próprio corpo, uma vez só. Em `fib`, metade das chamadas some. A R100 deixou registrado que, depois dos argumentos em registrador, o resto da distância para o `gcc` em `fib` é exatamente esse inline. O limite de tamanho é o da R94: corpo de até 32 instruções, e um nível só, para o código crescer no máximo uma vez por função. **Cuidado com `panic.stack` (R78):** cada quadro real passa a cobrir dois níveis e fica maior, e a parada antes do estouro precisa contar com o quadro novo, com a mesma mensagem em todo backend. **Medir:** `fib`, Ackermann e hanoi contra o `gcc -O2`, o tamanho do ELF dos exemplos e o tempo de compilação no programa de 16.384 funções. Liga-se a PERF-07, em que o GCC apaga a recursão por saber que a função é pura.
+
+**2. SIMD em laços que gravam, contam ou guardam o maior.** O [vector.c](../src/v2/compiler/backend/native/vector.c) hoje só reconhece laços que somam (`for x: xs { s = s + x }`). A R100 mediu o teto: até 3,8 vezes em `map` e 2,7 em `count`. PERF-03 já lista esses laços como escalares. O que o Alien acrescenta é o teste antes do laço: se o array que recebe (`ys[i] = f(x)`) e o que é lido se sobrepõem em parte, o laço roda no caminho escalar; se são o mesmo array no mesmo índice, ou se não se tocam, roda o vetorial. No Modal o teste é preciso em `map`, porque duas vistas recebidas como parâmetro podem apontar para a mesma memória. Em `count` e no maior não há gravação, e o teste não é necessário. **Medir:** os dois caminhos, um par de vistas que se sobrepõem por um elemento (o que deve cair no escalar e dar o mesmo resultado), e o custo do teste num array de 4 elementos.
+
+**3. Eliminar chamadas puras repetidas (CSE).** Duas chamadas iguais com os mesmos argumentos viram uma. A ficha de efeitos (C1, C4) já diz se a função imprime, para ou escreve; falta o otimizador da MIR usá-la. Para valer, a ficha precisa responder a mais duas perguntas: se a função lê memória que pode mudar entre as duas chamadas (uma variável do módulo, um ponteiro) e se ela aloca, porque cada alocação devolve outro endereço. Uma chamada que pode parar pode ser apagada na segunda vez: se a primeira voltou, a segunda voltaria igual. **Ainda sem medida.** Antes de escrever o passo, contar nos exemplos e no Euler quantas chamadas repetidas a regra pegaria.
+
+**4. Reuso no lugar (`!T` e FBIP).** Um valor com dono único é atualizado sem cópia: quem o consome escreve na mesma memória o valor novo. É um dos fatos de posse que a [§2.6](#fatos-que-a-linearidade-dá-e-o-ganho-que-cada-um-pode-trazer-etapa-f-e-desempenho) e o item 8 de «Desempenho» já esperavam. Combina com MEM-04 (atualização no lugar, último uso sem cópia), mas depende das decisões do dono em MEM-01 (quando uma vista é invalidada) e MEM-03 (donos afins ou obrigações lineares). Fica parado até lá.
+
+**5. Geração de código em paralelo.** Blocos fixos de funções, cada um gerado por um trabalhador, e a junção sempre na mesma ordem, com saída idêntica byte a byte qualquer que seja o número de trabalhadores. É um bom desenho para EXP-02: o tamanho do bloco não depende do número de threads, e a posição de cada bloco no arquivo sai de uma soma prefixada dos tamanhos. **Antes:** separar o estado global do compilador (tabelas de nomes, arena, contadores) do que cada trabalhador escreve, e só depois medir. **Medir:** igualdade de bytes com 1, 2 e 4 trabalhadores, pico de memória e o ganho no programa de 16.384 funções.
+
+**Para o garfo e os green actors:**
+
+**6. Empréstimo no par-let.** No Alien, os ramos de um `par-let` leem o valor de fora, mas não podem consumi-lo, alterá-lo nem devolver o empréstimo (deixá-lo escapar no resultado do ramo). O Modal já prova a parte da leitura (G1). As outras três regras são a base de FORK-02 (escrita em partes provadamente separadas, que é a exceção controlada a «não alterar») e de FORK-03 (o executor pode publicar o resultado de um ramo sem conferir se ele aponta para o quadro do pai). O diagnóstico deve mostrar o ramo e a operação proibida.
+
+**7. Cópia das capturas.** No modo `--acr` do Alien, cada ramo lê uma cópia privada do que captura. O Modal não precisa copiar: ele prova que os ramos só leem e a junção garante que o valor de fora vive até o fim de todos os ramos, então o executor de FORK-03 pode passar o mesmo endereço a cada ramo. **A exceção a conferir:** um valor na pilha do pai, se a política de pilha de RT-01 deixar a pilha mudar de lugar durante a junção. Nesse caso o valor precisa estar fora dela antes de repartir. **Medir:** a memória e o tempo de um garfo com capturas grandes, com e sem cópia.
+
+**Ordem proposta:** o peel (1) e o SIMD com teste de sobreposição (2) primeiro, porque já têm teto medido e não dependem do dono. O CSE (3) só depois da contagem. O reuso (4) espera MEM-01 e MEM-03. A geração em paralelo (5) espera a separação do estado global. As regras do garfo (6, 7) entram com FORK-02 e FORK-03.
 
 [a-ante1]: https://antelang.org/docs/language/#effect-handlers
 [a-ante2]: https://github.com/jfecher/ante/blob/ab9583cba3175030ae0d5750cf6f2d6195de0e70/src/mir/pipeline.rs#L17-L74
