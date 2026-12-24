@@ -538,7 +538,7 @@ rendeu 0,5 ms: medido e não adotado. A entrada do programa é vazia, porque a d
 
 ## 8. Decisões do dono
 
-Em 23/12/2026:
+Em 23 e 24/12/2026:
 
 - **Guardar o resultado das obras** (passo 6): sim. Troca o mecanismo do cache incremental do estudo.
 - **O corte como o modo de rodar**: sim. `--run` gera código de máquina na memória, `--backend c --run` vai pelo
@@ -560,6 +560,12 @@ Em 23/12/2026:
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
   Feito, menos o índice: ele só serve a edições fora do corpo de uma função, que recomeçam do zero. Ficou como passo 6e.
+- **Codificação direta no lugar do stencil** (passo 5): confirmada em 24/12. O texto da compilação
+  convergente põe a codificação direta como regra e o stencil como reserva; `docs/v3.md` §4 dizia stencils. Um stencil
+  lê e escreve na memória em posições fixas, e um para cada combinação de registradores seriam milhares. O stencil
+  fica no X1 e na divisão com sinal por uma variável. O custo da escolha: uma instrução nova em `mir.def`, que tinha
+  código sozinha pelo stencil, agora pede também o seu em `x64.c`.
+  O que vem depois está em [v3-codegen.md](v3-codegen.md).
 
 À espera:
 
@@ -567,8 +573,3 @@ Em 23/12/2026:
   número não pode ser guardado de uma edição para a outra.
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
-- **Codificação direta no lugar do stencil** (passo 5; decidido por Claude, à espera de revisão). O texto da compilação
-  convergente põe a codificação direta como regra e o stencil como reserva; `docs/v3.md` §4 dizia stencils. Um stencil
-  lê e escreve na memória em posições fixas, e um para cada combinação de registradores seriam milhares. O stencil
-  fica no X1 e na divisão com sinal por uma variável. O custo da escolha: uma instrução nova em `mir.def`, que tinha
-  código sozinha pelo stencil, agora pede também o seu em `x64.c`.

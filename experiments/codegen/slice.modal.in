@@ -1,0 +1,105 @@
+-- slice.modal.in: EXP-13 by the slice (docs/v3.md §9): the selector tries each version on a few rows of
+-- the very call it has to answer, and the better one does the rest. Nothing is kept from one call to
+-- the next, so there is no class of sizes and no table.
+--   MODE_   0 selector, 1 always ijk, 2 always ikj
+--   ROWS_   rows of each trial; TURNS_ trials of each version (the least time of each counts)
+-- Output, one line per n: n, version that did the rest, CPU ns of the product, a checksum of c, ns of the trials.
+print := import("std").io.print
+call := import("std").sys.call
+
+u64 mode = MODE_
+u64 rows = ROWS_
+u64 turns = TURNS_
+
+-- the rows from..to of c = a * b, ijk: the inner loop walks b by column (stride n).
+nil ijk(a: *[..]u64, b: *[..]u64, c: *[..]u64, n: u64, from: u64, to: u64) {
+    for i: from..to {
+        u64 ci = i * n
+        for j: 0..n-1 {
+            u64 s = 0
+            for k: 0..n-1 {
+                s = s + a[ci+k] * b[k*n+j]
+            }
+            c[ci+j] = s
+        }
+    }
+}
+
+-- the same rows, ikj: the inner loop walks b and c by row.
+nil ikj(a: *[..]u64, b: *[..]u64, c: *[..]u64, n: u64, from: u64, to: u64) {
+    for i: from..to {
+        u64 ci = i * n
+        for j: 0..n-1 {
+            c[ci+j] = 0
+        }
+        for k: 0..n-1 {
+            x := a[ci+k]
+            u64 bk = k * n
+            for j: 0..n-1 {
+                c[ci+j] = c[ci+j] + x * b[bk+j]
+            }
+        }
+    }
+}
+
+nil run(v: u64, a: *[..]u64, b: *[..]u64, c: *[..]u64, n: u64, from: u64, to: u64) {
+    if v {
+        0: ijk(a, b, c, n, from, to)
+        _: ikj(a, b, c, n, from, to)
+    }
+}
+
+u64 now() {
+    [2]u64 ts
+    call(228, 2, &ts)
+    return ts[0] * 1000000000 + ts[1]
+}
+
+main(): u8 {
+    [20]u64 sizes
+    sizes[0] = 256; sizes[1] = 384; sizes[2] = 448; sizes[3] = 496; sizes[4] = 500
+    sizes[5] = 504; sizes[6] = 508; sizes[7] = 512; sizes[8] = 516; sizes[9] = 520
+    sizes[10] = 528; sizes[11] = 576; sizes[12] = 640; sizes[13] = 768
+    for ix: 0..13 {
+        u64 n = sizes[ix]
+        u64 nn = n * n
+        [nn]u64 a
+        [nn]u64 b
+        [nn]u64 c
+        for i: 0..nn-1 {
+            a[i] = i - i / 7 * 7 + 1
+            b[i] = i - i / 5 * 5 + 1
+            c[i] = 1
+        }
+        u64 v = 0
+        u64 done = 0
+        u64 tried = 0
+        u64 t0 = now()
+        if mode {
+            1: v = 0
+            2: v = 1
+            _: {
+                [2]u64 least
+                least[0] = 1000000000000
+                least[1] = 1000000000000
+                for t: 1..turns {
+                    for w: 0..1 {
+                        u64 s0 = now()
+                        run(w, a, b, c, n, done, done + rows - 1)
+                        u64 took = now() - s0
+                        done = done + rows
+                        if took < least[w] { least[w] = took }
+                    }
+                }
+                if least[1] < least[0] { v = 1 }
+                tried = now() - t0
+            }
+        }
+        run(v, a, b, c, n, done, n - 1)
+        u64 dt = now() - t0
+        u64 sum = 0
+        for i: 0..nn-1 { sum = sum + c[i] }
+        print(n, v, dt, sum, tried)
+    }
+    return 0
+}
