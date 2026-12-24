@@ -1,0 +1,33 @@
+-- An error is its name. What a module holds of type error is a variable, or a value, as any other: nil
+-- until it is given one, and printed as the error it holds.
+print := import("std").io.print
+panic := import("std").panic
+
+bad: error
+worse: error
+error last
+error first = bad
+fixed: error = worse
+
+fails(a: u64): u64, error {
+    if a == 1 { return bad }
+    if a == 2 { return worse }
+    if a == 3 { return fixed }
+    return 100 / (a - 4)
+}
+
+keep(a: u64): u64 {
+    x, e := fails(a)
+    if e != nil { last = e }
+    return e.(nil: x, bad: 1000, worse: 2000, panic.division: 3000, _: 4000)
+}
+
+main() {
+    print(last, first, fixed)
+    print(last == nil, first == bad, fixed == worse, first == fixed)
+    for a: 1..6 {
+        print(a, keep(a), last)
+    }
+    first = last
+    print(first, first == panic.division, first == bad)
+}

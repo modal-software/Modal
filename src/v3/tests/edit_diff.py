@@ -208,7 +208,8 @@ class Made:
             return [f'u64 {to}r = {given}', f'{to} := r{i}(&{to}r, 3) + {to}r']
         if k == 's':
             return [f'pair {to}q = pair{{ a: {given}, b: 4 }}', f'{to} := s{i}({to}q, 5) + {to}q.a']
-        return [f'{to}x, {to}e := {k}{i}({given})', f'{to} := {to}e.(nil: {to}x, _: 99)']
+        said = [f'print("came", {to}e)'] if self.rng.random() < 0.4 else []
+        return [f'{to}x, {to}e := {k}{i}({given})', *said, f'{to} := {to}e.(nil: {to}x, _: 99)']
 
     def body(self, i):
         rng, k = self.rng, self.kinds[i]

@@ -276,6 +276,9 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
         case MIR_bss:
             R[i->d] = (int64_t)(uintptr_t)(vm->bss + i->k);
             break;
+        case MIR_err_name:
+            R[i->d] = (int64_t)(uintptr_t)&mir_error(vm->errors, p->nerrors, (uint64_t)A)->name;
+            break;
         case MIR_arg:
             if (npend < 64)
             {
@@ -535,7 +538,13 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
     vm->max_steps = max_steps;
     vm->max_depth = max_depth;
     size_t data = (p->data_len + 15u) & ~15u, bss = (p->bss_len + 15u) & ~15u;
-    vm->mem_len = data + bss + stack_bytes + VM_PAD;
+    size_t names = p->nerrors * sizeof(MirError);
+    for (uint32_t i = 0; i < p->nerrors; i++)
+    {
+        names += p->errors[i].len;
+    }
+    names = (names + 15u) & ~(size_t)15;
+    vm->mem_len = data + bss + names + stack_bytes + VM_PAD;
     vm->mem = region_zalloc(r, vm->mem_len, 16);
     vm->data = vm->mem;
     if (p->data_init)
@@ -543,7 +552,15 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
         memcpy(vm->data, p->data, p->data_init);
     }
     vm->bss = vm->mem + data;
-    vm->stack = vm->mem + data + bss;
+    vm->errors = (MirError *)(void *)(vm->bss + bss); // (in its memory, as it reads them)
+    uint8_t *text = (uint8_t *)(vm->errors + p->nerrors);
+    for (uint32_t i = 0; i < p->nerrors; i++)
+    {
+        const MirError *e = &p->errors[i];
+        vm->errors[i] = (MirError){e->number, memcpy(text, e->name, e->len), e->len};
+        text += e->len;
+    }
+    vm->stack = vm->bss + bss + names;
     vm->sp = vm->stack;
     vm->frames_cap = max_depth < (1u << 20) ? max_depth + 2 : (1u << 20);
     vm->frames = region_alloc(r, sizeof(Frame) * (size_t)vm->frames_cap, 8);

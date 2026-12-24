@@ -69,14 +69,7 @@ int typed_fn_fails(Sym *fn);           // the result says `, error`
 int typed_fn_nil(Sym *fn);             // the result says `, nil`
 int typed_fn_returns(const Typed *t, const Sym *fn); // nothing it reaches stops, or fills the stack
 uint64_t typed_fork_message(const Typed *t); // how much of a failed branch's message a fork keeps (UINT64_MAX: all)
-uint64_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name: unique, never 0
-// Every error the program declares, one after the other (NULL: there are no more): what `print(e)`
-// chooses a name from.
-typedef struct
-{
-    uint32_t unit, sym;
-} TypedErrors;
-Sym *typed_next_error(const Typed *t, TypedErrors *at);
+uint32_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name (module.h)
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);
 
 // A name read where a side of a union is open (an arm of a match on it): 1 + the side; its field

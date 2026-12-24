@@ -48,6 +48,7 @@ struct Mod
     uint32_t domain; // the folder, an index in ModuleSet.domains
     const char *canon;
     uint32_t canon_len;
+    uint64_t name; // who it is in the program, wherever that is (module.c, place_name)
     uint64_t dev,
         ino; // the file's identity: a link to a loaded file is that unit (0: made from text)
     uint8_t is_manifest; // mod.modal
@@ -79,6 +80,14 @@ typedef struct
         *slot; // 1 + a position (0: empty), open addressing, a power of two at least 2x entries
     uint32_t cap;
 } PosIndex;
+
+// An error's name and its number (error_id)
+typedef struct
+{
+    const Sym *sym;
+    uint32_t number;
+    uint32_t salt; // 0: the number is that of its name; or how many times it met another's
+} ErrorName;
 
 // --audit: a member of one domain used by another (the domain that uses it)
 typedef struct
@@ -120,6 +129,9 @@ struct ModuleSet
     char cwd[PATH_MAX];
     size_t cwd_len;
     uint32_t linked; // the units below this are bound
+    ErrorName *names; // every error, by number
+    uint32_t nnames;
+    VEC(ErrorName) moved; // those whose number is not that of their names, by their address
     int errors;
     // std's face is loaded by name: see module.c
     Mod *std_face;
@@ -148,6 +160,10 @@ int modules_link(ModuleSet *ms);
 // module paths checked; NULL if std or the file was not found. The units it brings are appended to
 // ms->mods after those loaded before: the checker takes them from there.
 Mod *module_std_file(ModuleSet *ms, const char *name);
+
+// The number of an error's name: unique in the program, never 0 (nil: no error). It comes from the
+// name and the file it is written in, so what else the program has does not change it.
+uint32_t error_id(const ModuleSet *ms, const Sym *s);
 
 // ---- paths: the one place a unit's canonical name is made
 // The absolute form of `path` with `.`, `..` and repeated slashes removed (lexical).

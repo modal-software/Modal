@@ -21,7 +21,6 @@ void reads_answer(Reads *r, uint64_t v);                  // a number or a yes w
 void reads_name(Reads *r, const Mod *m, const Sym *st, const char *name, uint32_t len); // looked up, in a
                                                           // struct or in a module: what is found is a sym
 void reads_number(Reads *r, TypeId t);                    // the number of a type was, as it is
-void reads_errors(Reads *r);                              // every error the program declares was
 void reads_place(Reads *r);                               // where the job's own text is in its file was
 
 

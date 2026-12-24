@@ -323,30 +323,9 @@ int typed_fn_returns(const Typed *t, const Sym *fn)
     return fx_returns(t->c, fn);
 }
 
-uint64_t typed_error_id(const Typed *t, const Sym *s)
+uint32_t typed_error_id(const Typed *t, const Sym *s)
 {
-    return error_id(t->c, s);
-}
-
-Sym *typed_next_error(const Typed *t, TypedErrors *at)
-{
-    if (t->reads)
-    {
-        reads_errors(t->reads);
-    }
-    for (const ModuleSet *ms = t->c->ms; at->unit < ms->mods.len; at->unit++, at->sym = 0)
-    {
-        const Resolver *r = &mod_at(ms, at->unit)->r;
-        while (at->sym < r->syms.len)
-        {
-            Sym *s = r->syms.data[at->sym++];
-            if (s->kind == SYM_CONST && !s->owner && symbol_type(t->c, s) == T_ERROR)
-            {
-                return s; // (all of them are read: none is noted by itself)
-            }
-        }
-    }
-    return NULL;
+    return error_id(t->c->ms, s);
 }
 
 int64_t typed_type_number(const Typed *t, TypeId type)

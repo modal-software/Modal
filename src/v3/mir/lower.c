@@ -245,8 +245,8 @@ typedef struct
     uint32_t msg0; // where its messages start, after the union
     uint32_t file, at; // where the function is written
     uint32_t call0;    // where the ones it calls are among the edges of a program kept open
-    uint8_t reads_error, reads_line,
-        reads_type; // the number of an error, a line, or a type is in it
+    uint8_t reads_line, reads_type; // a line, or the number of a type, is in it
+    uint8_t names_errors;           // it has an err_name
     uint32_t insts;
     const char *why; // what is not covered (NULL: all is)
 } FnLog;
@@ -324,7 +324,7 @@ struct Lw
     VEC(MirMsg) msgs;
     VEC(uint8_t) kinds; // of each stop in msgs
     uint32_t decl_file, decl_at; // where the function being lowered is written
-    uint8_t reads_error, reads_line, reads_type; // (FnLog)
+    uint8_t reads_line, reads_type, names_errors; // (FnLog)
     Region *prog; // the program's memory, when what a function owns is in another
     Fn f;
     uint32_t insts;
@@ -1041,14 +1041,6 @@ static MirMsg site_text(const Lw *w, uint32_t tok, const char *what)
 {
     const Mod *m = w->f.m;
     return (MirMsg){what, m->file, tok_at(m->unit.toks, tok)->start};
-}
-
-// The number of an error: it comes from the order in which all are declared, so what reads it depends on
-// more than the error (the function says so in its log).
-static uint32_t error_number(Lw *w, const Sym *s)
-{
-    w->reads_error = 1;
-    return typed_error_id(w->t, s);
 }
 
 // The number of a type: it comes from the order in which all the types of the program were made.
@@ -2288,9 +2280,9 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
         unsupported(w, "a name the check did not resolve");
     }
     Sym *target = typed_target(w->t, s);
-    if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
+    if (target && (target->flags & SYM_F_ERROR))
     {
-        return konst_val(w, (int64_t)error_number(w, target), T_ERROR); // an error's name
+        return konst_val(w, (int64_t)typed_error_id(w->t, target), T_ERROR); // an error's name
     }
     if (!target || (target->kind != SYM_CONST && target->kind != SYM_FIELD))
     {
@@ -3294,9 +3286,9 @@ static Val lower_selector(Lw *w, const Node *n)
         return konst_val(w, size_of(w, given), T_U64); // `T.size`: T is the type the call gave
     }
     Sym *ref = typed_ref(w->t, n);
-    if (ref && ref->kind == SYM_CONST && !ref->owner && typed_value_type(w->t, ref) == T_ERROR)
+    if (ref && (ref->flags & SYM_F_ERROR))
     {
-        return konst_val(w, (int64_t)error_number(w, ref), T_ERROR); // `util.bad`
+        return konst_val(w, (int64_t)typed_error_id(w->t, ref), T_ERROR); // `util.bad`
     }
     if (ref && (ref->kind == SYM_CONST || ref->kind == SYM_FIELD) && !ref->owner)
     {
@@ -4310,9 +4302,9 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
     if (e->kind == AST_Selector) // `panic.division`: a module's error
     {
         Sym *r = typed_ref(w->t, e);
-        if (r && r->kind == SYM_CONST && typed_value_type(w->t, r) == T_ERROR)
+        if (r && (r->flags & SYM_F_ERROR))
         {
-            *id = error_number(w, r);
+            *id = typed_error_id(w->t, r);
             return EARM_NAME;
         }
         return EARM_VALUE;
@@ -4336,9 +4328,9 @@ static ErrorArm error_arm(Lw *w, const Node *pat, uint64_t *id)
     }
     Sym *r = typed_ref(w->t, e);
     Sym *target = r ? typed_target(w->t, r) : NULL;
-    if (target && target->kind == SYM_CONST && typed_value_type(w->t, target) == T_ERROR)
+    if (target && (target->flags & SYM_F_ERROR))
     {
-        *id = error_number(w, target);
+        *id = typed_error_id(w->t, target);
         return EARM_NAME;
     }
     return EARM_VALUE;
@@ -4826,52 +4818,18 @@ static void write_text(Lw *w, const char *text, Sink sk)
     }
 }
 
-// print(e): an error's name (`nil`, `panic.index`, `bad_input`), or `error N` for one no
-// declaration names. A test per error the program declares (std's panics included), in order.
+// print(e): an error's name (`nil`, `panic.index`, `bad_input`), from the program's table of them.
 static void write_error(Lw *w, Val v, Sink sk)
 {
-    int sunk = sk.put != UINT32_MAX;
-    Label end, nil;
-    label_init(&end);
-    label_init(&nil);
-    branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, 0), 0), 0, &nil);
-    write_text(w, "nil", sk);
-    jump(w, &end);
-    place(w, &nil);
-    static const char *const panics[] = { // std/panic.modal, whether imported or not
-#define PANIC(name) "panic." #name,
-#include "v3/defs/panic.def"
-#undef PANIC
-    };
-    for (uint32_t k = 0; k < sizeof(panics) / sizeof(panics[0]); k++)
+    w->names_errors = 1;
+    uint32_t name = op_val(w, MIR_err_name, v.reg, 0, 0);
+    if (sk.put != UINT32_MAX)
     {
-        Label next;
-        label_init(&next);
-        branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, k + 1), 0), 0, &next);
-        write_text(w, panics[k], sk);
-        jump(w, &end);
-        place(w, &next);
+        emit(w, MIR_sk_str, 0, sk.out, name, sk.put);
+        return;
     }
-    TypedErrors all = {0};
-    for (Sym *o; (o = typed_next_error(w->t, &all));) // (in the order they are written)
-    {
-        uint64_t id = error_number(w, o);
-        if (id <= 7) // a panic: above
-        {
-            continue;
-        }
-        char name[96];
-        snprintf(name, sizeof(name), "%.*s", (int)o->len, o->name);
-        Label next;
-        label_init(&next);
-        branch(w, MIR_br_ifz, op_val(w, MIR_eq, v.reg, konst(w, (int64_t)id), 0), 0, &next);
-        write_text(w, name, sk);
-        jump(w, &end);
-        place(w, &next);
-    }
-    write_text(w, "error ", sk);
-    emit(w, sunk ? MIR_sk_uint : MIR_wr_uint, 0, sunk ? sk.out : v.reg, sunk ? v.reg : 0, sk.put);
-    place(w, &end);
+    uint32_t bytes = op_val(w, MIR_load, name, 0, 0);
+    emit(w, MIR_wr_str, 0, bytes, op_val(w, MIR_load, name, 0, 8), 0);
 }
 
 static void write_value(Lw *w, const Node *a, Sink sk)
@@ -6020,7 +5978,7 @@ static void begin_log(Lw *w)
     EMPTY(w->msgs), EMPTY(w->kinds), EMPTY(w->texts), EMPTY(w->globals), EMPTY(w->fix);
     EMPTY(w->fns);
     w->insts = 0;
-    w->reads_error = w->reads_line = w->reads_type = 0;
+    w->reads_line = w->reads_type = w->names_errors = 0;
     if (w->fhcap > 64) // (a table one function made wide is not cleared for each one after it)
     {
         free(w->fh);
@@ -6085,8 +6043,8 @@ static void function_lower(Lw *w, Reached *f)
         }
     }
     *log = (FnLog){.nmsgs = w->msgs.len, .ntexts = w->texts.len, .nvars = w->globals.len, .nfix = w->fix.len, .insts = w->insts};
-    log->reads_error = w->reads_error, log->reads_line = w->reads_line,
-    log->reads_type = w->reads_type;
+    log->reads_line = w->reads_line, log->reads_type = w->reads_type;
+    log->names_errors = w->names_errors;
     log->file = w->decl_file;
     log->at = w->decl_at;
     for (uint32_t k = 0; k < w->msgs.len; k++)
@@ -6323,12 +6281,12 @@ static void facts_write(const Lw *w, const LowerJobs *jobs, uint32_t n, const ch
             h = mix(mix(mix(mix(h, x->op), (uint32_t)x->d), (uint32_t)x->a), (uint32_t)x->b);
             h = named ? mix_named(w, jobs, h, f, x) : mix(h, (uint64_t)x->k);
         }
-        // `site`: a text of the program says where it is written; `error`: it has the number of one
+        // `site`: a text of the program says where it is written
         ReadsKey key = f->reads ? typed_reads_key(w->t, f->reads, f->sym) : (ReadsKey){0};
-        fprintf(out, "%016llx %016llx %016llx %s %.*s%s%s\n", (unsigned long long)h,
+        fprintf(out, "%016llx %016llx %016llx %s %.*s%s\n", (unsigned long long)h,
                 (unsigned long long)key.key, (unsigned long long)key.answers,
                 typed_mod(w->t, f->sym->unit)->unit.path, (int)f->sym->len, f->sym->name,
-                log->reads_line ? " site" : "", log->reads_error ? " error" : "");
+                log->reads_line ? " site" : "");
     }
     free(seen);
     if (out)
@@ -6393,6 +6351,7 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
         log->msg0 = nmsgs, log->call0 = ncalls;
         nmsgs += log->nmsgs, ncalls += f->ncalls;
         w->insts += log->insts;
+        w->names_errors |= log->names_errors;
         for (uint32_t k = 0; k < log->ntexts; k++)
         {
             log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
@@ -6544,6 +6503,35 @@ static int lower_init(Lw *w, const Mod *entry, MirFunc *init)
     return w->init_any != 0;
 }
 
+// The names of the program's errors, if it asks for one.
+static void errors_named(const Lw *w, MirProgram *out)
+{
+    static const char *const panics[] = {
+        "nil", // (and std/panic.modal, whether it is imported or not)
+#define PANIC(name) "panic." #name,
+#include "v3/defs/panic.def"
+#undef PANIC
+    };
+    if (!w->names_errors)
+    {
+        return;
+    }
+    uint32_t n = sizeof(panics) / sizeof(panics[0]);
+    VEC(MirError) all = {0};
+    for (uint32_t i = 0; i < n; i++)
+    {
+        VEC_PUSH(PROG, &all, ((MirError){i, (const uint8_t *)panics[i], strlen(panics[i])}));
+    }
+    for (uint32_t i = 0; i < w->ms->nnames; i++)
+    {
+        const ErrorName *e = &w->ms->names[i];
+        VEC_PUSH(PROG, &all, ((MirError){e->number, (const uint8_t *)e->sym->name, e->sym->len}));
+    }
+    VEC_PUSH(PROG, &all, ((MirError){UINT64_MAX, (const uint8_t *)"error", 5}));
+    out->errors = all.data;
+    out->nerrors = all.len;
+}
+
 int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId type, LowerCt *out,
                    const char **why)
 {
@@ -6610,7 +6598,9 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
                              w->data.data, w->data.len,
                              w->data.len,  w->bss_len,
                              w->msgs.data, w->kinds.data,
-                             w->msgs.len,  diag_where};
+                             w->msgs.len,  diag_where,
+                             NULL,         0};
+    errors_named(w, &out->prog);
     out->syms = w->fns.data;
     out->result_off = result_off;
     out->reads_line = w->reads_line, out->reads_type = w->reads_type;
@@ -6659,7 +6649,10 @@ static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *te
                         w->data.data, w->data.len,
                         w->data.len,  w->bss_len,
                         w->msgs.data, w->kinds.data,
-                        w->msgs.len,  diag_where};
+                        w->msgs.len,  diag_where,
+                        NULL,         0};
+    w->names_errors |= jobs->kept != NULL; // (what is lowered later may ask for one)
+    errors_named(w, out);
     if (stats)
     {
         *stats = (LowerStats){n, w->insts, reached, jobs->syms};

@@ -344,6 +344,163 @@ static uint32_t domain_intern(ModuleSet *ms, const char *dir, size_t len)
     return ms->domains.len - 1;
 }
 
+// ---- the numbers of the errors -----------------------------------------------------------------
+//
+// An error is its name and the file it is written in. The number a program carries for it is a hash
+// of the two, so that neither another error, nor another file, nor where the project is changes it,
+// and what was made of a function stays good. Two names may hash alike: both are hashed again,
+// until each number is of one (a few in a hundred thousand errors), and those are remembered.
+
+enum
+{
+    ERROR_STD = 1 << 30, // std's have this bit: a file of std may come when numbers were given
+    ERROR_FIRST = 16,    // (below: nil, and std's panics)
+};
+
+// A file in the program: as it is reached from the folder of the first one, which has no name.
+static uint64_t place_name(const ModuleSet *ms, const Mod *m)
+{
+    if (!m->id)
+    {
+        return 0;
+    }
+    const Domain *own = &ms->domains.data[m->domain],
+                 *root = &ms->domains.data[mod_at(ms, 0)->domain];
+    const char *base = base_name(m->canon);
+    size_t base_len = m->canon_len - (size_t)(base - m->canon);
+    if (m->in_std)
+    {
+        return sym_hash(base, base_len, 1);
+    }
+    uint32_t same = 0, up = 0; // the folders the two have in common, and those to leave
+    for (uint32_t i = 0; i <= own->dir_len && i <= root->dir_len; i++)
+    {
+        char a = i < own->dir_len ? own->dir[i] : '/', b = i < root->dir_len ? root->dir[i] : '/';
+        if (a != b)
+        {
+            break;
+        }
+        same = a == '/' ? i + 1 : same;
+    }
+    for (uint32_t i = same; i < root->dir_len; i++)
+    {
+        up += i == same || root->dir[i] == '/';
+    }
+    return sym_hash(m->canon + (same < m->canon_len ? same : 0), m->canon_len - same, 2 + up);
+}
+
+static uint32_t error_hash(const ModuleSet *ms, const Sym *s, uint32_t salt)
+{
+    const Mod *m = mod_at(ms, s->unit);
+    uint64_t h = sym_hash(s->name, s->len, m->name + salt * 0x9E3779B97F4A7C15ull);
+    return (m->in_std ? ERROR_STD : 0) | (uint32_t)(h & (ERROR_STD - 1));
+}
+
+// 1 to 7 for std's panics (std/panic.modal: `division: error`, ...), in the file's order; or 0.
+static uint32_t panic_number(const ModuleSet *ms, const Sym *s)
+{
+    static const char *const panics[] = {
+#define PANIC(name) #name,
+#include "v3/defs/panic.def"
+#undef PANIC
+    };
+    const Unit *u = &mod_at(ms, s->unit)->unit;
+    if (!mod_at(ms, s->unit)->in_std || s->owner || u->name_len != 5 ||
+        memcmp(u->name, "panic", 5) != 0)
+    {
+        return 0;
+    }
+    for (uint32_t k = 0; k < sizeof(panics) / sizeof(panics[0]); k++)
+    {
+        if (s->len == strlen(panics[k]) && memcmp(s->name, panics[k], s->len) == 0)
+        {
+            return k + 1;
+        }
+    }
+    return 0;
+}
+
+static int by_sym(const void *a, const void *b)
+{
+    uintptr_t x = (uintptr_t)((const ErrorName *)a)->sym,
+              y = (uintptr_t)((const ErrorName *)b)->sym;
+    return (x > y) - (x < y);
+}
+
+uint32_t error_id(const ModuleSet *ms, const Sym *s)
+{
+    uint32_t n = panic_number(ms, s);
+    if (!n && ms->moved.len)
+    {
+        const ErrorName *e =
+            bsearch(&(ErrorName){.sym = s}, ms->moved.data, ms->moved.len, sizeof(*e), by_sym);
+        n = e ? e->number : 0;
+    }
+    return n ? n : error_hash(ms, s, 0);
+}
+
+static int by_number(const void *a, const void *b)
+{
+    const ErrorName *x = a, *y = b;
+    return (x->number > y->number) - (x->number < y->number);
+}
+
+// Each error has a number of its own. Those of the units below `from` have theirs already.
+static void errors_apart(ModuleSet *ms, uint32_t from)
+{
+    uint32_t n = 0, again = 1;
+    for (uint32_t i = 0; i < ms->mods.len; i++)
+    {
+        n += mod_at(ms, i)->r.names.len;
+    }
+    ErrorName *all = REGION_NEW(CHECK, ErrorName, n + 1);
+    n = 0;
+    for (uint32_t i = 0; i < ms->mods.len; i++)
+    {
+        const Mod *m = mod_at(ms, i);
+        for (uint32_t k = 0; !m->broken && k < m->r.names.len; k++) // (broken: twice the same)
+        {
+            const Sym *s = m->r.names.data[k];
+            if (!panic_number(ms, s))
+            {
+                all[n++] = (ErrorName){s, error_id(ms, s), 0};
+            }
+        }
+    }
+    while (again)
+    {
+        again = 0;
+        qsort(all, n, sizeof(*all), by_number);
+        for (uint32_t i = 0, end; i < n; i = end)
+        {
+            for (end = i + 1; end < n && all[end].number == all[i].number; end++)
+            {
+            }
+            for (uint32_t k = i; (end > i + 1 || all[i].number < ERROR_FIRST) && k < end; k++)
+            {
+                if (all[k].sym->unit >= from)
+                {
+                    again = 1;
+                    all[k].number = error_hash(ms, all[k].sym, ++all[k].salt);
+                }
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        if (all[i].salt)
+        {
+            VEC_PUSH(CHECK, &ms->moved, all[i]);
+        }
+    }
+    if (ms->moved.len)
+    {
+        qsort(ms->moved.data, ms->moved.len, sizeof(ErrorName), by_sym);
+    }
+    ms->names = all;
+    ms->nnames = n;
+}
+
 // ---- loading a unit ----------------------------------------------------------------------------
 
 void modules_init(ModuleSet *ms, const char *std_dir)
@@ -380,6 +537,7 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
     size_t dir_len = base > m->canon + 1 ? (size_t)(base - m->canon) - 1 : 1;
     m->domain = domain_intern(ms, m->canon, dir_len);
     m->in_std = m->id && ms->std_dir && strcmp(ms->domains.data[m->domain].dir, ms->std_dir) == 0;
+    m->name = place_name(ms, m);
     m->is_manifest = strcmp(base, "mod.modal") == 0;
     if (m->is_manifest && !ms->domains.data[m->domain].manifest)
     {
@@ -1565,6 +1723,7 @@ int modules_link(ModuleSet *ms)
     build_load(ms);
     link_new_units(ms);
     each_expand_all(ms);
+    errors_apart(ms, 0);
     // A method whose self names a binding that is not std's type.each. (When it is, the struct is
     // made above and the method attached to it.)
     for (uint32_t i = 0; i < ms->mods.len; i++)
@@ -1609,6 +1768,7 @@ Mod *module_std_file(ModuleSet *ms, const char *name)
     if (ms->mods.len > before)
     {
         link_new_units(ms);
+        errors_apart(ms, before);
         for (uint32_t i = before; i < ms->mods.len; i++)
         {
             Mod *u = mod_at(ms, i);

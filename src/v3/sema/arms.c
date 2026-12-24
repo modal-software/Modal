@@ -413,9 +413,9 @@ static ErrorArm error_arm(Ck *c, const Node *pat, uint64_t *id)
     if (e->kind == AST_Selector) // `panic.division`: a module's error
     {
         const NodeInfo *i = ck_info(c, e, 0);
-        if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
+        if (i && i->ref && (i->ref->flags & SYM_F_ERROR))
         {
-            *id = error_id(c, i->ref);
+            *id = error_id(c->ms, i->ref);
             return EARM_NAME;
         }
         return EARM_VALUE;
@@ -439,9 +439,9 @@ static ErrorArm error_arm(Ck *c, const Node *pat, uint64_t *id)
         return EARM_VALUE_TYPE; // `text: ...`, as a union's arm names its side
     }
     const NodeInfo *i = ck_info(c, e, 0);
-    if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
+    if (i && i->ref && (i->ref->flags & SYM_F_ERROR))
     {
-        *id = error_id(c, i->ref);
+        *id = error_id(c->ms, i->ref);
         return EARM_NAME;
     }
     return EARM_VALUE;

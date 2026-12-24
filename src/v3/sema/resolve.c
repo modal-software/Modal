@@ -132,8 +132,19 @@ static Sym *value_new(Resolver *r, Sym *owner, Node *d)
     case AST_TypefnDecl: // `vec(T: type): struct { ... }`
         return sym_new(r, SYM_TYPEFN, 0, d->tok, owner, d);
     case AST_FieldDecl:
-        return sym_new(r, owner ? SYM_FIELD : SYM_CONST, (d->flags & AST_F_MUT) ? SYM_F_MUT : 0,
-                       d->tok, owner, d);
+    {
+        Sym *s = sym_new(r, owner ? SYM_FIELD : SYM_CONST, (d->flags & AST_F_MUT) ? SYM_F_MUT : 0,
+                         d->tok, owner, d);
+        const Node *type = d->FieldDecl.type;
+        if (!owner && !(d->flags & AST_F_MUT) && !d->FieldDecl.init && type &&
+            type->kind == AST_TypeName && res_tok(r, type->tok)->len == 5 &&
+            memcmp(res_chars(r, type->tok), "error", 5) == 0)
+        {
+            s->flags |= SYM_F_ERROR;
+            VEC_PUSH(CHECK, &r->names, s);
+        }
+        return s;
+    }
     case AST_TypeAlias: // `text: []u8`
         return sym_new(r, SYM_CONST, 0, d->tok, owner, d);
     case AST_Define:
@@ -634,6 +645,10 @@ int resolve_end(Resolver *r, const ResolvePiece *p, uint32_t n, const ResolvePar
     for (uint32_t i = 0; i < n; i++)
     {
         groups_add(r, &p[i].structs);
+        for (uint32_t k = 0; k < p[i].rest.names.len; k++)
+        {
+            VEC_PUSH(CHECK, &r->names, p[i].rest.names.data[k]);
+        }
     }
     for (uint32_t i = 0; i < RESOLVE_PARTS; i++)
     {

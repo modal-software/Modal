@@ -22,7 +22,7 @@ struct Reads
     VEC(NameAsked) names;
     VEC(TypeId) numbers;
     uint64_t answers;
-    int place, errors;
+    int place;
 };
 
 // ---- the list ----------------------------------------------------------------------------------
@@ -100,11 +100,6 @@ static void name_asked(Reads *r, const Scope *in, const char *name, uint32_t len
 void reads_number(Reads *r, TypeId t)
 {
     VEC_PUSH(LIST, &r->numbers, t);
-}
-
-void reads_errors(Reads *r)
-{
-    r->errors = 1;
 }
 
 void reads_place(Reads *r)
@@ -391,9 +386,9 @@ static uint64_t mix_value(Ck *c, uint64_t h, Sym *s)
     h = mix_source(h, m, s->decl, NULL);
     TypeId t = symbol_type(c, s);
     h = mix_type(c, h, t);
-    if (t == T_ERROR)
+    if (s->flags & SYM_F_ERROR)
     {
-        h = mix(h, error_id(c, s));
+        h = mix(h, error_id(c->ms, s));
     }
     TypedConst k;
     if (ct_find(c, s, &k))
@@ -475,18 +470,6 @@ static uint64_t mix_read(Ck *c, uint64_t h, const Reads *r)
     for (uint32_t i = 0; i < r->numbers.len; i++)
     {
         h = mix(h, r->numbers.data[i]);
-    }
-    for (uint32_t u = 0; r->errors && u < c->ms->mods.len; u++)
-    {
-        const Resolver *in = &mod_at(c->ms, u)->r;
-        for (uint32_t i = 0; i < in->syms.len; i++)
-        {
-            Sym *s = in->syms.data[i];
-            if (s->kind == SYM_CONST && !s->owner && symbol_type(c, s) == T_ERROR)
-            {
-                h = mix(mix_text(h, s->name, s->len), error_id(c, s));
-            }
-        }
     }
     return h;
 }

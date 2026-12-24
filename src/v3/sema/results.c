@@ -32,36 +32,6 @@ void error_goes_up(Ck *c, uint32_t at, Sym *fn)
              NULL);
 }
 
-// The number of an error's name: unique in the program, and never 0 (nil: no error). std's panics
-// (std/panic.modal: `division: error`, ...) are the numbers 1 to 7, in the order the file names
-// them; a program's own errors start at 16, so they never meet these.
-uint64_t error_id(Ck *c, const Sym *s)
-{
-    static const char *const panics[] = {
-#define PANIC(name) #name,
-#include "v3/defs/panic.def"
-#undef PANIC
-    };
-    const Mod *m = mod_at(c->ms, s->unit);
-    if (m->in_std && !s->owner)
-    {
-        const char *unit;
-        uint32_t ul;
-        unit_name_of(m->canon, &unit, &ul);
-        if (ul == 5 && memcmp(unit, "panic", 5) == 0)
-        {
-            for (unsigned k = 0; k < sizeof(panics) / sizeof(panics[0]); k++)
-            {
-                if (s->len == strlen(panics[k]) && memcmp(s->name, panics[k], s->len) == 0)
-                {
-                    return k + 1;
-                }
-            }
-        }
-    }
-    return ((uint64_t)s->unit << 24 | s->id) + 16;
-}
-
 // Is the name at name_tok read after it, before the end of its block? (`n, e := f()`: an e no line
 // reads is an error no one handles.)
 static int error_mentioned_later(Ck *c, uint32_t name_tok)

@@ -21,6 +21,25 @@ const MirInfo mir_info[MIR__COUNT] = {
 #undef MIR_INST
 };
 
+// (by number: the first that is not below)
+const MirError *mir_error(const MirError *all, uint32_t n, uint64_t number)
+{
+    uint32_t from = 0, to = n - 1;
+    while (from < to)
+    {
+        uint32_t mid = from + (to - from) / 2;
+        if (all[mid].number < number)
+        {
+            from = mid + 1;
+        }
+        else
+        {
+            to = mid;
+        }
+    }
+    return &all[all[from].number == number ? from : n - 1];
+}
+
 char *mir_msg_text(const MirProgram *p, uint64_t k)
 {
     const MirMsg *m = &p->msgs[k];

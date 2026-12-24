@@ -451,14 +451,20 @@ static int64_t help_sk_str(Run *r, int64_t a, int64_t b, int64_t k, int64_t *nex
     return 0;
 }
 
+static int64_t help_err_name(Run *r, int64_t a, int64_t b, int64_t k, int64_t *next)
+{
+    (void)b, (void)k, (void)next;
+    return (int64_t)(uintptr_t)&mir_error(r->prog->errors, r->prog->nerrors, (uint64_t)a)->name;
+}
+
 static Help *const helps[MIR__COUNT] = {
-    [MIR_raise] = help_raise,     [MIR_sys] = help_sys,         [MIR_copy] = help_copy,
-    [MIR_zero] = help_zero,       [MIR_trap] = help_trap,       [MIR_trap_str] = help_trap,
-    [MIR_hold] = help_hold,       [MIR_hold_str] = help_hold,   [MIR_stack] = help_stack,
-    [MIR_wr_uint] = help_wr_uint, [MIR_wr_int] = help_wr_int,   [MIR_wr_bool] = help_wr_bool,
-    [MIR_wr_str] = help_wr_str,   [MIR_wr_ch] = help_wr_ch,     [MIR_wr_byte] = help_wr_byte,
-    [MIR_sk_ch] = help_sk_ch,     [MIR_sk_uint] = help_sk_uint, [MIR_sk_int] = help_sk_int,
-    [MIR_sk_bool] = help_sk_bool, [MIR_sk_str] = help_sk_str,
+    [MIR_err_name] = help_err_name, [MIR_raise] = help_raise,     [MIR_sys] = help_sys,
+    [MIR_copy] = help_copy,         [MIR_zero] = help_zero,       [MIR_trap] = help_trap,
+    [MIR_trap_str] = help_trap,     [MIR_hold] = help_hold,       [MIR_hold_str] = help_hold,
+    [MIR_stack] = help_stack,       [MIR_wr_uint] = help_wr_uint, [MIR_wr_int] = help_wr_int,
+    [MIR_wr_bool] = help_wr_bool,   [MIR_wr_str] = help_wr_str,   [MIR_wr_ch] = help_wr_ch,
+    [MIR_wr_byte] = help_wr_byte,   [MIR_sk_ch] = help_sk_ch,     [MIR_sk_uint] = help_sk_uint,
+    [MIR_sk_int] = help_sk_int,     [MIR_sk_bool] = help_sk_bool, [MIR_sk_str] = help_sk_str,
 };
 
 // ---- the code of one function -------------------------------------------------------------------

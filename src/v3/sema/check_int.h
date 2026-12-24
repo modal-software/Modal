@@ -326,7 +326,6 @@ void ck_note_use(Ck *c, Sym *member);
 void check_return(Ck *c, const Node *at, Node *value);
 TypeId define_with_error(Ck *c, Node *define, TypeId type);
 void error_goes_up(Ck *c, uint32_t at, Sym *fn);
-uint64_t error_id(Ck *c, const Sym *s); // the number of an error's name: unique, never 0
 
 #define OPEN_SELF -2 // a match opened `self` (the local's index otherwise; -1: none)
 #define OPEN_VAR -3  // a match opened a module's variable

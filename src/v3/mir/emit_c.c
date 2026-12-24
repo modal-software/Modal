@@ -1645,6 +1645,31 @@ static void handler_line(Out *out, const MirProgram *p, uint32_t v, uint32_t tex
     out_str(out, folded ? "#endif\n" : "");
 }
 
+// The names of the errors, when the program asks for one (err_name).
+static void errors_text(Out *out, const MirProgram *p)
+{
+    if (!p->nerrors)
+    {
+        out_str(out, "#define m_error_name(n) 0\n");
+        return;
+    }
+    out_str(out,
+            "static const struct { uint64_t n; const uint8_t *s; uint64_t len; } m_errors[] = {\n");
+    for (uint32_t i = 0; i < p->nerrors; i++)
+    {
+        const MirError *e = &p->errors[i];
+        out_fmt(out, "    {%lluu, (const uint8_t *)\"", (unsigned long long)e->number);
+        out_bytes(out, (const char *)e->name, e->len);
+        out_fmt(out, "\", %u},\n", (uint32_t)e->len);
+    }
+    out_fmt(out,
+            "};\nstatic int64_t m_error_name(uint64_t n)\n{\n    uint32_t a = 0, b = %u;\n"
+            "    while (a < b)\n    {\n        uint32_t k = a + (b - a) / 2;\n"
+            "        if (m_errors[k].n < n) a = k + 1; else b = k;\n    }\n"
+            "    return (int64_t)(uintptr_t)&m_errors[m_errors[a].n == n ? a : %u].s;\n}\n",
+            p->nerrors - 1, p->nerrors - 1);
+}
+
 #define TABLE_BLOCK 1024 // functions whose lines of a table are one job
 
 typedef struct
@@ -1923,6 +1948,7 @@ void mir_emit_c_program(FILE *file, const MirProgram *p, Tear *tear)
     }
     out_str(out, "0};\n");
     out_str(out, stack_text);
+    errors_text(out, p);
     out_flush(file, out);
     write_pieces(file, tear, fns, (p->nfuncs + TABLE_BLOCK - 1) / TABLE_BLOCK, 1, prototypes_job);
     out_ch(out, '\n');

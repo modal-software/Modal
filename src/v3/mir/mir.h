@@ -141,6 +141,14 @@ typedef struct
     uint32_t at;
 } MirMsg;
 
+// The name an error is printed with.
+typedef struct
+{
+    uint64_t number;
+    const uint8_t *name; // (this and the next are a `[]u8` of the program)
+    uint64_t len;
+} MirError;
+
 typedef struct
 {
     const MirFunc *funcs;
@@ -156,7 +164,12 @@ typedef struct
     uint32_t nmsgs;
     // the path of a file, and the line and the column of a byte of it (NULL: no message has a place)
     const char *(*where)(uint32_t file, uint32_t at, uint32_t *line, uint32_t *col);
+    // the names of its errors, by number, and after them that of a number that is of none (nerrors
+    // 0: it has no err_name)
+    const MirError *errors;
+    uint32_t nerrors;
 } MirProgram;
+const MirError *mir_error(const MirError *all, uint32_t n, uint64_t number); // that of `number`
 char *mir_msg_text(const MirProgram *p, uint64_t k); // message k as it is written; to be freed
 void mir_emit_c_program(FILE *out, const MirProgram *p, Tear *tear); // its functions are jobs of `tear`
 
@@ -190,8 +203,10 @@ typedef struct
     int trap_dyn;      // MVM_TRAP: the text is trap_text (it has a part only the run knows)
     char trap_text[1040];
     uint32_t depth;
-    // the program's memory: data, then the module variables, then the value stack
+    // the program's memory: data, then the module variables, the names of its errors, the value
+    // stack
     uint8_t *mem, *data, *bss, *stack, *sp;
+    MirError *errors;
     size_t mem_len;
     void *frames;
     uint32_t frames_cap;

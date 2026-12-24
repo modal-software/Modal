@@ -27,6 +27,7 @@ enum
     SYM_F_CAPTURES = 1u << 4,  // a literal that reads locals of the function around it
     SYM_F_SPEC = 1u << 5,      // a function made once per type: its bindings are in Ck.specs
     SYM_F_PATTERNS = 1u << 6,  // a function with a literal among its parameters: `fact(u64 0)`
+    SYM_F_ERROR = 1u << 7,     // the name of an error: `bad: error` (`error last` is a variable)
 };
 
 typedef struct Scope Scope;

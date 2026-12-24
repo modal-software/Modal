@@ -2285,9 +2285,10 @@ static void note_returned_error(Ck *c, const Node *value)
     }
     const NodeInfo *i =
         (value->kind == AST_Ident || value->kind == AST_Selector) ? ck_info(c, value, 0) : NULL;
-    if (i && i->ref && i->ref->kind == SYM_CONST && value_type(c, i->ref) == T_ERROR)
+    if (i && i->ref && (i->ref->flags & SYM_F_ERROR))
     {
-        fx_error(c, error_id(c, i->ref), error_id(c, i->ref) <= PANIC_STACK ? NULL : i->ref);
+        uint32_t id = error_id(c->ms, i->ref);
+        fx_error(c, id, id <= PANIC_STACK ? NULL : i->ref);
     }
     else if (value->kind == AST_Ident && ck_tok_is(c->m, value->tok, "nil") && !(i && i->ref))
     {

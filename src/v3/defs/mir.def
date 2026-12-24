@@ -68,6 +68,7 @@ MIR_INST(st32, EFF, N, R, R, I, MEMW, NO, *(uint32_t *)(uintptr_t)((uint64_t)A +
 // ---- the program: its data (strings, module variables), its functions, its output, its stop
 MIR_INST(data, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_data + K))
 MIR_INST(bss, VAL, W, N, N, I, NONE_RT, NO, (int64_t)(uintptr_t)(m_bss + K))
+MIR_INST(err_name, VAL, W, R, N, N, NONE_RT, NO, m_error_name((uint64_t)A)) // print(e): the address of a `[]u8` that is the name of error A (`nil`, `panic.index`, `bad_input`); MirProgram has them
 MIR_INST(arg, EFF, N, R, N, I, NONE_RT, NO, (void)0) // emit_c.c writes arg and call itself:
 MIR_INST(call, VAL, W, N, N, I, CTRL_RT, NO, 0) // a direct C call f<k>(the args since the last call); b = 1 (not a register): no argument points into the frame, so a call that ends the function may be a tail call
 MIR_INST(callg, VAL, W, R, N, I, CTRL_RT, NO, 0) // the same, a boundary: a stop below comes back here, as 0 in d and its kind (m_panic) at the address A

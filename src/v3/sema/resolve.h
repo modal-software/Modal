@@ -37,6 +37,7 @@ typedef struct
     uint32_t domain_len;
     Scope *scope;    // the module's
     VEC(Sym *) syms; // every symbol, in order of declaration
+    VEC(Sym *) names; // those of errors (SYM_F_ERROR)
     VEC(EachMethod) each_methods;
     int errors; // how many errors were reported
     // the index of the names defined more than once (clause.c)
