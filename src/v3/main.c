@@ -30,7 +30,7 @@ static const char *read_file(const char *path, size_t *len)
 // mod.modal. NULL: there is none, and only what the compiler itself provides is there.
 static const char *std_folder(const char *argv0)
 {
-    static char dir[PATH_MAX];
+    static char dir[PATH_MAX + 8];
     const char *env = getenv("MODAL_STD");
     if (env && *env)
     {
@@ -38,7 +38,7 @@ static const char *std_folder(const char *argv0)
     }
     else
     {
-        char exe[PATH_MAX - 8];
+        char exe[PATH_MAX]; // (what realpath asks for: with _FORTIFY_SOURCE less stops the program)
         if (!realpath(argv0, exe))
         {
             return NULL;
@@ -51,7 +51,7 @@ static const char *std_folder(const char *argv0)
         *slash = 0;
         snprintf(dir, sizeof(dir), "%s/std", exe);
     }
-    char probe[PATH_MAX + 16];
+    char probe[PATH_MAX + 32];
     snprintf(probe, sizeof(probe), "%s/mod.modal", dir);
     return access(probe, R_OK) == 0 ? dir : NULL;
 }
