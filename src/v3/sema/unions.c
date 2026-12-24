@@ -147,8 +147,8 @@ int side_for(Ck *c, Sym *st, TypeId have)
     return found;
 }
 
-// Node n, a value of type `have`, where the union `want` is expected: that side of it.
-TypeId give_side(Ck *c, Node *n, TypeId have, TypeId want)
+// The side of the union `want` that node n, a value of type `have`, is; -1 after an error.
+int check_side(Ck *c, const Node *n, TypeId have, TypeId want)
 {
     Sym *st = type_symbol(&c->ts, want);
     int side = side_for(c, st, have);
@@ -158,14 +158,25 @@ TypeId give_side(Ck *c, Node *n, TypeId have, TypeId want)
         sides_text(c, st, sides, 256);
         ck_error(c, side == -2 ? DIAG_UNION_SIDE_AMBIGUOUS : DIAG_UNION_NOT_SIDE, n->tok,
                  ck_text_n(st->name, st->len), sides, ck_type(c, have), NULL);
-        return T_NONE;
+        return -1;
     }
-    ck_info(c, n, 1)->side = (int8_t)(side + 1);
     ck_note_use(c, st);
     if (union_field(c, st, side, NULL))
     {
         check_bounds(c, n, side_type(c, st, side));
     }
+    return side;
+}
+
+// Node n, a value of type `have`, where the union `want` is expected: that side of it.
+TypeId give_side(Ck *c, Node *n, TypeId have, TypeId want)
+{
+    int side = check_side(c, n, have, want);
+    if (side < 0)
+    {
+        return T_NONE;
+    }
+    ck_info(c, n, 1)->side = (int8_t)(side + 1);
     return want;
 }
 

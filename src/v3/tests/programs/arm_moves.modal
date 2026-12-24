@@ -1,0 +1,16 @@
+print := import("std").io.print
+vec := import("std").vec
+text: []u8
+vec(u64) g = {}
+len(t: text): u64 {
+  for i: 1..5000 { g.push(i) }
+  return 7 }
+read(k: u64): u64, text {
+  if k { 0: return "one", _: return k * 2 } }
+main(): u8 {
+  g.push(100)
+  s := read(0)
+  g[0] = s.(u64: 1, text: len)
+  print(g[0], g.len)
+  return 0
+}

@@ -755,16 +755,24 @@ static void not_the_type(Ck *c, const Node *a, int index, Sym *fn, const Node *p
     }
 }
 
+TypeId default_type(const Node *v)
+{
+    return v->kind == AST_StringLit ? T_STR : v->kind == AST_Ident ? T_BOOL : T_INT_LIT;
+}
+
 // What a call leaves out is a literal of the function's own file, and it is there that one which
 // does not fit is said. It is shared by every call: nothing is noted in it.
 static void check_default(Ck *c, Sym *fn, const Node *param, int index)
 {
     const Node *v = param->Param.deflt;
-    TypeId at = v->kind == AST_StringLit ? T_STR : v->kind == AST_Ident ? T_BOOL : T_INT_LIT;
-    TypeId pt = sym_param_type(c, fn, param);
+    TypeId at = default_type(v), pt = sym_param_type(c, fn, param);
     Mod *caller = c->m;
     c->m = mod_at(c->ms, fn->unit);
-    if (!fits(c, at, pt))
+    if (union_type(c, pt))
+    {
+        check_side(c, v, at, pt);
+    }
+    else if (!fits(c, at, pt))
     {
         not_the_type(c, v, index, fn, param, at, pt);
     }

@@ -577,6 +577,12 @@ int typed_side(const Typed *t, const Node *n)
     return (int)told(t, i ? i->side : 0);
 }
 
+int typed_default_side(const Typed *t, const Node *v, TypeId type)
+{
+    Ck *c = t->c;
+    return (int)told(t, union_type(c, type) ? (uint64_t)side_for(c, type_symbol(&c->ts, type), default_type(v)) + 1 : 0);
+}
+
 int typed_opened(const Typed *t, const Node *n)
 {
     const NodeInfo *i = ck_info(t->c, n, 0);

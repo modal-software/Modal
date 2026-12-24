@@ -63,6 +63,7 @@ Sym *typed_next_clause(const Typed *t, Sym *fn);
 
 // 1 + the side of a union that a pattern or a value given to a union names; 0: none
 int typed_side(const Typed *t, const Node *n);
+int typed_default_side(const Typed *t, const Node *v, TypeId type); // the same of a default, of a parameter of `type`
 
 // ---- results that can fail
 int typed_fn_fails(Sym *fn);           // the result says `, error`

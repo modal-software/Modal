@@ -66,10 +66,14 @@ int type_range(TypeId t, Exact *lo, Exact *hi, int *bits)
     return 0;
 }
 
-// Is `home`'s identifier `n` a local of the body being checked (so it is no constant)?
+// Does `home`'s name or path `n` start at a local of the body being checked (so it is no constant)?
 static int is_local(Ck *c, const Mod *home, const Node *n)
 {
-    if (home != c->m || !c->in_body)
+    while (n->kind == AST_Selector)
+    {
+        n = n->Selector.target;
+    }
+    if (n->kind != AST_Ident || home != c->m || !c->in_body)
     {
         return 0;
     }
@@ -111,20 +115,9 @@ static const Token *const_text(Ck *c, Mod *home, const Node *n, Mod **at)
     {
         return NULL;
     }
-    Sym *s;
-    if (n->kind == AST_Ident)
-    {
-        const Token *t = ck_tok(home, n->tok);
-        s = scope_find(home->r.scope, home->unit.src + t->start, t->len);
-    }
-    else if (n->Selector.target->kind == AST_Ident || n->Selector.target->kind == AST_Selector)
-    {
-        s = module_member(c->ms, home, n->Selector.target, n->tok);
-    }
-    else
-    {
-        return NULL;
-    }
+    const Token *t = ck_tok(home, n->tok);
+    Sym *s = n->kind == AST_Ident ? scope_find(home->r.scope, home->unit.src + t->start, t->len)
+                                  : module_member(c->ms, home, n->Selector.target, n->tok);
     if (!s || s->kind != SYM_CONST || s->owner || !s->decl || s->decl->kind != AST_Define ||
         !s->decl->Define.value || s->decl->Define.value->kind != AST_StringLit)
     {
@@ -207,23 +200,12 @@ static int exact1(Ck *c, Mod *home, const Node *n, Exact *out, int depth, int to
             *out = (Exact)bound; // `xs.len` of `xs: []T`: the length this one was made for
             return 1;
         }
-        if (depth > 64 || is_local(c, home, n->kind == AST_Selector ? n->Selector.target : n))
+        if (depth > 64 || is_local(c, home, n))
         {
             return 0;
         }
-        Sym *s;
-        if (n->kind == AST_Ident)
-        {
-            s = scope_find(home->r.scope, home->unit.src + t->start, t->len);
-        }
-        else if (n->Selector.target->kind == AST_Ident || n->Selector.target->kind == AST_Selector)
-        {
-            s = module_member(c->ms, home, n->Selector.target, n->tok);
-        }
-        else
-        {
-            return 0;
-        }
+        Sym *s = n->kind == AST_Ident ? scope_find(home->r.scope, home->unit.src + t->start, t->len)
+                                      : module_member(c->ms, home, n->Selector.target, n->tok);
         Mod *h;
         const Node *init = unsized_const(c, s, &h);
         return init && exact1(c, h, init, out, depth + 1, 0);

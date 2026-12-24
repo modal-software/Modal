@@ -1,0 +1,16 @@
+print := import("std").io.print
+text: []u8
+value: u64, text, nil
+other: u8, value
+flag: u64, bool
+f(v: value = 3): u64 { return if v { u64: v + 1, text: v.len, nil: 0 } }
+g(v: value = "hello"): u64 { return if v { u64: v + 1, text: v.len, nil: 0 } }
+h(a: u64, v: flag = true): u64 { return if v { u64: v + a, bool: 90 } }
+box: struct { u64 k
+ m(self, v: value = 7): u64 { return self.k + if v { u64: v + 1, text: v.len, nil: 0 } } }
+main(): u8 {
+    print(f(), g(), f("ab"), f(7), h(1), h(1, 5))
+    b := box{k: 10}
+    print(b.m(), b.m("abc"))
+    return 0
+}

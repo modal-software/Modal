@@ -2184,6 +2184,14 @@ static Place union_place(Lw *w, uint32_t base, Sym *st, int side)
     return place_mem(base, off, ft);
 }
 
+// The type of a side's value; T_NONE for nil's, which has none.
+static TypeId side_value_type(Lw *w, TypeId ut, int side)
+{
+    Sym *st = typed_struct_of(w->t, ut);
+    int idx = typed_union_index(w->t, st, side);
+    return idx < 0 ? T_NONE : typed_field_type(w->t, st, (uint32_t)idx);
+}
+
 // A union value of type `ut` holding side `side` (v: its value; nil has none).
 static Val union_make(Lw *w, TypeId ut, int side, Val v)
 {
@@ -3534,7 +3542,9 @@ static uint32_t call_gives(Lw *w, const Node *call, Callee c, Given *given, int 
             const Mod *caller = w->f.m;
             w->f.m = typed_mod(w->t, fn->unit);
             *free_args &= !is_mem(w, pt) && type_kind(w->ts, pt) != T_PTR;
-            v = lower_expr(w, p->Param.deflt, pt);
+            const int side = typed_default_side(w->t, p->Param.deflt, pt); // (it is not typed)
+            v = lower_expr(w, p->Param.deflt, side > 0 ? side_value_type(w, pt, side - 1) : pt);
+            v = side > 0 ? union_make(w, pt, side - 1, v) : v;
             w->f.m = caller;
         }
         if (n >= 60)
@@ -4056,11 +4066,27 @@ static void held_place(Lw *w, Held *h, const Node *n)
     // (a name, or `*p`: nothing in it moves)
 }
 
+// Is `res`, what an arm gives, the name of a function? Then the arm calls it (`u64: double`).
+static Sym *arm_function(Lw *w, const Node *res)
+{
+    if (!res || res->kind != AST_Ident || var_find(w, res->tok))
+    {
+        return NULL;
+    }
+    Sym *r = typed_ref(w->t, res);
+    Sym *fn = r ? typed_target(w->t, r) : NULL;
+    return fn && fn->kind == SYM_METHOD ? fn : NULL;
+}
+
+// Does it call a function? One is called too where no call is written: by an arm that names it, and
+// by a stage (`xs.(push: v)`).
 static unsigned calls_visit(const Node *n, unsigned depth, void *ctx)
 {
     (void)depth;
     MayStop *m = ctx;
-    m->found |= n->kind == AST_Call && callee_of(m->w, n).kind != CALL_CONVERT;
+    m->found |= (n->kind == AST_Call && callee_of(m->w, n).kind != CALL_CONVERT) ||
+                (n->kind == AST_Match && typed_made(m->w->t, n) != n) ||
+                (n->kind == AST_Arm && arm_function(m->w, n->Arm.result));
     return 0;
 }
 
@@ -4101,18 +4127,8 @@ static Val lower_expr(Lw *w, const Node *n, TypeId want)
     }
     if (side && w->f.sided != n && nt != T_NONE && typed_is_union(w->t, nt)) // a side of a union
     {
-        Sym *st = typed_struct_of(w->t, nt);
-        int fi = typed_union_index(w->t, st, side - 1);
         w->f.sided = n;
-        Val v;
-        if (fi >= 0)
-        {
-            v = lower_expr(w, n, typed_field_type(w->t, st, (uint32_t)fi));
-        }
-        else
-        {
-            v = lower_expr(w, n, T_NONE); // nil
-        }
+        Val v = lower_expr(w, n, side_value_type(w, nt, side - 1));
         w->f.sided = NULL;
         return union_make(w, nt, side - 1, v);
     }
@@ -4600,13 +4616,7 @@ static Val lower_error_stage(Lw *w, const Node *n, TypeId want, int statement, i
         }
         uint32_t vars = w->f.vars.len;
         const Node *res = arm->Arm.result;
-        Sym *given = NULL;
-        if (res->kind == AST_Ident && !var_find(w, res->tok))
-        {
-            Sym *r = typed_ref(w->t, res);
-            given = r ? typed_target(w->t, r) : NULL;
-            given = given && given->kind == SYM_METHOD ? given : NULL;
-        }
+        Sym *given = arm_function(w, res);
         if (given)
         {
             Val x = call_with_value(w, given, val);
@@ -4688,15 +4698,13 @@ static Val lower_error_stage(Lw *w, const Node *n, TypeId want, int statement, i
 // value (`u64: double`). 1 when it does, the call's value in *out.
 static int arm_given(Lw *w, const Node *res, const Node *pat, const Subject *subs, int ns, Val *out)
 {
-    if (res->kind != AST_Ident || ns != 1 || !pat || !typed_is_union(w->t, subs[0].type) ||
-        var_find(w, res->tok))
+    if (ns != 1 || !pat || !typed_is_union(w->t, subs[0].type))
     {
         return 0;
     }
     int side = typed_side(w->t, pat) - 1;
-    Sym *r = typed_ref(w->t, res);
-    Sym *fn = r ? typed_target(w->t, r) : NULL;
-    if (side < 0 || !fn || fn->kind != SYM_METHOD)
+    Sym *fn = arm_function(w, res);
+    if (side < 0 || !fn)
     {
         return 0;
     }

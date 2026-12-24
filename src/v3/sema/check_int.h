@@ -407,6 +407,8 @@ TypeId side_type(Ck *c, Sym *st, int side);
 void side_text(Ck *c, Sym *st, int side, char *buf, size_t cap);
 void sides_text(Ck *c, Sym *st, char *buf, size_t cap); // `u64, text or nil`
 int side_for(Ck *c, Sym *st, TypeId have);
+int check_side(Ck *c, const Node *n, TypeId have, TypeId want);
+TypeId default_type(const Node *v); // of a parameter's default, a literal
 void check_union_decl(Ck *c, const Node *decl, Sym *st);
 #define MAX_RESULT_SIDES 8
 TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud);
