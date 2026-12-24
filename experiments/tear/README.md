@@ -64,7 +64,8 @@ mudança) ao lado de `modal3`. `circle.modal` é o controle: ali só o modo J ac
 
 24/12/2026. Cada corpo é checado, rebaixado e virado código de máquina de uma vez, pelo mesmo operário; o que só o
 programa inteiro sabe fica como lacuna. O desenho, as medidas e o que falta decidir estão em
-[docs/v3.md](../../docs/v3.md) §16. O patch aplica sobre `0520e1c`, e o padrão da v3 não muda com ele.
+[docs/v3.md](../../docs/v3.md) §16. O patch aplica sobre `0520e1c`. A travessia vem desligada; duas partes dele valem
+sempre: o pedido de páginas grandes, e a variável de cada nome, que a checagem entrega ao rebaixamento.
 
 ```
 git archive 0520e1c | tar -x -C DIR && cd DIR && patch -p1 < weave.patch && make v3

@@ -1344,7 +1344,7 @@ O desenho e as medidas estão em [tear-arquitetura.md, seção 5](tear-arquitetu
 | `make v3-x1` não ligava desde 6a11903 (`blocks.c` fora da lista) | corrigido |
 | Um valor escrito num rótulo tomava o registrador de outro antes de este ser recarregado para quem salta de fora | corrigido antes do commit; o juiz novo o vê |
 | Uma saída própria (`put`) que imprime por ela mesma, sem fim, morria sem mensagem. No `--run` foi este passo que causou: o quadro encolheu, e a pilha da máquina acabava antes | corrigido; o teste é `sink_full.modal` |
-| O mesmo no backend C, que não contava essa saída como chamada. A v2 tem o defeito nos dois backends | corrigido na v3 |
+| O mesmo no backend C, que não contava essa saída como chamada. A v2 tem o defeito no backend C | corrigido na v3 |
 | O mesmo durante a compilação: um valor calculado por uma função assim derrubava o compilador, até com `--check` | corrigido: é um erro comum, com o lugar |
 
 **A revisão.** Três leitores (Sonnet) procuraram defeitos no plano, no gerador e no código em volta, e um quarto tentou
@@ -1363,6 +1363,24 @@ A comparação achou dois defeitos, já corrigidos, e três que ficam abertos em
 | `modal3` não abria com `_FORTIFY_SOURCE` (`realpath` recebia menos espaço do que pede) | corrigido |
 | `v[cresce(&v)] = 3`, a chamada no índice: as duas versões gravam em memória devolvida | aberto, é regra da linguagem |
 | `stack` do `build.modal` ignorado; o C gerado morre com `clang` quando a pilha acaba (já anotado na 5a) | abertos |
+
+**A revisão dessas correções (24/12).** Quatro leitores (Sonnet) tentaram refutar os documentos reescritos e as duas
+correções de código. Dos programas que eles escreveram saíram falhas maiores que as procuradas, quase todas de um mesmo
+tipo: a checagem da v3 aceitava em silêncio um programa errado, numa forma que nenhum exemplo do repositório tinha.
+
+| Defeito | Estado |
+|---|---|
+| O lugar achado de novo exigia que nada fosse uma fatia nem uma referência guardada em campo, e recusava mais de 16 índices mesmo quando nada podia mudar de lugar | corrigido |
+| O limite da recursão do interpretador era um número fixo, e passava da pilha com `ulimit -s` pequeno | corrigido: sai da pilha que existe |
+| `x[i]` com `x` um struct de corpo (`vec`) era lido como elemento de `x`, e não do corpo: referência a algo que morre era aceita em `v[0] = &b`, e `return &v[1]` e `&b[..1]` eram recusados | corrigido |
+| `f(x: nope)` não dizia nada, e o corpo não era checado | corrigido |
+| `vec(u64) vistos = {}` no topo do arquivo era recusado | corrigido |
+| Um nome que não existe num módulo, dentro de um corpo (`util.nope(1)`, `panic.nope`), não dizia nada; nem um import que o arquivo não pode fazer | corrigido |
+| Um valor padrão que não cabe no parâmetro (`u8 x = 300`) não dizia nada | corrigido: dito onde está escrito |
+| `s := (0..10) {…}` e `s(true)`: o padrão não era conferido com o tipo da primeira chamada | corrigido |
+| Um argumento errado de uma função que lê o tamanho do array era dito duas vezes | corrigido |
+| O `--check` não avisava que um programa usa o que ele não cobre | corrigido: «checked only in part» |
+| O corpo de um método **dentro** do struct de uma função de tipo não é checado | aberto (`v3.md` §7) |
 
 | Teste, com as correções | Resultado |
 |---|---|
