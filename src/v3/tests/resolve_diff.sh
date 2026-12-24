@@ -15,6 +15,7 @@
 # Prints "N files: A same accept, R same rejection, D different" and the differences; exits 1 if
 # D is not 0.
 V3=${V3:-./modal3}
+ORACLE_DIR=${ORACLE_DIR:+$ORACLE_DIR/resolve} # (a folder of its own in the one given: another gate has another oracle)
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-resolve-oracle}
 ORACLE=$ORACLE_DIR/modal
 verbose=0

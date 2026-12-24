@@ -25,6 +25,7 @@
 # Prints "N files: C covered (A same accept, R same rejection, D different), O out (by category)";
 # exits 1 if D is not 0.
 V3=${V3:-./modal3}
+ORACLE_DIR=${ORACLE_DIR:+$ORACLE_DIR/check} # (a folder of its own in the one given: another gate has another oracle)
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-check-oracle}
 ORACLE=$ORACLE_DIR/modal
 verbose=0 settle=0

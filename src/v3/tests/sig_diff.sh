@@ -21,6 +21,7 @@
 #               tokens of the program (sema/layout.c layout_field_use), and v3 keeps every field.
 # optimizer and field-use files are listed with -v; only "different" fails the gate.
 V3=${V3:-./modal3}
+ORACLE_DIR=${ORACLE_DIR:+$ORACLE_DIR/sig} # (a folder of its own in the one given: another gate has another oracle)
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-sig-oracle}
 ORACLE=$ORACLE_DIR/modal
 verbose=0 mode=--sig

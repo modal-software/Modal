@@ -15,6 +15,7 @@
 #     same line as the oracle's. (The message text may differ: v3's say what to write instead.)
 # Prints the counts and the differences; exits 1 if there is any.
 V3=${V3:-./modal3}
+ORACLE_DIR=${ORACLE_DIR:+$ORACLE_DIR/ast} # (a folder of its own in the one given: another gate has another oracle)
 ORACLE_DIR=${ORACLE_DIR:-/tmp/modal3-oracle}
 ORACLE=$ORACLE_DIR/modal
 verbose=0
