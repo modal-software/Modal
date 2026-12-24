@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 // name -> Init. Several names may share one Init (Go maps both "mips" and "mipsle" to
 // mips.Init); the Init can read the name it was selected by and adjust what it fills in.
@@ -74,6 +75,1499 @@ static struct
 static CodegenFailure *failures;
 static size_t failures_cap;
 
+// ---- generating what the entry reaches
+//
+// The backend gets a function only once the last one is lowered, and only if the entry reaches it
+// through the calls left in the optimized MIR. A call the optimizer inlined or folded is gone from
+// the MIR, so the body it called is never generated. Before, every function was generated as soon
+// as it was lowered and the backend's shake dropped the unreached code at the end: in bench.sh's
+// big, all 54,001 bodies (docs/study-reach.md). The functions keep their order, and emission reads
+// only the MIR, so the code generated for each is the same. Held only by the machine-code backend,
+// and not with --cache (F2 keeps each function's code as it is generated), MODAL_MERGE (it times
+// each body as it is generated) or MODAL_EMIT=eager (generate each function at once, as before).
+#define LATER_BLOCK (1u << 20)
+// A held function, in one piece: what the backend reads of its MirFunc, then the label of a
+// routine the compiler made, the functions it calls (with repeats, for choosing what is reached),
+// its strings and their bytes, and its instructions, each as op, sub, var and four LEB128 numbers
+// (d, a, b, and imm zigzagged): about 7 bytes against MirInst's 24. In bench.sh's big, 54,001
+// functions take 5.3 MB here instead of 15.1 MB as MirFuncs.
+typedef struct
+{
+    uint32_t unit; // its index in cx.units (UINT32_MAX: none)
+    uint32_t sym, ncalls, n, nstrings, nlabels, frame_size, ret_slots, param_slots;
+    uint8_t returns, has_label;
+    uint8_t loops; // has a branch back (a loop: Modal's loops are a function calling itself)
+} Held;
+
+static struct
+{
+    int on;
+    Held **fns; // in the order lowered
+    size_t n, cap;
+    uint8_t *block; // the block being filled (its first word: the previous block)
+    size_t used, size;
+    MirInst *code; // a held function's instructions, decoded for the backend
+    size_t code_cap;
+} later;
+
+static void later_oom(void)
+{
+    fprintf(stderr, "modal: out of memory holding the functions to generate\n");
+    exit(1);
+}
+
+static void *later_alloc(size_t n, size_t align)
+{
+    size_t at = (later.used + align - 1) & ~(align - 1);
+    if (!later.block || at + n > later.size)
+    {
+        size_t size = n + 16 > LATER_BLOCK ? n + 16 : LATER_BLOCK;
+        uint8_t *b = (uint8_t *)malloc(size);
+        if (!b)
+        {
+            later_oom();
+        }
+        memcpy(b, &later.block, sizeof(later.block));
+        later.block = b;
+        later.size = size;
+        at = 16;
+    }
+    later.used = at + n;
+    return later.block + at;
+}
+
+static uint8_t *leb_put(uint8_t *p, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        *p++ = (uint8_t)(v | 0x80);
+        v >>= 7;
+    }
+    *p++ = (uint8_t)v;
+    return p;
+}
+
+static const uint8_t *leb_get(const uint8_t *p, uint64_t *v)
+{
+    uint64_t x = 0;
+    for (unsigned shift = 0;; shift += 7)
+    {
+        uint8_t c = *p++;
+        x |= (uint64_t)(c & 0x7f) << shift;
+        if (!(c & 0x80))
+        {
+            break;
+        }
+    }
+    *v = x;
+    return p;
+}
+
+static void later_free(void);
+
+static size_t up8(size_t n)
+{
+    return (n + 7) & ~(size_t)7;
+}
+
+static int is_call(const MirInst *in)
+{
+    return in->op == MIR_CALL && in->sub != MIR_CALL_SYS && in->imm;
+}
+
+// How many loops each call of f is inside, one byte a call (at most CALL_DEPTH_MAX), written at
+// p. Every loop of Modal is a function calling itself, which the lowering turns into a branch back
+// to a label at its top: the instructions from that label to the branch are the loop's.
+#define CALL_DEPTH_MAX 4
+static uint8_t *call_depths(const MirFunc *f, uint8_t *p, uint8_t *loops)
+{
+    static uint32_t *at;    // per label: where it is
+    static int32_t *opened; // per instruction: loops that start there less those that ended
+    static size_t at_cap, opened_cap;
+    int back = 0;
+    if (f->nlabels > at_cap)
+    {
+        at_cap = f->nlabels * 2;
+        free(at);
+        at = (uint32_t *)malloc(at_cap * sizeof(uint32_t));
+        if (!at)
+        {
+            later_oom();
+        }
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        if (in->op == MIR_LABEL && in->imm < f->nlabels)
+        {
+            at[in->imm] = (uint32_t)i;
+        }
+        else if (MIR_BRANCHES(in) && in->imm < f->nlabels)
+        {
+            back = 1; // (a label after it: not known yet, checked below)
+        }
+    }
+    if (back)
+    {
+        back = 0;
+        for (size_t i = 0; i < f->nlabels; i++) // (a label never placed is never a target)
+        {
+            at[i] = at[i] < f->n && f->code[at[i]].op == MIR_LABEL && f->code[at[i]].imm == i
+                        ? at[i]
+                        : UINT32_MAX;
+        }
+        for (size_t i = 0; i < f->n; i++)
+        {
+            const MirInst *in = &f->code[i];
+            back |= MIR_BRANCHES(in) && in->imm < f->nlabels && at[in->imm] < i;
+        }
+    }
+    *loops = (uint8_t)back;
+    if (!back)
+    {
+        for (size_t i = 0; i < f->n; i++)
+        {
+            if (is_call(&f->code[i]))
+            {
+                *p++ = 0;
+            }
+        }
+        return p;
+    }
+    if (f->n + 1 > opened_cap)
+    {
+        opened_cap = (f->n + 1) * 2;
+        free(opened);
+        opened = (int32_t *)malloc(opened_cap * sizeof(int32_t));
+        if (!opened)
+        {
+            later_oom();
+        }
+    }
+    memset(opened, 0, (f->n + 1) * sizeof(int32_t));
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        if (MIR_BRANCHES(in) && in->imm < f->nlabels && at[in->imm] < i)
+        {
+            opened[at[in->imm]]++;
+            opened[i + 1]--;
+        }
+    }
+    int32_t depth = 0;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        depth += opened[i];
+        if (is_call(&f->code[i]))
+        {
+            *p++ = (uint8_t)(depth < CALL_DEPTH_MAX ? depth : CALL_DEPTH_MAX);
+        }
+    }
+    return p;
+}
+
+// (the MIR lives in the lowering's region until the next function, and a lazy body's tokens,
+// which its strings may point into, are released after its check: all copied)
+static void later_hold(const MirFunc *f)
+{
+    if (later.n == later.cap)
+    {
+        size_t cap = later.cap ? later.cap * 2 : 1024;
+        Held **grown = (Held **)realloc(later.fns, cap * sizeof(Held *));
+        if (!grown)
+        {
+            later_oom();
+        }
+        later.fns = grown;
+        later.cap = cap;
+    }
+    uint32_t ncalls = 0;
+    size_t bytes = 0;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        ncalls += (uint32_t)is_call(&f->code[i]);
+    }
+    for (size_t i = 0; i < f->nstrings; i++)
+    {
+        bytes += f->strings[i].len;
+    }
+    size_t at_strings =
+        up8(sizeof(Held) + (f->label ? sizeof(char *) : 0) + ncalls * (sizeof(SymId) + 1));
+    size_t at_insts = at_strings + f->nstrings * sizeof(MirString) + bytes;
+    size_t most = at_insts + f->n * 28; // (3 + 3 * 5 + 10 bytes at most an instruction)
+    uint8_t *base = (uint8_t *)later_alloc(most, 8);
+    Held *h = (Held *)base;
+    *h = (Held){f->u ? f->u->id : UINT32_MAX,
+                f->sym,
+                ncalls,
+                (uint32_t)f->n,
+                (uint32_t)f->nstrings,
+                f->nlabels,
+                f->frame_size,
+                f->ret_slots,
+                f->param_slots,
+                f->returns,
+                f->label != NULL,
+                0};
+    uint8_t *p = base + sizeof(Held);
+    if (f->label)
+    {
+        memcpy(p, &f->label, sizeof(char *));
+        p += sizeof(char *);
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        if (is_call(&f->code[i]))
+        {
+            SymId callee = (SymId)f->code[i].imm;
+            memcpy(p, &callee, sizeof(callee));
+            p += sizeof(callee);
+        }
+    }
+    p = call_depths(f, p, &h->loops); // (one byte a call: the loops it is inside)
+    MirString *strings = (MirString *)(void *)(base + at_strings);
+    uint8_t *text = (uint8_t *)(strings + f->nstrings);
+    for (size_t i = 0; i < f->nstrings; i++)
+    {
+        strings[i] = f->strings[i];
+        if (f->strings[i].len)
+        {
+            memcpy(text, f->strings[i].bytes, f->strings[i].len);
+            strings[i].bytes = text;
+            text += f->strings[i].len;
+        }
+    }
+    p = base + at_insts;
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        *p++ = in->op;
+        *p++ = in->sub;
+        *p++ = in->var;
+        p = leb_put(p, in->d);
+        p = leb_put(p, in->a);
+        p = leb_put(p, in->b);
+        p = leb_put(p, in->imm << 1 ^ (uint64_t)((int64_t)in->imm >> 63));
+    }
+    later.used -= most - (size_t)(p - base); // (what was not used goes back to the block)
+    later.fns[later.n++] = h;
+}
+
+static const SymId *held_calls(const Held *h, SymId *buf, uint32_t k)
+{
+    const uint8_t *p = (const uint8_t *)(h + 1) + (h->has_label ? sizeof(char *) : 0);
+    memcpy(buf, p + k * sizeof(SymId), sizeof(SymId)); // (not aligned for SymId: copied)
+    return buf;
+}
+
+// A held function as the MirFunc the backend takes; its instructions in later.code until the next.
+static MirFunc later_func(const Held *h)
+{
+    if (later.code_cap < h->n)
+    {
+        free(later.code);
+        later.code_cap = h->n > 1024 ? h->n : 1024;
+        later.code = (MirInst *)malloc(later.code_cap * sizeof(MirInst));
+        if (!later.code)
+        {
+            later_oom();
+        }
+    }
+    const uint8_t *base = (const uint8_t *)h;
+    MirFunc f = {0};
+    if (h->has_label)
+    {
+        memcpy(&f.label, base + sizeof(Held), sizeof(char *));
+    }
+    size_t at_strings = up8(sizeof(Held) + (h->has_label ? sizeof(char *) : 0) +
+                            h->ncalls * (sizeof(SymId) + 1));
+    MirString *strings = (MirString *)(void *)(base + at_strings);
+    size_t bytes = 0;
+    for (uint32_t i = 0; i < h->nstrings; i++)
+    {
+        bytes += strings[i].len;
+    }
+    const uint8_t *p = base + at_strings + h->nstrings * sizeof(MirString) + bytes;
+    for (uint32_t i = 0; i < h->n; i++)
+    {
+        MirInst *in = &later.code[i];
+        uint64_t d, a, b, imm;
+        in->op = p[0];
+        in->sub = p[1];
+        in->var = p[2];
+        p = leb_get(leb_get(leb_get(leb_get(p + 3, &d), &a), &b), &imm);
+        in->d = (MirSlot)d;
+        in->a = (MirSlot)a;
+        in->b = (MirSlot)b;
+        in->imm = imm >> 1 ^ ((uint64_t)0 - (imm & 1));
+    }
+    f.u = h->unit == UINT32_MAX ? NULL : &cx.units[h->unit];
+    f.sym = h->sym;
+    f.code = later.code;
+    f.n = f.cap = h->n;
+    f.strings = h->nstrings ? strings : NULL;
+    f.nstrings = f.strings_cap = h->nstrings;
+    f.nlabels = h->nlabels;
+    f.frame_size = h->frame_size;
+    f.returns = h->returns;
+    f.ret_slots = h->ret_slots;
+    f.param_slots = h->param_slots;
+    return f;
+}
+
+typedef struct
+{
+    uint8_t *reached; // per symbol
+    uint32_t *first;  // per symbol: its first held function (UINT32_MAX: none)
+    uint32_t *next;   // per held function: the next with the same symbol (clauses)
+    uint32_t *stack;  // held functions reached whose calls are not followed yet
+    size_t sp, nsym;
+} Reach;
+
+static void reach_sym(Reach *r, SymId s)
+{
+    if (s && s < r->nsym && !r->reached[s])
+    {
+        r->reached[s] = 1;
+        for (uint32_t j = r->first[s]; j != UINT32_MAX; j = r->next[j])
+        {
+            r->stack[r->sp++] = j;
+        }
+    }
+}
+
+// ---- the order the reached functions are generated in
+//
+// The backend lays functions out in the order it gets them. Generated in the order lowered (the
+// order of the source, roughly), a hot function sits among cold ones and a loop's calls go across
+// the whole text: more pages, more cache lines. This orders them by the call graph first, the way
+// Propeller and BOLT lay out functions (C3, Ottoni & Maher, CGO 2017; hfsort in HHVM), with the
+// counts a profile would give estimated from the code alone:
+//
+//   1. each call's weight: CALL_LOOP_WEIGHT per loop it is inside (call_depths)
+//   2. each function's estimated calls: 1 for a root (main, the entry routine, a function with no
+//      symbol), and along the graph in reverse postorder, a caller's calls times the weight of its
+//      calls to the function (a call back up the graph, a recursion, adds nothing)
+//   3. each function's heat: its calls, and the turns of its loops (CALL_LOOP_WEIGHT if it has any)
+//   4. C3: hottest first, each function's cluster goes after the cluster of the caller that calls
+//      it most, while both together fit CLUSTER_BYTES (code estimated from its instructions)
+//   5. clusters by density (heat a byte), densest first
+//
+// The same order every run (ties: the order lowered). The program's own profile (MODAL_PROFILE_USE,
+// below) gives the calls and the turns measured in place of 2 and 3; the rest stays. MODAL_ORDER=lowered keeps the order lowered; =print shows the order
+// (=lowered,print both).
+#define CALL_LOOP_WEIGHT 8.0
+#define CLUSTER_BYTES 4096u
+
+typedef struct
+{
+    uint32_t from, to; // positions in the list reached
+    double w;
+} CallEdge;
+
+static int edge_by_from(const void *x, const void *y)
+{
+    const CallEdge *a = (const CallEdge *)x, *b = (const CallEdge *)y;
+    return a->from != b->from ? (a->from < b->from ? -1 : 1)
+                              : (a->to != b->to ? (a->to < b->to ? -1 : 1) : 0);
+}
+
+static const double *order_freq; // (for the sorts below)
+static const double *order_density;
+
+static int hottest_first(const void *x, const void *y)
+{
+    uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    if (order_freq[a] != order_freq[b])
+    {
+        return order_freq[a] > order_freq[b] ? -1 : 1;
+    }
+    return a < b ? -1 : a > b;
+}
+
+static int densest_first(const void *x, const void *y)
+{
+    uint32_t a = *(const uint32_t *)x, b = *(const uint32_t *)y;
+    if (order_density[a] != order_density[b])
+    {
+        return order_density[a] > order_density[b] ? -1 : 1;
+    }
+    return a < b ? -1 : a > b;
+}
+
+static void order_oom_check(const void *p)
+{
+    if (!p)
+    {
+        later_oom();
+    }
+}
+
+// ---- the program's own profile ----------------------------------------------------------------
+//
+// MODAL_PROFILE_GEN=file: every reached function counts its entries and the turns of its loops (its
+// branches back) in two module-level slots of its own, and the program writes the counters to
+// `file` when its root returns (Linux targets: two system calls, openat and write). The compiler
+// writes `file.keys` beside it, a line a function. MODAL_PROFILE_USE=file: a later compilation reads
+// both and orders the functions by what was measured instead of the estimates; a function the
+// profile does not know keeps its estimates.
+// A key names a function by its file, its name and which of the held functions with that name it
+// is (clauses), so an edit elsewhere in the program keeps the other functions' counts.
+
+static const char *prof_name(const Held *h, int *nl)
+{
+    if (h->sym)
+    {
+        return symbol_name(h->sym, nl);
+    }
+    const char *name = "(entry)";
+    if (h->has_label)
+    {
+        memcpy(&name, (const uint8_t *)(h + 1), sizeof(char *));
+    }
+    *nl = (int)strlen(name);
+    return name;
+}
+
+// The key of a function: "file:name#k", kept as its parts; the profile is looked up by the key's
+// hash (64 bits: two keys of one program meet with odds of about m^2 / 2^65).
+typedef struct
+{
+    const char *file, *name;
+    int nl;
+    uint32_t ordinal;
+} ProfKey;
+
+static uint64_t prof_hash_bytes(uint64_t h, const char *s, size_t n)
+{
+    for (size_t i = 0; i < n; i++)
+    {
+        h = (h ^ (uint8_t)s[i]) * 1099511628211ull;
+    }
+    return h;
+}
+
+#define PROF_HASH0 1469598103934665603ull
+
+static const char *prof_file; // the file whose keys were hashed last (they come together)
+static uint64_t prof_file_hash;
+
+static uint64_t prof_key_hash(const ProfKey *k)
+{
+    if (k->file != prof_file)
+    {
+        prof_file = k->file;
+        prof_file_hash = prof_hash_bytes(prof_hash_bytes(PROF_HASH0, k->file, strlen(k->file)), ":", 1);
+    }
+    uint64_t file_hash = prof_file_hash;
+    char num[12];
+    int nn = (int)sizeof(num);
+    uint32_t v = k->ordinal;
+    do
+    {
+        num[--nn] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    num[--nn] = '#';
+    uint64_t h = prof_hash_bytes(file_hash, k->name, (size_t)k->nl);
+    return prof_hash_bytes(h, num + nn, sizeof(num) - (size_t)nn);
+}
+
+// The keys of the functions of list (in the order lowered).
+static ProfKey *prof_keys(const uint32_t *list, size_t m, size_t nsym)
+{
+    ProfKey *keys = (ProfKey *)malloc((m + 1) * sizeof(ProfKey));
+    uint32_t *seen = (uint32_t *)calloc(nsym + 1, sizeof(uint32_t));
+    order_oom_check(keys);
+    order_oom_check(seen);
+    for (size_t k = 0; k < m; k++)
+    {
+        const Held *h = later.fns[list[k]];
+        ProfKey *key = &keys[k];
+        key->name = prof_name(h, &key->nl);
+        key->ordinal = 0;
+        if (h->sym && h->sym < nsym)
+        {
+            key->ordinal = seen[h->sym]++;
+        }
+        else // (made by the compiler: few, compared by name)
+        {
+            for (size_t j = 0; j < k; j++)
+            {
+                const ProfKey *g = &keys[j];
+                const Held *gh = later.fns[list[j]];
+                key->ordinal += !(gh->sym && gh->sym < nsym) && g->nl == key->nl &&
+                                memcmp(g->name, key->name, (size_t)key->nl) == 0;
+            }
+        }
+        key->file = "-";
+        if (h->unit != UINT32_MAX)
+        {
+            const Unit *u = &cx.units[h->unit];
+            key->file = u->canon ? u->canon : u->path ? u->path : "-";
+        }
+    }
+    free(seen);
+    return keys;
+}
+
+static char *prof_read(const char *path, size_t *len)
+{
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+    {
+        return NULL;
+    }
+    size_t cap = 4096, n = 0;
+    char *buf = (char *)malloc(cap + 1);
+    order_oom_check(buf);
+    size_t got;
+    while ((got = fread(buf + n, 1, cap - n, fp)) > 0)
+    {
+        n += got;
+        if (n == cap)
+        {
+            cap *= 2;
+            buf = (char *)realloc(buf, cap + 1);
+            order_oom_check(buf);
+        }
+    }
+    fclose(fp);
+    buf[n] = 0;
+    *len = n;
+    return buf;
+}
+
+// The profile MODAL_PROFILE_USE names, read once (the lowering asks first, for inlining): each
+// key's hash, and its entries and turns.
+static struct
+{
+    int read, ok;
+    size_t cap;
+    uint64_t *slot; // a key's hash (0: none)
+    uint64_t *val;  // two a slot: entries, turns
+    uint64_t hash;  // of both files (0: no profile): part of the cache's keys
+    size_t hot_cap;
+    uint64_t *hot;  // the keys measured hot (entries + turns >= MIR_PROFILE_HOT): the lowering asks
+                    // of every function, and most are not, so its table stays small
+    size_t blk_cap;
+    uint64_t *blk_slot; // a function's block counts, by its key's hash mixed with PROF_BLOCKS
+    uint64_t *blk_at;   // two a slot: where its counts start (in counts), how many
+    uint64_t *counts;   // the counts file, kept for the block counts
+} prof_tab;
+
+#define PROF_BLOCKS 0xB10C5B10C5B10C5Bull
+
+static void prof_open(void)
+{
+    if (prof_tab.read)
+    {
+        return;
+    }
+    prof_tab.read = 1;
+    const char *path = getenv("MODAL_PROFILE_USE");
+    if (!path || !*path)
+    {
+        return;
+    }
+    size_t klen = strlen(path) + 6, tlen = 0, clen = 0;
+    char *kpath = (char *)malloc(klen);
+    order_oom_check(kpath);
+    snprintf(kpath, klen, "%s.keys", path);
+    char *text = prof_read(kpath, &tlen);
+    char *counts = prof_read(path, &clen);
+    free(kpath);
+    size_t lines = 0, want = 0, groups = 0; // a function's line: two counts; a "~n " line: n
+    for (size_t i = 0; text && i < tlen; i++)
+    {
+        if (text[i] == '\n')
+        {
+            lines++;
+            want += 16;
+        }
+        else if (text[i] == '~' && (i == 0 || text[i - 1] == '\n'))
+        {
+            uint64_t n = strtoull(text + i + 1, NULL, 10);
+            want += n * 8 - 16;
+            groups++;
+        }
+    }
+    if (!text || !counts || clen != want)
+    {
+        fprintf(stderr, "modal: the profile %s cannot be used (no file, or its keys and counts "
+                        "differ); the functions keep their estimates\n", path);
+        free(text);
+        free(counts);
+        return;
+    }
+    size_t cap = 16;
+    while (cap < lines * 2)
+    {
+        cap *= 2;
+    }
+    prof_tab.slot = (uint64_t *)calloc(cap, sizeof(uint64_t));
+    prof_tab.val = (uint64_t *)malloc(cap * 2 * sizeof(uint64_t));
+    order_oom_check(prof_tab.slot);
+    order_oom_check(prof_tab.val);
+    prof_tab.cap = cap;
+    prof_tab.blk_cap = 16;
+    while (prof_tab.blk_cap < groups * 2)
+    {
+        prof_tab.blk_cap *= 2;
+    }
+    prof_tab.blk_slot = (uint64_t *)calloc(prof_tab.blk_cap, sizeof(uint64_t));
+    prof_tab.blk_at = (uint64_t *)malloc(prof_tab.blk_cap * 2 * sizeof(uint64_t));
+    order_oom_check(prof_tab.blk_slot);
+    order_oom_check(prof_tab.blk_at);
+    const char *line = text;
+    size_t off = 0; // in counts, bytes
+    for (size_t i = 0; i < lines; i++)
+    {
+        const char *end = strchr(line, '\n');
+        if (line[0] == '~') // "~n key": the function's n block counts
+        {
+            char *rest;
+            uint64_t n = strtoull(line + 1, &rest, 10);
+            rest += *rest == ' ';
+            uint64_t hash = prof_hash_bytes(PROF_HASH0, rest, (size_t)(end - rest)) ^ PROF_BLOCKS;
+            hash += !hash;
+            size_t at = hash & (prof_tab.blk_cap - 1);
+            while (prof_tab.blk_slot[at] && prof_tab.blk_slot[at] != hash)
+            {
+                at = (at + 1) & (prof_tab.blk_cap - 1);
+            }
+            prof_tab.blk_slot[at] = hash;
+            prof_tab.blk_at[2 * at] = off / 8;
+            prof_tab.blk_at[2 * at + 1] = n;
+            off += n * 8;
+            line = end + 1;
+            continue;
+        }
+        uint64_t hash = prof_hash_bytes(PROF_HASH0, line, (size_t)(end - line));
+        hash += !hash;
+        size_t at = hash & (cap - 1);
+        while (prof_tab.slot[at] && prof_tab.slot[at] != hash)
+        {
+            at = (at + 1) & (cap - 1);
+        }
+        prof_tab.slot[at] = hash;
+        memcpy(&prof_tab.val[2 * at], counts + off, 16);
+        off += 16;
+        line = end + 1;
+    }
+    prof_tab.hash = prof_hash_bytes(prof_hash_bytes(PROF_HASH0, text, tlen), counts, clen);
+    size_t nhot = 0;
+    for (size_t at = 0; at < cap; at++)
+    {
+        nhot += prof_tab.slot[at] && prof_tab.val[2 * at] + prof_tab.val[2 * at + 1] >= MIR_PROFILE_HOT;
+    }
+    prof_tab.hot_cap = 16;
+    while (prof_tab.hot_cap < nhot * 2)
+    {
+        prof_tab.hot_cap *= 2;
+    }
+    prof_tab.hot = (uint64_t *)calloc(prof_tab.hot_cap, sizeof(uint64_t));
+    order_oom_check(prof_tab.hot);
+    for (size_t at = 0; at < cap; at++)
+    {
+        if (prof_tab.slot[at] && prof_tab.val[2 * at] + prof_tab.val[2 * at + 1] >= MIR_PROFILE_HOT)
+        {
+            size_t h = prof_tab.slot[at] & (prof_tab.hot_cap - 1);
+            while (prof_tab.hot[h])
+            {
+                h = (h + 1) & (prof_tab.hot_cap - 1);
+            }
+            prof_tab.hot[h] = prof_tab.slot[at];
+        }
+    }
+    const char *inl = getenv("MODAL_PROFILE_INLINE"); // what lower.c's profile_hot reads
+    prof_tab.hash ^= inl && inl[0] == '0' ? 0x9E3779B97F4A7C15ull : 0;
+    const char *blk = getenv("MODAL_PROFILE_BLOCKS");
+    prof_tab.hash ^= blk && blk[0] == '0' ? 0xC2B2AE3D27D4EB4Full : 0;
+    prof_tab.hash += !prof_tab.hash;
+    prof_tab.ok = 1;
+    prof_tab.counts = (uint64_t *)malloc(clen + 8);
+    order_oom_check(prof_tab.counts);
+    memcpy(prof_tab.counts, counts, clen);
+    free(text);
+    free(counts);
+}
+
+// The block counts measured for a function (mir_layout_marks), or NULL; *n: how many.
+static const uint64_t *prof_blocks(const ProfKey *key, size_t *n)
+{
+    prof_open();
+    const char *blk = getenv("MODAL_PROFILE_BLOCKS");
+    if (!prof_tab.ok || !prof_tab.blk_slot || (blk && blk[0] == '0'))
+    {
+        return NULL;
+    }
+    uint64_t hash = prof_key_hash(key) ^ PROF_BLOCKS;
+    hash += !hash;
+    size_t at = hash & (prof_tab.blk_cap - 1);
+    while (prof_tab.blk_slot[at] && prof_tab.blk_slot[at] != hash)
+    {
+        at = (at + 1) & (prof_tab.blk_cap - 1);
+    }
+    if (!prof_tab.blk_slot[at])
+    {
+        return NULL;
+    }
+    *n = (size_t)prof_tab.blk_at[2 * at + 1];
+    return prof_tab.counts + prof_tab.blk_at[2 * at];
+}
+
+static int prof_find(const ProfKey *key, uint64_t *entries, uint64_t *turns)
+{
+    prof_open();
+    if (!prof_tab.ok)
+    {
+        return 0;
+    }
+    uint64_t hash = prof_key_hash(key);
+    hash += !hash;
+    size_t at = hash & (prof_tab.cap - 1);
+    while (prof_tab.slot[at] && prof_tab.slot[at] != hash)
+    {
+        at = (at + 1) & (prof_tab.cap - 1);
+    }
+    if (!prof_tab.slot[at])
+    {
+        return 0;
+    }
+    *entries = prof_tab.val[2 * at];
+    *turns = prof_tab.val[2 * at + 1];
+    return 1;
+}
+
+int mir_profile_hot(const Unit *u, SymId fn, int with_turns)
+{
+    prof_open();
+    if (!prof_tab.ok || !fn)
+    {
+        return 0;
+    }
+    ProfKey key = {u ? (u->canon ? u->canon : u->path ? u->path : "-") : "-", NULL, 0, 0};
+    key.name = symbol_name(fn, &key.nl);
+    uint64_t hash = prof_key_hash(&key);
+    hash += !hash;
+    size_t h = hash & (prof_tab.hot_cap - 1);
+    while (prof_tab.hot[h] && prof_tab.hot[h] != hash)
+    {
+        h = (h + 1) & (prof_tab.hot_cap - 1);
+    }
+    uint64_t entries = 0, turns = 0;
+    return prof_tab.hot[h] && prof_find(&key, &entries, &turns) &&
+           (with_turns ? entries + turns : entries) >= MIR_PROFILE_HOT;
+}
+
+uint64_t mir_profile_hash(void)
+{
+    prof_open();
+    return prof_tab.hash;
+}
+
+// The entries and turns measured for each key, two numbers a key (-1: not in the profile), or NULL
+// if there is no profile.
+static double *prof_load(const ProfKey *keys, size_t m)
+{
+    prof_open();
+    if (!prof_tab.ok)
+    {
+        return NULL;
+    }
+    double *measured = (double *)malloc((2 * m + 1) * sizeof(double));
+    order_oom_check(measured);
+    size_t known = 0;
+    for (size_t k = 0; k < m; k++)
+    {
+        uint64_t c[2];
+        measured[2 * k] = measured[2 * k + 1] = -1;
+        if (prof_find(&keys[k], &c[0], &c[1]))
+        {
+            measured[2 * k] = (double)c[0];
+            measured[2 * k + 1] = (double)c[1];
+            known++;
+        }
+    }
+    if (getenv("MODAL_PROFILE_PRINT"))
+    {
+        fprintf(stderr, "profile %zu of %zu functions measured\n", known, m);
+    }
+    return measured;
+}
+
+// Writes the keys of the m functions counted to `path`.keys, then a "~n key" line for each with n
+// block counts (nblocks, or NULL). 0: it could not.
+static int prof_write_keys(const char *path, const ProfKey *keys, size_t m, const uint32_t *nblocks)
+{
+    size_t klen = strlen(path) + 6;
+    char *kpath = (char *)malloc(klen);
+    order_oom_check(kpath);
+    snprintf(kpath, klen, "%s.keys", path);
+    FILE *fp = fopen(kpath, "wb");
+    free(kpath);
+    if (!fp)
+    {
+        return 0;
+    }
+    for (size_t k = 0; k < m; k++)
+    {
+        fprintf(fp, "%s:%.*s#%u\n", keys[k].file, keys[k].nl, keys[k].name, keys[k].ordinal);
+    }
+    for (size_t k = 0; nblocks && k < m; k++)
+    {
+        if (nblocks[k])
+        {
+            fprintf(fp, "~%u %s:%.*s#%u\n", nblocks[k], keys[k].file, keys[k].nl, keys[k].name,
+                    keys[k].ordinal);
+        }
+    }
+    return fclose(fp) == 0;
+}
+
+// The instrumented copy of a function: one slot more in its frame for the counting (its window moves
+// up one), its first counter goes up at its entry and its second at each branch back; the root
+// also zeroes the counters first (the value stack is not zeroed) and writes them out before it
+// returns.
+static struct
+{
+    MirInst *code;
+    size_t cap;
+    MirString *strings;
+    size_t strings_cap;
+} prof_buf;
+
+static MirInst *prof_inst(MirFunc *g, uint8_t op, uint8_t sub, uint8_t var, MirSlot d, MirSlot a,
+                          uint64_t imm)
+{
+    if (g->n == prof_buf.cap)
+    {
+        prof_buf.cap = prof_buf.cap ? prof_buf.cap * 2 : 1024;
+        prof_buf.code = (MirInst *)realloc(prof_buf.code, prof_buf.cap * sizeof(MirInst));
+        order_oom_check(prof_buf.code);
+        g->code = prof_buf.code;
+    }
+    MirInst *in = &g->code[g->n++];
+    *in = (MirInst){op, sub, var, d, a, 0, imm};
+    return in;
+}
+
+typedef struct
+{
+    uint32_t base, n; // the counters: two a function
+    const char *path; // absolute, with its NUL
+    int x86;
+} ProfGen;
+
+static void prof_dump(MirFunc *g, const ProfGen *p, uint32_t path_str)
+{
+    MirSlot w = g->frame_size; // the call window: the system call's number and arguments
+    prof_inst(g, MIR_CONST, 0, MV_U64, w, 0, p->x86 ? 257 : 56); // openat
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 1, 0, (uint64_t)(int64_t)-100); // AT_FDCWD
+    prof_inst(g, MIR_STR, MIR_STR_BYTES, 0, w + 2, 0, path_str);
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 3, 0, 0x241); // O_WRONLY | O_CREAT | O_TRUNC
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 4, 0, 0644);
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 5, 0, 0);
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 6, 0, 0);
+    prof_inst(g, MIR_CALL, MIR_CALL_SYS, 0, 0, 0, 0);
+    prof_inst(g, MIR_COPY, 0, 0, w + 1, w, 0); // the file
+    prof_inst(g, MIR_CONST, 0, MV_U64, w, 0, p->x86 ? 1 : 64); // write
+    prof_inst(g, MIR_GADDR, 0, 0, w + 2, 0, p->base);
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 3, 0, (uint64_t)p->n * 8);
+    prof_inst(g, MIR_CONST, 0, MV_U64, w + 4, 0, 0);
+    prof_inst(g, MIR_CALL, MIR_CALL_SYS, 0, 0, 0, 0);
+}
+
+static void prof_count(MirFunc *g, MirSlot t, uint32_t counter)
+{
+    prof_inst(g, MIR_GLOAD, 0, 0, t, 0, counter);
+    prof_inst(g, MIR_BINI, MB_ADD, MV_U64, t, t, 1);
+    prof_inst(g, MIR_GSTORE, 0, 0, 0, t, counter);
+}
+
+// mark (or NULL): where the block counters go (mir_layout_marks), from counter bbase on.
+static MirFunc prof_instrument(const MirFunc *f, const ProfGen *p, uint32_t k, int root, int first,
+                               const uint8_t *mark, uint32_t bbase)
+{
+    static uint32_t *at; // per label: where it is
+    static size_t at_cap;
+    if (f->nlabels > at_cap)
+    {
+        at_cap = f->nlabels * 2;
+        free(at);
+        at = (uint32_t *)malloc(at_cap * sizeof(uint32_t));
+        order_oom_check(at);
+    }
+    for (size_t i = 0; i < f->nlabels; i++)
+    {
+        at[i] = UINT32_MAX;
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        if (f->code[i].op == MIR_LABEL && f->code[i].imm < f->nlabels)
+        {
+            at[f->code[i].imm] = (uint32_t)i;
+        }
+    }
+    MirFunc g = *f;
+    g.code = prof_buf.code;
+    g.n = 0;
+    g.frame_size = f->frame_size + 1;
+    MirSlot t = f->frame_size; // (the slot added: only the counting uses it)
+    uint32_t entries = p->base + 2 * k, turns = entries + 1;
+    if (root && first)
+    {
+        prof_inst(&g, MIR_CONST, 0, MV_U64, t, 0, 0);
+        for (uint32_t i = 0; i < p->n; i++)
+        {
+            prof_inst(&g, MIR_GSTORE, 0, 0, 0, t, p->base + i);
+        }
+    }
+    prof_count(&g, t, entries);
+    uint32_t path_str = 0;
+    if (root)
+    {
+        if (prof_buf.strings_cap < f->nstrings + 1)
+        {
+            prof_buf.strings_cap = f->nstrings + 16;
+            prof_buf.strings = (MirString *)realloc(prof_buf.strings, prof_buf.strings_cap * sizeof(MirString));
+            order_oom_check(prof_buf.strings);
+        }
+        if (f->nstrings)
+        {
+            memcpy(prof_buf.strings, f->strings, f->nstrings * sizeof(MirString));
+        }
+        path_str = (uint32_t)f->nstrings;
+        prof_buf.strings[path_str] = (MirString){(const uint8_t *)p->path, strlen(p->path) + 1, 0};
+        g.strings = prof_buf.strings;
+        g.nstrings = g.strings_cap = f->nstrings + 1;
+    }
+    uint32_t nblock = 0, block = 0, fall = 0;
+    for (size_t i = 0; mark && i < f->n; i++)
+    {
+        nblock += (mark[i] & MIR_BLOCK_STARTS) != 0;
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        MirInst in = f->code[i];
+        mir_reframe(&in, f->frame_size, g.frame_size);
+        if (mark && (mark[i] & MIR_BLOCK_STARTS))
+        {
+            if (in.op == MIR_LABEL)
+            {
+                MirInst *lab = prof_inst(&g, 0, 0, 0, 0, 0, 0);
+                *lab = in;
+                prof_count(&g, t, bbase + block++);
+                continue;
+            }
+            prof_count(&g, t, bbase + block++);
+        }
+        if (mark && (mark[i] & MIR_BLOCK_FALLS))
+        {
+            MirInst *br = prof_inst(&g, 0, 0, 0, 0, 0, 0);
+            *br = in;
+            prof_count(&g, t, bbase + nblock + fall++);
+            continue;
+        }
+        if (root && MIR_IS_TAIL(&in)) // a call, then its result to this frame's, then the dump
+        {
+            prof_inst(&g, MIR_CALL, 0, 0, 0, 0, in.imm);
+            for (uint32_t j = 0; j < f->ret_slots; j++)
+            {
+                prof_inst(&g, MIR_COPY, 0, 0, j, g.frame_size + j, 0);
+            }
+            prof_dump(&g, p, path_str);
+            prof_inst(&g, MIR_RET, 0, 0, 0, 0, 0);
+            continue;
+        }
+        if (root && in.op == MIR_RET)
+        {
+            prof_dump(&g, p, path_str);
+        }
+        if (in.op == MIR_JUMP && in.imm < f->nlabels && at[in.imm] < i) // a turn of a loop
+        {
+            prof_count(&g, t, turns);
+        }
+        MirInst *out = prof_inst(&g, 0, 0, 0, 0, 0, 0);
+        *out = in;
+    }
+    g.cap = g.n;
+    return g;
+}
+
+// list: the m held functions reached (their indices in later.fns), in the order lowered; on return,
+// in the order to generate them. measured: the entries the profile has for each (-1: none), or
+// NULL.
+static void call_order(const Reach *r, uint32_t *list, size_t m, const double *measured)
+{
+    if (m < 3)
+    {
+        return;
+    }
+    size_t n = later.n;
+    uint32_t *pos = (uint32_t *)malloc(n * sizeof(uint32_t)); // held index -> position, or none
+    order_oom_check(pos);
+    memset(pos, 0xff, n * sizeof(uint32_t));
+    for (size_t k = 0; k < m; k++)
+    {
+        pos[list[k]] = (uint32_t)k;
+    }
+    // 1. the calls, one edge per caller and callee (a symbol's clauses: an edge to each)
+    size_t ne = 0, ecap = m + 16;
+    CallEdge *e = (CallEdge *)malloc(ecap * sizeof(CallEdge));
+    order_oom_check(e);
+    for (size_t k = 0; k < m; k++)
+    {
+        const Held *h = later.fns[list[k]];
+        const uint8_t *depth = (const uint8_t *)(h + 1) + (h->has_label ? sizeof(char *) : 0) +
+                               h->ncalls * sizeof(SymId);
+        for (uint32_t c = 0; c < h->ncalls; c++)
+        {
+            SymId callee;
+            held_calls(h, &callee, c);
+            if (!callee || callee >= r->nsym)
+            {
+                continue;
+            }
+            double w = 1;
+            for (uint8_t d = 0; d < depth[c]; d++)
+            {
+                w *= CALL_LOOP_WEIGHT;
+            }
+            for (uint32_t j = r->first[callee]; j != UINT32_MAX; j = r->next[j])
+            {
+                if (pos[j] == UINT32_MAX || pos[j] == k)
+                {
+                    continue; // (not reached; a function calling itself: a loop, not a placement)
+                }
+                if (ne == ecap)
+                {
+                    ecap *= 2;
+                    e = (CallEdge *)realloc(e, ecap * sizeof(CallEdge));
+                    order_oom_check(e);
+                }
+                e[ne++] = (CallEdge){(uint32_t)k, pos[j], w};
+            }
+        }
+    }
+    qsort(e, ne, sizeof(CallEdge), edge_by_from);
+    size_t u = 0; // the same caller and callee once, their weights added
+    for (size_t i = 0; i < ne; i++)
+    {
+        if (u && e[u - 1].from == e[i].from && e[u - 1].to == e[i].to)
+        {
+            e[u - 1].w += e[i].w;
+        }
+        else
+        {
+            e[u++] = e[i];
+        }
+    }
+    ne = u;
+    uint32_t *out = (uint32_t *)calloc(m + 1, sizeof(uint32_t)); // edges by caller: e[out[k]..]
+    uint32_t *in = (uint32_t *)calloc(m + 1, sizeof(uint32_t));  // by callee: ein[in[k]..]
+    uint32_t *ein = (uint32_t *)malloc((ne + 1) * sizeof(uint32_t));
+    order_oom_check(out);
+    order_oom_check(in);
+    order_oom_check(ein);
+    for (size_t i = 0; i < ne; i++)
+    {
+        out[e[i].from + 1]++;
+        in[e[i].to + 1]++;
+    }
+    for (size_t k = 0; k < m; k++)
+    {
+        out[k + 1] += out[k];
+        in[k + 1] += in[k];
+    }
+    uint32_t *fill = (uint32_t *)malloc((m + 1) * sizeof(uint32_t));
+    order_oom_check(fill);
+    memcpy(fill, in, (m + 1) * sizeof(uint32_t));
+    for (size_t i = 0; i < ne; i++)
+    {
+        ein[fill[e[i].to]++] = (uint32_t)i;
+    }
+    // 2. estimated calls, along a reverse postorder from the roots
+    uint8_t *seen = (uint8_t *)calloc(m, 1);
+    uint32_t *post = (uint32_t *)malloc(m * sizeof(uint32_t));
+    uint32_t *stack = (uint32_t *)malloc(m * sizeof(uint32_t));
+    uint32_t *edge_at = (uint32_t *)malloc(m * sizeof(uint32_t));
+    double *freq = (double *)calloc(m, sizeof(double));
+    order_oom_check(seen);
+    order_oom_check(post);
+    order_oom_check(stack);
+    order_oom_check(edge_at);
+    order_oom_check(freq);
+    SymId roots[2] = {scope_find(codegen.job.entry->scope, "main", 4), mir_entry_routine()};
+    size_t npost = 0;
+    for (size_t pass = 0; pass < 3; pass++) // main, the entry routine, then whatever is left
+    {
+        for (size_t k0 = 0; k0 < m; k0++)
+        {
+            const Held *h = later.fns[list[k0]];
+            int root = pass < 2 ? h->sym && h->sym == roots[pass]
+                                : !seen[k0]; // (no symbol, or reached only from another root)
+            if (!root || seen[k0])
+            {
+                continue;
+            }
+            freq[k0] = 1;
+            size_t sp = 0;
+            seen[k0] = 1;
+            stack[sp] = (uint32_t)k0;
+            edge_at[sp++] = out[k0];
+            while (sp)
+            {
+                uint32_t k = stack[sp - 1];
+                if (edge_at[sp - 1] < out[k + 1])
+                {
+                    uint32_t to = e[edge_at[sp - 1]++].to;
+                    if (!seen[to])
+                    {
+                        seen[to] = 1;
+                        stack[sp] = to;
+                        edge_at[sp++] = out[to];
+                    }
+                    continue;
+                }
+                post[npost++] = k;
+                sp--;
+            }
+        }
+    }
+    uint32_t *rpo = edge_at; // (reused) position in the reverse postorder
+    for (size_t i = 0; i < npost; i++)
+    {
+        rpo[post[npost - 1 - i]] = (uint32_t)i;
+    }
+    for (size_t i = npost; i-- > 0;)
+    {
+        uint32_t k = post[i];
+        for (uint32_t x = out[k]; x < out[k + 1]; x++)
+        {
+            if (rpo[e[x].to] > rpo[k]) // (a call back up: a recursion, adds nothing)
+            {
+                double f = freq[e[x].to] + freq[k] * e[x].w;
+                freq[e[x].to] = f < 1e300 ? f : 1e300;
+            }
+        }
+    }
+    // and its heat: its entries, and the turns of its loops (each loop: CALL_LOOP_WEIGHT turns)
+    double *heat = (double *)malloc(m * sizeof(double));
+    order_oom_check(heat);
+    for (size_t k = 0; k < m; k++)
+    {
+        heat[k] = later.fns[list[k]]->loops ? freq[k] * CALL_LOOP_WEIGHT : freq[k];
+    }
+    for (size_t k = 0; measured && k < m; k++) // (what the profile measured, over the estimates)
+    {
+        if (measured[2 * k] >= 0)
+        {
+            freq[k] = measured[2 * k];
+            heat[k] = measured[2 * k] + measured[2 * k + 1];
+        }
+    }
+    // 3. C3: clusters, hottest first, each after its caller's
+    uint32_t *cl = post; // (reused) each function's cluster
+    uint32_t *head = (uint32_t *)malloc(m * sizeof(uint32_t));
+    uint32_t *tail = (uint32_t *)malloc(m * sizeof(uint32_t));
+    uint32_t *next = (uint32_t *)malloc(m * sizeof(uint32_t));
+    uint32_t *bytes = (uint32_t *)malloc(m * sizeof(uint32_t));
+    double *cfreq = (double *)malloc(m * sizeof(double));
+    order_oom_check(head);
+    order_oom_check(tail);
+    order_oom_check(next);
+    order_oom_check(bytes);
+    order_oom_check(cfreq);
+    for (size_t k = 0; k < m; k++)
+    {
+        const Held *h = later.fns[list[k]];
+        uint64_t b = 16 + 8 * (uint64_t)h->n; // (about what the native backend makes of it)
+        cl[k] = head[k] = tail[k] = (uint32_t)k;
+        next[k] = UINT32_MAX;
+        bytes[k] = b < CLUSTER_BYTES ? (uint32_t)b : CLUSTER_BYTES;
+        cfreq[k] = heat[k];
+        stack[k] = (uint32_t)k;
+    }
+    order_freq = heat;
+    qsort(stack, m, sizeof(uint32_t), hottest_first);
+    for (size_t i = 0; i < m; i++)
+    {
+        uint32_t k = stack[i];
+        uint32_t best = UINT32_MAX;
+        double most = 0;
+        for (uint32_t x = in[k]; x < in[k + 1]; x++)
+        {
+            const CallEdge *c = &e[ein[x]];
+            double calls = c->w > 1 ? heat[c->from] * (c->w / CALL_LOOP_WEIGHT) // (in a loop)
+                                    : freq[c->from];
+            if (calls > most || (calls == most && best != UINT32_MAX && c->from < best))
+            {
+                most = calls;
+                best = c->from;
+            }
+        }
+        if (best == UINT32_MAX)
+        {
+            continue;
+        }
+        uint32_t a = cl[best], b = cl[k];
+        if (a == b || bytes[a] + bytes[b] > CLUSTER_BYTES)
+        {
+            continue;
+        }
+        for (uint32_t j = head[b]; j != UINT32_MAX; j = next[j])
+        {
+            cl[j] = a;
+        }
+        next[tail[a]] = head[b];
+        tail[a] = tail[b];
+        bytes[a] += bytes[b];
+        cfreq[a] += cfreq[b];
+        head[b] = UINT32_MAX;
+    }
+    // 4. clusters, densest first
+    size_t nc = 0;
+    double *density = freq; // (reused: freq is not read again)
+    for (size_t k = 0; k < m; k++)
+    {
+        if (head[k] != UINT32_MAX)
+        {
+            density[k] = cfreq[k] / bytes[k];
+            stack[nc++] = (uint32_t)k;
+        }
+    }
+    order_density = density;
+    qsort(stack, nc, sizeof(uint32_t), densest_first);
+    uint32_t *was = fill; // (reused) the list as lowered
+    memcpy(was, list, m * sizeof(uint32_t));
+    size_t at = 0;
+    for (size_t i = 0; i < nc; i++)
+    {
+        for (uint32_t j = head[stack[i]]; j != UINT32_MAX; j = next[j])
+        {
+            list[at++] = was[j];
+        }
+    }
+    free(pos);
+    free(e);
+    free(out);
+    free(in);
+    free(ein);
+    free(fill);
+    free(seen);
+    free(post);
+    free(stack);
+    free(edge_at);
+    free(freq);
+    free(heat);
+    free(head);
+    free(tail);
+    free(next);
+    free(bytes);
+    free(cfreq);
+}
+
+static void later_emit(void)
+{
+    size_t n = later.n;
+    Reach r = {0};
+    r.nsym = cx.syms.cap;
+    r.reached = (uint8_t *)calloc(r.nsym + 1, 1);
+    r.first = (uint32_t *)malloc((r.nsym + 1) * sizeof(uint32_t));
+    r.next = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    r.stack = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+    if (!r.reached || !r.first || !r.next || !r.stack)
+    {
+        later_oom();
+    }
+    memset(r.first, 0xff, r.nsym * sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++)
+    {
+        SymId s = later.fns[i]->sym;
+        if (!s || s >= r.nsym)
+        {
+            r.stack[r.sp++] = (uint32_t)i; // (no symbol: generated, and so is what it calls)
+            continue;
+        }
+        r.next[i] = r.first[s];
+        r.first[s] = (uint32_t)i;
+    }
+    reach_sym(&r, scope_find(codegen.job.entry->scope, "main", 4));
+    reach_sym(&r, mir_entry_routine());
+    while (r.sp)
+    {
+        const Held *h = later.fns[r.stack[--r.sp]];
+        SymId callee;
+        for (uint32_t k = 0; k < h->ncalls; k++)
+        {
+            reach_sym(&r, *held_calls(h, &callee, k));
+        }
+    }
+    uint32_t *list = (uint32_t *)malloc((n + 1) * sizeof(uint32_t)); // reached, in order lowered
+    if (!list)
+    {
+        later_oom();
+    }
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++)
+    {
+        SymId s = later.fns[i]->sym;
+        if (!s || s >= r.nsym || r.reached[s])
+        {
+            list[m++] = (uint32_t)i;
+        }
+    }
+    const char *how = getenv("MODAL_ORDER");
+    const char *gen = getenv("MODAL_PROFILE_GEN"), *use = getenv("MODAL_PROFILE_USE");
+    gen = gen && *gen ? gen : NULL;
+    use = use && *use ? use : NULL;
+    ProfKey *keys = gen || use ? prof_keys(list, m, r.nsym) : NULL;
+    double *measured = use ? prof_load(keys, m) : NULL;
+    uint32_t *korig = NULL; // per held function: its key (keys are in the order lowered)
+    if (keys)
+    {
+        korig = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+        order_oom_check(korig);
+        for (size_t k = 0; k < m; k++)
+        {
+            korig[list[k]] = (uint32_t)k;
+        }
+    }
+    ProfGen pg = {0};
+    uint32_t *counter = NULL; // per held function: its counter (UINT32_MAX: none)
+    uint32_t *nblocks = NULL, *bbase = NULL; // per function: its block counters, and the first
+    uint8_t *mark = NULL;
+    char *gen_path = NULL;
+    SymId root = mir_entry_routine() ? mir_entry_routine() : scope_find(codegen.job.entry->scope, "main", 4);
+    if (gen && target_get()->os != TOS_LINUX)
+    {
+        fprintf(stderr, "modal: MODAL_PROFILE_GEN needs a Linux target; the program is not "
+                        "instrumented\n");
+    }
+    else if (gen)
+    {
+        char cwd[4096];
+        size_t len = strlen(gen) + (gen[0] == '/' ? 1 : sizeof(cwd) + 2);
+        gen_path = (char *)malloc(len);
+        order_oom_check(gen_path);
+        if (gen[0] == '/' || !getcwd(cwd, sizeof(cwd)))
+        {
+            snprintf(gen_path, len, "%s", gen);
+        }
+        else
+        {
+            snprintf(gen_path, len, "%s/%s", cwd, gen);
+        }
+        nblocks = (uint32_t *)calloc(m + 1, sizeof(uint32_t));
+        bbase = (uint32_t *)calloc(n + 1, sizeof(uint32_t));
+        order_oom_check(nblocks);
+        order_oom_check(bbase);
+        uint32_t total = 2 * (uint32_t)m;
+        for (size_t k = 0; k < m; k++)
+        {
+            MirFunc f = later_func(later.fns[list[k]]);
+            mark = (uint8_t *)realloc(mark, f.n + 1);
+            order_oom_check(mark);
+            long c = mir_layout_marks(&f, mark);
+            nblocks[k] = c > 1 ? (uint32_t)c : 0; // (one block: nothing to order)
+            bbase[list[k]] = total;
+            total += nblocks[k];
+        }
+        if (!prof_write_keys(gen_path, keys, m, nblocks))
+        {
+            fprintf(stderr, "modal: cannot write %s.keys; the program is not instrumented\n", gen_path);
+        }
+        else
+        {
+            counter = (uint32_t *)malloc((n + 1) * sizeof(uint32_t));
+            order_oom_check(counter);
+            memset(counter, 0xff, (n + 1) * sizeof(uint32_t));
+            for (size_t k = 0; k < m; k++)
+            {
+                counter[list[k]] = (uint32_t)k;
+            }
+            uint32_t first = mir_global_reserve(total);
+            for (size_t k = 0; k < m; k++)
+            {
+                bbase[list[k]] += first;
+            }
+            pg = (ProfGen){first, total, gen_path, target_get()->cpu == TCPU_X86_64};
+        }
+    }
+    if (!(how && strstr(how, "lowered")))
+    {
+        call_order(&r, list, m, measured);
+    }
+    int root_first = 1;
+    for (size_t k = 0; k < m; k++)
+    {
+        const Held *h = later.fns[list[k]];
+        if (counter)
+        {
+            MirFunc f = later_func(h);
+            int is_root = h->sym && h->sym == root;
+            mark = (uint8_t *)realloc(mark, f.n + 1);
+            order_oom_check(mark);
+            long c = mir_layout_marks(&f, mark);
+            MirFunc g = prof_instrument(&f, &pg, counter[list[k]], is_root, is_root && root_first,
+                                        c > 1 ? mark : NULL, bbase[list[k]]);
+            root_first &= !is_root;
+            codegen.backend->function_mir(&codegen.job, &g);
+            continue;
+        }
+        if (how && strstr(how, "print"))
+        {
+            int nl = 0;
+            const char *name = h->sym ? symbol_name(h->sym, &nl) : "(entry)";
+            fprintf(stderr, "order %.*s\n", h->sym ? nl : 7, name);
+        }
+        MirFunc f = later_func(h);
+        if (measured)
+        {
+            size_t nc = 0;
+            const uint64_t *cnt = prof_blocks(&keys[korig[list[k]]], &nc);
+            int used = cnt && mir_layout_profile(&f, cnt, nc);
+            if (used && getenv("MODAL_PROFILE_PRINT"))
+            {
+                fprintf(stderr, "blocks by the profile:\n");
+                mir_print(&f, stderr);
+            }
+        }
+        codegen.backend->function_mir(&codegen.job, &f);
+    }
+    free(nblocks);
+    free(bbase);
+    free(mark);
+    free(korig);
+    free(keys);
+    free(measured);
+    free(counter);
+    free(gen_path);
+    free(list);
+    free(r.reached);
+    free(r.first);
+    free(r.next);
+    free(r.stack);
+    later_free();
+}
+
+static void later_free(void)
+{
+    while (later.block)
+    {
+        uint8_t *b = later.block;
+        memcpy(&later.block, b, sizeof(later.block));
+        free(b);
+    }
+    free(later.fns);
+    free(later.code);
+    later.fns = NULL;
+    later.code = NULL;
+    later.n = later.cap = later.used = later.size = later.code_cap = 0;
+}
+
 void codegen_start(const struct Backend *backend, void *out_file, const char *path)
 {
     codegen.backend = backend;
@@ -83,6 +1577,7 @@ void codegen_start(const struct Backend *backend, void *out_file, const char *pa
     module_reachable_reset(); // found again for this program
     failures = NULL; // (in the arena: a program compiled again starts a new one, main.c)
     failures_cap = 0;
+    later_free(); // (compiled again: what the stopped compilation held is not this program's)
 }
 
 static void clause_sums_reset(void);
@@ -109,6 +1604,9 @@ void codegen_begin(Unit *u)
         codegen.backend->begin(&codegen.job);
         span_leave(was);
         codegen.begun = 1;
+        const char *e = getenv("MODAL_EMIT");
+        later.on = codegen.backend->function_mir && !opt.cache && !opt.code_cache &&
+                   !mir_merge_on() && !(e && strcmp(e, "eager") == 0);
         if (opt.timing)
         {
             phase_end(PHASE_EMIT, t);
@@ -158,6 +1656,7 @@ static void trap_mark_used(uint32_t n);
 
 static void emit_mir(MirFunc *f)
 {
+    mir_layout(f);
     if (opt.show_mir)
     {
         mir_print(f, COMPILE_OUT);
@@ -297,8 +1796,28 @@ int codegen_finish(void)
             {
                 mir_print(&f, COMPILE_OUT);
             }
+            mir_merge_observe(&f);
+            if (later.on)
+            {
+                later_hold(&f);
+                continue;
+            }
+            uint64_t tf = mir_merge_on() ? clock_ns() : 0;
             codegen.backend->function_mir(&codegen.job, &f);
+            if (tf)
+            {
+                mir_merge_generated(clock_ns() - tf);
+            }
         }
+        if (later.on)
+        {
+            later_emit();
+        }
+        mir_merge_report();
+    }
+    else if (later.on)
+    {
+        later_free(); // an error: nothing is generated
     }
     int errors = codegen.backend->end(&codegen.job);
     span_leave(was);

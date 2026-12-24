@@ -412,6 +412,39 @@ static void emit_string(uint32_t d, const MirString *str, int bytes)
     string_data(str, bytes, padded);
 }
 
+// ---- alignment (an experiment, x86-64 only: docs/study-layout.md). MODAL_ALIGN=16 (or 8, 4): each
+// function starts on a 16-byte boundary and so does each loop head (a label a later branch goes
+// back to), padded with int3 between functions and nop before a head. The image's code starts on
+// a 16-byte boundary on every system (ELF 0xb0, Mach-O and memory a page), so no bias is needed.
+// Without it a function starts wherever the one before ended, and the same loop can run 18% slower
+// or faster from one build to the next only because of where it falls.
+static size_t code_align;
+
+static void put_fill(size_t n, uint8_t byte)
+{
+    while (n--)
+    {
+        put_bytes(&byte, 1);
+    }
+}
+
+static void align_loop_head(const MirFunc *f, const MirInst *in)
+{
+    if (!code_align || !nat.norder)
+    {
+        return;
+    }
+    for (size_t q = (size_t)(in - f->code) + 1; q < f->n; q++)
+    {
+        if (MIR_BRANCHES(&f->code[q]) && f->code[q].imm == in->imm)
+        {
+            size_t rel = nat.len - nat.order[nat.norder - 1].at;
+            put_fill((code_align - rel % code_align) % code_align, 0x90);
+            return;
+        }
+    }
+}
+
 // ---- keeping only what is reached
 // ----------------------------------------------------------------
 
@@ -3714,6 +3747,7 @@ static void emit_stencils(const MirFunc *f)
             emit(st_norm[in->var] + v, in->d, in->a, 0, 0, 0);
             break;
         case MIR_LABEL:
+            align_loop_head(f, in);
             nat.labels[in->imm] = nat.len;
             break;
         case MIR_JZ:
@@ -4087,6 +4121,11 @@ static void native_begin(const BackendJob *job, const NativeArch *arch)
     free(nat.guarded);
     size_t *labels = nat.labels, labels_cap = nat.labels_cap; // kept from the last program
     nat = (Native){.arch = arch, .u = u, .labels = labels, .labels_cap = labels_cap};
+    {
+        const char *al = getenv("MODAL_ALIGN");
+        size_t a = al && arch->cpu != CPU_ARM64 ? (size_t)atoi(al) : 0;
+        code_align = a == 4 || a == 8 || a == 16 ? a : 0;
+    }
     if (arch->set_hash != STENCIL_SET_HASH)
     {
         fatal("its stencils are out of date: run `make stencils`");
@@ -5041,8 +5080,8 @@ static int native_end(const BackendJob *job)
     }
     // Output that is only constant text, a few times, with no recursion: each string goes straight
     // to the system. No buffer (RAM), no rt_put / rt_flush (code); the same bytes, in the same
-    // order.
-    int direct = writes_out && !sn.recursive;
+    // order. A program that writes nothing (its traps aside) is direct too: no buffer to flush.
+    int direct = !sn.recursive;
     size_t sites = 0;
     for (size_t i = 0; i < nat.nrtcalls && direct; i++)
     {

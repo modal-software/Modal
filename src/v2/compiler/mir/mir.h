@@ -226,8 +226,23 @@ uint64_t mir_normalize(uint64_t v, int variant);
 int mir_compute(int op, int v, uint64_t a, uint64_t b, uint64_t *out);
 // The optimizer (mir/opt.c): run by mir_lower on every function before it is kept or emitted.
 void mir_optimize(MirFunc *f);
+// Orders the blocks so the hot path falls through and cold code goes last (layout.c). f's code
+// moves to the pass's buffer, valid until its next call.
+void mir_layout(MirFunc *f);
+#define MIR_BLOCK_STARTS 1
+#define MIR_BLOCK_FALLS 2
+long mir_layout_marks(const MirFunc *f, uint8_t *mark); // layout.c: where block counters go
+int mir_layout_profile(MirFunc *f, const uint64_t *cnt, size_t n); // the blocks by those counts
 
 void mir_print(const MirFunc *f, FILE *out); // --mir
+
+// Function merging (mir/merge.c): functions that differ only in their constants, counted and
+// never changed: MODAL_MERGE=1 (2: with the largest by name). observe takes each function the
+// backend gets; report writes the counts to the error output at the end of code generation.
+void mir_merge_observe(const MirFunc *f);
+void mir_merge_report(void);
+int mir_merge_on(void);                 // MODAL_MERGE is set
+void mir_merge_generated(uint64_t ns);  // the backend's time on the function observed last
 
 // The output routines the program's calls need (one per `put` method and kind of value, made
 // when a call first needs it): lowers the next one into *out. Returns 0 when none is left.
@@ -252,5 +267,17 @@ int mir_clause_full(void);          // no more clauses can be held
 // Module-level variables live at the bottom of the value stack: how many there are (for the
 // entry, which puts main's frame after them).
 uint32_t mir_global_count(void);
+// n more slots after them (the profile's counters, registry.c): the first one's index.
+uint32_t mir_global_reserve(uint32_t n);
+
+// The program's own profile (MODAL_PROFILE_USE, registry.c): the entries and loop turns measured
+// for function fn of unit u (its first clause). 0: no profile, or the profile does not know it.
+// A function the profile measured hot: entries (and, with turns, loop turns) of MIR_PROFILE_HOT
+// or more. (-D sets it, for experiments.)
+#ifndef MIR_PROFILE_HOT
+#define MIR_PROFILE_HOT 1024
+#endif
+int mir_profile_hot(const Unit *u, SymId fn, int with_turns);
+uint64_t mir_profile_hash(void); // of the profile's files (0: none): part of the cache's keys
 
 #endif // MODAL_V2_MIR_H

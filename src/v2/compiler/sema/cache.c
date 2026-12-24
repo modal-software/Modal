@@ -2121,7 +2121,7 @@ static void place_of(const Unit *u, uint32_t off, uint32_t *line, uint32_t *col)
 }
 
 // What every product depends on: the compiler (this build of it), the target, the options that
-// change the code, and build.modal.
+// change the code, the profile in use (MODAL_PROFILE_USE) and build.modal.
 static uint64_t global_ctx(void)
 {
     uint64_t h = hash_bytes(&(uint64_t){compiler_term()}, 8, 0xF2);
