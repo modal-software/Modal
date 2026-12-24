@@ -114,7 +114,7 @@ static void forward(Regs *r, const RegMachine *m, const MirFunc *f)
     {
         r->val[v].ndef = 1, r->val[v].slot = v;
     }
-    if (f->nframe)
+    if (f->nframe || f->fp > f->nargs) // (what has no bytes has an address too)
     {
         r->val[f->fp].ndef = 1, r->val[f->fp].kind = VAL_FRAME;
     }
