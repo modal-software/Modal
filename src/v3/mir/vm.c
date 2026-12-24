@@ -310,7 +310,9 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
                 }
                 else if (j >= f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len))
                 {
-                    tail = !writes_result(f); // a function with no result: its call is its last act
+                    // a function with no result: its call is its last act (but for the first
+                    // one, whose result is the program's status, and 0 when it gives none)
+                    tail = !writes_result(f) && depth != base_depth;
                 }
             }
             int64_t av[64];
