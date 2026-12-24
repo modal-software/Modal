@@ -7,11 +7,11 @@
 // others, and the arguments being passed, in the function's frame. Everything a call needs is in
 // the argument area (`arg`) and the result register.
 //
-// The registers are in SSA form (docs/v3.md 4j), built here with Braun et al.'s algorithm: a variable
-// that is written again is a new register, a read finds the one that reaches it through the blocks,
-// and a phi joins the values where paths meet. The phis are taken out (ssa.c) when the function is
-// done, so nothing past the lowering sees one. r0, the result, is the exception: it is written where
-// the function returns, once for each return.
+// The registers are in SSA form (docs/v3-resultados.md 4j), built here with Braun et al.'s
+// algorithm: a variable that is written again is a new register, a read finds the one that reaches
+// it through the blocks, and a phi joins the values where paths meet. The phis are taken out
+// (ssa.c) when the function is done, so nothing past the lowering sees one. r0, the result, is the
+// exception: it is written where the function returns, once for each return.
 //
 // A function is lowered when one that calls it is reached, from `main` on: its job walks its body,
 // for what it calls, and lowers it. Nothing else is lowered, and so nothing is emitted for it. The
@@ -36,7 +36,7 @@
 #define CHECK (&regions[REGION_CHECK])     // (what a worker's copy of the check makes)
 #define LOG(w) ((w)->local ? LOWER : PROG) // (a log is copied out, tight, when its function is done)
 
-// ---- the SSA form (docs/v3.md 4j) ---------------------------------------------------------------
+// ---- the SSA form (docs/v3-resultados.md 4j) ----------------------------------------------------
 // Braun et al. 2013: a variable (a register that more than one instruction writes) is read through
 // the blocks, and a phi is made where the paths that bring it meet. A block is a run of code that
 // is entered at its start and left at its end by a jump or a branch; it has its predecessors, the
@@ -210,6 +210,7 @@ typedef struct
     uint32_t last_block, last_e; // of the call just lowered: its block, its word
     uint32_t stage_e;            // the error of the stage just lowered
     const Node *sided;           // the node being given as a side of a union (not wrapped twice)
+    struct Held *held;           // the place being found has parts that are computed once (or NULL)
     uint32_t
         result_into; // the call being lowered is a tail: its result goes to this sret (0: none)
     uint32_t last_d; // the register the last call's value came in
@@ -3936,8 +3937,124 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
     }
 }
 
+// ---- a place found again
+// --------------------------------------------------------------------------
+//
+// `place = value` finds the place, with its limits checked, and then the value. A call in the value
+// can give the array that the place is in other memory (`xs[0] = grow(&xs)`), so the place is then
+// found again before the store, with its limits, from the same indexes and the same references.
+
+enum
+{
+    HELD_MOST = 16,
+};
+
+typedef struct
+{
+    const Node *node;
+    Val v;
+    int known;
+} HeldPart;
+
+typedef struct Held
+{
+    HeldPart part[HELD_MOST];
+    uint32_t n;
+    int moves; // the array is found through memory that a call can write
+} Held;
+
+static void held_add(Lw *w, Held *h, const Node *n)
+{
+    if (h->n == HELD_MOST)
+    {
+        unsupported(w, "assigning to a place with this many indexes, from a call");
+    }
+    h->part[h->n++] = (HeldPart){n, {0}, 0};
+}
+
+// The parts that are computed once of `n`, where a place starts, from the left.
+static void held_in(Lw *w, Held *h, const Node *n)
+{
+    if (type_kind(w->ts, typed_type(w->t, n)) == T_PTR)
+    {
+        held_add(w, h, n); // (the place is what it refers to, whatever is done to it after)
+        return;
+    }
+    switch (n->kind)
+    {
+    case AST_Ident:
+        return;
+    case AST_ParenGroup:
+        held_in(w, h, n->ParenGroup.expr);
+        return;
+    case AST_Selector:
+    {
+        const Sym *ref = typed_ref(w->t, n);
+        if (!ref || ref->kind != SYM_CONST || ref->owner) // (not `util.counter`)
+        {
+            held_in(w, h, n->Selector.target);
+        }
+        return;
+    }
+    case AST_Index:
+        if (!(n->aux & (INDEX_FROM | INDEX_TO)))
+        {
+            const Node *base = n->Index.target;
+            const Sym *body = typed_body(w->t, n);
+            TypeId t = typed_type(w->t, base);
+            if (body)
+            {
+                int idx = typed_field_index(w->t, body->owner, body);
+                t = idx < 0 ? T_NONE : typed_field_type(w->t, body->owner, (uint32_t)idx);
+            }
+            const int ref = type_kind(w->ts, t) == T_PTR;
+            t = ref ? (TypeId)type_ref(w->ts, t) : t;
+            while (base->kind == AST_ParenGroup)
+            {
+                base = base->ParenGroup.expr;
+            }
+            h->moves |= is_slice(w, t) &&
+                        (body || ref || base->kind != AST_Ident || !var_find(w, base->tok));
+            held_in(w, h, n->Index.target);
+            held_add(w, h, n->Index.index);
+            return;
+        }
+        break;
+    case AST_UnaryOp:
+        held_add(w, h, tok_kind(w, n->tok) == TOK_STAR ? n->UnaryOp.operand : n);
+        return;
+    default:
+        break;
+    }
+    held_add(w, h, n); // (a call, a match: its value)
+}
+
+static unsigned calls_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    MayStop *m = ctx;
+    m->found |= n->kind == AST_Call && callee_of(m->w, n).kind != CALL_CONVERT;
+    return 0;
+}
+
 static Val lower_expr(Lw *w, const Node *n, TypeId want)
 {
+    for (uint32_t i = 0; w->f.held && i < w->f.held->n; i++)
+    {
+        HeldPart *part = &w->f.held->part[i];
+        if (part->node == n)
+        {
+            if (!part->known)
+            {
+                Held *h = w->f.held;
+                w->f.held = NULL;
+                part->v = lower_expr(w, n, want);
+                part->v.fresh = 0, part->known = 1;
+                w->f.held = h;
+            }
+            return part->v;
+        }
+    }
     TypeId nt = typed_type(w->t, n);
     if (want != T_NONE && is_any_ptr(w, want) && type_kind(w->ts, nt) == T_PTR && !is_any_ptr(w, nt))
     {
@@ -5227,8 +5344,24 @@ static void lower_local(Lw *w, const Node *n)
 static void lower_assign(Lw *w, const Node *n)
 {
     const Node *target = n->Assign.target;
+    Held held;
+    held.n = 0, held.moves = 0;
+    MayStop calls = {w, 0};
+    ast_walk(n->Assign.value, calls_visit, &calls);
+    if (calls.found)
+    {
+        held_in(w, &held, target);
+    }
+    w->f.held = held.moves ? &held : NULL;
     Place p = lower_place(w, target);
+    w->f.held = NULL;
     Val v = lower_expr(w, n->Assign.value, p.type);
+    if (held.moves)
+    {
+        w->f.held = &held;
+        p = lower_place(w, target);
+        w->f.held = NULL;
+    }
     place_store(w, p, v);
 }
 
@@ -5512,9 +5645,9 @@ static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
     label_init(&f->end);
 }
 
-// The function as MIR with its phis (the SSA form, docs/v3.md 4j): the code of the blocks, each
-// block's phis at its start. A phi whose operands all hold one constant is that constant. A
-// register that stands for another (a removed phi) is replaced.
+// The function as MIR with its phis (the SSA form, docs/v3-resultados.md 4j): the code of the
+// blocks, each block's phis at its start. A phi whose operands all hold one constant is that
+// constant. A register that stands for another (a removed phi) is replaced.
 static MirFunc materialize(Lw *w)
 {
     Fn *f = &w->f;
