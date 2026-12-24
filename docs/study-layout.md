@@ -25,6 +25,16 @@ Resposta curta.
   9% mais rápido mesmo sem perfil e custa 1,2% de tamanho. Ficou como experimento
   (`MODAL_ALIGN=16`), não como padrão. O motivo está em "O que falta".
 
+> **Atualização de 24/12/2026, depois de juntar o study/proofs (R78 a R112).** A base passou a
+> posicionar as funções para que os laços pequenos caibam em linhas de cache (`x_loop_starts` em
+> `native/emit.c`), o que faz o mesmo papel do alinhamento estudado aqui. Por isso `MODAL_ALIGN`
+> saiu na junção: os dois mecanismos brigariam pelo mesmo preenchimento. Os números abaixo são da
+> base antiga. Sobre a base nova, numa medição rápida (21 amostras, sem o protocolo completo),
+> `arms` roda em uns 86 ms sem perfil e uns 83 ms com os blocos pelo perfil: o ganho de 23% caiu
+> para poucos por cento, porque a base já gera um código bem mais rápido para esse laço. A base
+> agora também testa o laço no fim (laço rotacionado); o contador de voltas do build instrumentado
+> passou a contar também o teste no fim, e os testes foram ajustados.
+
 ## Como usar
 
 ```sh
@@ -34,7 +44,6 @@ MODAL_PROFILE_GEN=app.prof ./modal -b native -o app.inst app.modal   # conta blo
 ./app.inst
 MODAL_PROFILE_USE=app.prof ./modal -b native -o app app.modal        # blocos pelo perfil
 MODAL_PROFILE_BLOCKS=0 MODAL_PROFILE_USE=app.prof ...                # perfil só para o resto
-MODAL_ALIGN=16 ./modal -b native -o app app.modal                    # alinhamento (x86-64)
 MODAL_PROFILE_PRINT=1 MODAL_PROFILE_USE=app.prof ...                 # mostra os blocos reordenados
 ```
 

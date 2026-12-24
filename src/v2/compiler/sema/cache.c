@@ -25,6 +25,7 @@
 #define _XOPEN_SOURCE 700
 #include "v2/compiler/cx.h"
 #include "v2/compiler/ast/visitor.h"
+#include "v2/compiler/mir/mir.h"
 #include "v2/compiler/sema/pack.h"
 #include <fcntl.h>
 #include <limits.h>
@@ -2128,8 +2129,16 @@ static uint64_t global_ctx(void)
     const char *target = target_get()->name;
     h = hash_bytes(target, strlen(target), h);
     const char *regs = getenv("MODAL_REGS");
-    uint32_t flags[3] = {opt.eager, opt.trap_codes, regs && !strcmp(regs, "leaf") ? 2 : regs && regs[0] == '0'};
+    const char *lay = getenv("MODAL_LAYOUT"); // (mir/layout.c)
+    uint32_t flags[4] = {opt.eager, opt.trap_codes,
+                         regs && !strcmp(regs, "leaf") ? 2 : regs && regs[0] == '0',
+                         lay && lay[0] == '0'};
     h = hash_bytes(flags, sizeof(flags), h);
+    uint64_t profile = mir_profile_hash(); // the profile decides what is inlined (lower.c)
+    if (profile)
+    {
+        h = hash_bytes(&profile, 8, h);
+    }
     uint64_t build;
     if (!build_term(&build))
     {

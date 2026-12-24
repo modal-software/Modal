@@ -255,6 +255,9 @@ int mir_next_helper(MirFunc *out);
 int mir_clause_hold(const MirFunc *f);
 int mir_clause_merge(const MirFunc *g, MirFunc *out);
 int mir_clause_release(MirFunc *out);
+// The slots of an instruction from slot `from` up moved to `to` (a frame grown or shrunk: its
+// window moves with it).
+void mir_reframe(MirInst *in, uint32_t from, uint32_t to);
 // For the cache (registry.c): the clause held last as bytes, each function it calls by ref(callee)
 // (*out: malloc'd), and held again from them; the same bytes with each index replaced by its symbol.
 size_t mir_clause_export(uint32_t (*ref)(SymId), uint8_t **out);

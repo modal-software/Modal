@@ -1285,7 +1285,8 @@ MODAL_CACHE=$MC/c $BIN --backend native --cache -o "$MC/a" "$MC/p.modal" > /dev/
 sed 's/both(3)/both(4)/' "$MC/p.modal" > "$MC/q" && mv "$MC/q" "$MC/p.modal"
 back=$(MODAL_CACHE=$MC/c $BIN --backend native --cache --stats -o "$MC/a" "$MC/p.modal" 2>&1 |
     sed -n 's/^check: \([0-9]*\) function bodies checked, \([0-9]*\) put back.*/\1 \2/p')
-$BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
+# (a clean build generates every function lowered with --cache, so it is compared with the same)
+MODAL_EMIT=eager $BIN --backend native -o "$MC/b" "$MC/p.modal" > /dev/null 2>&1
 if [ "$back" = "1 3" ] && cmp -s "$MC/a" "$MC/b"; then
     echo "ok    --cache -o: function literals are put back with the function that holds them"
 else
@@ -1436,9 +1437,10 @@ if [ "$(uname -s)" = Linux ]; then # (the counters are written with Linux's syst
     MODAL_PROFILE_GEN="$SC/order.prof" $BIN --backend native -o "$SC/order.gen" "$SC/order.modal" >/dev/null 2>&1
     out=$("$SC/order.gen" 2>&1)
     got="$(sed 's/.*://' "$SC/order.prof.keys" 2>/dev/null | tr '\n' ' ')$(od -An -tu8 -w16 "$SC/order.prof" 2>/dev/null | tr -s ' \n' ' ')"
-    # (then the blocks of each function with more than one: run's loop test entered 6 times, its
-    # body 5, its exit once, its trailing return never; the test fell into the body 5 times)
-    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0 run#0  1 0 5 0 1 5 1 0 6 5 1 0 5 " ]; then
+    # (then the blocks of each function with more than one: the loop is tested before it and at its
+    # end, so run's first test is entered once, its exit once, its body 5 times, the jump to the
+    # exit once, its trailing return never; the first test never fell to the exit, the last once)
+    if [ "$out" = "23490868360140" ] && [ "$got" = "cold#0 hot#0 run#0 main#0 run#0  1 0 5 0 1 5 1 0 1 1 5 1 0 0 1 " ]; then
         echo "ok    MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns"
     else
         echo "FAIL  MODAL_PROFILE_GEN: the program counts each function's entries, loop turns and blocks, and writes them when main returns (got: $out / $got)"
@@ -1549,9 +1551,11 @@ else
 fi
 # The loops of sums take several elements at a time on x86-64 with a system (R99): ten of the
 # fourteen here can. A bare machine may not have turned the vector registers on; arm64 waits.
+# (Counted with MODAL_EMIT=eager: main incorporates the ten, so only what main reaches would not
+# generate their own copies, and the same loops inside main are not taken several at a time.)
 for how in "x86_64-linux 10" "x86_64-macos 10" "x86_64-none 0" "arm64-linux 0"; do
     target=${how% *} want=${how#* }
-    got=$($BIN --backend native --target $target --stats -o "$SC/sums" "$EX/run/vector_sums.modal" 2>/dev/null | sed -n 's/^loops  *\([0-9]*\) take several.*/\1/p')
+    got=$(MODAL_EMIT=eager $BIN --backend native --target $target --stats -o "$SC/sums" "$EX/run/vector_sums.modal" 2>/dev/null | sed -n 's/^loops  *\([0-9]*\) take several.*/\1/p')
     if [ "${got:-0}" = "$want" ]; then
         echo "ok    $want loops of sums take several elements at a time ($target)"
     else

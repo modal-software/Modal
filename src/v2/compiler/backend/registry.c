@@ -987,6 +987,49 @@ static void prof_count(MirFunc *g, MirSlot t, uint32_t counter)
 }
 
 // mark (or NULL): where the block counters go (mir_layout_marks), from counter bbase on.
+// Whether the branch at i goes back into a loop: from its label the code comes to i again (a
+// rotated loop tests at its end; a jump back to a block that only returns is no turn).
+static int prof_cycles(const MirFunc *f, const uint32_t *at, size_t i)
+{
+    static uint8_t *seen;
+    static size_t seen_cap;
+    static uint32_t *work;
+    if (f->n > seen_cap)
+    {
+        seen_cap = f->n * 2;
+        free(seen);
+        free(work);
+        seen = (uint8_t *)malloc(seen_cap);
+        work = (uint32_t *)malloc(seen_cap * sizeof(uint32_t));
+        order_oom_check(seen);
+        order_oom_check(work);
+    }
+    memset(seen, 0, f->n);
+    size_t nw = 0;
+    work[nw++] = at[f->code[i].imm];
+    while (nw)
+    {
+        for (size_t q = work[--nw]; q < f->n && !seen[q]; q++)
+        {
+            seen[q] = 1;
+            if (q == i)
+            {
+                return 1;
+            }
+            const MirInst *in = &f->code[q];
+            if (MIR_BRANCHES(in) && in->imm < f->nlabels && at[in->imm] < f->n && !seen[at[in->imm]])
+            {
+                work[nw++] = at[in->imm];
+            }
+            if (MIR_ENDS(in) || MIR_NO_FALLTHROUGH(in))
+            {
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 static MirFunc prof_instrument(const MirFunc *f, const ProfGen *p, uint32_t k, int root, int first,
                                const uint8_t *mark, uint32_t bbase)
 {
@@ -1063,6 +1106,11 @@ static MirFunc prof_instrument(const MirFunc *f, const ProfGen *p, uint32_t k, i
             }
             prof_count(&g, t, bbase + block++);
         }
+        int turn = MIR_BRANCHES(&in) && in.imm < f->nlabels && at[in.imm] < i && prof_cycles(f, at, i);
+        if (turn)
+        {
+            prof_count(&g, t, turns); // a turn of a loop: its jump back, or its test at the end
+        }
         if (mark && (mark[i] & MIR_BLOCK_FALLS))
         {
             MirInst *br = prof_inst(&g, 0, 0, 0, 0, 0, 0);
@@ -1084,10 +1132,6 @@ static MirFunc prof_instrument(const MirFunc *f, const ProfGen *p, uint32_t k, i
         if (root && in.op == MIR_RET)
         {
             prof_dump(&g, p, path_str);
-        }
-        if (in.op == MIR_JUMP && in.imm < f->nlabels && at[in.imm] < i) // a turn of a loop
-        {
-            prof_count(&g, t, turns);
         }
         MirInst *out = prof_inst(&g, 0, 0, 0, 0, 0, 0);
         *out = in;
@@ -1663,9 +1707,20 @@ static void emit_mir(MirFunc *f)
     }
     audit_function(f);
     note_trap_codes(f);
+    mir_merge_observe(f);
+    if (later.on)
+    {
+        later_hold(f);
+        return;
+    }
+    uint64_t t = mir_merge_on() ? clock_ns() : 0;
     Span was = span_enter(SPAN_EMIT);
     codegen.backend->function_mir(&codegen.job, f);
     span_leave(was);
+    if (t)
+    {
+        mir_merge_generated(clock_ns() - t);
+    }
 }
 
 // Every backend gets the functions of every file: the program is linked as a whole (machine

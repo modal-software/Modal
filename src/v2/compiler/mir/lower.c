@@ -69,6 +69,11 @@ typedef struct
     struct Fork *fork;     // the fork whose branch is being lowered, when its failure is kept
     struct Hold *hold;     // the place being found twice, with the parts computed once (R89)
     int loops;      // in a loop (the function calls itself, or a `for`): larger bodies are inlined
+    int hot;        // the program's own profile measured it hot: hot callees' bodies go in whole
+                    // (-1: not looked up yet; only a hot callee's body asks)
+    const Unit *hot_unit;
+    SymId hot_fn;
+    uint32_t hot_budget; // the instructions hot bodies may still add to it
     int for_compiler; // lowered for the compiler to run (comptime.c): descriptors are its own
     TypeId ret;
     uint8_t is_local[MAX_TRACKED];
@@ -1314,6 +1319,11 @@ static void reframe_inst(MirInst *in, uint32_t from, uint32_t to)
     }
 }
 
+void mir_reframe(MirInst *in, uint32_t from, uint32_t to)
+{
+    reframe_inst(in, from, to);
+}
+
 // The held clause that waits for fn: its place, or nheld.
 static int clause_waiting(SymId fn)
 {
@@ -1478,7 +1488,7 @@ static size_t body_write(const Inlinable *k, uint32_t (*ref)(SymId), uint8_t **o
         fprintf(stderr, "fatal: out of memory\n");
         exit(2);
     }
-    uint32_t head[3] = {k->n, k->nstrings, k->nlabels};
+    uint32_t head[3] = {k->n, k->nstrings, k->nlabels | (uint32_t)k->hot << 31}; // (hot: the top bit)
     memcpy(b, head, 12);
     size_t at = 12;
     for (uint32_t i = 0; i < k->n; i++)
@@ -1515,7 +1525,7 @@ static int body_read(const uint8_t *b, size_t len, SymId (*sym)(uint32_t), Inlin
     {
         return 0;
     }
-    *k = (Inlinable){.n = head[0], .nstrings = head[1], .nlabels = head[2]};
+    *k = (Inlinable){.n = head[0], .nstrings = head[1], .nlabels = head[2] & 0x7FFFFFFFu};
     k->code = (MirInst *)arena_alloc((k->n ? k->n : 1) * sizeof(MirInst));
     size_t at = 12;
     for (uint32_t i = 0; i < k->n; i++)
@@ -1552,6 +1562,7 @@ static int body_read(const uint8_t *b, size_t len, SymId (*sym)(uint32_t), Inlin
         k->strings[i] = (MirString){bytes, (size_t)w[0], (uint8_t)w[1]};
         at += 16 + w[0];
     }
+    k->hot = (uint8_t)(head[2] >> 31); // (the profile is part of the cache's keys)
     return 1;
 }
 
@@ -5693,8 +5704,8 @@ static MirSlot lower_call(NodeId id)
     // anything (a call would reuse the window); otherwise into a temporary, copied at the end.
     // A call that is inlined keeps its arguments where they are computed.
     const Inlinable *inline_body = inlinable_for(fn);
-    if (inline_body && ((inline_body->n > INLINE_MAX && !L.loops) || id == L.guard_call ||
-                        (L.fork && body_stops(inline_body))))
+    if (inline_body && (id == L.guard_call || (L.fork && body_stops(inline_body)) ||
+                        !inline_fits(inline_body)))
     {
         inline_body = NULL; // larger than a call outside a loop is worth; a boundary, a fork's branch
     }
