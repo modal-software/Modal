@@ -4,14 +4,15 @@
 # columns, the same output and the same status, to the byte. Each file is edited at random EDITS times, one edit
 # over the other, every second one being the undoing of the one before.
 # --made: of N programs made here, where an edit is another body for a function, that calls others, writes what
-# it is given, stops, fails: it is nearly always a good program, and says otherwise of itself.
+# it is given, stops, fails: it is nearly always a good program, and says otherwise of itself. Sometimes the edit is
+# of another file, that the program imports: of its text, or of whether it is there.
 # With --run the functions of the two are compared too, by the hash of the code of each one with what it names
 # (MODAL3_FACTS), and the machine code kept is made again and compared, to the byte.
 # It says how many edits were answered in place, and how many began again; and an edit answered in place that
 # made more again than it may is as wrong as one that answers something else: one body; and of the functions,
 # those whose code is another, one for each edit, and those that say why they were asked for (`asked`).
 # (from the root, after `make v3`)
-import argparse, collections, fcntl, os, pathlib, random, re, select, subprocess, sys, tempfile
+import argparse, collections, fcntl, os, pathlib, random, re, select, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 a = argparse.ArgumentParser()
@@ -103,6 +104,7 @@ def changed(text, first, rng):
 
 
 HEAD = '''print := import("std").io.print
+beside := import("beside")
 assert := import("std").assert
 e1: error
 e2: error
@@ -157,13 +159,26 @@ class Made:
         self.rng = rng
         self.kinds = [rng.choice('pppffrrssmmuukk') for _ in range(rng.randrange(4, 14))]
         self.bodies = [self.body(i) for i in range(len(self.kinds))]
-        self.before, self.asks = None, rng.random() < 0.8
+        self.before, self.asks, self.wrong = None, rng.random() < 0.8, None
         self.last = [f'    {l}\n' for i in range(len(self.kinds)) for l in self.call(i, str(i % 5), f'v{i}')]
 
     def text(self):
         fns = [f'{k}{i}{KINDS[k][0]} {{\n{b}}}\n' for i, (k, b) in enumerate(zip(self.kinds, self.bodies))]
         shown = ''.join(f'    print({i}, v{i})\n' for i in range(len(self.kinds)))
-        return HEAD + ASKS * self.asks + ''.join(fns) + 'main() {\n    print(asks(2))\n' * self.asks + 'main() {\n' * (not self.asks) + '    arena := arena.start()\n' + ''.join(self.last) + shown + '    print(arena.used)\n}\n'
+        return HEAD + ASKS * self.asks + ''.join(fns) + 'main() {\n    print(asks(2))\n' * self.asks + 'main() {\n' * (not self.asks) + '    print(beside.other(3))\n    arena := arena.start()\n' + ''.join(self.last) + shown + '    print(arena.used)\n}\n'
+
+    # The other files: `import("beside")` is the file beside the program, and that of the folder above when it is not
+    # there. One of them has another text (of the same length), or is not there any more, or is there again.
+    def files(self, folder):
+        near, far = folder / 'beside.modal', folder.parent / 'beside.modal'
+        file = self.wrong or (self.rng.choice([near, far]) if far.exists() else far)
+        if file == near and near.exists() and self.rng.random() < 0.5:
+            near.unlink()
+            self.wrong = None
+        else:
+            self.wrong = file if not self.wrong and self.rng.random() < 0.3 else None
+            more = ', b: u64' if self.wrong else ''  # (the call of it is an error, until the next edit)
+            file.write_text(f'other(a: u64{more}): u64 {{\n    return a * {self.rng.randrange(10)}\n}}\n')
 
     # The other one it had, one more line in one, or another one.
     def change(self):
@@ -250,7 +265,11 @@ def one(job):
     path, mode = job
     rng = random.Random(f'{args.s} {path}')
     maker = Made(rng) if isinstance(path, int) else None
-    path = os.path.join(tempfile.gettempdir(), f'made{path}') if maker else path
+    folder = pathlib.Path(tempfile.mkdtemp(prefix='made')) / 'in' if maker else None
+    if maker:
+        folder.mkdir()
+        path = str(folder / f'made{path}')
+        maker.files(folder)
     text = first = maker.text() if maker else pathlib.Path(path).read_text()
     made, whys, wrong = collections.Counter(), collections.Counter(), []
     fd, new = tempfile.mkstemp('.modal', '.edit_', os.path.dirname(path) or '.')
@@ -294,7 +313,9 @@ def one(job):
                 whys[got[2]] += 1
             had = wanted or had if got[1]['made'] != 'whole' else wanted
             since = 0 if wanted else since
-            if maker:
+            if maker and (maker.wrong or rng.random() < 0.1):
+                maker.files(folder)
+            elif maker:
                 before, text = text, maker.change()
             elif i % 2 and before is not None and rng.random() < 0.8:
                 before, text = text, before
@@ -306,6 +327,8 @@ def one(job):
         for f in (new, has, wants):
             if os.path.exists(f):
                 os.unlink(f)
+        if maker:
+            shutil.rmtree(folder.parent)
     return made, whys, wrong, work
 
 

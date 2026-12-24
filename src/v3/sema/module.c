@@ -174,7 +174,14 @@ void unit_name_of(const char *canon, const char **name, uint32_t *len)
     *len = (uint32_t)(dot ? dot - base : (ptrdiff_t)strlen(base));
 }
 
-const char *source_read(const char *path, size_t *len, uint64_t *dev, uint64_t *ino)
+FileId file_id(const struct stat *st)
+{
+    return (FileId){(uint64_t)st->st_dev, (uint64_t)st->st_ino, (uint64_t)st->st_size,
+                    (uint64_t)st->st_mtim.tv_sec * 1000000000 + (uint64_t)st->st_mtim.tv_nsec,
+                    (uint64_t)st->st_ctim.tv_sec * 1000000000 + (uint64_t)st->st_ctim.tv_nsec};
+}
+
+const char *source_read(const char *path, size_t *len, FileId *id)
 {
     int fd = open(path, O_RDONLY);
     if (fd < 0)
@@ -203,13 +210,9 @@ const char *source_read(const char *path, size_t *len, uint64_t *dev, uint64_t *
     close(fd);
     buf[got] = 0;
     *len = strlen(buf); // a stray NUL byte ends the source
-    if (dev)
+    if (id)
     {
-        *dev = (uint64_t)st.st_dev;
-    }
-    if (ino)
-    {
-        *ino = (uint64_t)st.st_ino;
+        *id = file_id(&st);
     }
     return buf;
 }
@@ -416,6 +419,30 @@ static Mod *mod_make(ModuleSet *ms, const char *path, const char *canon, size_t 
     return m;
 }
 
+static void note_seen(ModuleSet *ms, const char *canon, size_t len, FileId id)
+{
+    if (ms->kept)
+    {
+        VEC_PUSH(CHECK, &ms->seen, ((FileSeen){str_n(canon, len), id}));
+    }
+}
+
+int modules_moved(const ModuleSet *ms)
+{
+    for (uint32_t i = 0; i < ms->seen.len; i++)
+    {
+        const FileSeen *s = &ms->seen.data[i];
+        struct stat st;
+        const FileId now =
+            stat(s->path, &st) == 0 && S_ISREG(st.st_mode) ? file_id(&st) : (FileId){0};
+        if (memcmp(&now, &s->id, sizeof now) && strcmp(s->path, mod_at(ms, 0)->canon))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 Mod *module_load(ModuleSet *ms, const char *path)
 {
     char canon[PATH_MAX];
@@ -432,22 +459,25 @@ Mod *module_load(ModuleSet *ms, const char *path)
     if (ms->front)
     {
         Ahead *ahead = front_take(ms->front, path, canon, canon_len);
-        known = ahead->src ? by_file(ms, ahead->dev, ahead->ino) : NULL;
+        note_seen(ms, canon, canon_len, ahead->id);
+        known = ahead->src ? by_file(ms, ahead->id.dev, ahead->id.ino) : NULL;
         return known || !ahead->src ? known
                                     : mod_make(ms, path, canon, canon_len, ahead->src, ahead->len,
-                                               ahead->dev, ahead->ino, ahead);
+                                               ahead->id.dev, ahead->id.ino, ahead);
     }
     // Opening is the existence test: a missing file leaves nothing behind.
     RegionMark mark = region_mark(&regions[REGION_SOURCE]);
     size_t len = 0;
-    uint64_t dev = 0, ino = 0;
-    const char *src = source_read(canon, &len, &dev, &ino);
-    if (!src || (known = by_file(ms, dev, ino))) // not there, or the same file under another name
+    FileId id = {0};
+    const char *src = source_read(canon, &len, &id);
+    note_seen(ms, canon, canon_len, id);
+    if (!src ||
+        (known = by_file(ms, id.dev, id.ino))) // not there, or the same file under another name
     {
         region_release(&regions[REGION_SOURCE], mark);
         return src ? known : NULL;
     }
-    return mod_make(ms, path, canon, canon_len, src, len, dev, ino, NULL);
+    return mod_make(ms, path, canon, canon_len, src, len, id.dev, id.ino, NULL);
 }
 
 // import("target"): the machine compiled for, as compile-time values. Made from text, once.

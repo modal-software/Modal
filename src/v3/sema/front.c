@@ -202,7 +202,7 @@ static void file_read(Front *f, Ahead *a)
         }
         r.buf[r.got] = 0;
         a->len = strlen(r.buf); // (as source_read)
-        a->dev = (uint64_t)r.st.st_dev, a->ino = (uint64_t)r.st.st_ino;
+        a->id = file_id(&r.st);
         a->src = r.buf;
     }
     close(r.fd);
@@ -680,8 +680,7 @@ Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
                      .read = {.full = 1},
                      .parsed = {.full = 1},
                      .src = u->src,
-                     .dev = m->dev,
-                     .ino = m->ino,
+                     .id = {.dev = m->dev, .ino = m->ino},
                      .root = u->root,
                      .toks = {.data = (Token *)u->toks, .len = u->ntoks},
                      .len = strlen(u->src)};

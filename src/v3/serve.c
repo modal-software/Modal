@@ -158,6 +158,7 @@ int serve(const Serve *s, ModuleSet *ms, Tear *tear)
     while (asked())
     {
         a = (Answer){.from = now_us()};
+        why = why || !modules_moved(ms) ? why : "another file of the program is not as it was";
         int file = why ? -1 : open(s->path, O_RDONLY | O_CLOEXEC);
         struct stat was, is;
         if (file < 0 || fstat(file, &was))

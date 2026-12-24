@@ -23,7 +23,7 @@
 
 static const char *read_file(const char *path, size_t *len)
 {
-    return source_read(path, len, NULL, NULL);
+    return source_read(path, len, NULL);
 }
 
 // std's folder, as v2 finds it: $MODAL_STD, or `std` next to the executable; it must hold a
@@ -361,6 +361,7 @@ int main(int argc, char **argv)
         const char *sf = std_folder(argv[0]);
         ptime_mark("std_folder");
         modules_init(&ms, sf);
+        ms.kept = (uint8_t)kept_open;
         ptime_mark("init");
         ms.audit = mode == AUDIT;
         if (!modules_read(&ms, path, tear_start()))

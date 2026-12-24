@@ -18,6 +18,18 @@
 typedef struct Mod Mod;
 typedef struct ModuleSet ModuleSet;
 
+// A file, as it was when it was read: another one, or another text, says otherwise in one of these
+// (ino 0: there was no such file).
+typedef struct
+{
+    uint64_t dev, ino, size, mtime, ctime; // (times in nanoseconds)
+} FileId;
+typedef struct
+{
+    const char *path; // (canonical)
+    FileId id;
+} FileSeen;
+
 // Where a file imports: the import, and the outermost node of the chain on it (`import("a").b.c`).
 typedef struct
 {
@@ -94,6 +106,8 @@ struct ModuleSet
 {
     struct Open *open;   // the program is kept open (again.h); NULL: it is compiled once
     struct Front *front; // files made ahead, while the program is read (front.h); NULL: none
+    uint8_t kept; // note in `seen` every path that was looked for: what the program is made of
+    VEC(FileSeen) seen;
     VEC(EachMade *) each;
     VEC(Mod *) mods;
     uint8_t audit;           // --audit: record what each domain uses of another
@@ -123,6 +137,9 @@ void modules_init(ModuleSet *ms, const char *std_dir);
 // The file at `path`, loaded and declared; the unit already loaded for it; NULL if it cannot be
 // read. A new unit's parse and declaration errors are reported as it is made.
 Mod *module_load(ModuleSet *ms, const char *path);
+// (ms->kept) Is there another file, or none, or one that was not there, where the set looked for
+// one? But for the first unit's own.
+int modules_moved(const ModuleSet *ms);
 // Binds every unit loaded: imports, manifests, std's face; then the module paths of the top level.
 // Returns the errors found by the whole set.
 int modules_link(ModuleSet *ms);
@@ -140,8 +157,10 @@ size_t path_normalize(ModuleSet *ms, const char *path, char *out, size_t cap);
 void unit_name_of(const char *canon, const char **name, uint32_t *len);
 // The folder's name of a canonical path: `self: <folder>` names the module too.
 void domain_name_of(const char *canon, const char **name, uint32_t *len);
-// Reads a regular file into REGION_SOURCE (NUL after its end); identity through dev/ino.
-const char *source_read(const char *path, size_t *len, uint64_t *dev, uint64_t *ino);
+// Reads a regular file into REGION_SOURCE (NUL after its end).
+struct stat;
+FileId file_id(const struct stat *st);
+const char *source_read(const char *path, size_t *len, FileId *id);
 
 // What an import is written with: `import("./a/b")`, `import(b)`. Points into the source.
 typedef struct

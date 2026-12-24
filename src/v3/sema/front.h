@@ -26,7 +26,7 @@ typedef struct Ahead
     TearCell parsed; // the tree is there and declared, or it has errors (root NULL)
     const char *src;
     size_t len;
-    uint64_t dev, ino;
+    FileId id;
     TokenList toks;
     Node *root;
     uint8_t cut; // the tree was made in pieces (1), or whole after the pieces were of no use (2)

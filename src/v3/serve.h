@@ -1,6 +1,8 @@
 // serve.h (v3): --open: the program is compiled, answered for, and kept; then each line of the
 // standard input asks again, of the file as it is then. What an edit did not touch is not made
 // again (sema/again.h), and what is answered is what a compile from nothing answers.
+// Only the program's own file is edited in place: when another one it is made of has another text, or
+// is not there, or is where there was none, everything is made again.
 //
 // An answer is what the mode says (--check: the messages; --run: they, or what the program does),
 // and then a line of its own on the standard output, that begins with SERVE_MARK:
