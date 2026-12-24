@@ -411,7 +411,7 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
             // v2 (--eager, the oracle) rejects a program that makes this one for two types, which
             // it accepts without --eager (docs/v3-resultados.md, 3n): not a program this stage
             // compares
-            ck_note_out(c, OUT_TYPEFNS);
+            ck_note_out(c, OUT_ORACLE);
         }
     }
     // the declaration: a field per side (nil has none), then the side word

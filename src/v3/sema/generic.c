@@ -832,7 +832,7 @@ static void spec_count(Ck *c, const Spec *sp)
     {
         // v2 (--eager, the oracle) rejects a program that makes std's `vec` functions for two
         // types (std/vec.modal:41), which it accepts without --eager (docs/v3-resultados.md, 3n)
-        ck_note_out(c, OUT_TYPEFNS);
+        ck_note_out(c, OUT_ORACLE);
     }
     g->nmade++;
 }

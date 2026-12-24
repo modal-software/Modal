@@ -7,13 +7,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 TOKEN = re.compile(r'--[^\n]*|"(?:\\.|[^"\\])*"|[A-Za-z_][A-Za-z_0-9]*|\d+|\s+|.', re.S)
 NUMERIC = ('u8', 'u16', 'u32', 'u64', 'i32', 'i64', 'bool')
-# Where the two are known to differ, and v3 is the one to keep:
+# Where the two are known to differ, and why (docs/v3.md §12 has the ones that wait for a decision):
 KNOWN = {
     'has no layout in memory': 'v2 knows the layout of no slice but []u8',
     'no definition of': 'v2 says nothing of a clause whose parameter has an unknown type',
     'reads or writes memory the compiler does not have': 'v3 runs such a function while compiling',
     'is a type, not a function': 'v2 lets a module variable call a type',
-    "'bool' is not declared": 'v2 takes only a number or a struct where a type is given',
+    "'bool' is not declared": 'v3 takes it where only the size of the type is asked',
     "'error' is not declared": 'the same',
 }
 

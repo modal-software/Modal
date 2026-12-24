@@ -4200,6 +4200,11 @@ static void late_units(Ck *c)
     c->out = out_was;
 }
 
+uint32_t check_out(const Ck *checked)
+{
+    return checked->out;
+}
+
 int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
 {
     Ck *c = check_new(ms);

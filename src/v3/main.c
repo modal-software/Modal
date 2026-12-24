@@ -384,10 +384,9 @@ int main(int argc, char **argv)
         {
             classify_print(classify_set(&ms) | out);
         }
-        else if ((mode == CHECK || mode == CHECKBODIES) && out && !diag_count())
+        else if (mode == CHECK || mode == CHECKBODIES)
         {
-            fprintf(stderr, "modal3: checked only in part: the program uses what the check does not cover yet: ");
-            classify_write(stderr, out);
+            classify_left(out);
         }
         if (mode == AUDIT && !diag_status())
         {

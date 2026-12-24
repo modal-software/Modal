@@ -1,5 +1,6 @@
 // classify.c (v3): which parts of the language a program uses that the checker does not cover yet,
 // read from the tree (not from the text). check_diff.sh counts a program that has any as "out".
+#include "v3/base/diag.h"
 #include "v3/sema/check.h"
 
 #include <stdio.h>
@@ -57,7 +58,7 @@ uint32_t classify_set(const ModuleSet *ms)
     return mask;
 }
 
-void classify_write(FILE *to, uint32_t mask)
+static void classify_write(FILE *to, uint32_t mask)
 {
     static const char *const names[OUT__COUNT] = {
 #define X(id, name) [OUT_##id##_BIT_] = name,
@@ -78,4 +79,15 @@ void classify_write(FILE *to, uint32_t mask)
 void classify_print(uint32_t mask)
 {
     classify_write(stdout, mask);
+}
+
+int classify_left(uint32_t mask)
+{
+    mask &= ~(uint32_t)OUT_ORACLE;
+    if (mask && !diag_count())
+    {
+        fprintf(stderr, "modal3: checked only in part: the program uses what the check does not cover yet: ");
+        classify_write(stderr, mask);
+    }
+    return mask != 0;
 }

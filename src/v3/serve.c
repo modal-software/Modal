@@ -4,6 +4,7 @@
 #include "v3/base/diag.h"
 #include "v3/mir/lower.h"
 #include "v3/sema/again.h"
+#include "v3/sema/check.h"
 #include "v3/sema/typed.h"
 
 #include <fcntl.h>
@@ -131,6 +132,14 @@ static const char *run(Kept *k, Open *o, Ck *checked, Answer *a)
     return NULL;
 }
 
+// `--check` says too that a program was checked only in part (only then: `--run` says nothing of it).
+// Such a program is not kept: what a body left out is not known apart, so an edit could not take it back.
+static const char *left(const Serve *s, const Ck *checked, const char *why)
+{
+    const int some = !s->run && classify_left(check_out(checked));
+    return why || !some ? why : "a program that is checked only in part";
+}
+
 int serve(const Serve *s, ModuleSet *ms, Tear *tear)
 {
     Answer a = {.made = "whole", .why = getenv(WHY), .from = now_us()};
@@ -146,6 +155,7 @@ int serve(const Serve *s, ModuleSet *ms, Tear *tear)
         why = open_ready(o, ms);
         why = read ? read : why;
         open_say(o);
+        why = left(s, checked, why);
     }
     a.status = diag_status(), a.to = now_us();
     if (s->run && !a.status)
@@ -177,6 +187,7 @@ int serve(const Serve *s, ModuleSet *ms, Tear *tear)
         }
         diag_reset();
         open_say(o);
+        why = left(s, checked, why);
         a.made = e.kind == EDIT_NONE ? "none" : "edited", a.bodies = e.bodies, a.closed = e.closed;
         a.status = diag_status(), a.to = now_us();
         kept.lines_moved |= e.lines_moved;
