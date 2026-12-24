@@ -1343,3 +1343,11 @@ O desenho e as medidas estão em [tear-arquitetura.md, seção 5](tear-arquitetu
 | O interpretador (`--vm`) devolvia como status do programa o resultado da última chamada de `main` | corrigido |
 | `make v3-x1` não ligava desde 6a11903 (`blocks.c` fora da lista) | corrigido |
 | Um valor escrito num rótulo tomava o registrador de outro antes de este ser recarregado para quem salta de fora | corrigido antes do commit; o juiz novo o vê |
+| Uma saída própria (`put`) que imprime por ela mesma, sem fim, morria sem mensagem. No `--run` foi este passo que causou: o quadro encolheu, e a pilha da máquina acabava antes | corrigido; o teste é `sink_full.modal` |
+| O mesmo no backend C, que não contava essa saída como chamada. A v2 tem o defeito nos dois backends | corrigido na v3 |
+| O mesmo durante a compilação: um valor calculado por uma função assim derrubava o compilador, até com `--check` | corrigido: é um erro comum, com o lugar |
+
+**A revisão.** Três leitores (Sonnet) procuraram defeitos no plano, no gerador e no código em volta, e um quarto tentou
+derrubar o que eles achassem. O do plano escreveu um verificador que refaz as cargas de cada rótulo e acusa a leitura
+de um registrador vencido; passou por 394 arquivos e cerca de 120 mil programas sorteados. Saiu um defeito, o primeiro
+dos três últimos da tabela. Os outros dois apareceram ao consertá-lo.
