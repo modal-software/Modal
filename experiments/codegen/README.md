@@ -1,7 +1,7 @@
 # Código de máquina na memória: protótipos
 
 Medido em 24/12/2026 num Ryzen 3 3200G (4 núcleos), Linux 7.3.7, gcc 16.2.1, clang 23.1.5, com outros programas abertos.
-Sobre a v3 em `8f13228`. O estudo está em [docs/v3-codegen.md](../../docs/v3-codegen.md) e, para `slice`, em
+Sobre a v3 em `8f13228`. O estudo está em [docs/v3.md](../../docs/v3.md) §15 e, para `slice`, em
 [docs/v3.md](../../docs/v3.md) §9. Os dois `.patch` são só para medir: ligam por variável de ambiente.
 
 | Arquivo | O que faz |

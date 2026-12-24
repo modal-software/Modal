@@ -565,7 +565,7 @@ Em 23 e 24/12/2026:
   lê e escreve na memória em posições fixas, e um para cada combinação de registradores seriam milhares. O stencil
   fica no X1 e na divisão com sinal por uma variável. O custo da escolha: uma instrução nova em `mir.def`, que tinha
   código sozinha pelo stencil, agora pede também o seu em `x64.c`.
-  O que vem depois está em [v3-codegen.md](v3-codegen.md).
+  O que vem depois está em [v3.md](v3.md) §15.
 
 À espera:
 
