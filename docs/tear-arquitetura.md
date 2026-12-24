@@ -489,11 +489,20 @@ Em 23/12/2026:
 
 - **Código em inglês**: nomes, comentários e arquivos. Nada de português no código.
 - **Memória**: nenhum controle implícito por agora. Toda memória tem dono e um ponto escrito em que é solta.
+- **Depois do artefato «A face é a arquitetura»** (as posições que Claude propôs, aceitas pelo dono):
+  1. na edição, uma função lê da outra só a **face de sentido**; nenhum corpo é copiado;
+  2. «igual ao zero» inclui os bytes de cada função, fora o lugar, até o fim do 6c.4. Volta à mesa com a expansão em linha;
+  3. bytes por **preço**, e não por teto, quando houver otimizador; o total da v2 fica de conferência;
+  4. nada de compilador dentro do programa entregue;
+  5. a memória que a edição troca fica em **blocos**, soltos na linha que os troca;
+  6. o juiz cobra também o **trabalho**: uma edição que refaz mais do que o seu limite falha, mesmo que acerte.
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
 
 À espera:
 
+- **Erro e tipo identificados pelo nome**, no lugar do número: muda o que `typeof(x).id` e `print(e)` mostram, então é
+  mudança de linguagem. Claude é a favor.
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
 - **Stencil ou codificação direta.** O texto da compilação convergente põe a codificação direta como regra e o
