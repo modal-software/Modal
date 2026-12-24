@@ -173,10 +173,14 @@ Local *kept_view_of(Ck *c, const Node *e, TypeId want, const Node **at)
         {
             next = r->UnaryOp.operand;
         }
-        else if (r->kind == AST_Index && ((r->aux & (INDEX_FROM | INDEX_TO)) ||
-                                          type_kind(ts, type_at(c, r->Index.target)) == T_ARRAY))
+        else if (r->kind == AST_Index)
         {
-            next = r->Index.target;
+            const TypeId body = body_step(c, r), of = type_at(c, r->Index.target);
+            if (((r->aux & (INDEX_FROM | INDEX_TO)) || type_kind(ts, body ? body : of) == T_ARRAY) &&
+                (!body || type_kind(ts, of) == T_STRUCT))
+            {
+                next = r->Index.target;
+            }
         }
         else if (r->kind == AST_ParenGroup)
         {
@@ -305,6 +309,11 @@ Local *place_local(Ck *c, const Node *target)
         else
         {
             break;
+        }
+        const TypeId body = body_step(c, n);
+        if (body && (type_kind(ts, body) == T_PTR || view_type(c, body)))
+        {
+            return NULL; // (`xs[i]` of a vec: in the memory its body views)
         }
         TypeId bt = type_at(c, next);
         if (type_kind(ts, bt) == T_PTR || view_type(c, bt))

@@ -14,11 +14,10 @@ static TypeId type_at(Ck *c, const Node *n)
     return i ? i->type : T_NONE;
 }
 
-// The type of what a node reads its target as: its struct's body, when it goes through one.
-static TypeId target_type(Ck *c, const Node *n, const Node *target)
+// Is what a place of this type holds in the place itself (and not where it refers to)?
+static int in_place(const Types *ts, TypeId t)
 {
-    const NodeInfo *i = ck_info(c, n, 0);
-    return i && i->body ? value_type(c, i->body) : type_at(c, target);
+    return type_kind(ts, t) != T_PTR && !type_is_slice(ts, t) && t != T_STR;
 }
 
 static Sym *ref_of(Ck *c, const Node *n)
@@ -107,9 +106,8 @@ int immutable_root(Ck *c, const Node *id, const Node **ident)
             int is_field =
                 n->kind == AST_Selector && ((ni && ni->body) || (s && s->kind == SYM_FIELD));
             int element = n->kind == AST_Index;
-            TypeId tt = target_type(c, n, t);
-            if ((is_field || element) && type_kind(ts, tt) != T_PTR && !type_is_slice(ts, tt) &&
-                tt != T_STR)
+            const TypeId body = ni && ni->body ? value_type(c, ni->body) : T_NONE;
+            if ((is_field || element) && in_place(ts, type_at(c, t)) && (!body || in_place(ts, body)))
             {
                 next = t;
             }
@@ -202,7 +200,8 @@ void no_kept_write_ref(Ck *c, const Node *v)
 int check_immutable_target(Ck *c, Node *assign, const Node *t)
 {
     const Node *named = t->kind == AST_Index ? t->Index.target : t;
-    if (!(t->kind == AST_Selector || (t->kind == AST_Index && named->kind != AST_Ident)))
+    if (!(t->kind == AST_Selector ||
+          (t->kind == AST_Index && (named->kind != AST_Ident || body_step(c, t)))))
     {
         return 0;
     }

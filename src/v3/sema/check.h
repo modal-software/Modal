@@ -3,6 +3,7 @@
 #ifndef MODAL_V3_CHECK_H
 #define MODAL_V3_CHECK_H
 
+#include <stdio.h>
 #include "tear/tear.h"
 #include "v3/sema/module.h"
 
@@ -41,6 +42,7 @@ enum
 uint32_t classify_set(const ModuleSet *ms);
 // Prints the categories of `mask`, space separated, in one line ("-" when there are none).
 void classify_print(uint32_t mask);
+void classify_write(FILE *to, uint32_t mask);
 
 // Checks the declarations and then the bodies of every unit of the set. Returns the errors
 // reported; *out_mask gets the categories met while checking that the stage does not cover.

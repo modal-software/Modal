@@ -62,6 +62,7 @@ struct Mod
     // What each `import` of the file leads to, in the order they were found (NULL: nothing, as
     // for the compiler's own namespaces). Import.aux is 1 + the index here.
     VEC(Mod *) imports;
+    VEC(uint32_t) refused; // where its top level said that a path is wrong: not said again by the check
 };
 
 typedef struct
@@ -204,6 +205,18 @@ void module_use(ModuleSet *ms, Sym *s, uint32_t domain);
 // The member `name_tok` (a token of module `m`) of what the chain `base` leads to; NULL if none.
 Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok);
 int module_chain_known(ModuleSet *ms, Mod *m, const Node *base); // its members can be listed
+
+// Where the errors of a path through modules go: a file's top level and a body each say their own.
+typedef struct
+{
+    void (*say)(void *to, DiagCode code, uint32_t tok, const char *a0, const char *a1);
+    void *to;
+} PathSay;
+
+// Does the name `tok` after the path `base` lead nowhere, or to what this file cannot reach? Then it
+// is said. (Asked of each name from the first: what is wrong in `base` was said at its own.)
+int module_path_refused(ModuleSet *ms, Mod *m, const Node *base, uint32_t tok, const PathSay *say);
+int module_import_refused(ModuleSet *ms, Mod *m, const Node *import, const PathSay *say);
 // What a binding names (`point := import("./geo").point`), through re-exports; NULL if it names no
 // declaration.
 Sym *module_binding_target(ModuleSet *ms, Sym *binding);

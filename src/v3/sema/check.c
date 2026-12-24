@@ -485,6 +485,47 @@ static Sym *find_member(Ck *c, Sym *st, uint32_t tok, int is_call)
     return member;
 }
 
+static void say_of_body(void *to, DiagCode code, uint32_t tok, const char *a0, const char *a1)
+{
+    ck_error(to, code, tok, a0, a1, NULL, NULL);
+}
+
+// Is `target.name` a path through modules that leads nowhere, or out of reach? Then it is said.
+static int path_refused(Ck *c, const Node *target, uint32_t name)
+{
+    const Node *base = target;
+    while (base->kind == AST_Selector)
+    {
+        base = base->Selector.target;
+    }
+    if (base->kind == AST_Ident && local_find(c, base->tok) >= 0)
+    {
+        return 0; // (a local with the name of an import is not the import)
+    }
+    return module_path_refused(c->ms, c->m, target, name, &(PathSay){say_of_body, c});
+}
+
+// An import written in a body: may it be from here, and are the names it picks there?
+static void check_import(Ck *c, const Node *n)
+{
+    if (n->kind == AST_Import)
+    {
+        module_import_refused(c->ms, c->m, n, &(PathSay){say_of_body, c});
+    }
+    else if (n->kind == AST_ImportPick)
+    {
+        check_expr(c, n->ImportPick.chain);
+        for (const Node *item = n->ImportPick.items; item; item = item->next)
+        {
+            path_refused(c, n->ImportPick.chain, item->tok);
+        }
+    }
+    else if (n->kind == AST_ImportAll)
+    {
+        check_expr(c, n->ImportAll.chain);
+    }
+}
+
 // ---- invocations ----------------------------------------------------------------------------
 
 static int count_list(const Node *n)
@@ -691,9 +732,51 @@ static const char *reference_hint(Ck *c, TypeId from, TypeId to, const char *tex
     return b;
 }
 
+static void not_the_type(Ck *c, const Node *a, int index, Sym *fn, const Node *param, TypeId at,
+                         TypeId pt)
+{
+    Mod *home = mod_at(c->ms, fn->unit);
+    char *idx = REGION_NEW(CHECK, char, 12);
+    snprintf(idx, 12, "%d", index);
+    const char *text = value_text(c, a);
+    const char *hint = reference_hint(c, at, pt, text);
+    char *got = REGION_NEW(CHECK, char, 300), *fname = REGION_NEW(CHECK, char, 200);
+    snprintf(got, 300, "%s%s", ck_type(c, at), hint);
+    if (text)
+    {
+        snprintf(fname, 200, "argument %d of '%s', parameter '%s'", index, fn_name(fn),
+                 ck_text(home, param->tok));
+        ck_error(c, DIAG_ARGUMENT_FITS_NAMED, a->tok, text, ck_type(c, pt), got, fname);
+    }
+    else
+    {
+        snprintf(fname, 200, "'%s' (parameter '%s')", fn_name(fn), ck_text(home, param->tok));
+        ck_error(c, DIAG_ARGUMENT_FITS, a->tok, idx, fname, ck_type(c, pt), got);
+    }
+}
+
+// What a call leaves out is a literal of the function's own file, and it is there that one which
+// does not fit is said. It is shared by every call: nothing is noted in it.
+static void check_default(Ck *c, Sym *fn, const Node *param, int index)
+{
+    const Node *v = param->Param.deflt;
+    TypeId at = v->kind == AST_StringLit ? T_STR : v->kind == AST_Ident ? T_BOOL : T_INT_LIT;
+    TypeId pt = sym_param_type(c, fn, param);
+    Mod *caller = c->m;
+    c->m = mod_at(c->ms, fn->unit);
+    if (!fits(c, at, pt))
+    {
+        not_the_type(c, v, index, fn, param, at, pt);
+    }
+    else
+    {
+        check_bounds(c, v, pt);
+    }
+    c->m = caller;
+}
+
 static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int skip_contexts)
 {
-    Mod *home = fn ? mod_at(c->ms, fn->unit) : c->m;
     const Node *param = fn ? fn_params(c, fn) : NULL;
     int index = 1;
     for (Node *a = args; a; a = a->next, index++)
@@ -769,33 +852,25 @@ static void check_args(Ck *c, Node *args, Sym *fn, const TypeId *pretyped, int s
         }
         if (!fits(c, at, pt))
         {
-            char *idx = REGION_NEW(CHECK, char, 12);
-            snprintf(idx, 12, "%d", index);
             if (param->flags & AST_F_PATTERN) // a pattern has no name: say the type
             {
+                char *idx = REGION_NEW(CHECK, char, 12);
+                snprintf(idx, 12, "%d", index);
                 ck_error(c, DIAG_ARGUMENT_FITS_PATTERN, a->tok, idx, fn_name(fn), ck_type(c, at),
                          ck_type(c, pt));
                 param = param->next;
                 continue;
             }
-            const char *text = value_text(c, a);
-            const char *hint = reference_hint(c, at, pt, text);
-            char *got = REGION_NEW(CHECK, char, 300), *fname = REGION_NEW(CHECK, char, 200);
-            snprintf(got, 300, "%s%s", ck_type(c, at), hint);
-            if (text)
-            {
-                snprintf(fname, 200, "argument %d of '%s', parameter '%s'", index, fn_name(fn),
-                         ck_text(home, param->tok));
-                ck_error(c, DIAG_ARGUMENT_FITS_NAMED, a->tok, text, ck_type(c, pt), got, fname);
-            }
-            else
-            {
-                snprintf(fname, 200, "'%s' (parameter '%s')", fn_name(fn),
-                         ck_text(home, param->tok));
-                ck_error(c, DIAG_ARGUMENT_FITS, a->tok, idx, fname, ck_type(c, pt), got);
-            }
+            not_the_type(c, a, index, fn, param, at, pt);
         }
         param = param->next;
+    }
+    for (; param; param = param->next, index++)
+    {
+        if (param->Param.deflt)
+        {
+            check_default(c, fn, param, index);
+        }
     }
 }
 
@@ -997,7 +1072,7 @@ TypeId call_function(Ck *c, Node *call, uint32_t at, Sym *first)
         {
             for (Node *a = args; a; a = a->next)
             {
-                if (a->kind != AST_FnLit)
+                if (a->kind != AST_FnLit && !ck_info(c, a, 0))
                 {
                     check_expr(c, a); // (a literal is typed by the call that was reported: not again)
                 }
@@ -1364,7 +1439,7 @@ static void check_sys_call(Ck *c, Node *args, uint32_t at)
     {
         TypeId t = check_expr(c, a);
         TypeKind k = type_kind(&c->ts, t);
-        if (t != T_EXTERN && t != T_NONE &&
+        if (t != T_NONE &&
             (a == args ? !type_is_int(t) : !(type_is_int(t) || k == T_PTR || t == T_STR || t == T_BOOL)))
         {
             ck_error(c, a == args ? DIAG_SYS_CALL_NUMBER : DIAG_SYS_CALL_ARGUMENT, a->tok,
@@ -1578,9 +1653,12 @@ static TypeId check_call(Ck *c, Node *n)
         }
         else if (base == T_EXTERN)
         {
-            Sym *member = target->kind == AST_Ident || target->kind == AST_Selector
-                              ? module_member(c->ms, c->m, target, name)
-                              : NULL;
+            Sym *member = module_member(c->ms, c->m, target, name);
+            if (path_refused(c, target, name))
+            {
+                check_args(c, args, NULL, NULL, 0);
+                return T_NONE;
+            }
             Sym *fn = member && member->kind == SYM_IMPORT ? resolve_target(c, member) : member;
             if (fn && fn->kind == SYM_METHOD)
             {
@@ -1685,9 +1763,11 @@ static TypeId check_selector(Ck *c, Node *n)
     if (base == T_EXTERN)
     {
         // `util.limit`: a constant of an imported module has its own type
-        Sym *member = target->kind == AST_Ident || target->kind == AST_Selector
-                          ? module_member(c->ms, c->m, target, name)
-                          : NULL;
+        Sym *member = module_member(c->ms, c->m, target, name);
+        if (path_refused(c, target, name))
+        {
+            return T_NONE;
+        }
         if (member && member->kind == SYM_CONST)
         {
             ck_info(c, n, 1)->ref = member;
@@ -2582,7 +2662,8 @@ static void check_assign(Ck *c, Node *n)
     }
     int li = -1;
     const Node *named = t->kind == AST_Index ? t->Index.target : t;
-    if (named->kind == AST_Ident)
+    Sym *body = t->kind == AST_Index && ck_info(c, t, 0) ? ck_info(c, t, 0)->body : NULL;
+    if (named->kind == AST_Ident && !body) // (`xs[i]` of a struct's body: an element of a field)
     {
         li = local_find(c, named->tok);
     }
@@ -2593,7 +2674,11 @@ static void check_assign(Ck *c, Node *n)
     }
     Sym *field = t->kind == AST_Selector ? (ck_info(c, t, 0) ? ck_info(c, t, 0)->ref : NULL) : NULL;
     Sym *afield = NULL;
-    if (t->kind == AST_Index && named->kind == AST_Selector && type_kind(ts, base) == T_ARRAY)
+    if (body && type_kind(ts, base) == T_ARRAY)
+    {
+        afield = body;
+    }
+    else if (t->kind == AST_Index && named->kind == AST_Selector && type_kind(ts, base) == T_ARRAY)
     {
         const NodeInfo *i = ck_info(c, named, 0);
         afield = i && i->ref && i->ref->kind == SYM_FIELD ? i->ref : NULL;
@@ -3057,7 +3142,8 @@ TypeId check_expr(Ck *c, Node *n)
     case AST_FnLit:
         type = fnlit_expr(c, n);
         break;
-    default: // import chains: checked by the module linker
+    default:
+        check_import(c, n);
         type = T_EXTERN;
         break;
     }
@@ -3161,8 +3247,7 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
         if (p->flags & AST_F_PATTERN)
         {
             // a pattern binds no name: only its fit is checked
-            pattern_check_param(
-                c, p, p->Param.type ? resolve_type(c, c->m, p->Param.type, owner, 0) : T_NONE);
+            pattern_check_param(c, p, param_type(c, c->m, p, owner, 0));
             param_at++;
             continue;
         }
@@ -3285,14 +3370,14 @@ void check_field_decl(Ck *c, Node *decl, Sym *owner)
     {
         check_body_decl_field(c, decl, owner, declared); // the nameless field: the struct's body
     }
-    if (init && !(decl->flags & AST_F_PLACED) && is_zero_literal(init)) // `u64 total = {}`
-    {
-        set_type(c, init, declared);
-        return;
-    }
     if (dyn_only(c, declared) && !owner) // a module variable of it: a field holds one
     {
         ck_error(c, DIAG_DYN_ONLY, decl->tok, NULL, NULL, NULL, NULL);
+        return;
+    }
+    if (init && !(decl->flags & AST_F_PLACED) && is_zero_literal(init)) // `u64 total = {}`
+    {
+        set_type(c, init, declared);
         return;
     }
     if (owner)

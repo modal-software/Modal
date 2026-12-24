@@ -962,7 +962,7 @@ static int sees_inside(const ModuleSet *ms, const Mod *m, const Mod *target)
            (u->dir[t->dir_len] == '/' || u->dir[t->dir_len] == 0);
 }
 
-static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
+static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target, const PathSay *say)
 {
     if (sees_inside(ms, m, target))
     {
@@ -981,8 +981,11 @@ static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
         {
             parent--;
         }
-        mod_error(m, DIAG_DOMAIN_INTERNAL, tok, t->name,
-                  str_n(parent, (size_t)(parent_end - parent)), NULL, NULL);
+        if (say)
+        {
+            say->say(say->to, DIAG_DOMAIN_INTERNAL, tok, t->name,
+                     str_n(parent, (size_t)(parent_end - parent)));
+        }
         return 0;
     }
     return 1;
@@ -990,11 +993,25 @@ static int may_import(ModuleSet *ms, Mod *m, uint32_t tok, const Mod *target)
 
 // ---- chain evaluation --------------------------------------------------------------------------
 
-typedef enum
+// The top level says its errors in the file's own count (mod_error); a body, as its check does.
+static void say_of_file(void *to, DiagCode code, uint32_t tok, const char *a0, const char *a1)
 {
-    CHAIN_SILENT, // just find where the chain leads
-    CHAIN_CHECK,  // report names that do not exist or cannot be seen from here
-} ChainMode;
+    Mod *m = to;
+    VEC_PUSH(CHECK, &m->refused, tok);
+    mod_error(m, code, tok, a0, a1, NULL, NULL);
+}
+
+static int said_of_file(const Mod *m, uint32_t tok)
+{
+    for (uint32_t i = 0; i < m->refused.len; i++)
+    {
+        if (m->refused.data[i] == tok)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 typedef struct
 {
@@ -1003,7 +1020,9 @@ typedef struct
     int known;
 } Target;
 
-static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mode, int depth);
+// Without `say`, only finds where the chain leads; with it, the names that do not exist or cannot be
+// seen from here are said, and the others are used.
+static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, const PathSay *say, int depth);
 
 // In a manifest, `name := <literal>` is configuration; `name := import(...)` binds a module.
 static int is_config(const Node *decl)
@@ -1021,69 +1040,69 @@ static Target follow_import(ModuleSet *ms, const Sym *s, int depth)
     {
         return (Target){0};
     }
-    return chain_eval(ms, owner, s->decl->Define.value, CHAIN_SILENT, depth + 1);
+    return chain_eval(ms, owner, s->decl->Define.value, NULL, depth + 1);
 }
 
 // What one name may reach across files. Every member and module-level name of a domain can be
 // used; a use from another domain makes it public (std.md §10). What stays out of reach is the
 // compile-time side of a domain: its mod.modal configuration and functions. Returns 0 after
 // reporting a violation.
-static int may_see(ModuleSet *ms, Mod *m, uint32_t tok, Sym *s)
+static int may_see(ModuleSet *ms, Mod *m, uint32_t tok, const Sym *s, const PathSay *say)
 {
-    Mod *owner = mod_at(ms, s->unit);
+    const Mod *owner = mod_at(ms, s->unit);
     if (owner->is_manifest && !sees_inside(ms, m, owner))
     {
         const char *name = str_n(tok_chars(m, tok), tok_len(m, tok));
         if (s->kind == SYM_CONST)
         {
-            mod_error(m, DIAG_CONFIG_NOT_FACE, tok, name, ms->domains.data[owner->domain].name,
-                      NULL, NULL);
+            say->say(say->to, DIAG_CONFIG_NOT_FACE, tok, name, ms->domains.data[owner->domain].name);
             return 0;
         }
         if (s->kind == SYM_METHOD) // compile time only, like C's `static` (docs/comptime.md §2.2)
         {
-            mod_error(m, DIAG_CONFIG_FN_NOT_FACE, tok, name, ms->domains.data[owner->domain].name,
-                      NULL, NULL);
+            say->say(say->to, DIAG_CONFIG_FN_NOT_FACE, tok, name,
+                     ms->domains.data[owner->domain].name);
             return 0;
         }
-        return 1; // a module mod.modal binds: a name for it
     }
-    if (owner->domain != m->domain && !owner->provided && !owner->is_manifest)
+    return 1; // (a module mod.modal binds is a name for it)
+}
+
+static void no_member(const Mod *m, uint32_t tok, Target in, const PathSay *say)
+{
+    const char *container = in.mod->unit.name;
+    uint32_t len = in.mod->unit.name_len;
+    if (in.scope && in.scope->owner)
     {
-        s->flags |= SYM_F_PUBLIC;
-        if (ms->audit)
-        {
-            VEC_PUSH(CHECK, &ms->uses, ((DomainUse){s, m->domain}));
-        }
+        container = in.scope->owner->name;
+        len = in.scope->owner->len;
     }
-    return 1;
+    say->say(say->to, DIAG_NO_MEMBER, tok, str_n(container, len),
+             str_n(tok_chars(m, tok), tok_len(m, tok)));
 }
 
 // Resolves one name of a chain inside `cur`.
-static Target chain_step(ModuleSet *ms, Mod *m, uint32_t tok, Target cur, ChainMode mode, int depth)
+static Target chain_step(ModuleSet *ms, Mod *m, uint32_t tok, Target cur, const PathSay *say,
+                         int depth)
 {
     Sym *s = cur.scope ? scope_find(cur.scope, tok_chars(m, tok), tok_len(m, tok)) : NULL;
     if (!s)
     {
-        if (mode == CHAIN_CHECK)
+        if (say)
         {
-            const char *container = cur.mod->unit.name;
-            uint32_t container_len = cur.mod->unit.name_len;
-            if (cur.scope && cur.scope->owner)
-            {
-                container = cur.scope->owner->name;
-                container_len = cur.scope->owner->len;
-            }
-            mod_error(m, DIAG_NO_MEMBER, tok, str_n(container, container_len),
-                      str_n(tok_chars(m, tok), tok_len(m, tok)), NULL, NULL);
+            no_member(m, tok, cur, say);
         }
         return (Target){0};
     }
-    if (mode == CHAIN_CHECK && !may_see(ms, m, tok, s))
+    if (say && !may_see(ms, m, tok, s, say))
     {
         return (Target){0};
     }
     Mod *owner = mod_at(ms, s->unit);
+    if (say && owner->domain != m->domain && !owner->provided && !owner->is_manifest)
+    {
+        module_use(ms, s, m->domain);
+    }
     switch (s->kind)
     {
     case SYM_STRUCT:
@@ -1103,7 +1122,7 @@ static int is_chain_segment(uint8_t kind)
 // Walks a chain from its base outwards. The base is either an import, as in
 // import(x).a.b / .* / .(c, d), or a name bound to one, as in `ex.a.b` after `ex := import(x)`:
 // member access gets exactly the same checks as a direct import.
-static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mode, int depth)
+static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, const PathSay *say, int depth)
 {
     const Node *segs[CHAIN_MAX];
     int n = 0;
@@ -1112,9 +1131,9 @@ static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mod
     {
         if (n == CHAIN_MAX)
         {
-            if (mode == CHAIN_CHECK)
+            if (say)
             {
-                mod_error(m, DIAG_CHAIN_TOO_LONG, base->tok, "32", NULL, NULL, NULL);
+                say->say(say->to, DIAG_CHAIN_TOO_LONG, base->tok, "32", NULL);
             }
             return (Target){0};
         }
@@ -1131,7 +1150,7 @@ static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mod
             return (Target){0}; // external module, or one that did not compile
         }
         cur = (Target){target, target->r.scope, 1};
-        if (mode == CHAIN_CHECK && !may_import(ms, m, base->tok, target))
+        if (say && !may_import(ms, m, base->tok, target, say))
         {
             return (Target){0};
         }
@@ -1156,12 +1175,12 @@ static Target chain_eval(ModuleSet *ms, Mod *m, const Node *chain, ChainMode mod
         switch (seg->kind)
         {
         case AST_Selector:
-            cur = chain_step(ms, m, seg->tok, cur, mode, depth);
+            cur = chain_step(ms, m, seg->tok, cur, say, depth);
             break;
         case AST_ImportPick:
             for (const Node *item = seg->ImportPick.items; item; item = item->next)
             {
-                chain_step(ms, m, item->tok, cur, mode, depth);
+                chain_step(ms, m, item->tok, cur, say, depth);
             }
             return cur;
         default: // AST_ImportAll: brings in whatever is visible
@@ -1190,7 +1209,7 @@ void module_use(ModuleSet *ms, Sym *s, uint32_t domain)
 
 Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
 {
-    Target t = chain_eval(ms, m, base, CHAIN_SILENT, 0);
+    Target t = chain_eval(ms, m, base, NULL, 0);
     if (!t.known || !t.scope)
     {
         return NULL;
@@ -1206,11 +1225,44 @@ Sym *module_member(ModuleSet *ms, Mod *m, const Node *base, uint32_t name_tok)
     return s;
 }
 
+int module_path_refused(ModuleSet *ms, Mod *m, const Node *base, uint32_t tok, const PathSay *say)
+{
+    if (said_of_file(m, tok))
+    {
+        return 1;
+    }
+    Target t = chain_eval(ms, m, base, NULL, 0);
+    const Node *root = base;
+    while (is_chain_segment(root->kind))
+    {
+        root = root->kid[0];
+    }
+    if (!t.known ||
+        (root->kind == AST_Import && !may_import(ms, m, root->tok, import_of(ms, m, root), NULL)))
+    {
+        return 0; // (an external module may provide any name; and what is wrong before was said there)
+    }
+    const Sym *s = t.scope ? scope_find(t.scope, tok_chars(m, tok), tok_len(m, tok)) : NULL;
+    if (!s)
+    {
+        no_member(m, tok, t, say);
+        return 1;
+    }
+    return !may_see(ms, m, tok, s, say);
+}
+
+int module_import_refused(ModuleSet *ms, Mod *m, const Node *import, const PathSay *say)
+{
+    const Mod *target = import_of(ms, m, import);
+    return target && !target->broken &&
+           (said_of_file(m, import->tok) || !may_import(ms, m, import->tok, target, say));
+}
+
 // Does the chain name a module whose members are known? (An external one cannot be listed: it may
 // provide any name.)
 int module_chain_known(ModuleSet *ms, Mod *m, const Node *base)
 {
-    Target t = chain_eval(ms, m, base, CHAIN_SILENT, 0);
+    Target t = chain_eval(ms, m, base, NULL, 0);
     return t.known && t.scope;
 }
 
@@ -1254,17 +1306,20 @@ static unsigned check_chain(const Node *n, unsigned depth, void *ctx)
     }
     if (base->kind == AST_Import || base->kind == AST_Ident)
     {
-        chain_eval(c->ms, c->m, n, CHAIN_CHECK, 0); // the whole chain at once: not again inside it
+        // the whole chain at once: not again inside it
+        chain_eval(c->ms, c->m, n, &(PathSay){say_of_file, c->m}, 0);
         return n->kind == AST_Import ? 0 : 1;
     }
     return 0;
 }
 
 // Every module path a top-level declaration holds, spelled as an import or as member access on a
-// binding. What is inside a function, a method or a struct's body is read with the body (stage 3).
+// binding. What is inside a function, a method or a struct's body is read with the body
+// (module_path_refused).
 static void check_paths(ModuleSet *ms, Mod *m)
 {
     FindCtx c = {ms, m};
+    const PathSay say = {say_of_file, m};
     for (Node *d = m->unit.root->Module.decls; d; d = d->next)
     {
         if (d->kind == AST_MethodDecl || d->kind == AST_StructDecl || d->kind == AST_TypefnDecl ||
@@ -1274,11 +1329,11 @@ static void check_paths(ModuleSet *ms, Mod *m)
         }
         if (d->kind == AST_ValDecl)
         {
-            Target end = d->ValDecl.source ? chain_eval(ms, m, d->ValDecl.source, CHAIN_CHECK, 0)
+            Target end = d->ValDecl.source ? chain_eval(ms, m, d->ValDecl.source, &say, 0)
                                            : (Target){0};
             for (const Node *item = d->ValDecl.items; end.known && item; item = item->next)
             {
-                chain_step(ms, m, item->tok, end, CHAIN_CHECK, 0);
+                chain_step(ms, m, item->tok, end, &say, 0);
             }
             continue;
         }

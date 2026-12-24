@@ -374,6 +374,30 @@ int is_std_type(Ck *c, TypeId t)
     return s->len == 4 && !memcmp(s->name, "type", 4) && mod_at(c->ms, s->unit)->in_std;
 }
 
+static unsigned open_visit(const Node *n, unsigned depth, void *ctx)
+{
+    (void)depth;
+    *(int *)ctx |= n->kind == AST_TypeExpr || n->kind == AST_TypeFunc ||
+                   (n->kind == AST_TypeSlice && n->aux != 1) || // `[]T`: of the length each call has
+                   (n->kind == AST_TypeArray && n->TypeArray.length &&
+                    n->TypeArray.length->kind == AST_Selector); // `[xs.len]U`
+    return 0;
+}
+
+// Is a part of the type t, of a parameter of fn, given by each call? One that says no type and is
+// not open is a mistake (`x: nope`): the function is no generic one.
+int type_left_open(Ck *c, const Mod *home, Sym *fn, const Node *t)
+{
+    int open = 0;
+    ast_walk(t, open_visit, &open);
+    for (const Node *q = fn_params(c, fn); q && !open; q = q->next)
+    {
+        open = !(q->flags & AST_F_PATTERN) && type_names(home, t, q) &&
+               is_std_type(c, resolve_type(c, home_of_fn(c, fn), q->Param.type, fn->owner, 0));
+    }
+    return open || type_has_variable(c, home, t);
+}
+
 static GenericInfo *generic_find(Ck *c, Sym *fn);
 static GenericInfo *generic_describe(Ck *c, Sym *fn);
 static GenericInfo *generic_own(Ck *c, Sym *fn);
@@ -574,7 +598,7 @@ static GenericInfo *generic_describe(Ck *c, Sym *fn)
         }
         names_one |= type_has_variable(c, home, shape);
         if (t->kind == AST_TypeFunc || (!slice && type_kind(&c->ts, pt) == T_SLICE) ||
-            (pt == T_NONE && !names_one))
+            (pt == T_NONE && !names_one && type_left_open(c, home, fn, shape)))
         {
             return NULL;
         }

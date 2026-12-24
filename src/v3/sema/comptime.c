@@ -535,6 +535,12 @@ int ct_limit(Ck *c, Sym *s, const char **domain, uint32_t *dlen, int *allowed)
 
 // ---- a unit's module level ----------------------------------------------------------------------
 
+// `vec(u64) seen = {}`: the zero value, as `vec(u64) seen` starts, whatever it is of.
+static int is_zero(const Node *decl, const Node *init)
+{
+    return decl->kind == AST_FieldDecl && init->kind == AST_StructLit && init->aux == 3;
+}
+
 // An initializer the backends take as it is: a literal, an import, a function.
 static int written_out(Ck *c, Mod *m, Node *init)
 {
@@ -594,7 +600,7 @@ void ct_unit(Ck *c, Mod *m)
         if (why)
         {
             TypeKind k = type_kind(&c->ts, type);
-            if (k == T_PTR || k == T_STRUCT)
+            if ((k == T_PTR || k == T_STRUCT) && !is_zero(d, init))
             {
                 char *text = REGION_NEW(CHECK, char, 160);
                 snprintf(text, 160, "it is %s", why);

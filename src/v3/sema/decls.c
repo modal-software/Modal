@@ -392,7 +392,7 @@ static int generic_read(Ck *c, Sym *fn)
             break;
         }
         TypeId pt = param_type(c, home, p, fn->owner, 0);
-        if (pt == T_NONE || type_kind(&c->ts, pt) == T_SLICE ||
+        if ((pt == T_NONE && type_left_open(c, home, fn, t)) || type_kind(&c->ts, pt) == T_SLICE ||
             (type_kind(&c->ts, pt) == T_PTR && type_kind(&c->ts, type_ref(&c->ts, pt)) == T_SLICE) ||
             (!home->in_std &&
              (type_has_variable(c, home, t) ||

@@ -1,0 +1,29 @@
+-- A module variable of any type may start empty: there is nothing for the compiler to compute.
+print := import("std").io.print
+vec := import("std").vec
+
+node: struct { *u64 p, u64 n }
+row: struct { [3]u64 at, vec(u64) more }
+
+u64 one = 7
+vec(u64) seen = {}
+vec(node) nodes = {}
+node last = {}
+row table = {}
+
+note(x: u64): u64 {
+  seen.push(x)
+  table.at[x] = x * 10
+  table.more.push(x)
+  return seen.len
+}
+
+main(): u8 {
+  print(seen.len, last.n, table.at[1])
+  note(1)
+  note(2)
+  nodes.push(node{ p: &one, n: 3 })
+  last = nodes[0]
+  print(seen.len, seen[1], *last.p, table.at[1], table.more.len)
+  return 0
+}

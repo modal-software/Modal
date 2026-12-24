@@ -116,6 +116,14 @@ TypeId to_body(Ck *c, const Node *parent, TypeId type)
     return value_type(c, body);
 }
 
+// `x[i]` and `x[a..]` of a struct with a body are two steps down a place: the element of the body,
+// and the body of x. The type of the body; T_NONE when x is indexed itself.
+TypeId body_step(Ck *c, const Node *n)
+{
+    const NodeInfo *i = n->kind == AST_Index ? ck_info(c, n, 0) : NULL;
+    return i && i->body ? value_type(c, i->body) : T_NONE;
+}
+
 // The checks of a struct's nameless field.
 void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared)
 {
@@ -190,6 +198,11 @@ int writable_slice(Ck *c, Node *n)
     }
     const NodeInfo *bi = ck_info(c, of, 0);
     TypeId base = bi ? bi->type : T_NONE;
+    TypeId body = body_step(c, n);
+    if (body != T_NONE) // `&x[1..]` of a struct is of its body: a field, and no name of its own
+    {
+        base = body;
+    }
     if (type_kind(ts, base) == T_DYN_MUT ||
         (type_kind(ts, base) == T_PTR && type_kind(ts, type_ref(ts, base)) == T_ARRAY))
     {
@@ -199,7 +212,7 @@ int writable_slice(Ck *c, Node *n)
     {
         return writable_slice(c, of); // `&x[1..][..2]`: x's
     }
-    if (type_kind(ts, base) == T_ARRAY && of->kind == AST_Ident)
+    if (type_kind(ts, base) == T_ARRAY && of->kind == AST_Ident && body == T_NONE)
     {
         int at = local_find(c, of->tok);
         if (at >= 0 && c->locals.data[at].mut)
@@ -209,7 +222,8 @@ int writable_slice(Ck *c, Node *n)
         ck_error(c, DIAG_WRITE_SLICE_IMMUTABLE, of->tok, ck_text(c->m, of->tok), NULL, NULL, NULL);
         return 0;
     }
-    ck_error(c, DIAG_WRITE_SLICE_OF, of->tok, NULL, NULL, NULL, NULL);
+    ck_error(c, DIAG_WRITE_SLICE_OF, body == T_NONE ? of->tok : n->Index.target->tok, NULL, NULL,
+             NULL, NULL);
     return 0;
 }
 

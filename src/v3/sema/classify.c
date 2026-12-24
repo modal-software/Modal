@@ -57,7 +57,7 @@ uint32_t classify_set(const ModuleSet *ms)
     return mask;
 }
 
-void classify_print(uint32_t mask)
+void classify_write(FILE *to, uint32_t mask)
 {
     static const char *const names[OUT__COUNT] = {
 #define X(id, name) [OUT_##id##_BIT_] = name,
@@ -69,8 +69,13 @@ void classify_print(uint32_t mask)
     {
         if (mask >> b & 1)
         {
-            printf("%s%s", any++ ? " " : "", names[b]);
+            fprintf(to, "%s%s", any++ ? " " : "", names[b]);
         }
     }
-    printf("%s\n", any ? "" : "-");
+    fprintf(to, "%s\n", any ? "" : "-");
+}
+
+void classify_print(uint32_t mask)
+{
+    classify_write(stdout, mask);
 }

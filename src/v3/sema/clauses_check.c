@@ -52,8 +52,7 @@ static int pattern_number(Ck *c, uint32_t tok, int negative, TypeId type, uint64
     {
         overflow = 1;
     }
-    if (type < T_U8 || type > T_I64 || type == T_INT_LIT || type == T_STR || type == T_EXTERN ||
-        type == T_MODULE || type == T_ERROR)
+    if (!type_is_int(type) || type == T_INT_LIT)
     {
         if (loud && type != T_NONE)
         {

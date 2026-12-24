@@ -375,7 +375,8 @@ static Local *vw_local(Ck *c, const Node *arg, TypeId pt, int by_ref)
     const Types *ts = &c->ts;
     const Node *root = arg;
     while (root->kind == AST_ParenGroup || is_amp(c, root) ||
-           (root->kind == AST_Index && (root->aux & (INDEX_FROM | INDEX_TO))) ||
+           (root->kind == AST_Index && (root->aux & (INDEX_FROM | INDEX_TO)) &&
+            (!body_step(c, root) || type_kind(ts, type_at(c, root->Index.target)) == T_STRUCT)) ||
            (root->kind == AST_Selector &&
             type_kind(ts, type_at(c, root->Selector.target)) == T_STRUCT))
     {
@@ -786,7 +787,8 @@ static void vw_path(Ck *c, const Node *e, int addr, uint32_t from)
         }
         else if (root->kind == AST_Selector || is_star(c, root) || root->kind == AST_Index)
         {
-            TypeId bt = type_at(c, under(root));
+            const TypeId of = type_at(c, under(root)), body = body_step(c, root);
+            const TypeId bt = body ? body : of;
             if (root->kind == AST_Index && (root->aux & (INDEX_FROM | INDEX_TO)))
             {
                 addr = type_kind(ts, bt) == T_ARRAY; // (a view of the array, where it is)
@@ -799,6 +801,11 @@ static void vw_path(Ck *c, const Node *e, int addr, uint32_t from)
             {
                 loaded |= !addr;
                 addr = 0; // (`&p.f`: an address in what p refers to, p's own)
+            }
+            if (body && type_kind(ts, of) == T_PTR)
+            {
+                loaded |= !addr;
+                addr = 0; // (the body of what x refers to)
             }
         }
         else if (root->kind != AST_ParenGroup)
@@ -1105,8 +1112,8 @@ static VwDst vw_dst(Ck *c, const Node *target, int deref)
         {
             through++; // (a reference to a struct: what it points to)
         }
-        if (root->kind == AST_Selector && type_kind(ts, type_at(c, root)) == T_DYN_MUT &&
-            !vw_std_owner(c, type_at(c, next)))
+        const TypeId held = root->kind == AST_Selector ? type_at(c, root) : body_step(c, root);
+        if (held && type_kind(ts, held) == T_DYN_MUT && !vw_std_owner(c, type_at(c, next)))
         {
             through++; // (R73: a `*[..]T` field a struct borrows: the memory is the lender's)
         }

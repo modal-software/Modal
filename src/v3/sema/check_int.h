@@ -338,6 +338,7 @@ Sym *field_of_decl(Ck *c, Sym *st, const Node *decl);
 TypeId member_type(Ck *c, Sym *st, const Node *decl);
 Sym *body_field(Ck *c, TypeId t); // the nameless field of a struct (or of what a pointer points to)
 TypeId to_body(Ck *c, const Node *parent, TypeId type); // the body's type; the fact kept on parent
+TypeId body_step(Ck *c, const Node *n);                 // ... that `x[i]` reads; T_NONE: x itself is indexed
 void check_body_decl_field(Ck *c, Node *decl, Sym *owner, TypeId declared);
 TypeId check_slice(Ck *c, Node *n, TypeId base);
 int writable_slice(Ck *c, Node *n);
@@ -486,6 +487,7 @@ TypeId sym_param_type(Ck *c, Sym *fn, const Node *param); // a parameter, under 
 void begin_unit(Ck *c, Mod *m);
 int type_variable(Ck *c, const Mod *home, const Node *tn); // a name of std's `T: type`
 int type_has_variable(Ck *c, const Mod *home, const Node *t); // a type that names one
+int type_left_open(Ck *c, const Mod *home, Sym *fn, const Node *t); // ... or whatever else only a call says
 
 // ---- types made by type functions (typefn.c)
 TypeId typefn_apply(Ck *c, Mod *home, const Node *tn, Sym *owner, int loud); // `pair(u8)`
