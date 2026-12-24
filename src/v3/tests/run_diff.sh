@@ -1,10 +1,10 @@
 #!/bin/bash
-# run_diff.sh: what v3 runs against what v2 runs, on every examples/**/*.modal the check covers.
+# run_diff.sh: what v3 runs against what v2 runs, on every examples/**/*.modal the check accepts.
 #
 #   src/v3/tests/run_diff.sh [-v] [files...]     (from the repository root, after `make v3 modal`)
 #
-# A file is "covered" when `modal3 --check --classify` says nothing it holds is left out
-# (docs/v3.md §7) and the check accepts it. It is "runnable" when v2 accepts it and runs it
+# A file is "covered" when the check accepts it (what `--classify` says is about the oracle of the check,
+# and would leave out programs that run). It is "runnable" when v2 accepts it and runs it
 # (`./modal --backend c --run`: no `error [` on its error output). For each covered runnable file
 # the standard output and the exit status of `modal3 --backend c --run` are compared with v2's. A program
 # that stops (a division by zero, an index out of range) has the status v2 gives it, the output
@@ -51,8 +51,6 @@ run_set() {
         *) own= ;;
         esac
         if [ -z "$own" ] || [ ! -f "$own" ]; then
-            cat=$(timeout 60 "$V3" --check --classify "$f" 2>/dev/null | tail -1)
-            [ "$cat" != "-" ] && continue
             timeout 60 "$V3" --check "$f" >/dev/null 2>&1 || continue
         fi
         if [ -n "$own" ] && [ -f "$own" ]; then
