@@ -1351,3 +1351,23 @@ O desenho e as medidas estão em [tear-arquitetura.md, seção 5](tear-arquitetu
 derrubar o que eles achassem. O do plano escreveu um verificador que refaz as cargas de cada rótulo e acusa a leitura
 de um registrador vencido; passou por 394 arquivos e cerca de 120 mil programas sorteados. Saiu um defeito, o primeiro
 dos três últimos da tabela. Os outros dois apareceram ao consertá-lo.
+
+**Os documentos contra o código (24/12, a pedido do dono).** Quatro leitores (Sonnet) compararam cada documento que
+fala da v3 com o `v3.md` e com o código. As diferenças foram acertadas no `v3.md`, ou no outro quando ele estava certo.
+A comparação achou dois defeitos, já corrigidos, e três que ficam abertos em `v3.md` §12.
+
+| Defeito | Estado |
+|---|---|
+| `v[1] = many(&v, 5000)` gravava onde o array estava antes de crescer. `examples/run/assign_place` morria sem escrever nada, nos três caminhos | corrigido: o lugar é achado de novo antes de gravar, com os índices e as referências calculados uma vez só, como a v2 faz (R95) |
+| `run_diff.sh` deixava de fora os programas em que o oráculo da **checagem** falha, e um deles era esse | corrigido: roda todo programa que a checagem aceita, 7 a mais |
+| `modal3` não abria com `_FORTIFY_SOURCE` (`realpath` recebia menos espaço do que pede) | corrigido |
+| `v[cresce(&v)] = 3`, a chamada no índice: as duas versões gravam em memória devolvida | aberto, é regra da linguagem |
+| `stack` do `build.modal` ignorado; o C gerado morre com `clang` quando a pilha acaba (já anotado na 5a) | abertos |
+
+| Teste, com as correções | Resultado |
+|---|---|
+| run_diff | 154 cobertos, 152 iguais, 0 diferentes, 2 sem suporte; tests/programs 53 de 53 |
+| código de máquina contra o C, também com lixo nos registradores | 228 iguais, 0 diferentes |
+| `regs_diff.py` | 1.360 programas sorteados, 0 diferentes |
+| `edit_diff.py`, programas feitos e exemplos | 1.871 edições no lugar, 0 diferentes |
+| ASan e UBSan no compilador, 397 arquivos; ASan no C de `assign_place` | 0 falhas |

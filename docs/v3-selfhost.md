@@ -5,8 +5,10 @@
 > em Modal, a semente, os alvos, os certificados e o arquivo de cache.
 >
 > O que já foi superado está em [v3.md](v3.md) §5 («Onde duas decisões se contradizem») e §10. Em especial: a v3 tem
-> backend C; o grafo de produtos vive na memória de um processo aberto; a compilação assentada (§3) foi medida e não
-> passou no limite; o layout estável (§4.5) não foi adotado; e nenhuma limpeza de memória ou de cache começa sozinha.
+> backend C; o grafo de produtos vive na memória de um processo aberto; a compilação assentada (§3), com a chamada
+> inteira, não passou no limite, mas a escolha por fatia passou e entra na v3; o layout estável (§4.5) só foi simulado;
+> `view` e `pages` (§4.1.2) entram na v3, e não antes na v2; o orçamento da compilação conta hoje os passos da v3, e não
+> os da v2 (§8.2, item 1), à espera do dono; e nenhuma limpeza de memória ou de cache começa sozinha.
 >
 > «A v2» e as linhas citadas são as de 17/12. Os relatórios citados (`ledger/`, `step2/`, `scratchpad/`) ficaram fora do
 > repositório. Onde o texto diz «este plano» ou «a v3», leia «a v3 em Modal».

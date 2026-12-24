@@ -5,13 +5,16 @@ controle que a fila dá. Medido em um Ryzen 3 3200G, 4 núcleos, com `reached.mo
 162.547 linhas, 54.001 funções. O motor está em `docs/tear.md`; os estudos anteriores, em
 `docs/tear-study.md`.
 
+> O estado de hoje, a ordem dos próximos passos e o que espera o dono estão em [v3.md](v3.md), que vale onde os dois
+> divergirem. Aqui ficam o desenho e as medidas que o sustentam, cada uma com a sua data.
+
 ## Resumo
 
 - **Controle.** Quase tudo entre o texto e o código já é obra do motor: 3,55 de 4 núcleos em uso, 10% do
   tempo com um núcleo só. Não é assim em toda ponta (seção 1).
 - **O maior buraco era o compilador C**: 13,4 s de `gcc -O1` depois de 0,15 s de v3. `modal3 --run` gera o
-  código de máquina em obras, na memória: 9,6 ms para as 54.002 funções. O `hello` inteiro, do texto à
-  saída, leva 0,52 ms, contra 58.
+  código de máquina em obras, na memória: de 10,5 a 13,4 ms para as 54.002 funções, com registradores. O `hello`
+  inteiro, do texto à saída, leva 0,38 ms, contra 58.
 - **Um bilhão de linhas em microssegundos não existe** nesta máquina nem em outra parecida: só ler o texto
   da memória leva 0,6 s. Existe **recompilar em microssegundos**, com custo do tamanho da edição.
 - **O que impedia isso não era velocidade, era forma.** Pôr uma linha no topo do arquivo mudava o resultado de
@@ -23,7 +26,8 @@ controle que a fila dá. Medido em um Ryzen 3 3200G, 4 núcleos, com `reached.mo
 ## 1. Onde o motor manda e onde não manda
 
 `python3 src/v3/tools/control.py --flag=--run ARQUIVO` faz esta tabela para qualquer programa. "Núcleos" é
-a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam.
+a média dos que trabalhavam; "só um" é o tempo em que os outros esperavam. Medida de 23/12, antes de tirar o lugar das
+mensagens do resultado e antes dos registradores; a de 24/12 está em [v3.md](v3.md) §8.
 
 | Etapa | ms | Núcleos | Só um, ms | Forma |
 |---|---|---|---|---|
@@ -97,6 +101,8 @@ verde".
 
 Mais núcleos não compram isso: com 2 threads a memória já dá 91% do que dá com 4. O teto de uma compilação
 inteira é banda de memória. O que se controla é **quantos bytes cada etapa toca**.
+
+Também de 23/12. Hoje rebaixar custa 3,4 µs por função e o código de máquina 0,6 ([v3.md](v3.md) §8).
 
 | Etapa | Por linha, em um núcleo | Por função | Do piso |
 |---|---|---|---|
@@ -237,7 +243,7 @@ O que o juiz achou além das notas da checagem, tudo já corrigido:
   `MODAL3_FACTS`, num nó que a checagem cria, e outra que qualquer pessoa encontrava, `==` de um struct que contém
   a si mesmo (`tests/jobs/endless_struct.modal`; a v2 cai nela até hoje).
 
-**Nada é reaproveitado ainda.** Isto prova quando um resultado guardado vale; guardar e usar vem a seguir.
+Isto prova quando um resultado guardado vale. Guardar e usar veio depois, no 6c (seção 7).
 
 E achar o que mudou é barato. `experiments/tear/o-que-mudou.c` corta o texto em declarações, resume cada uma e
 procura na tabela da vez anterior:
@@ -247,10 +253,9 @@ procura na tabela da vez anterior:
 | 1 | 1,40 ms | 2,5 GB/s |
 | 4 | 0,50 ms | 6,8 GB/s |
 
-Somando: 0,5 ms para achar, uns 8 µs para checar, rebaixar e gerar uma função. Contra 154 ms de hoje. Se quem
-edita disser qual pedaço mudou, sobra a parte em microssegundos. **Esta soma é uma conta, não uma medida**:
-falta o custo de unir e de carregar o que foi guardado, e uma edição que muda uma assinatura refaz também quem
-a usa.
+Somando: 0,5 ms para achar, uns 8 µs para checar, rebaixar e gerar uma função. Contra os 154 ms de então. Se quem
+edita disser qual pedaço mudou, sobra a parte em microssegundos. **Esta soma era uma conta, não uma medida.** O 6c
+a mediu inteira: 0,7 ms até o programa poder rodar.
 
 ## 4. A estrutura
 
@@ -261,7 +266,7 @@ do zero:    T = max(caminho mais longo, trabalho / núcleos) + S
 na edição:  T = achar + (obras cujo lido mudou) / núcleos + S' + remendo
 ```
 
-`S` é o que um núcleo faz sozinho. Hoje são 14,9 de 154 ms, então nem com infinitos núcleos o ganho passa de
+`S` é o que um núcleo faz sozinho. Hoje são 13 de 125 ms, então nem com infinitos núcleos o ganho passa de
 10 vezes. Na edição, `S'` só presta se também for do tamanho da mudança: uma união que percorre as 54 mil
 funções custa milissegundos e anula o resto.
 
@@ -403,7 +408,8 @@ volta, os argumentos passados pela memória e a expansão em linha.
 **Provas.**
 
 - `cut_run_diff.sh` compara saída, erro e status com o backend C, com 1 e 4 operários e duas ordens
-  sorteadas: 223 programas, 0 diferentes. O C, por sua vez, é igual à v2 nos 196 que as duas rodam.
+  sorteadas: 228 programas, 0 diferentes. O C, por sua vez, é igual à v2 nos 205 que as duas rodam e em que ela serve de
+  referência.
 - ASan e UBSan em 370 arquivos, entre os que rodam e os recusados, e ThreadSanitizer nos mesmos e nos três
   grandes: nada.
 - Pilha cheia de lixo antes de rodar: a saída não muda em arquivo nenhum. Nenhum deles lê registro que não
@@ -442,14 +448,15 @@ os mesmos bytes para qualquer número de operários. Não procurei o bastante pa
 
 ## 7. Roteiro
 
-Cada passo se fecha com uma medida, e nenhum muda a linguagem.
+Cada passo se fecha com uma medida, e nenhum muda a linguagem. **A ordem que vale hoje é a de [v3.md](v3.md) §11**, que
+põe outros passos entre estes. Aqui fica o que cada um é.
 
 | | Passo | Fecha quando | Depende |
 |---|---|---|---|
 | 1 | O corte em memória | feito | |
 | 2 | Lugar e número fora do resultado (regras 1 e 2) | feito no rebaixamento; na checagem, o resumo não tem lugar, mas os nós guardam o índice do símbolo no arquivo | |
 | 3 | `specs`: unir corpos e fechar o grafo em obras | feito em parte: 19% menos tempo; 18% com um núcleo só, e não os 15% pedidos (seção 1) | |
-| 4 | Menos instruções no rebaixamento | 3 µs por função | |
+| 4 | Menos instruções no rebaixamento | 3 µs por função; hoje 3,4 | |
 | 5 | Registradores por região no corte | feito: 1,1 e 1,5 vez o `gcc -O1` nos dois laços medidos; o pedido era 3 (seção 5) | |
 | 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |
 | 6b | O mesmo na checagem de um corpo | feito: 0 erros em 340 mil corpos, erros incluídos (seção 3) | |
@@ -532,9 +539,10 @@ grafo e o código guardados são refeitos à parte e comparados. Dezesseis falha
 verdadeira ele não via, porque só editava um arquivo: **a edição de um arquivo importado era ignorada**, e a resposta
 antiga voltava como certa. Os programas gerados agora importam um segundo arquivo, que muda, some e volta.
 
-**O programa roda num processo filho.** Criá-lo custa 2 ms num compilador de 190 MB, mais que a edição inteira, e
-`reached` leva de 9 a 13 ms da pergunta à saída. Tirar a memória do compilador da cópia e usar páginas grandes para o código
-rendeu 0,5 ms: medido e não adotado. A entrada do programa é vazia, porque a do processo é por onde se pergunta.
+**O programa roda num processo filho.** Criá-lo custa mais que a edição inteira num compilador de 190 MB: `reached`
+leva de 5,4 a 5,6 ms da gravação ao fim do programa. Tirar a memória do compilador da cópia não foi adotado em 23/12,
+porque rendeu 0,5 ms. Medido de novo em 24/12, com registradores, rende 1,1, e com o mapa duplo 1,6: é o passo C3 de
+[v3.md](v3.md) §15.6. A entrada do programa é vazia, porque a do processo é por onde se pergunta.
 
 ## 8. Decisões do dono
 
@@ -567,7 +575,7 @@ Em 23 e 24/12/2026:
   código sozinha pelo stencil, agora pede também o seu em `x64.c`.
   O que vem depois está em [v3.md](v3.md) §15.
 
-À espera:
+À espera (a lista inteira está em [v3.md](v3.md) §12):
 
 - **Tipo identificado pelo nome**, no lugar do número: muda o que `typeof(x).id` mostra. Hoje um programa que lê esse
   número não pode ser guardado de uma edição para a outra.

@@ -333,7 +333,8 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 - **Segunda rodada para os corpos que perguntaram ao grafo**: 30,2 contra 34,7 ms no protótipo do estudo.
   Ninguém mais pergunta no meio.
 - **União da checagem como soma e cópia**: 2,8 contra 3,8 ms com 4 operários, mas 5,7 contra 4,2 com 1
-  (protótipo do estudo).
+  (protótipo do estudo). A parte que rende entrou depois (24404f6): os números em série, e a cópia de arestas, vistas e
+  garfos em obras.
 - **Numerar o rebaixamento pelo lugar da declaração**: 4,0 contra 4,2 ms na etapa com 4 operários, 7,7 contra
   6,4 com 1, e nada no total. Mudaria o C de todo programa.
 - **Somar os registros do rebaixamento em partes**, com os mesmos números: 0,3 ms a menos com 4 operários,
@@ -341,14 +342,14 @@ ponteiros, o contrário do trabalho de um compilador: nesta máquina não há ga
 
 ## O que falta
 
-Com 4 operários, dos 149 ms do arquivo grande cerca de 18 ainda são em série. É o piso: com mais núcleos
-o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`, e o
+Com 4 operários, dos 149 ms do arquivo grande cerca de 18 eram em série em 22/12. Em 24/12 são 13 de 125
+([v3.md](v3.md) §8). É o piso: com mais núcleos o tempo não desce abaixo disso. O estudo de como tirar cada um está em `docs/tear-study.md`, e o
 desenho do compilador inteiro em volta do motor, em `docs/tear-arquitetura.md`.
 
 | Em série | ms | O que fazer |
 |---|---|---|
 | numerar e dar lugar às funções | 2,6 | as duas formas medidas não compensam com 4 núcleos (acima) |
-| números depois da checagem | 3,7 | fazer como soma e cópia foi medido e não compensa |
+| números depois da checagem | 3,7 | fazer tudo como soma e cópia não compensa; a cópia já é em obras |
 | adiantar corpos, std, ligar, lista dos corpos, ciclos do grafo, plano de pilha, resto | 11 | |
 
 - **Funções literais, uniões de resultado e structs de funções de tipo** ainda fazem o corpo desistir.
@@ -376,9 +377,9 @@ Lido em 22/12/2026, para saber o que é nosso e o que não é.
 
 ## Proposto, à espera do dono
 
-- **Guardar o resultado de uma obra.** Uma obra só lê o que está congelado e devolve um registro. Se ele
-  for guardado com o que ela leu, recompilar é repetir só as obras cujo lido mudou, e a união não
-  muda. Junta o cache incremental do estudo ao motor, mas muda o mecanismo dele.
+Guardar o resultado de uma obra estava aqui. O dono aprovou em 23/12, e está feito para o corpo de uma função
+([tear-arquitetura.md](tear-arquitetura.md) §7).
+
 - **Especializações sem rodadas.** Elas esperam a união de cada rodada porque os seus nomes são números
   dados nela. Com nomes tirados do conteúdo, podem ser obras que acham obras, como o alcance.
 - **Usar o Tear como executor do garfo da linguagem.** O estudo (G5) desenha green threads com um

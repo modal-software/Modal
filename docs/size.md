@@ -1,5 +1,11 @@
 # Tamanho do código gerado
 
+> **O que mudou desde esta medição.** Os números da v3 são de antes do SSA (4j) e do quadro em registradores (5a), que
+> fecharam o achado 1 em 20/12: em 151 programas, a `-O2`, 355.103 B contra 361.046 da v2 (0,984), contando a tabela de
+> funções. A `-Os` a v3 ainda perde: 179.028 contra 150.512 (1,19). O achado 9 (`aligned(32)`) foi medido na P2 e fica,
+> por desempenho. O 2 e o 7 estão feitos na v2; o 3 e o 5 foram medidos e não compensam. O registro está em
+> [v3-resultados.md](v3-resultados.md), rodadas P2 e 5a.
+
 Medição de 2026-12-19 em `3ed259c` (branch `claude/loving-liskov-9578bd`), host x86-64 Linux,
 gcc 16.2, sem mudar o compilador. Programas: `examples/run/*.modal` (131) e
 `src/v3/tests/programs/*.modal` (39), 170 no total, mais a sonda `reached` (gerada com o `awk`

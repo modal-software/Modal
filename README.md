@@ -10,7 +10,7 @@ O compilador é escrito em C, sem dependências. Há duas versões na árvore:
 | | Comando | Estado |
 |---|---|---|
 | **v2** (`src/v2`) | `./modal` | A versão em uso. Gera C, x86-64 e arm64. É a referência que confere a v3. |
-| **v3** (`src/v3`) | `./modal3` | Reescrita em andamento, sobre o motor **Tear** (`src/tear`). Gera C. Substitui a v2 quando fizer tudo o que ela faz, e mais rápido. |
+| **v3** (`src/v3`) | `./modal3` | Reescrita em andamento, sobre o motor **Tear** (`src/tear`). Gera C e roda em código de máquina na memória, no x86-64. Substitui a v2 quando fizer tudo o que ela faz, e mais rápido. |
 
 - [Começar](#começar)
 - [A linguagem em seis programas](#a-linguagem-em-seis-programas)
@@ -259,8 +259,8 @@ memória leva 0,6 ms no total (Ryzen 3 3200G, o menor de 40).
 A v3 faz o mesmo percurso com três mudanças:
 
 - **Cada fato é escrito uma vez.** Uma instrução é uma linha de `mir.def`, e dela saem o interpretador, as
-  contas feitas na compilação, a geração de C e os moldes de código de máquina. O mesmo vale para a
-  árvore (`ast.def`) e para os erros (`diag.def`).
+  contas feitas na compilação e a geração de C. O código de máquina dela é escrito à parte (`mir/x64.c`), com os
+  valores em registradores. O mesmo vale para a árvore (`ast.def`) e para os erros (`diag.def`).
 - **A MIR nasce em SSA**, então as contas são simplificadas enquanto o código é construído, e só é gerado o
   que `main` alcança.
 - **As etapas são obras do Tear**, feitas em paralelo.
@@ -325,9 +325,9 @@ compilador ainda precisa, para ser construído. O plano para sair disso está em
 | | v2 | v3 |
 |---|---|---|
 | C | sim (padrão) | sim |
-| Código de máquina, x86-64 e arm64 | Linux, macOS e placa sem sistema | ainda não |
-| Rodar na memória, sem `cc` | sim | só pelo interpretador (`--vm`) |
-| Cache entre compilações | `--cache` | ainda não |
+| Executável em código de máquina, x86-64 e arm64 | Linux, macOS e placa sem sistema | ainda não |
+| Rodar na memória, sem `cc` | sim | sim, no Linux x86-64 |
+| Resultados guardados entre compilações | `--cache`, em disco | num processo aberto (`--open`) |
 | Compilação paralela | não | sim |
 
 **Linguagem:** inteiros de 8 a 64 bits, `bool`, textos, structs, métodos, arrays de tamanho fixo, fatias,
@@ -335,9 +335,9 @@ referências, uniões, cláusulas, braços, `for`, recursão de cauda sem cresce
 literais de função com captura, erros, `nil`, garfo, reflexão, cálculo na compilação, `embed` de arquivos,
 registradores de dispositivo e chamadas de sistema do Linux.
 
-**v3 contra v2, em 22/12/2026:** a v3 confere 309 dos 317 programas de teste e dá
-os mesmos erros da v2 em todos. O contrato é igual nos 184 comparáveis. Dos 147 que rodam, 146 dão a mesma
-saída e 1 a v3 ainda não gera.
+**v3 contra v2, em 24/12/2026:** a v3 confere 309 dos 317 programas de teste e dá
+os mesmos erros da v2 em todos. O contrato é igual nos 184 comparáveis. Dos 154 que rodam, 152 dão a mesma
+saída e 2 a v3 ainda não gera.
 
 **Lacunas conhecidas:**
 
@@ -354,8 +354,8 @@ saída e 1 a v3 ainda não gera.
 
 ## Rumo
 
-**v3:** gerar código de máquina, cache por resultado de obra, e então virar o `./modal`. As etapas estão em
-[docs/v3.md](docs/v3.md).
+**v3:** otimizar o que a v2 já otimiza, refazer só o que uma edição muda também fora do corpo de uma função, gravar
+executável, e então virar o `./modal`. O estado, as decisões e a ordem dos passos estão em [docs/v3.md](docs/v3.md).
 
 **Ideias e metas do projeto:**
 
@@ -390,6 +390,8 @@ saída e 1 a v3 ainda não gera.
 | [development.md](docs/development.md) | como trabalhar no compilador: objetivos, regras, testes |
 | [std.md](docs/std.md) | o que é do compilador e o que é da biblioteca |
 | [comptime.md](docs/comptime.md), [guards.md](docs/guards.md) | cálculo na compilação; falhas, erros e pânicos |
-| [v3.md](docs/v3.md), [tear.md](docs/tear.md) | a reescrita e o motor |
+| [v3.md](docs/v3.md) | **a v3: estado, decisões, medidas e próximos passos.** Vale onde outro documento divergir |
+| [v3-resultados.md](docs/v3-resultados.md), [v3-selfhost.md](docs/v3-selfhost.md) | o registro das rodadas; o plano de uma v3 escrita em Modal, para depois |
+| [tear.md](docs/tear.md), [tear-arquitetura.md](docs/tear-arquitetura.md), [tear-study.md](docs/tear-study.md) | o motor, o desenho do compilador em volta dele e o estudo |
 | [study.md](docs/study.md) | o estudo de projeto, com as decisões |
 | [p.md](docs/p.md), [size.md](docs/size.md) | desempenho e tamanho, com medidas |
