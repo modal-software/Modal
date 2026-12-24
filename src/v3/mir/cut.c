@@ -54,6 +54,8 @@ typedef struct
     void **at; // where each function is
     const uint8_t *text, *text_end;
     void **calls_end; // of the hardware's stack
+    uintptr_t calls_low; // ... from where down it is only for what checks no stack
+    int64_t *limit; // of the frames: from here up a function that checks says the stack is full
     size_t len;
     uint8_t buf[4096];
 } Run;
@@ -207,8 +209,7 @@ static int recurs(const MirProgram *p, uint32_t g)
         for (uint32_t pc = 0; pc < f->len && !found; pc++)
         {
             int op = f->code[pc].op;
-            if (!mir_is_call(op) && op != MIR_sk_ch && op != MIR_sk_uint && op != MIR_sk_int && op != MIR_sk_bool &&
-                op != MIR_sk_str)
+            if (!mir_is_call(op) && !mir_is_sink(op))
             {
                 continue;
             }
@@ -402,9 +403,16 @@ static int64_t help_wr_str(Run *r, int64_t a, int64_t b, int64_t k, int64_t *nex
     return 0;
 }
 
-// The program's own `out`: function k is given each byte.
+// The program's own `out`: function k is given each byte. What it writes itself comes here again,
+// and each time takes more of the hardware's stack than of the frames, which are all that a
+// function checks. So when little of the first is left, the frame it gets is one where its check
+// says so.
 static void sink(const Run *r, int64_t out, int64_t k, const uint8_t *p, uint64_t n, int64_t *next)
 {
+    if ((uintptr_t)__builtin_frame_address(0) < r->calls_low && next < r->limit)
+    {
+        next = r->limit;
+    }
     for (uint64_t i = 0; i < n; i++)
     {
         next[1] = out;
@@ -501,6 +509,7 @@ struct MirCut
     uint8_t *text; // where the program is to be
     int64_t *stack;
     uint8_t *calls_end;
+    uintptr_t calls_low;
     size_t len;
     // of a program kept open:
     int kept;
@@ -676,6 +685,7 @@ static void signals(void)
 enum
 {
     DEEP = 256 << 20,      // bytes of frames before "the stack is full"
+    LOW = 1 << 20,         // ... and what is left of the hardware's stack then, to say it
     GROWS = 256 << 20,     // address space for what is added to a program kept open: of code
     GROWS_ONCE = 16 << 20, // ... and of frames
     GROWS_BSS = 64 << 20,  // ... and of module variables
@@ -704,9 +714,10 @@ static Cut *cut_make(const MirProgram *p, Tear *tear, int kept, MirCutStats *sta
     }
     c->once_most = c->once + (kept ? (size_t)GROWS_ONCE : 0);
     const size_t frames = whole_pages((size_t)DEEP + c->once_most + (1 << 16));
-    const size_t returns = 4 * (size_t)DEEP + whole_pages(4 * c->once_most);
+    const size_t once = whole_pages(4 * c->once_most) + LOW, returns = 4 * (size_t)DEEP + once;
     c->stack = (int64_t *)(void *)pages(frames);
-    c->calls_end = pages(returns) + returns;
+    uint8_t *calls = pages(returns);
+    c->calls_low = (uintptr_t)calls + once, c->calls_end = calls + returns;
     for (uint32_t op = 0; op < MIR__COUNT; op++)
     {
         memcpy(&c->help[op], &helps[op], sizeof(c->help[op]));
@@ -795,7 +806,8 @@ static int cut_go(const Cut *c, int *status)
         return 1;
     }
     run->text = c->text, run->text_end = c->text + c->code.used;
-    run->calls_end = (void **)(void *)c->calls_end;
+    run->calls_end = (void **)(void *)c->calls_end, run->calls_low = c->calls_low;
+    run->limit = c->stack + DEEP / sizeof(*c->stack);
     signals();
     if (p->init != UINT32_MAX)
     {

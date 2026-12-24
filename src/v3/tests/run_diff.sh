@@ -57,6 +57,7 @@ run_set() {
         fi
         if [ -n "$own" ] && [ -f "$own" ]; then
             cp "$own" "$tmp/o2.out"; : >"$tmp/o2.err"; s2=0
+            [ -f "${own%.expected}.stops" ] && cp "${own%.expected}.stops" "$tmp/o2.err" && s2=1
         else
             timeout 60 "$V2" --backend c --run "$f" >"$tmp/o2.out" 2>"$tmp/o2.err"; s2=$?
         fi

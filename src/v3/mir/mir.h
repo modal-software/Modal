@@ -62,6 +62,12 @@ static inline int mir_is_call(int op)
 {
     return op == MIR_call || op == MIR_callg || op == MIR_callf;
 }
+// Does it write through the program's own `out`, whose put method (in k) it calls for each byte?
+static inline int mir_is_sink(int op)
+{
+    return op == MIR_sk_ch || op == MIR_sk_uint || op == MIR_sk_int || op == MIR_sk_bool ||
+           op == MIR_sk_str;
+}
 enum
 {
     MIR_REC_TEXT = 24, // where the text of a fork's record starts (after the kind, the room, the length)
@@ -210,6 +216,7 @@ typedef struct
     size_t mem_len;
     void *frames;
     uint32_t frames_cap;
+    uintptr_t from; // where the C stack was when the run began (vm.c, sink_byte)
 } MirVm;
 
 void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t max_depth,

@@ -100,10 +100,27 @@ static int rec_keep(MirVm *vm, uint64_t at, int64_t kind, const char *text, uint
 
 static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result);
 
-// The put method of the program's `out`, called for each byte (sk_*).
+static int stop_with(MirVm *vm, MirStop s, uint32_t fn)
+{
+    vm->stop = s;
+    vm->at_fn = fn;
+    return 1;
+}
+
+enum
+{
+    SINKS_MOST = 4 << 20, // bytes of the C stack that sink_byte may take before "the stack is full"
+};
+
+// The put method of the program's `out`, called for each byte (sk_*). What it writes itself comes
+// here again, and it is the only thing that takes more and more of the C stack.
 static int sink_byte(MirVm *vm, uint32_t fn, int64_t out, uint8_t b)
 {
     int64_t a[2] = {out, b}, r;
+    if (vm->from - (uintptr_t)__builtin_frame_address(0) > SINKS_MOST)
+    {
+        return stop_with(vm, MVM_STACK, fn);
+    }
     return exec(vm, fn, a, 2, &r);
 }
 
@@ -161,13 +178,6 @@ static void write_int(MirVm *vm, int64_t n)
     {
         write_uint(vm, (uint64_t)n);
     }
-}
-
-static int stop_with(MirVm *vm, MirStop s, uint32_t fn)
-{
-    vm->stop = s;
-    vm->at_fn = fn;
-    return 1;
 }
 
 // Runs function `fn` with its arguments; returns 0 when it ended (the result in *result), 1 when the
@@ -570,6 +580,6 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
 
 int mir_vm_run(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result)
 {
-    vm->stop = MVM_OK;
+    vm->stop = MVM_OK, vm->from = (uintptr_t)__builtin_frame_address(0);
     return exec(vm, fn, args, nargs, result);
 }

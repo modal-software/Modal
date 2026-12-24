@@ -1,0 +1,19 @@
+-- A put method that writes through the `out` it is of never ends: the stack is full, at its site. Each
+-- turn takes more of the machine's stack than of the function's own frame. (v2 stops and says nothing.)
+print := import("std").io.print
+out: struct {
+    u64 n,
+}
+new(self: out): self {
+    self.n = 0
+    return &self
+}
+put(self: out, b: u8) {
+    out := &self
+    print(b)
+}
+main(): u8 {
+    out := out.new()
+    print(u64(5))
+    return 7
+}

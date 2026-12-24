@@ -807,7 +807,7 @@ static void emit_fn(Out *out, const MirFunc *f, const char *name, const char *st
         // (a tail call does not grow the stack: the check goes to the first call that does)
         uint32_t call = check_at + 1, ignored = 0;
         while (call < f->len &&
-               (!mir_is_call(f->code[call].op) ||
+               ((!mir_is_call(f->code[call].op) && !mir_is_sink(f->code[call].op)) ||
                 call_is_tail(f, is_target, call, by_pointer, &ignored)))
         {
             call++;
@@ -1542,7 +1542,9 @@ static StackPlan stack_plan_of(const MirProgram *p, const Digest *d, const uint8
     }
     for (uint32_t v = 0; v < p->nfuncs; v++)
     {
-        int drop = grows[v] && need[v] <= STACK_HW_MAX;
+        // (one that writes through a put method keeps it: the stack may end in what gives it the
+        // bytes, m_sink_*, that has no name to say)
+        int drop = grows[v] && need[v] <= STACK_HW_MAX && !d[v].sinks;
         sp.check[v] = grows[v] && !drop;
         sp.hardware |= drop;
     }
@@ -1680,14 +1682,37 @@ typedef struct
     uint8_t *sunk; // by function: it is a put method (each byte only ever goes from 0 to 1)
 } DigestJobs;
 
+typedef struct
+{
+    Call kept[64], *all;
+    uint32_t n, cap;
+} Calls;
+
+static void call_add(Calls *l, uint32_t to, int tail)
+{
+    if (l->n == l->cap)
+    {
+        Call *more = malloc(2 * (size_t)l->cap * sizeof(Call));
+        memcpy(more, l->all, l->cap * sizeof(Call));
+        if (l->all != l->kept)
+        {
+            free(l->all);
+        }
+        l->all = more;
+        l->cap *= 2;
+    }
+    l->all[l->n++] = (Call){to, (uint8_t)tail};
+}
+
 static void digest_job(void *ctx, uint32_t i, uint32_t worker)
 {
     DigestJobs *j = ctx;
     (void)worker;
     const MirFunc *f = &j->p->funcs[i];
     Digest *d = &j->d[i];
-    Call kept[64], *calls = kept;
-    uint32_t cap = 64, npend = 0;
+    Calls calls;
+    calls.all = calls.kept, calls.n = 0, calls.cap = 64;
+    uint32_t npend = 0;
     *d = (Digest){.len = f->len, .nframe = f->nframe};
     for (uint32_t pc = 0; pc < f->len; pc++)
     {
@@ -1711,6 +1736,7 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
         case MIR_sk_str:
             d->sinks = 1;
             __atomic_store_n(&j->sunk[in->k], 1, __ATOMIC_RELAXED);
+            call_add(&calls, (uint32_t)in->k, 0);
             break;
         case MIR_hold: // (a stop written in the branch itself)
         case MIR_raise:
@@ -1733,18 +1759,7 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
                 tail = n == f->len || (f->code[n].op == MIR_jump && (uint32_t)f->code[n].k == f->len);
             }
             npend = 0;
-            if (d->ncalls == cap)
-            {
-                Call *more = malloc(2 * (size_t)cap * sizeof(Call));
-                memcpy(more, calls, cap * sizeof(Call));
-                if (calls != kept)
-                {
-                    free(calls);
-                }
-                calls = more;
-                cap *= 2;
-            }
-            calls[d->ncalls++] = (Call){(uint32_t)in->k, (uint8_t)tail};
+            call_add(&calls, (uint32_t)in->k, tail);
             d->jumpbufs += in->op != MIR_call;
             d->forks |= in->op == MIR_callf;
             d->recursive |= in->op == MIR_call && (uint32_t)in->k == i;
@@ -1754,13 +1769,15 @@ static void digest_job(void *ctx, uint32_t i, uint32_t worker)
             break;
         }
     }
+    d->ncalls = calls.n;
     if (d->ncalls)
     {
-        d->calls = memcpy(REGION_NEW(&regions[REGION_EMIT], Call, d->ncalls), calls, d->ncalls * sizeof(Call));
+        d->calls = memcpy(REGION_NEW(&regions[REGION_EMIT], Call, d->ncalls), calls.all,
+                          d->ncalls * sizeof(Call));
     }
-    if (calls != kept)
+    if (calls.all != calls.kept)
     {
-        free(calls);
+        free(calls.all);
     }
 }
 
