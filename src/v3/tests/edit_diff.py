@@ -109,6 +109,7 @@ e2: error
 u64 g0 = 3
 u64 g1
 u64 g2 = 9
+u64 fuel
 pair: struct { u64 a, u64 b }
 arena: struct {
     u64 used,
@@ -127,6 +128,19 @@ where(n: u64, site: site): u64 {
     return n
 }
 '''
+ASKS = '''fails(a: u64): u64, error {
+    if a > 3 { return e1 }
+    return a
+}
+asks(a: u64): u64 {
+    x, e := fails(a)
+    if e {
+        nil: return x
+        e1: return 1
+    }
+    return 0
+}
+'''  # (what a function can fail with is asked of the graph of calls: it is closed)
 KINDS = {  # its parameters, what of them is a number, and what it gives
     'p': ('(a: u64, b: u64): u64', ['a', 'b'], 0),
     'f': ('(a: u64): u64, error', ['a'], 1),
@@ -143,18 +157,24 @@ class Made:
         self.rng = rng
         self.kinds = [rng.choice('pppffrrssmmuukk') for _ in range(rng.randrange(4, 14))]
         self.bodies = [self.body(i) for i in range(len(self.kinds))]
-        self.before = None
+        self.before, self.asks = None, rng.random() < 0.8
         self.last = [f'    {l}\n' for i in range(len(self.kinds)) for l in self.call(i, str(i % 5), f'v{i}')]
 
     def text(self):
         fns = [f'{k}{i}{KINDS[k][0]} {{\n{b}}}\n' for i, (k, b) in enumerate(zip(self.kinds, self.bodies))]
         shown = ''.join(f'    print({i}, v{i})\n' for i in range(len(self.kinds)))
-        return HEAD + ''.join(fns) + 'main() {\n    arena := arena.start()\n' + ''.join(self.last) + shown + '    print(arena.used)\n}\n'
+        return HEAD + ASKS * self.asks + ''.join(fns) + 'main() {\n    print(asks(2))\n' * self.asks + 'main() {\n' * (not self.asks) + '    arena := arena.start()\n' + ''.join(self.last) + shown + '    print(arena.used)\n}\n'
 
-    # The other one it had, or one more.
+    # The other one it had, one more line in one, or another one.
     def change(self):
-        if self.before and self.rng.random() < 0.3:
+        turn = self.rng.random()
+        if self.before and turn < 0.3:
             i, body = self.before
+        elif turn < 0.6:
+            i = self.rng.randrange(len(self.kinds))
+            line = self.rng.choice(['print("more", a)', 'assert(a < 1000)', 'where(a)', f'n{len(self.bodies[i])} := 7 / (a + 1)', ''] +
+                                   ([] if self.kinds[i] == 'u' else ['g2 = a + g1']))
+            body = f'    {line}\n' + self.bodies[i]
         else:
             i = self.rng.randrange(len(self.kinds))
             body = self.body(i)
@@ -181,7 +201,7 @@ class Made:
         names, lines = list(names), []
         number = lambda: rng.choice(names + ['1', '2', str(rng.randrange(300))])
         for n in range(rng.randrange(0, 5)):
-            what = rng.randrange(12)
+            what = rng.randrange(16)
             others = [j for j in range(i) if (k == 'm' or self.kinds[j] != 'm') and (k != 'u' or self.kinds[j] == 'u')]
             if k == 'u' and what == 4:
                 continue  # (a branch of a fork writes nothing that others see)
@@ -202,6 +222,10 @@ class Made:
             elif what < 9:
                 lines.append(f'd{n} := {rng.randrange(1000)} / ({number()} + {rng.choice([0, 1, 1])})')
                 names.append(f'd{n}')
+            elif what > 11 and k != 'u':  # any other, those after it too: a few times, as it may be a circle
+                j = rng.choice([j for j in range(len(self.kinds)) if k == 'm' or self.kinds[j] != 'm'])
+                lines += ['if fuel < 9 {', '    fuel = fuel + 1'] + ['    ' + l for l in self.call(j, number(), f'c{n}')]
+                lines += [f'    g1 = c{n}', '}']
             elif what == 11:
                 lines.append(f'w{n} := where({number()})')
                 names.append(f'w{n}')

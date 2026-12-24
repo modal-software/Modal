@@ -11,118 +11,11 @@
 // A function is a number (Sym.fx - 1), made when it is first named. Edges and returned errors are
 // kept in the order they were noted, and read as lists by function (a counting sort), so the walk
 // of a function's errors finds them in the order of the text, as the messages show them.
+#include "v3/sema/effects.h"
 #include "v3/sema/flow.h"
 
 #include <stdio.h>
 #include <string.h>
-
-enum
-{
-    EF_SEEN = 1,  // its body was checked
-    EF_ANY = 2,   // it returns an error it holds: which one is not known
-    EF_FRAME = 16, // it holds a struct or an array of its own: a call that ends it grows the stack
-    EF_GLOBALS = 32 // it uses a mutable module variable
-};
-enum
-{
-    FXC_NOTWHOLE = 1, // it, or a function it reaches, has no body checked
-    FXC_STD = 2,      // ... and one of those is std's
-    FXC_ANY = 4,
-    FXC_GLOBALS = 8, // it, or a function it reaches, uses a mutable module variable
-    FXC_FAILS = 16,  // an error comes up from it: one of its own, or of a function it calls
-};
-
-typedef struct
-{
-    Sym *sym;
-    uint8_t flags, panics;
-    uint8_t own; // its own kind effects (FX_* bits)
-} FxFn;
-// Where a function's first effect of each kind is (for --sig's reason).
-typedef struct
-{
-    uint32_t fn;
-    uint8_t fx;
-    const Mod *m;
-    uint32_t off; // a byte offset in the file
-} FxWhere;
-typedef struct
-{
-    uint32_t fn;
-    uint64_t id;
-    const Sym *name; // NULL for a panic
-} FxId;
-typedef struct
-{
-    Mod *m;
-    uint32_t tok;
-    Sym *callee;
-    uint8_t value; // the match is a value: what it leaves out is an error, not a warning
-    uint32_t ntaken;
-    uint64_t taken[32];
-} FxMatch;
-
-// `n, e := f()`: is e always nil?
-typedef struct
-{
-    Mod *m;
-    uint32_t tok; // e
-    Sym *callee;
-} FxNil;
-
-typedef struct
-{
-    const Node *define;
-    Sym *callee;
-    uint8_t blocked; // something already says the arena stays as the call leaves it: 1 an argument is a reference, 2 the value could be
-    const Mod *m;    // where the call is (--audit says it)
-    uint32_t tok;
-} FxArena;
-
-typedef struct
-{
-    Mod *m;
-    DiagCode code;
-    uint32_t tok;
-    const char *arg[4];
-} FxLate;
-
-typedef struct
-{
-    uint32_t domain;
-    int allowed; // FX_ bits
-} FxLimit;
-
-typedef struct Fx Fx;
-struct Fx
-{
-    VEC(FxFn) fns;
-    VEC(FxEdge) edges;
-    VEC(FxId) ids;
-    VEC(FxMatch) matches;
-    VEC(FxNil) nils;
-    VEC(FxLate) late;
-    VEC(FxArena) arenas;
-    VEC(FxWhere) where;
-    VEC(FxLimit) limits;
-    uint32_t *slot, slots; // (a job's) by the function's address: 1 + its number in this body
-    uint32_t facts;  // noted so far
-    uint32_t closed; // the facts the closure was made from
-    // the closure
-    uint32_t n;
-    uint32_t *adj; // the calls of function f: to[adj[f] .. adj[f + 1])
-    uint32_t *to;
-    uint8_t *fl;
-    uint32_t *radj; // the callers of g: from[radj[g] .. radj[g + 1]), with the flags of the call
-    uint32_t *from;
-    uint8_t *rfl;
-    uint32_t *idx; // the errors of function f: sorted[idx[f] .. idx[f + 1])
-    FxId *sorted;
-    uint8_t *panics; // what comes up to f
-    uint8_t *val;    // FXC_*
-    uint8_t *kfx;    // the kind effects of f and of everything it reaches
-    uint32_t *comp;  // the strongly connected component of f
-};
 
 static Fx *fx_of(Ck *c)
 {
@@ -281,18 +174,6 @@ void fx_note(Ck *c, int fx, uint32_t tok)
 
 // ---- the facts of a body checked by a job: taken from its fork, joined to the graph in the order
 // of the bodies, which gives the functions the numbers they would have had
-struct FxLog
-{
-    FxFn *fns; // joined: their numbers, in the same memory (fx_number)
-    const FxEdge *edges;
-    const FxId *ids;
-    const FxMatch *matches;
-    const FxNil *nils;
-    const FxArena *arenas;
-    const FxWhere *where;
-    uint32_t nfns, nedges, nids, nmatches, nnils, narenas, nwhere;
-};
-
 const FxLog *fx_take(Ck *c, uint32_t *n)
 {
     const Fx *x = fx_of(c);
@@ -464,25 +345,24 @@ int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint
     return same;
 }
 
-FxSaid fx_said(Ck *c, Region *r)
+int fx_returns_at(const Ck *c, uint32_t f)
 {
-    const Fx *x = fx_of(c);
-    FxSaid s = {.nfns = x->fns.len, .narenas = x->arenas.len};
-    s.returns = REGION_ZNEW(r, uint8_t, s.nfns + 1);
-    s.rolls = REGION_ZNEW(r, uint8_t, s.narenas + 1);
-    for (uint32_t f = 0; x->panics && f < x->n; f++)
-    {
-        s.returns[f] = (uint8_t)returns(x, f);
-    }
-    for (uint32_t k = 0; k < s.narenas; k++)
-    {
-        const NodeInfo *i = ck_info(c, x->arenas.data[k].define, 0);
-        s.rolls[k] = i && i->rollback == 1;
-    }
-    return s;
+    const Fx *x = c->fx;
+    return x->panics && f < x->n && returns(x, f);
 }
 
-static void fx_close(Ck *c);
+uint8_t *fx_rolls(Ck *c, Region *r, uint32_t *n)
+{
+    const Fx *x = fx_of(c);
+    *n = x->arenas.len;
+    uint8_t *rolls = REGION_ZNEW(r, uint8_t, *n + 1);
+    for (uint32_t k = 0; k < *n; k++)
+    {
+        const NodeInfo *i = ck_info(c, x->arenas.data[k].define, 0);
+        rolls[k] = i && i->rollback == 1;
+    }
+    return rolls;
+}
 
 int fx_is_closed(Ck *c)
 {
@@ -494,9 +374,7 @@ void fx_open_again(Ck *c, int closed)
     Fx *x = fx_of(c);
     x->closed = UINT32_MAX;
     x->n = 0;
-    x->adj = x->to = x->radj = x->from = x->idx = x->comp = NULL;
-    x->fl = x->rfl = x->panics = x->val = x->kfx = NULL;
-    x->sorted = NULL;
+    x->panics = NULL; // (what says that it is closed; the rest stays: effects_again.c)
     if (closed)
     {
         fx_close(c);
@@ -719,14 +597,14 @@ static void close_over(const Fx *x, unsigned mask, uint8_t unread, uint8_t *val)
 }
 
 // The strongly connected components of the calls (Tarjan, without recursion).
-static void components(Fx *x)
+static void components(Fx *x, uint32_t most)
 {
     uint32_t n = x->n, nstack = 0, nframes = 0, count = 0, next = 1;
     uint32_t *num = REGION_ZNEW(CHECK, uint32_t, n + 1), *low = REGION_NEW(CHECK, uint32_t, n + 1);
     uint32_t *stack = REGION_NEW(CHECK, uint32_t, n + 1), *fv = REGION_NEW(CHECK, uint32_t, n + 1);
     uint32_t *fe = REGION_NEW(CHECK, uint32_t, n + 1);
     uint8_t *on = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    x->comp = REGION_NEW(CHECK, uint32_t, n + 1);
+    x->comp = REGION_NEW(CHECK, uint32_t, most + 1);
     for (uint32_t root = 0; root < n; root++)
     {
         if (num[root])
@@ -779,19 +657,26 @@ static void components(Fx *x)
 }
 
 // Can an error or a panic come back from f?
-static int comes_back(const Fx *x, uint32_t f)
-{
-    return x->panics[f] || (x->val[f] & (FXC_FAILS | FXC_NOTWHOLE));
-}
-
 // The calls as lists by caller and by callee, the returned errors by function, and the closure of
 // every fact over the calls: the panics that come up to a function, the errors it holds that are
 // not known, and whether every function it reaches was checked. Linear in functions and calls;
 // made again only when facts were noted since.
-static void fx_close(Ck *c)
+uint8_t fx_own_val(const Ck *c, const Fx *x, uint32_t f)
+{
+    const FxFn *fn = &x->fns.data[f];
+    return (uint8_t)((fn->flags & EF_GLOBALS ? FXC_GLOBALS : 0) |
+                     (fn->flags & EF_SEEN
+                          ? 0
+                          : FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0)) |
+                     (fn->flags & EF_ANY           ? FXC_ANY | FXC_FAILS
+                      : x->idx[f] != x->idx_end[f] ? FXC_FAILS
+                                                   : 0));
+}
+
+void fx_close(Ck *c)
 {
     Fx *x = fx_of(c);
-    if (x->closed == x->facts)
+    if (x->closed == x->facts || (c->open && fx_close_again(c)))
     {
         return;
     }
@@ -800,14 +685,24 @@ static void fx_close(Ck *c)
         UNREAD = 1u << (PANIC_UNHANDLED - 1)
     };
     uint32_t n = x->n = x->fns.len, ne = x->edges.len, ni = x->ids.len;
-    x->adj = REGION_ZNEW(CHECK, uint32_t, n + 2);
+    // (kept open: what is made here stays, with room for what edits add)
+    const uint32_t most = c->open ? n + n / 8 + 1024 : n, calls = c->open ? ne + ne / 8 + 4096 : ne,
+                   errs = c->open ? ni + ni / 8 + 1024 : ni;
+    Region mine = *CHECK;
+    if (c->open)
+    {
+        *CHECK = x->live.mem.base ? x->live.mem : region_own();
+        CHECK->used = 0;
+    }
+    x->adj = REGION_ZNEW(CHECK, uint32_t, most + 2);
     x->radj = REGION_ZNEW(CHECK, uint32_t, n + 2);
-    x->idx = REGION_ZNEW(CHECK, uint32_t, n + 2);
-    x->to = REGION_NEW(CHECK, uint32_t, ne + 1);
-    x->fl = REGION_NEW(CHECK, uint8_t, ne + 1);
+    x->idx = REGION_ZNEW(CHECK, uint32_t, most + 2);
+    x->to = REGION_NEW(CHECK, uint32_t, calls + 1);
+    x->fl = REGION_NEW(CHECK, uint8_t, calls + 1);
     x->from = REGION_NEW(CHECK, uint32_t, ne + 1);
     x->rfl = REGION_NEW(CHECK, uint8_t, ne + 1);
-    x->sorted = REGION_NEW(CHECK, FxId, ni + 1);
+    x->sorted = REGION_NEW(CHECK, FxId, errs + 1);
+    x->end = x->adj + 1, x->idx_end = x->idx + 1;
     for (uint32_t e = 0; e < ne; e++)
     {
         x->adj[x->edges.data[e].from + 1]++;
@@ -840,38 +735,29 @@ static void fx_close(Ck *c)
     {
         x->sorted[iat[x->ids.data[k].fn]++] = x->ids.data[k];
     }
-    x->val = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    x->panics = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    x->val = REGION_ZNEW(CHECK, uint8_t, most + 1);
+    x->panics = REGION_ZNEW(CHECK, uint8_t, most + 1);
+    uint8_t *errors = REGION_NEW(CHECK, uint8_t, n + 1);
     for (uint32_t f = 0; f < n; f++)
     {
-        const FxFn *fn = &x->fns.data[f];
-        x->panics[f] = fn->panics;
-        x->val[f] |= (fn->flags & EF_GLOBALS) ? FXC_GLOBALS : 0;
-        if (!(fn->flags & EF_SEEN))
-        {
-            x->val[f] |= FXC_NOTWHOLE | (mod_at(c->ms, fn->sym->unit)->in_std ? FXC_STD : 0);
-        }
+        const uint8_t own = fx_own_val(c, x, f);
+        x->panics[f] = x->fns.data[f].panics;
+        x->val[f] = own & (uint8_t)~(FXC_ANY | FXC_FAILS);
+        errors[f] = own & (FXC_ANY | FXC_FAILS);
     }
     close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, 0, x->val);
-    x->kfx = REGION_ZNEW(CHECK, uint8_t, n + 1);
+    x->kfx = REGION_ZNEW(CHECK, uint8_t, most + 1);
     for (uint32_t f = 0; f < n; f++)
     {
         x->kfx[f] = x->fns.data[f].own;
     }
     close_over(x, EE_CALLS | EE_ERRORS | EE_PANICS, 0, x->kfx);
-    uint8_t *errors = REGION_ZNEW(CHECK, uint8_t, n + 1);
-    for (uint32_t f = 0; f < n; f++)
-    {
-        errors[f] = (x->fns.data[f].flags & EF_ANY) ? FXC_ANY | FXC_FAILS
-                    : x->idx[f] != x->idx[f + 1]    ? FXC_FAILS
-                                                    : 0;
-    }
     close_over(x, EE_ERRORS, 0, errors);
     for (uint32_t f = 0; f < n; f++)
     {
         x->val[f] |= errors[f];
     }
-    components(x);
+    components(x, most);
     for (uint32_t f = 0; f < n; f++) // a recursion with a call that stays a call can fill the stack
     {
         for (uint32_t e = x->adj[f]; e < x->adj[f + 1]; e++)
@@ -882,7 +768,7 @@ static void fx_close(Ck *c)
             {
                 x->panics[f] |= (uint8_t)(1u << (PANIC_STACK - 1));
             }
-            if ((x->fl[e] & EE_UNREAD) && comes_back(x, g))
+            if ((x->fl[e] & EE_UNREAD) && fx_comes_back(x, g))
             {
                 x->panics[f] |= UNREAD;
             }
@@ -890,6 +776,12 @@ static void fx_close(Ck *c)
     }
     close_over(x, EE_PANICS, UNREAD, x->panics);
     x->closed = x->facts;
+    if (c->open)
+    {
+        fx_live_make(x, calls, errs);
+        x->live.mem = *CHECK;
+        *CHECK = mine;
+    }
 }
 
 // The errors fn returns, its own and those its error calls bring up (a walk over them: they are
@@ -902,7 +794,7 @@ static uint32_t error_ids_of(const Fx *x, uint32_t fn, const FxId **out, uint32_
     while (ns)
     {
         uint32_t f = stack[--ns];
-        for (uint32_t i = x->idx[f]; i < x->idx[f + 1]; i++)
+        for (uint32_t i = x->idx[f]; i < x->idx_end[f]; i++)
         {
             int have = 0;
             for (uint32_t k = 0; k < n && !have; k++)
@@ -914,7 +806,7 @@ static uint32_t error_ids_of(const Fx *x, uint32_t fn, const FxId **out, uint32_
                 out[n++] = &x->sorted[i];
             }
         }
-        for (uint32_t e = x->adj[f]; e < x->adj[f + 1]; e++)
+        for (uint32_t e = x->adj[f]; e < x->end[f]; e++)
         {
             if (!(x->fl[e] & EE_ERRORS))
             {
@@ -1003,7 +895,7 @@ static void nils_finish(Ck *c)
     {
         const FxNil *q = &x->nils.data[k];
         uint32_t f = q->callee->fx - 1;
-        if (!comes_back(x, f))
+        if (!fx_comes_back(x, f))
         {
             c->m = q->m;
             ck_error(c, DIAG_DEFINE_ALWAYS_NIL, q->tok, ck_text(q->m, q->tok),
@@ -1339,9 +1231,9 @@ const char *fx_names_of(int fx)
 static int stops_itself(const Fx *x, uint32_t f)
 {
     int stops = x->fns.data[f].panics != 0;
-    for (uint32_t e = x->adj[f]; e < x->adj[f + 1] && !stops; e++)
+    for (uint32_t e = x->adj[f]; e < x->end[f] && !stops; e++)
     {
-        stops = (x->fl[e] & EE_UNREAD) && comes_back(x, x->to[e]);
+        stops = (x->fl[e] & EE_UNREAD) && fx_comes_back(x, x->to[e]);
     }
     return stops;
 }
@@ -1355,7 +1247,7 @@ static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through
     unsigned mask = fx == FX_STOPS ? EE_PANICS : fx == FX_ERROR ? EE_ERRORS : EE_CALLS | EE_ERRORS | EE_PANICS;
 #define OWN(h)                                                                                     \
     (fx == FX_STOPS   ? stops_itself(x, h)                                                         \
-     : fx == FX_ERROR ? (x->idx[(h) + 1] > x->idx[h] || (x->fns.data[h].flags & EF_ANY))            \
+     : fx == FX_ERROR ? (x->idx_end[h] > x->idx[h] || (x->fns.data[h].flags & EF_ANY))             \
                       : (x->fns.data[h].own & fx) != 0)
     *through = -1;
     if (OWN(fn))
@@ -1370,7 +1262,7 @@ static uint32_t effect_source(const Fx *x, uint32_t fn, int fx, int64_t *through
     while (head < tail)
     {
         uint32_t g = queue[head++];
-        for (uint32_t e = x->adj[g]; e < x->adj[g + 1]; e++)
+        for (uint32_t e = x->adj[g]; e < x->end[g]; e++)
         {
             uint32_t h = x->to[e];
             if (seen[h] || !(x->fl[e] & mask))

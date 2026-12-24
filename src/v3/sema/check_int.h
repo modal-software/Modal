@@ -615,14 +615,18 @@ void fx_own_clear(Ck *c, const Sym *fn);
 int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint32_t *bnum);
 void fx_open_again(Ck *c, int closed); // before fx_finish is run again; closed: the graph was, before it
 int fx_is_closed(Ck *c);
-// What the end of the check says of the others that a function's code is made with, in memory of r.
-typedef struct
-{
-    uint8_t *returns; // by function (fx_returns)
-    uint8_t *rolls;   // by arena: does it go back on an error?
-    uint32_t nfns, narenas;
-} FxSaid;
-FxSaid fx_said(Ck *c, Region *r);
+// (effects_again.c) A body takes the place of another: before anything of it is noted, and once it
+// was joined (was: NULL, when what it leaves is the same). The graph follows, and is closed again
+// where that reaches.
+void fx_edit(Ck *c);
+void fx_edited(Ck *c, const FxLog *was, const uint32_t *wnum, const FxLog *is, const uint32_t *num);
+uint32_t fx_made(const Ck *c,
+                 const uint32_t **which); // whose answer the last closing made (NULL: that of all)
+const char *fx_graph_wrong(Ck *c);        // a check: NULL, or what of it is not what the lists say
+// What the end of the check says of the others that a function's code is made with: does it always
+// come back (fx_returns)? By arena, in memory of r: does it go back on an error?
+int fx_returns_at(const Ck *c, uint32_t f);
+uint8_t *fx_rolls(Ck *c, Region *r, uint32_t *n);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

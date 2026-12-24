@@ -4,6 +4,7 @@
 #include "v3/sema/reads.h"
 #include "v3/syntax/token.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -31,6 +32,8 @@ struct Open
     uint32_t outside_first; // how many of `outside` were said before the bodies
     Region closing;        // what fx_finish makes
     int closed;            // the graph of calls was closed before it
+    VEC(uint8_t) returns;  // by function: it always came back, when it was last asked (fx_returns)
+    int returns_known;     // ... of a graph that was closed
     int given_up;          // a body was joined after all that were not given up (jobs.c: finished_first)
     Tear *one;             // for what is little: the caller alone
     VEC(Sym *) edited, told, faces; // (OpenChanged)
@@ -133,6 +136,12 @@ static void finish(Ck *c, int closed)
     }
     c->relays_pending = relays;
     c->errors = errors;
+    const char *wrong =
+        getenv("MODAL3_FACTS") ? fx_graph_wrong(c) : NULL; // (a check: tests/edit_diff.py)
+    if (wrong)
+    {
+        fprintf(stderr, "modal3: the graph of calls is not what the lists say: %s\n", wrong);
+    }
     o->closing = *CHECK;
     *CHECK = mine;
     diag_keep(NULL);
@@ -172,10 +181,42 @@ static uint32_t count_of(const Body *b, int k)
     return n[k];
 }
 
+// Which functions always come back, now. (say: the ones for which that is another are asked for.)
+static void returns_again(Open *o, int say)
+{
+    const Ck *c = o->c;
+    const int known = fx_is_closed(o->c);
+    const uint32_t *which = NULL;
+    uint32_t n = known ? fx_made(c, &which) : 0;
+    if (known != o->returns_known || !say)
+    {
+        n = fx_count(o->c), which = NULL;
+    }
+    o->returns_known = known;
+    while (o->returns.len < fx_count(o->c))
+    {
+        VEC_PUSH(CHECK, &o->returns, 0);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint32_t f = which ? which[i] : i;
+        const uint8_t is = (uint8_t)fx_returns_at(c, f);
+        if (say && is != o->returns.data[f])
+        {
+            VEC_PUSH(CHECK, &o->faces, fx_sym(o->c, f));
+        }
+        o->returns.data[f] = is;
+    }
+}
+
 const char *open_ready(Open *o, ModuleSet *ms)
 {
     Ck *c = o->c;
     diag_keep(NULL);
+    if (c)
+    {
+        returns_again(o, 0);
+    }
     for (uint32_t i = 0; i < o->nbody; i++)
     {
         if (o->body[i].said)
@@ -376,19 +417,14 @@ static void finish_again(Open *o)
 {
     Ck *c = o->c;
     Region scratch = region_own();
-    const FxSaid was = fx_said(c, &scratch);
+    uint32_t narenas;
+    const uint8_t *was = fx_rolls(c, &scratch, &narenas);
     finish(c, o->closed);
-    const FxSaid is = fx_said(c, &scratch);
-    for (uint32_t f = 0; f < is.nfns; f++)
+    const uint8_t *is = fx_rolls(c, &scratch, &narenas);
+    returns_again(o, 1);
+    for (uint32_t k = 0; k < narenas; k++)
     {
-        if (is.returns[f] != (f < was.nfns && was.returns[f]))
-        {
-            VEC_PUSH(CHECK, &o->faces, fx_sym(c, f));
-        }
-    }
-    for (uint32_t k = 0; k < is.narenas; k++)
-    {
-        if (is.rolls[k] == was.rolls[k])
+        if (is[k] == was[k])
         {
             continue;
         }
@@ -571,6 +607,7 @@ Again check_again(Open *o, int file, size_t len)
     }
     // It takes the place of the one before, in the program.
     made.said = said->said.len ? said : NULL;
+    fx_edit(c);
     for (uint32_t k = 0; k < before.len; k++)
     {
         fx_own_clear(c, before.data[k].fn);
@@ -595,6 +632,7 @@ Again check_again(Open *o, int file, size_t len)
             VEC_PUSH(CHECK, &o->faces, w->fn);
         }
     }
+    fx_edited(c, same ? NULL : was->fx, was->num, l->fx, l->num);
     if (b->said && !made.said)
     {
         for (uint32_t k = 0; k < o->said.len; k++)
@@ -618,7 +656,8 @@ Again check_again(Open *o, int file, size_t len)
     if (!same || (o->end.said.len && (e.lines_moved || o->end.lines)))
     {
         finish_again(o);
-        r.closed = fx_is_closed(c) ? fx_count(c) : 0;
+        const uint32_t *which;
+        r.closed = fx_is_closed(c) ? fx_made(c, &which) : 0;
     }
     o->why = o->why || !out_of_order(o) ? o->why : "a message of the end, with one of a body";
     return o->why ? rest(o, o->why) : r;
