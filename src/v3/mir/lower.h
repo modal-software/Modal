@@ -25,6 +25,29 @@ typedef struct
 // The functions are jobs of `tear`; the program is the same with any number of workers.
 int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why);
 
+// The same, of a program that is kept open (serve.c): what an edit changes in it is lowered again,
+// and takes the place of what was there. NULL: *why.
+typedef struct Lowered Lowered;
+Lowered *lower_open(const Typed *t, int fold, Tear *tear, const char **why);
+const MirProgram *lowered(const Lowered *l); // (always the same one, as it is now)
+
+typedef struct
+{
+    Sym *const *edited; // whose text is another
+    Sym *const *told;   // what the check says of them is another
+    Sym *const *faces;  // something of them is another that who calls them is lowered with
+    uint32_t nedited, ntold, nfaces;
+    int lines_moved; // in the program's file
+} LowerEdit;
+typedef struct
+{
+    const uint32_t *fns; // the functions of the program that are another, or new in it
+    uint32_t n, asked;   // asked: how many of them for something their text does not say
+    const char *why;     // not NULL: the program is to be compiled from nothing
+} LowerAgain;
+LowerAgain lower_again(Lowered *l, Tear *tear, const LowerEdit *e);
+void lowered_facts(const Lowered *l); // MODAL3_FACTS, of the program as it is now
+
 // The compiler's own run (docs/comptime.md §1): `expr`, a module-level initializer or statement of
 // unit `home`, as a program of its own that the interpreter (vm.c) runs: function 0 gives its value
 // (a number as register 0; a struct or a string in m_bss at result_off), the init function (when
@@ -37,6 +60,7 @@ typedef struct
     MirProgram prog;
     uint32_t result_off;
     Sym *const *syms; // the function of each index of prog.funcs (NULL: the expression, the init)
+    int reads_line, reads_type; // the number of a line, or of a type, is in what it computes
 } LowerCt;
 int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId type, LowerCt *out,
                    const char **why);

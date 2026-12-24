@@ -10,21 +10,32 @@
 //   2. the sizes are added up (that is all one core does alone), and a job copies each function to
 //      its place and fills in its calls.
 //
-// The frame of a function, from `f` (rdi) up: its registers, 8 bytes each, then its memory (nframe).
-// The frame of who it calls starts at its end, so an argument is written once, where the callee
-// reads it. The return addresses are on the hardware's stack, apart, 16 bytes for each call.
+// Of a program kept open (serve.c), the code and where it calls stay: a function that changed is
+// made again and goes to its place, or, when it is too long for it, to another one, and then the
+// calls of it are filled in again. It runs in a process of its own, so that no run finds what
+// another one wrote.
+//
+// The frame of a function, from `f` (rdi) up: its registers, 8 bytes each, then its memory
+// (nframe). The frame of who it calls starts at its end, so an argument is written once, where the
+// callee reads it. The return addresses are on the hardware's stack, apart, 16 bytes for each call.
 // Registers the C ABI keeps are never used here: a stop may jump over any number of functions.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "v3/base/blocks.h"
 #include "v3/base/ptime.h"
 #include "v3/mir/mir.h"
 #include "v3/mir/stencil.h"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
+#include <sys/wait.h>
 #include <unistd.h>
 
 #if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__))
@@ -45,8 +56,8 @@ typedef struct
     Record *keep;
     const MirProgram *prog;
     uint8_t *data, *bss;
-    void **at; // where each function is, one after the other
-    const uint8_t *text_end;
+    void **at; // where each function is
+    const uint8_t *text, *text_end;
     void **calls_end; // of the hardware's stack
     size_t len;
     uint8_t buf[4096];
@@ -213,16 +224,48 @@ static int recurs(const MirProgram *p, uint32_t g)
     return found;
 }
 
+static void **places; // (qsort gives what compares nothing of its caller's)
+
+static int place_order(const void *a, const void *b)
+{
+    const void *x = places[*(const uint32_t *)a], *y = places[*(const uint32_t *)b];
+    return x < y ? -1 : x > y;
+}
+
+// The functions in the order they are in memory: that of their numbers, until one goes to another
+// place.
+static const uint32_t *by_place(const Run *r)
+{
+    uint32_t n = r->prog->nfuncs, *turn = malloc(n * sizeof(uint32_t)); // (the process ends)
+    if (!turn)
+    {
+        exit(1);
+    }
+    int sorted = 1;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        turn[i] = i;
+        sorted &= !i || r->at[i - 1] < r->at[i];
+    }
+    if (!sorted)
+    {
+        places = r->at;
+        qsort(turn, n, sizeof(*turn), place_order);
+    }
+    return turn;
+}
+
 // The stack is full. The function named is the one of the recursion (docs/issues.md, PERF-13), not a
 // leaf below it where the stack ended: the nearest one on the stack that recurs.
 static int64_t help_stack(Run *r, int64_t a, int64_t b, int64_t k, int64_t *next)
 {
     const MirProgram *p = r->prog;
+    const uint32_t *turn = by_place(r);
     uint32_t last = UINT32_MAX;
     for (void **at = __builtin_frame_address(0); at < r->calls_end; at++)
     {
         const uint8_t *code = *at;
-        if (code < (const uint8_t *)r->at[0] || code >= r->text_end)
+        if (code < r->text || code >= r->text_end)
         {
             continue; // (not an address a call returns to)
         }
@@ -230,8 +273,9 @@ static int64_t help_stack(Run *r, int64_t a, int64_t b, int64_t k, int64_t *next
         while (hi - lo > 1)
         {
             uint32_t mid = lo + (hi - lo) / 2;
-            *(code < (const uint8_t *)r->at[mid] ? &hi : &lo) = mid;
+            *(code < (const uint8_t *)r->at[turn[mid]] ? &hi : &lo) = mid;
         }
+        lo = turn[lo];
         if (lo == last)
         {
             continue;
@@ -457,15 +501,44 @@ typedef struct
     uint32_t size, ncalls;
 } Piece;
 
-typedef struct
+typedef struct MirCut Cut;
+struct MirCut
 {
     const MirProgram *prog;
     Run *run;
     uint64_t limit; // the frame of a recursion ends below it
     Piece *piece;
     uint8_t *text; // where the program is to be
+    int64_t *stack;
+    uint8_t *calls_end;
+    size_t len;
+    // of a program kept open:
+    int kept;
+    size_t once, once_most, bss_most; // the frames of all, one of each; what there is room for
+    Region code, calls, at,
+        own_of; // tables: the code, its calls, and by function its place and what it has
+    Blocks code_at, calls_at;
     Maker own[TEAR_MAX_WORKERS];
-} Cut;
+};
+
+// What a function has, in a program kept open.
+typedef struct
+{
+    Block code; // in units of UNIT bytes
+    Block calls;
+    uint32_t frame, size;
+} Has;
+#define UNIT 16
+
+static Has *has(const Cut *c)
+{
+    return (Has *)(void *)c->own_of.base;
+}
+
+static CallAt *calls_of(const Cut *c)
+{
+    return (CallAt *)(void *)c->calls.base;
+}
 
 static _Noreturn void no_memory(void)
 {
@@ -869,6 +942,12 @@ static void make_job(void *ctx, uint32_t i, uint32_t worker)
     p->calls = keep_bytes(m, m->calls, m->ncalls * sizeof(CallAt));
 }
 
+static void call_put(const Cut *c, uint8_t *field, uint32_t fn)
+{
+    uint32_t by = (uint32_t)((uint8_t *)c->run->at[fn] - (field + 4));
+    memcpy(field, &by, 4);
+}
+
 static void place_job(void *ctx, uint32_t i, uint32_t worker)
 {
     (void)worker;
@@ -880,8 +959,12 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
     for (uint32_t k = 0; k < p->ncalls; k++)
     {
         const CallAt *x = &p->calls[k];
-        uint32_t by = (uint32_t)((uint8_t *)c->run->at[x->fn] - (to + x->at + 4));
-        memcpy(to + x->at, &by, 4);
+        call_put(c, to + x->at, x->fn);
+        if (c->kept)
+        {
+            calls_of(c)[has(c)[i].calls.from + k] =
+                (CallAt){(uint32_t)(to - c->text) + x->at, x->fn};
+        }
     }
 }
 
@@ -918,6 +1001,21 @@ static void died(int sig)
     _exit(1);
 }
 
+static void makers_end(Cut *c)
+{
+    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    {
+        Maker *m = &c->own[i];
+        for (Chunk *k = m->chunk, *next; k; k = next)
+        {
+            next = k->next;
+            free(k);
+        }
+        free(m->code), free(m->calls), free(m->jumps), free(m->place), free(m->is_target);
+        *m = (Maker){0};
+    }
+}
+
 static void signals(void)
 {
     static uint8_t stack[1 << 16];
@@ -931,34 +1029,51 @@ static void signals(void)
     }
 }
 
-int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats)
+enum
 {
-    enum
-    {
-        DEEP = 256 << 20 // bytes of frames before "the stack is full"
-    };
+    DEEP = 256 << 20,      // bytes of frames before "the stack is full"
+    GROWS = 256 << 20,     // address space for what is added to a program kept open: of code
+    GROWS_ONCE = 16 << 20, // ... and of frames
+    GROWS_BSS = 64 << 20,  // ... and of module variables
+};
+
+// The program's code, where it is to run. NULL: this machine is not covered.
+static Cut *cut_make(const MirProgram *p, Tear *tear, int kept, MirCutStats *stats)
+{
     static Run run; // (the generated code names its address)
-    run = (Run){.prog = p, .data = pages(whole_pages(p->data_len)), .bss = pages(whole_pages(p->bss_len))};
-    if (p->data_init)
+    run = (Run){.prog = p, .bss = pages(whole_pages(p->bss_len + (kept ? (size_t)GROWS_BSS : 0)))};
+    run.data = kept ? (uint8_t *)(uintptr_t)p->data : pages(whole_pages(p->data_len));
+    if (p->data_init && !kept)
     {
         memcpy(run.data, p->data, p->data_init);
     }
-    // Functions that check nothing are on the stack once each, at most, between two that check.
-    size_t once = 0;
-    for (uint32_t i = 0; i < p->nfuncs; i++)
-    {
-        once += (size_t)frame_size(&p->funcs[i]);
-    }
-    const size_t frames = whole_pages((size_t)DEEP + once + (1 << 16)), returns = 4 * (size_t)DEEP + whole_pages(4 * once);
-    uint8_t *stack = pages(frames), *calls = pages(returns);
     Cut *c = aligned_alloc(TEAR_LINE, (sizeof(Cut) + TEAR_LINE - 1) & ~(size_t)(TEAR_LINE - 1));
     if (!c)
     {
         no_memory();
     }
-    *c = (Cut){.prog = p, .run = &run, .limit = address(stack) + DEEP};
+    *c = (Cut){.prog = p, .run = &run, .kept = kept, .bss_most = p->bss_len + (size_t)GROWS_BSS};
+    // Functions that check nothing are on the stack once each, at most, between two that check.
+    for (uint32_t i = 0; i < p->nfuncs; i++)
+    {
+        c->once += (size_t)frame_size(&p->funcs[i]);
+    }
+    c->once_most = c->once + (kept ? (size_t)GROWS_ONCE : 0);
+    const size_t frames = whole_pages((size_t)DEEP + c->once_most + (1 << 16));
+    const size_t returns = 4 * (size_t)DEEP + whole_pages(4 * c->once_most);
+    c->stack = (int64_t *)(void *)pages(frames);
+    c->calls_end = pages(returns) + returns;
+    c->limit = address(c->stack) + DEEP;
     c->piece = grow(NULL, (p->nfuncs + 1) * sizeof(Piece));
-    run.at = grow(NULL, (p->nfuncs + 1) * sizeof(void *));
+    if (kept)
+    {
+        c->at = region_own(), c->own_of = region_own(), c->calls = region_own();
+        run.at = (void **)(void *)c->at.base;
+    }
+    else
+    {
+        run.at = grow(NULL, (p->nfuncs + 1) * sizeof(void *));
+    }
     tear_run(tear, p->nfuncs, 16, make_job, c);
     ptime_mark("cut: code");
     int bad = 0;
@@ -967,23 +1082,80 @@ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats
         bad |= c->own[i].bad;
     }
     size_t len = 0;
+    uint32_t ncalls = 0;
     for (uint32_t i = 0; !bad && i < p->nfuncs; i++)
     {
+        const Piece *x = &c->piece[i];
+        size_t size = ((size_t)x->size + UNIT - 1) & ~(size_t)(UNIT - 1);
         run.at[i] = (void *)(uintptr_t)len;
-        len += ((size_t)c->piece[i].size + 15) & ~(size_t)15;
+        if (kept)
+        {
+            has(c)[i] = (Has){{(uint32_t)(len / UNIT), (uint32_t)(size / UNIT)},
+                              {ncalls, x->ncalls},
+                              (uint32_t)frame_size(&p->funcs[i]),
+                              x->size};
+            ncalls += x->ncalls;
+        }
+        len += size;
     }
-    if (bad || len > INT32_MAX) // (a call reaches 2 GB)
+    if (bad || len > INT32_MAX - (kept ? (size_t)GROWS : 0)) // (a call reaches 2 GB)
     {
-        return 1;
+        return NULL;
     }
-    c->text = pages(whole_pages(len));
+    c->len = len;
+    c->code = (Region){.reserved = whole_pages(len + (kept ? (size_t)GROWS : 0))};
+    c->text = pages(c->code.reserved);
+    c->code.base = (char *)c->text, c->code.used = len;
+    if (kept)
+    {
+        region_alloc(&c->calls, ncalls * sizeof(CallAt), _Alignof(CallAt));
+        c->code_at = (Blocks){.region = &c->code, .origin = c->code.base, .unit = UNIT};
+        c->calls_at =
+            (Blocks){.region = &c->calls, .origin = c->calls.base, .unit = sizeof(CallAt)};
+    }
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
         run.at[i] = c->text + (uintptr_t)run.at[i];
     }
     ptime_mark("cut: addresses");
     tear_run(tear, p->nfuncs, 64, place_job, c);
-    if (mprotect(c->text, whole_pages(len), PROT_READ | PROT_EXEC) != 0)
+    makers_end(c);
+    free(c->piece);
+    c->piece = NULL;
+    if (stats)
+    {
+        *stats = (MirCutStats){len, p->nfuncs};
+    }
+    ptime_mark("cut: places");
+    return c;
+}
+
+// The program runs, in this process. 0: it did, and *status is its own.
+static int cut_go(const Cut *c, int *status)
+{
+    const MirProgram *p = c->prog;
+    Run *run = c->run;
+    if (mprotect(c->text, c->code.reserved, PROT_READ | PROT_EXEC) != 0)
+    {
+        return 1;
+    }
+    run->text = c->text, run->text_end = c->text + c->code.used;
+    run->calls_end = (void **)(void *)c->calls_end;
+    signals();
+    if (p->init != UINT32_MAX)
+    {
+        cut_enter(run->at[p->init], c->stack, c->calls_end);
+    }
+    cut_enter(run->at[p->entry], c->stack, c->calls_end);
+    *status = (int)c->stack[0];
+    flush(run);
+    return 0;
+}
+
+int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats)
+{
+    const Cut *c = cut_make(p, tear, 0, stats);
+    if (!c)
     {
         return 1;
     }
@@ -991,37 +1163,144 @@ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats
     FILE *f = dump ? fopen(dump, "wb") : NULL;
     if (f)
     {
-        fwrite(c->text, 1, len, f);
+        fwrite(c->text, 1, c->len, f);
         fclose(f);
     }
-    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    if (cut_go(c, status))
     {
-        Maker *m = &c->own[i];
-        for (Chunk *k = m->chunk, *next; k; k = next)
-        {
-            next = k->next;
-            free(k);
-        }
-        free(m->code), free(m->calls), free(m->jumps), free(m->place), free(m->is_target);
+        return 1;
     }
-    if (stats)
-    {
-        *stats = (MirCutStats){len, p->nfuncs};
-    }
-    ptime_mark("cut: places");
-    run.text_end = c->text + len;
-    run.calls_end = (void **)(void *)(calls + returns);
-    signals();
-    int64_t *frame = (int64_t *)(void *)stack;
-    if (p->init != UINT32_MAX)
-    {
-        cut_enter(run.at[p->init], frame, calls + returns);
-    }
-    cut_enter(run.at[p->entry], frame, calls + returns);
-    *status = (int)frame[0];
-    flush(&run);
     ptime_mark("the program");
     return 0;
+}
+
+// ---- a program kept open ------------------------------------------------------------------------
+
+MirCut *mir_cut_open(const MirProgram *p, Tear *tear)
+{
+    return cut_make(p, tear, 1, NULL);
+}
+
+int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched)
+{
+    const MirProgram *p = c->prog;
+    Maker *m = &c->own[0];
+    *patched = 0;
+    if (p->bss_len > c->bss_most || (size_t)p->nfuncs * sizeof(Has) > c->own_of.reserved)
+    {
+        return 1;
+    }
+    Region scratch = region_own();
+    uint8_t *moved = REGION_NEW(&scratch, uint8_t, p->nfuncs); // (its memory starts zero)
+    int any = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const MirFunc *f = &p->funcs[fns[i]];
+        Has *x = &has(c)[fns[i]];
+        c->once += (size_t)frame_size(f) - x->frame;
+        if (!make(m, c, f) || c->once > c->once_most)
+        {
+            return 1;
+        }
+        uint32_t units = (uint32_t)((m->len + UNIT - 1) / UNIT);
+        if (x->code.n < units)
+        {
+            block_give(&c->code_at, x->code);
+            if (c->code.used + (size_t)units * UNIT > c->code.reserved)
+            {
+                return 1;
+            }
+            x->code = block_take(&c->code_at, units);
+            any |= x->size != 0; // (nobody calls yet one that is new)
+            moved[fns[i]] = 1;
+        }
+        x->code = block_trim(&c->code_at, x->code, units);
+        uint8_t *to = block_at(&c->code_at, x->code);
+        c->run->at[fns[i]] = to;
+        memcpy(to, m->code, m->len);
+        memset(to + m->len, 0xcc, -m->len & (UNIT - 1));
+        for (uint32_t k = 0; k < x->calls.n; k++)
+        {
+            calls_of(c)[x->calls.from + k].fn = UINT32_MAX;
+        }
+        block_give(&c->calls_at, x->calls);
+        x->calls = m->ncalls ? block_take(&c->calls_at, m->ncalls) : (Block){0};
+        for (uint32_t k = 0; k < m->ncalls; k++)
+        {
+            calls_of(c)[x->calls.from + k] =
+                (CallAt){(uint32_t)(to - c->text) + m->calls[k].at, m->calls[k].fn};
+        }
+        x->frame = (uint32_t)frame_size(f), x->size = (uint32_t)m->len;
+    }
+    for (uint32_t i = 0; i < n; i++) // (whom they call may have another place by now)
+    {
+        const Block *x = &has(c)[fns[i]].calls;
+        for (uint32_t k = 0; k < x->n; k++)
+        {
+            const CallAt *at = &calls_of(c)[x->from + k];
+            call_put(c, c->text + at->at, at->fn);
+        }
+    }
+    const CallAt *at = calls_of(c), *end = at + c->calls.used / sizeof(CallAt);
+    for (; any && at < end; at++)
+    {
+        if (at->fn != UINT32_MAX && moved[at->fn])
+        {
+            call_put(c, c->text + at->at, at->fn);
+            ++*patched;
+        }
+    }
+    region_end(&scratch);
+    return 0;
+}
+
+// Its input is empty, and what it leaves behind is only what it wrote and its status.
+int mir_cut_go(const MirCut *c)
+{
+    pid_t child = fork();
+    if (child == 0)
+    {
+        int in = open("/dev/null", O_RDONLY), status = 70;
+#ifdef __linux__
+        prctl(PR_SET_PDEATHSIG, SIGKILL); // (nobody would wait for it)
+#endif
+        dup2(in, 0);
+        cut_go(c, &status);
+        _exit(status & 255);
+    }
+    int how = 0;
+    if (child < 0 || waitpid(child, &how, 0) != child)
+    {
+        perror("modal3: cannot run the program");
+        exit(70);
+    }
+    return WIFEXITED(how) ? WEXITSTATUS(how) : 1; // (killed by a signal: 1, as v2)
+}
+
+uint32_t mir_cut_check(MirCut *c)
+{
+    Maker *m = &c->own[0];
+    for (uint32_t i = 0; i < c->prog->nfuncs; i++)
+    {
+        const Has *x = &has(c)[i];
+        const uint8_t *at = c->run->at[i];
+        if (!make(m, c, &c->prog->funcs[i]) || m->len != x->size || m->ncalls != x->calls.n ||
+            at != block_at(&c->code_at, x->code))
+        {
+            return i;
+        }
+        for (uint32_t k = 0; k < m->ncalls; k++)
+        {
+            uint32_t by =
+                (uint32_t)((const uint8_t *)c->run->at[m->calls[k].fn] - (at + m->calls[k].at + 4));
+            memcpy(m->code + m->calls[k].at, &by, 4);
+        }
+        if (memcmp(at, m->code, m->len) != 0)
+        {
+            return i;
+        }
+    }
+    return UINT32_MAX;
 }
 
 #else
@@ -1030,6 +1309,30 @@ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats
 {
     (void)p, (void)tear, (void)status, (void)stats;
     return 1;
+}
+
+MirCut *mir_cut_open(const MirProgram *p, Tear *tear)
+{
+    (void)p, (void)tear;
+    return NULL;
+}
+
+int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched)
+{
+    (void)c, (void)fns, (void)n, (void)patched;
+    return 1;
+}
+
+int mir_cut_go(const MirCut *c)
+{
+    (void)c;
+    return 70;
+}
+
+uint32_t mir_cut_check(MirCut *c)
+{
+    (void)c;
+    return UINT32_MAX;
 }
 
 #endif

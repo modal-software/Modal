@@ -27,8 +27,15 @@ Again check_again(Open *o, int file, size_t len); // the descriptor of the progr
 
 void open_say(Open *o); // every message of the program, in the order one check of it all says them
 
-// Since the last time this was asked: the declarations whose functions may have another code, and the
-// functions (`faces`) of which something changed that the code of who calls them is made with.
-uint32_t open_changed(Open *o, Node *const **decls, uint32_t *nfaces, Sym *const **faces);
+// The functions that may have another code, since the last time this was asked (good until the next
+// edit).
+typedef struct
+{
+    Sym *const *edited; // their text is another
+    Sym *const *told;   // the same, but not what the end of the check says of them (their arenas)
+    Sym *const *faces;  // something of them is another that the code of who calls them is made with
+    uint32_t nedited, ntold, nfaces;
+} OpenChanged;
+OpenChanged open_changed(Open *o);
 
 #endif

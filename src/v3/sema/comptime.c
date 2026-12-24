@@ -32,7 +32,8 @@ struct CtStore
     CtEntry *tab; // open addressing by the symbol's address; a power of two
     uint32_t cap, used;
     VEC(const Sym *) ran; // the functions a run for a value reached (--sig says so under each)
-    int unsure; // (ct_unsure)
+    int unsure;           // (ct_unsure)
+    int placed, typed;    // (ct_placed, ct_numbers_types)
     VEC(uint8_t) held; // what the programs wrote while the compiler ran them: the build's output
 };
 
@@ -96,6 +97,16 @@ static void note_ran(Ck *c, const LowerCt *lc)
 int ct_unsure(const Ck *c)
 {
     return c->ct && c->ct->unsure;
+}
+
+int ct_placed(const Ck *c)
+{
+    return c->ct && c->ct->placed;
+}
+
+int ct_numbers_types(const Ck *c)
+{
+    return c->ct && c->ct->typed;
 }
 
 void ct_release(Ck *c)
@@ -400,6 +411,7 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
         return;
     }
     note_ran(c, &lc);
+    store(c)->placed |= lc.reads_line, store(c)->typed |= lc.reads_type;
     MirVm vm;
     Journal j = {{0}};
     mir_vm_init(&vm, &lc.prog, r->steps, r->depth, (size_t)512 << 10);

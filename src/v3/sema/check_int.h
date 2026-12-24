@@ -511,6 +511,8 @@ int each_binding(const Ck *c, const Node *decl); // a `grid := type.each(...)`: 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
 int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it
 int ct_unsure(const Ck *c); // something was not run, for what the lowering does not cover
+int ct_placed(const Ck *c); // something that was run has the number of a line
+int ct_numbers_types(const Ck *c);           // ... or of a type
 int ct_ran_same(const Ck *c, const Sym *fn); // ... it, or another clause of the same function
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
@@ -613,6 +615,14 @@ void fx_own_clear(Ck *c, const Sym *fn);
 int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint32_t *bnum);
 void fx_open_again(Ck *c, int closed); // before fx_finish is run again; closed: the graph was, before it
 int fx_is_closed(Ck *c);
+// What the end of the check says of the others that a function's code is made with, in memory of r.
+typedef struct
+{
+    uint8_t *returns; // by function (fx_returns)
+    uint8_t *rolls;   // by arena: does it go back on an error?
+    uint32_t nfns, narenas;
+} FxSaid;
+FxSaid fx_said(Ck *c, Region *r);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

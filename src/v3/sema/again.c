@@ -33,8 +33,7 @@ struct Open
     int closed;            // the graph of calls was closed before it
     int given_up;          // a body was joined after all that were not given up (jobs.c: finished_first)
     Tear *one;             // for what is little: the caller alone
-    VEC(Node *) changed;   // the declarations whose code may be another
-    VEC(Sym *) faces;      // the functions whose callers' code may be
+    VEC(Sym *) edited, told, faces; // (OpenChanged)
     const char *why;       // it cannot be edited
 };
 #define NOWHERE UINT32_MAX
@@ -100,9 +99,10 @@ static void lists_of(Ck *c, Lists *l)
 static void finish(Ck *c, int closed)
 {
     Open *o = c->open;
-    region_end(&o->closing);
-    Region mine = *CHECK;
-    *CHECK = region_own();
+    Region mine = *CHECK, again = o->closing.base ? o->closing : region_own();
+    again.used =
+        0; // (what was made the last time goes away here: this takes its place, in the same memory)
+    *CHECK = again;
     o->end = (DiagKept){.region = CHECK};
     diag_keep(&o->end);
     int errors = c->errors, relays = c->relays_pending;
@@ -187,9 +187,10 @@ const char *open_ready(Open *o, ModuleSet *ms)
     {
         return o->why = "a message that is not of a body";
     }
-    if (ct_unsure(c))
+    if (ct_unsure(c) || ct_numbers_types(c))
     {
-        return o->why = "something the compiler could not run";
+        return o->why = ct_unsure(c) ? "something the compiler could not run"
+                                     : "the compiler ran something that has the number of a type";
     }
     for (uint32_t i = 0; i < ms->mods.len; i++)
     {
@@ -368,6 +369,54 @@ static void own_functions(Ck *c, const Body *b, OwnFns *out)
     }
 }
 
+// finish(), and what it says otherwise than the last time, of which others are made: the callers of
+// a function that comes back now, or does not; the ones with an arena that goes back now, or does
+// not.
+static void finish_again(Open *o)
+{
+    Ck *c = o->c;
+    Region scratch = region_own();
+    const FxSaid was = fx_said(c, &scratch);
+    finish(c, o->closed);
+    const FxSaid is = fx_said(c, &scratch);
+    for (uint32_t f = 0; f < is.nfns; f++)
+    {
+        if (is.returns[f] != (f < was.nfns && was.returns[f]))
+        {
+            VEC_PUSH(CHECK, &o->faces, fx_sym(c, f));
+        }
+    }
+    for (uint32_t k = 0; k < is.narenas; k++)
+    {
+        if (is.rolls[k] == was.rolls[k])
+        {
+            continue;
+        }
+        uint32_t of = NOWHERE;
+        for (uint32_t i = 0; i < o->nbody; i++)
+        {
+            uint32_t from = o->start[AT_ARENAS][i];
+            of = from != NOWHERE && k >= from && k - from < count_of(&o->body[i], AT_ARENAS) ? i
+                                                                                             : of;
+        }
+        if (of == NOWHERE)
+        {
+            o->why = "an arena of a function made for a type";
+            continue;
+        }
+        const Body *b = &o->body[of];
+        for (uint32_t i = 0; i < fx_functions(b->log->fx); i++)
+        {
+            Sym *fn = fx_sym(c, b->log->num[i]);
+            if (is_of(fn, b->decl))
+            {
+                VEC_PUSH(CHECK, &o->told, fn);
+            }
+        }
+    }
+    region_end(&scratch);
+}
+
 // What is written of the program's lists in one body's places.
 static void lists_put(Open *o, uint32_t i, Body *made)
 {
@@ -470,7 +519,7 @@ Again check_again(Open *o, int file, size_t len)
     {
         return rest(o, "the body names a function that was not read");
     }
-    if (e.lines_moved && lines_said(o, i))
+    if (e.lines_moved && (lines_said(o, i) || ct_placed(c)))
     {
         return rest(o, "a message has the number of a line");
     }
@@ -537,6 +586,10 @@ Again check_again(Open *o, int file, size_t len)
         OwnFn *w = &before.data[k];
         FxOwn x = fx_own(c, w->fn);
         same &= x.flags == w->own.flags && x.panics == w->own.panics && x.own == w->own.own;
+        if (fn_node(w->fn) == e.fn)
+        {
+            VEC_PUSH(CHECK, &o->edited, w->fn);
+        }
         if (writes_of(c, w->fn) != w->writes)
         {
             VEC_PUSH(CHECK, &o->faces, w->fn);
@@ -555,7 +608,6 @@ Again check_again(Open *o, int file, size_t len)
         VEC_PUSH(CHECK, &o->said, i);
     }
     *b = made;
-    VEC_PUSH(CHECK, &o->changed, e.decl);
     region_end(&scratch);
     // Nobody speaks of the one before from here on.
     ck_info_forget(c, block_at(&o->edits->nodes, e.nodes), (size_t)e.nodes.n * o->edits->nodes.unit);
@@ -565,7 +617,7 @@ Again check_again(Open *o, int file, size_t len)
     Again r = {.kind = EDIT_BODY, .bodies = 1, .lines_moved = e.lines_moved};
     if (!same || (o->end.said.len && (e.lines_moved || o->end.lines)))
     {
-        finish(c, o->closed);
+        finish_again(o);
         r.closed = fx_is_closed(c) ? fx_count(c) : 0;
     }
     o->why = o->why || !out_of_order(o) ? o->why : "a message of the end, with one of a body";
@@ -621,10 +673,10 @@ void open_say(Open *o)
     ct_release(c);
 }
 
-uint32_t open_changed(Open *o, Node *const **decls, uint32_t *nfaces, Sym *const **faces)
+OpenChanged open_changed(Open *o)
 {
-    uint32_t n = o->changed.len;
-    *decls = o->changed.data, *faces = o->faces.data, *nfaces = o->faces.len;
-    o->changed.len = o->faces.len = 0;
-    return n;
+    OpenChanged x = {o->edited.data, o->told.data, o->faces.data,
+                     o->edited.len,  o->told.len,  o->faces.len};
+    o->edited.len = o->told.len = o->faces.len = 0;
+    return x;
 }

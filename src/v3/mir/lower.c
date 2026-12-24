@@ -19,6 +19,7 @@
 #include "v3/mir/lower.h"
 #include <stdlib.h>
 
+#include "v3/base/blocks.h"
 #include "v3/base/diag.h"
 #include "v3/base/ptime.h"
 #include "v3/base/region.h"
@@ -32,6 +33,7 @@
 
 #define LOWER (&regions[REGION_LOWER])
 #define PROG (&regions[REGION_EMIT])
+#define CHECK (&regions[REGION_CHECK])     // (what a worker's copy of the check makes)
 #define LOG(w) ((w)->local ? LOWER : PROG) // (a log is copied out, tight, when its function is done)
 
 // ---- the SSA form (docs/v3.md 4j) ---------------------------------------------------------------
@@ -242,10 +244,19 @@ typedef struct
     uint32_t nmsgs, ntexts, nvars, nfix;
     uint32_t msg0; // where its messages start, after the union
     uint32_t file, at; // where the function is written
-    uint8_t reads_error;
+    uint32_t call0;    // where the ones it calls are among the edges of a program kept open
+    uint8_t reads_error, reads_line,
+        reads_type; // the number of an error, a line, or a type is in it
     uint32_t insts;
     const char *why; // what is not covered (NULL: all is)
 } FnLog;
+
+// What a function lowered again owns (it is in its own memory, and goes away with it).
+typedef struct
+{
+    Region mem;
+    Block texts; // in m_data: those the program had not
+} Own;
 
 // A function the program reaches: made, with its job, by the first who calls it.
 typedef struct Reached Reached;
@@ -267,6 +278,9 @@ struct Reached
     FnLog log;
     MirFunc mf;
     Reads *reads; // what its job read of the rest of the program (NULL: nobody asked)
+    Own *own;     // (NULL: it was lowered with the whole program, and is in its memory)
+    uint8_t asked; // it is to be lowered again
+    uint8_t lined; // it is among those with the number of a line (Lowered.lines)
 };
 
 typedef struct Lw Lw;
@@ -279,6 +293,10 @@ typedef struct
     Reached **order; // by number, after the union
     MirFunc *funcs;  // of the program, by number too
     Sym **syms;
+    struct Lowered *kept; // the program is kept open
+    int again; // ... and some of its functions are lowered again: `more`, after the first
+    Reached **more;
+    uint32_t nmore;
     Lw *own[TEAR_MAX_WORKERS]; // (each worker makes its own, in its own memory)
 } LowerJobs;
 
@@ -306,7 +324,8 @@ struct Lw
     VEC(MirMsg) msgs;
     VEC(uint8_t) kinds; // of each stop in msgs
     uint32_t decl_file, decl_at; // where the function being lowered is written
-    uint8_t reads_error;         // it has the number of an error in its code
+    uint8_t reads_error, reads_line, reads_type; // (FnLog)
+    Region *prog; // the program's memory, when what a function owns is in another
     Fn f;
     uint32_t insts;
     uint32_t done; // functions this worker walked
@@ -316,6 +335,49 @@ struct Lw
     const Mod *ct_home;
     uint64_t fork_text; // how many bytes of a failed branch's message a fork keeps
 };
+
+typedef struct
+{
+    uint32_t by, to; // one function calls another (to: NOBODY, in a place nobody has)
+} CallOf;
+#define NOBODY UINT32_MAX
+
+// A program kept open: what an edit needs to take the place, in it, of what was there
+// (lower_again).
+struct Lowered
+{
+    Lw w;
+    LowerJobs jobs;
+    MirProgram prog;
+    Region order, funcs, syms, msgs, kinds, calls,
+        data;                        // the tables by number, each in memory of its own
+    Blocks msg_at, call_at, text_at; // the places of the last ones
+    Region init;                     // of the init function, once it was made again
+    uint32_t nglobals;               // whose first value it gives
+    VEC(uint32_t) lines;             // the functions with the number of a line in them
+    VEC(uint32_t) list;              // those that are lowered again
+    const char *stuck;               // why the program is always to be lowered from nothing
+};
+
+static CallOf *kept_calls(Lowered *l)
+{
+    return (CallOf *)(void *)l->calls.base;
+}
+
+static void kept_notes(Lowered *l, Reached *f)
+{
+    if (f->log.reads_line && !f->lined)
+    {
+        f->lined = 1;
+        VEC_PUSH(PROG, &l->lines, f->id);
+    }
+    l->stuck = f->log.reads_type ? "the program has the number of a type" : l->stuck;
+}
+
+static Region *prog_of(const Lw *w)
+{
+    return w->prog ? w->prog : PROG;
+}
 
 // ---- stopping at what is not covered ------------------------------------------------------------
 
@@ -989,6 +1051,13 @@ static uint32_t error_number(Lw *w, const Sym *s)
     return typed_error_id(w->t, s);
 }
 
+// The number of a type: it comes from the order in which all the types of the program were made.
+static int64_t type_number(Lw *w, TypeId t)
+{
+    w->reads_type = 1;
+    return typed_type_number(w->t, t);
+}
+
 // A text made in memory of the caller: a message is read long after it is gone.
 static const char *kept_text(const char *s)
 {
@@ -1037,6 +1106,20 @@ static uint32_t data_hash(const uint8_t *p, uint32_t n)
     return (uint32_t)(h ^ (h >> 32));
 }
 
+// The slot of a text, or the free one where it would be.
+static uint32_t data_slot(const Lw *w, const uint8_t *bytes, uint32_t len)
+{
+    uint32_t k = data_hash(bytes, len) & (w->data_cap - 1);
+    while (w->data_tab[k].len &&
+           (w->data_tab[k].len != len || memcmp(w->data.data + w->data_tab[k].off, bytes, len)))
+    {
+        k = (k + 1) & (w->data_cap - 1);
+    }
+    return k;
+}
+
+static uint32_t data_add(Lw *w, const uint8_t *bytes, uint32_t len);
+
 // The offset in m_data of a text; the same text twice is kept once.
 static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
 {
@@ -1054,7 +1137,7 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
     if (w->data_used * 2 >= w->data_cap) // grow, and place the texts again
     {
         uint32_t cap = w->data_cap ? w->data_cap * 2 : 64;
-        DataSlot *tab = REGION_NEW(PROG, DataSlot, cap);
+        DataSlot *tab = REGION_NEW(prog_of(w), DataSlot, cap);
         memset(tab, 0, sizeof(DataSlot) * cap);
         for (uint32_t i = 0; i < w->data_cap; i++)
         {
@@ -1072,19 +1155,12 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
         w->data_tab = tab;
         w->data_cap = cap;
     }
-    uint32_t k = data_hash(bytes, len) & (w->data_cap - 1);
-    for (; w->data_tab[k].len; k = (k + 1) & (w->data_cap - 1))
+    uint32_t k = data_slot(w, bytes, len);
+    if (w->data_tab[k].len)
     {
-        if (w->data_tab[k].len == len && !memcmp(w->data.data + w->data_tab[k].off, bytes, len))
-        {
-            return w->data_tab[k].off;
-        }
+        return w->data_tab[k].off;
     }
-    uint32_t at = w->data.len;
-    for (uint32_t i = 0; i < len; i++)
-    {
-        VEC_PUSH(PROG, &w->data, bytes[i]);
-    }
+    uint32_t at = data_add(w, bytes, len);
     w->data_tab[k] = (DataSlot){at, len};
     w->data_used++;
     return at;
@@ -1389,6 +1465,7 @@ static Val site_val(Lw *w, const Node *call)
         to = m->unit.src + m->unit.toks[open->match].start + 1;
     }
     uint32_t line, col;
+    w->reads_line = 1;
     typed_position(w->t, m, t->start, &line, &col);
     size_t n = strlen(m->unit.path) + (size_t)(to - from) + 32;
     char *s = REGION_NEW(PROG, char, n);
@@ -1423,7 +1500,7 @@ static _Atomic(Reached *) *bucket_of(const LowerJobs *j, const Sym *s)
 
 // The function's record, made if it is not there (*fresh: by this call, and its job is still to be
 // run). Two workers may ask for the same function, and the exchange lets one of them make it.
-static Reached *reached(const LowerJobs *j, Sym *s, int *fresh)
+static Reached *reached(const LowerJobs *j, Region *prog, Sym *s, int *fresh)
 {
     _Atomic(Reached *) *at = bucket_of(j, s);
     Reached *first = atomic_load_explicit(at, memory_order_acquire), *seen = NULL, *made = NULL;
@@ -1438,10 +1515,10 @@ static Reached *reached(const LowerJobs *j, Sym *s, int *fresh)
         }
         if (!made)
         {
-            made = REGION_ZNEW(PROG, Reached, 1);
+            made = REGION_ZNEW(prog, Reached, 1);
             made->sym = s;
             made->id = UINT32_MAX;
-            made->reads = j->facts ? typed_reads_new() : NULL;
+            made->reads = j->facts && !j->again ? typed_reads_new() : NULL;
         }
         made->next = seen = first;
         if (atomic_compare_exchange_weak_explicit(at, &first, made, memory_order_release,
@@ -1453,15 +1530,21 @@ static Reached *reached(const LowerJobs *j, Sym *s, int *fresh)
     }
 }
 
+static Reached *reached_by(const LowerJobs *j, const Sym *s)
+{
+    Reached *f = atomic_load_explicit(bucket_of(j, s), memory_order_relaxed);
+    while (f && f->sym != s)
+    {
+        f = f->next;
+    }
+    return f;
+}
+
 static uint32_t fn_index(Lw *w, Sym *s)
 {
     if (w->jobs) // (the init function's calls: every function has its number)
     {
-        const Reached *f = atomic_load_explicit(bucket_of(w->jobs, s), memory_order_relaxed);
-        while (f && f->sym != s)
-        {
-            f = f->next;
-        }
+        const Reached *f = reached_by(w->jobs, s);
         return f ? f->id : UINT32_MAX;
     }
     uint32_t at = w->fhcap ? w->fh[fn_slot(w, s)] : 0;
@@ -1866,7 +1949,7 @@ static void called(ReachCtx *rc, Sym *s)
     if (rc->jobs && rc->w->fns.len != before)
     {
         int fresh;
-        Reached *f = reached(rc->jobs, s, &fresh);
+        Reached *f = reached(rc->jobs, prog_of(rc->w), s, &fresh);
         VEC_PUSH(LOWER, &rc->calls, (Called){.fn = f});
         rc->fresh[rc->nfresh] = f;
         rc->nfresh += (uint32_t)fresh;
@@ -1990,7 +2073,7 @@ static Global *global_of(Lw *w, Sym *s)
         return &w->globals.data[at];
     }
     w->bss_len = (w->bss_len + align - 1) / align * align;
-    VEC_PUSH(PROG, &w->globals, ((Global){s, t, w->bss_len, 0}));
+    VEC_PUSH(prog_of(w), &w->globals, ((Global){s, t, w->bss_len, 0}));
     w->bss_len += size;
     return &w->globals.data[w->globals.len - 1];
 }
@@ -3165,7 +3248,7 @@ static Val lower_typeof_value(Lw *w, TypeId t, TypeId result)
         TypeId ty = d.type[i];
         uint32_t nf = desc_fields(w, ty), at = d.word[i] * 8;
         uint32_t size = typed_size(w->t, ty);
-        uint32_t words[4] = {konst(w, typed_type_number(w->t, ty)), konst(w, size ? size : 0),
+        uint32_t words[4] = {konst(w, type_number(w, ty)), konst(w, size ? size : 0),
                              konst(w, typed_align(w->t, ty) ? typed_align(w->t, ty) : 1),
                              konst(w, nf)};
         for (uint32_t k = 0; k < 4; k++)
@@ -3199,7 +3282,7 @@ static Val lower_selector(Lw *w, const Node *n)
             if (is_word(w, n->tok, names[i]))
             {
                 uint32_t size = typed_size(w->t, described), align = typed_align(w->t, described);
-                int64_t v[4] = {i ? 0 : typed_type_number(w->t, described), size, align ? align : 1,
+                int64_t v[4] = {i ? 0 : type_number(w, described), size, align ? align : 1,
                                 (int64_t)desc_fields(w, described)};
                 return konst_val(w, v[i], T_U64);
             }
@@ -3846,7 +3929,7 @@ static Val lower_call(Lw *w, const Node *n, TypeId want)
         emit(w, MIR_load, desc, a.reg, 0, 8);
         emit(w, MIR_load, id, desc, 0, 0);
         TypeId to = typed_type(w->t, n);
-        uint32_t want = konst(w, typed_type_number(w->t, (TypeId)type_ref(w->ts, to)));
+        uint32_t want = konst(w, type_number(w, (TypeId)type_ref(w->ts, to)));
         branch(w, MIR_br_ifz, op_val(w, MIR_eq, id, want, 0), 0, trap_label(w, 4, site_text(w, n->tok, "the *any holds another type")));
         emit(w, MIR_load, at, a.reg, 0, 0);
         return (Val){to, at, 0};
@@ -5870,7 +5953,7 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
 
 enum
 {
-    NAMES_TEXT = 1, // 1 + a text of the log (0: none)
+    NAMES_TEXT = 1, // 1 + a text of the log (0: an empty one)
     NAMES_VAR,
     NAMES_MSG,
     NAMES_FN,
@@ -5888,13 +5971,45 @@ static const uint8_t names[MIR__COUNT] = {
 
 static void worker_begin(LowerJobs *j, uint32_t worker)
 {
-    Lw *w = j->own[worker] = REGION_ZNEW(PROG, Lw, 1);
+    Lw *w = j->own[worker] = j->own[worker] ? j->own[worker] : REGION_ZNEW(PROG, Lw, 1);
     w->t = typed_fork(j->w->t);
     w->ts = typed_types(w->t);
     w->ms = typed_set(w->t);
     w->fold = j->w->fold;
     w->fork_text = j->w->fork_text;
     w->local = 1;
+}
+
+// A function that is lowered again is made in memory of its own; what is of the whole program is
+// not.
+static void own_begin(const LowerJobs *j, Reached *f)
+{
+    if (j->again)
+    {
+        Region mem = region_own();
+        f->own = REGION_ZNEW(&mem, Own, 1);
+        f->own->mem = mem;
+    }
+}
+
+static void own_enter(Lw *w, const Reached *f, Region *mine)
+{
+    if (f->own)
+    {
+        *mine = *PROG;
+        *PROG = f->own->mem;
+        w->prog = mine;
+    }
+}
+
+static void own_leave(Lw *w, Reached *f, const Region *mine)
+{
+    if (f->own)
+    {
+        f->own->mem = *PROG;
+        *PROG = *mine;
+        w->prog = NULL;
+    }
 }
 
 // The program of the next function begins: an empty log, and nothing of the function before it,
@@ -5905,7 +6020,7 @@ static void begin_log(Lw *w)
     EMPTY(w->msgs), EMPTY(w->kinds), EMPTY(w->texts), EMPTY(w->globals), EMPTY(w->fix);
     EMPTY(w->fns);
     w->insts = 0;
-    w->reads_error = 0;
+    w->reads_error = w->reads_line = w->reads_type = 0;
     if (w->fhcap > 64) // (a table one function made wide is not cleared for each one after it)
     {
         free(w->fh);
@@ -5963,13 +6078,15 @@ static void function_lower(Lw *w, Reached *f)
     f->mf = lower_function(w, f->sym);
     for (uint32_t pc = 0; pc < f->mf.len; pc++) // (while the code is in this core's cache)
     {
-        if (names[f->mf.code[pc].op])
+        const MirInst *in = &f->mf.code[pc];
+        if (names[in->op] && (in->op != MIR_data || in->k)) // (an empty text has no place)
         {
             VEC_PUSH(LOWER, &w->fix, pc);
         }
     }
     *log = (FnLog){.nmsgs = w->msgs.len, .ntexts = w->texts.len, .nvars = w->globals.len, .nfix = w->fix.len, .insts = w->insts};
-    log->reads_error = w->reads_error;
+    log->reads_error = w->reads_error, log->reads_line = w->reads_line,
+    log->reads_type = w->reads_type;
     log->file = w->decl_file;
     log->at = w->decl_at;
     for (uint32_t k = 0; k < w->msgs.len; k++)
@@ -5992,9 +6109,20 @@ static void function_lower(Lw *w, Reached *f)
 static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, uint32_t worker)
 {
     LowerJobs *j = ctx;
-    if (!j->own[worker])
+    Region checked = *CHECK, mine = {0};
+    if (j->again) // (what this worker knew of the check is of another program)
+    {
+        *CHECK = region_own();
+    }
+    if (!j->own[worker] || j->again)
     {
         worker_begin(j, worker);
+    }
+    if (j->nmore) // (no one else has a job before the first one runs)
+    {
+        uint32_t more = j->nmore;
+        j->nmore = 0;
+        tear_found(g, worker, (void *const *)j->more, more);
     }
     Lw *w = j->own[worker];
     ReachCtx rc = {.w = w, .jobs = j, .g = g, .worker = worker};
@@ -6002,7 +6130,10 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, 
     memcpy(batch, job, n * sizeof(*batch));
     for (uint32_t i = 0; i < n; i++)
     {
+        own_begin(j, batch[i]);
+        own_enter(w, batch[i], &mine);
         function_walk(&rc, batch[i]);
+        own_leave(w, batch[i], &mine);
         while (n < BATCH && rc.nfresh)
         {
             batch[n++] = rc.fresh[--rc.nfresh];
@@ -6019,84 +6150,15 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n, 
     {
         if (batch[i]->walked)
         {
+            own_enter(w, batch[i], &mine);
             function_lower(w, batch[i]);
+            own_leave(w, batch[i], &mine);
         }
     }
-}
-
-// MODAL3_FACTS=FILE: a hash of what the job of each function gave, before the union, the key of what it
-// read (reads.h), what the check answered of its body, and whose it is.
-// Nothing in it may say where the function is written or what number anything has: an edit elsewhere
-// must leave it as it was (docs/tear-arquitetura.md, tests/facts_diff.py).
-static uint64_t mix(uint64_t h, uint64_t v)
-{
-    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
-    return h ^ h >> 29;
-}
-
-static uint64_t mix_bytes(uint64_t h, const void *p, size_t n)
-{
-    const uint8_t *b = p;
-    h = mix(h, n);
-    for (size_t i = 0; i < n; i++)
+    if (j->again)
     {
-        h = mix(h, b[i]);
-    }
-    return h;
-}
-
-static uint64_t mix_sym(const Lw *w, uint64_t h, const Sym *s)
-{
-    const char *path = typed_mod(w->t, s->unit)->unit.path;
-    h = mix_bytes(h, path, strlen(path));
-    h = s->owner ? mix_bytes(h, s->owner->name, s->owner->len) : h;
-    return mix_bytes(h, s->name, s->len);
-}
-
-static void facts_write(const Lw *w, const LowerJobs *jobs, uint32_t n, const char *file)
-{
-    FILE *out = fopen(file, "w");
-    for (uint32_t i = 0; out && i < n; i++)
-    {
-        const Reached *f = jobs->order[i];
-        const FnLog *log = &f->log;
-        uint64_t h = mix(mix(mix(1, f->mf.nregs), f->mf.nargs), f->mf.nframe);
-        for (uint32_t pc = 0; pc < f->mf.len; pc++)
-        {
-            const MirInst *x = &f->mf.code[pc];
-            h = mix(mix(mix(mix(mix(h, x->op), (uint32_t)x->d), (uint32_t)x->a), (uint32_t)x->b), (uint64_t)x->k);
-        }
-        for (uint32_t k = 0; k < log->nmsgs; k++)
-        {
-            h = mix_bytes(mix(mix(h, log->kinds[k]), log->msgs[k].at), log->msgs[k].what, strlen(log->msgs[k].what));
-        }
-        for (uint32_t k = 0; k < log->ntexts; k++)
-        {
-            h = mix_bytes(h, log->texts[k].bytes, log->texts[k].len);
-        }
-        for (uint32_t k = 0; k < log->nvars; k++)
-        {
-            h = mix_sym(w, h, log->vars[k].sym);
-        }
-        for (uint32_t k = 0; k < f->ncalls; k++)
-        {
-            h = mix_sym(w, h, jobs->order[f->calls[k].id]->sym);
-        }
-        // `site`: a text of the program says where it is written; `error`: it has the number of one
-        const char *path = typed_mod(w->t, f->sym->unit)->unit.path;
-        int site = 0;
-        for (uint32_t k = 0; k < log->ntexts && !site; k++)
-        {
-            site = memmem(log->texts[k].bytes, log->texts[k].len, path, strlen(path)) != NULL;
-        }
-        ReadsKey key = typed_reads_key(w->t, f->reads, f->sym);
-        fprintf(out, "%016llx %016llx %016llx %s %.*s%s%s\n", (unsigned long long)h, (unsigned long long)key.key,
-                (unsigned long long)key.answers, path, (int)f->sym->len, f->sym->name, site ? " site" : "",
-                log->reads_error ? " error" : "");
-    }
-    if (out)
-    {
-        fclose(out);
+        region_end(CHECK);
+        *CHECK = checked;
     }
 }
 
@@ -6125,7 +6187,7 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
         switch (names[in->op])
         {
         case NAMES_TEXT:
-            in->k = in->k ? log->texts[in->k - 1].off : 0;
+            in->k = log->texts[in->k - 1].off;
             break;
         case NAMES_VAR:
             in->k = log->vars[in->k].off;
@@ -6137,7 +6199,165 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
             in->k = in->k ? f->calls[in->k - 1].id : i;
         }
     }
+    for (uint32_t k = 0; j->kept && k < f->ncalls; k++)
+    {
+        kept_calls(j->kept)[log->call0 + k] = (CallOf){i, f->calls[k].id};
+    }
 }
+
+// MODAL3_FACTS=FILE: a hash of the code of each function, with what it names read through the
+// program's tables, the key of what its job read (reads.h), what the check answered of its body,
+// and whose it is. Nothing in it may say where the function is written or what number anything has:
+// an edit elsewhere must leave it as it was (docs/tear-arquitetura.md, tests/facts_diff.py).
+static uint64_t mix(uint64_t h, uint64_t v)
+{
+    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+    return h ^ h >> 29;
+}
+
+static uint64_t mix_bytes(uint64_t h, const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    h = mix(h, n);
+    for (size_t i = 0; i < n; i++)
+    {
+        h = mix(h, b[i]);
+    }
+    return h;
+}
+
+static uint64_t mix_sym(const Lw *w, uint64_t h, const Sym *s)
+{
+    const char *path = typed_mod(w->t, s->unit)->unit.path;
+    h = mix_bytes(h, path, strlen(path));
+    h = s->owner ? mix_bytes(h, s->owner->name, s->owner->len) : h;
+    return mix_bytes(h, s->name, s->len);
+}
+
+// What an instruction names: a text of the program, a variable, a message, a function.
+static uint64_t mix_named(const Lw *w, const LowerJobs *j, uint64_t h, const Reached *f,
+                          const MirInst *x)
+{
+    const FnLog *log = &f->log;
+    uint32_t line, col, at, first;
+    const MirMsg *m;
+    switch (names[x->op])
+    {
+    case NAMES_TEXT:
+        for (uint32_t k = 0; k < log->ntexts; k++)
+        {
+            if (log->texts[k].off == x->k)
+            {
+                return mix_bytes(h, w->data.data + x->k, log->texts[k].len);
+            }
+        }
+        return h;
+    case NAMES_VAR:
+        for (uint32_t k = 0; k < w->globals.len; k++)
+        {
+            h = w->globals.data[k].off == x->k ? mix_sym(w, h, w->globals.data[k].sym) : h;
+        }
+        return h;
+    case NAMES_MSG:
+        m = &w->msgs.data[x->k];
+        h = mix(mix_bytes(h, m->what, strlen(m->what)), w->kinds.data[x->k]);
+        if (m->file != MIR_NO_PLACE)
+        {
+            diag_where(m->file, m->at, &line, &col);
+            diag_where(log->file, log->at, &first, &at);
+            const int same = m->file == log->file;
+            h = mix(mix(h, same ? line - first : line), same && line == first ? col - at : col);
+        }
+        return h;
+    default:
+        return mix_sym(w, h, j->syms[x->k]);
+    }
+}
+
+// The functions `main` leads to (a program kept open has others too, that were called once).
+static uint8_t *led_to(const LowerJobs *j, uint32_t n)
+{
+    uint8_t *seen = calloc(n, 1);
+    uint32_t *todo = malloc(n * sizeof(uint32_t)), left = 0;
+    if (!seen || !todo)
+    {
+        fputs("modal3: no memory for the facts\n", stderr);
+        exit(70);
+    }
+    seen[0] = 1;
+    for (todo[left++] = 0; left;)
+    {
+        const Reached *f = j->order[todo[--left]];
+        for (uint32_t k = 0; k < f->ncalls; k++)
+        {
+            uint32_t to = f->calls[k].id;
+            if (!seen[to])
+            {
+                seen[to] = 1;
+                todo[left++] = to;
+            }
+        }
+    }
+    free(todo);
+    return seen;
+}
+
+static void facts_write(const Lw *w, const LowerJobs *jobs, uint32_t n, const char *file)
+{
+    FILE *out = fopen(file, "w");
+    uint8_t *seen = led_to(jobs, n);
+    for (uint32_t i = 0; out && i < n; i++)
+    {
+        const Reached *f = jobs->order[i];
+        if (!seen[i])
+        {
+            continue;
+        }
+        const FnLog *log = &f->log;
+        uint64_t h = mix(mix(mix(1, f->mf.nregs), f->mf.nargs), f->mf.nframe);
+        for (uint32_t pc = 0, k = 0; pc < f->mf.len; pc++)
+        {
+            const MirInst *x = &f->mf.code[pc];
+            const int named = k < log->nfix && log->fix[k] == pc;
+            k += (uint32_t)named;
+            h = mix(mix(mix(mix(h, x->op), (uint32_t)x->d), (uint32_t)x->a), (uint32_t)x->b);
+            h = named ? mix_named(w, jobs, h, f, x) : mix(h, (uint64_t)x->k);
+        }
+        // `site`: a text of the program says where it is written; `error`: it has the number of one
+        ReadsKey key = f->reads ? typed_reads_key(w->t, f->reads, f->sym) : (ReadsKey){0};
+        fprintf(out, "%016llx %016llx %016llx %s %.*s%s%s\n", (unsigned long long)h,
+                (unsigned long long)key.key, (unsigned long long)key.answers,
+                typed_mod(w->t, f->sym->unit)->unit.path, (int)f->sym->len, f->sym->name,
+                log->reads_line ? " site" : "", log->reads_error ? " error" : "");
+    }
+    free(seen);
+    if (out)
+    {
+        fclose(out);
+    }
+}
+
+// The functions that f calls have their numbers: one met for the first time is the next. Returns
+// how many there are then.
+static uint32_t calls_number(LowerJobs *j, Reached *f, uint32_t n)
+{
+    for (uint32_t k = 0; k < f->ncalls; k++)
+    {
+        Reached *c = f->calls[k].fn;
+        if (c->id == UINT32_MAX)
+        {
+            c->id = n;
+            j->order[n++] = c;
+        }
+        f->calls[k].id = c->id;
+    }
+    return n;
+}
+
+// A table by number: of a program kept open, one that grows where it is.
+#define TABLE(j, name, T, n)                                                                       \
+    ((j)->kept ? (T *)region_alloc(&(j)->kept->name, (size_t)(n) * sizeof(T), _Alignof(T))         \
+               : REGION_NEW(PROG, T, n))
 
 // The functions `first` leads to, each lowered by a job, then the union of what they add to the
 // program. Their numbers are those one worker would give, walking from the first and numbering what
@@ -6145,19 +6365,19 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
 static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
 {
     int fresh;
-    Reached *start = reached(jobs, first, &fresh);
+    Reached *start = reached(jobs, PROG, first, &fresh);
     TearGrowStats st;
     typed_freeze(2);
     tear_grow(tear, start, BATCH, BATCH, functions_job, jobs, &st);
     typed_freeze(0);
     ptime_mark("lower: functions");
-    uint32_t n = 1, nmsgs = 0, all = 0;
+    uint32_t n = 1, nmsgs = 0, ncalls = 0, all = 0;
     for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
     {
         all += jobs->own[i] ? jobs->own[i]->done : 0;
     }
     const char *why = NULL;
-    jobs->order = REGION_NEW(PROG, Reached *, all);
+    jobs->order = TABLE(jobs, order, Reached *, all);
     jobs->order[0] = start;
     start->id = 0;
     for (uint32_t i = 0; i < n; i++)
@@ -6169,18 +6389,9 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
             unsupported(w, log->why); // (before what stopped the lowering of any)
         }
         why = why ? why : log->why;
-        for (uint32_t k = 0; k < f->ncalls; k++)
-        {
-            Reached *c = f->calls[k].fn;
-            if (c->id == UINT32_MAX)
-            {
-                c->id = n;
-                jobs->order[n++] = c;
-            }
-            f->calls[k].id = c->id;
-        }
-        log->msg0 = nmsgs;
-        nmsgs += log->nmsgs;
+        n = calls_number(jobs, f, n);
+        log->msg0 = nmsgs, log->call0 = ncalls;
+        nmsgs += log->nmsgs, ncalls += f->ncalls;
         w->insts += log->insts;
         for (uint32_t k = 0; k < log->ntexts; k++)
         {
@@ -6190,22 +6401,30 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
         {
             log->vars[k].off = global_of(w, log->vars[k].sym)->off;
         }
+        if (jobs->kept)
+        {
+            kept_notes(jobs->kept, f);
+        }
     }
     ptime_mark("lower: numbers");
     if (why)
     {
         unsupported(w, why);
     }
+    w->msgs.data = TABLE(jobs, msgs, MirMsg, nmsgs + 1);
+    w->kinds.data = TABLE(jobs, kinds, uint8_t, nmsgs + 1);
+    w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap = nmsgs;
+    jobs->funcs = TABLE(jobs, funcs, MirFunc, n + 1); // (and the init function)
+    jobs->syms = TABLE(jobs, syms, Sym *, n + 1);
+    if (jobs->kept)
+    {
+        TABLE(jobs, calls, CallOf, ncalls);
+    }
+    tear_run(tear, n, 256, place_job, jobs);
     if (jobs->facts)
     {
         facts_write(w, jobs, n, jobs->facts);
     }
-    w->msgs.data = REGION_NEW(PROG, MirMsg, nmsgs + 1);
-    w->kinds.data = REGION_NEW(PROG, uint8_t, nmsgs + 1);
-    w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap = nmsgs;
-    jobs->funcs = REGION_NEW(PROG, MirFunc, n + 1); // (and the init function)
-    jobs->syms = REGION_NEW(PROG, Sym *, n + 1);
-    tear_run(tear, n, 256, place_job, jobs);
     w->jobs = jobs;
     ptime_mark("lower: places");
     if (getenv("MODAL3_JOBS_STATS"))
@@ -6394,54 +6613,343 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
                              w->msgs.len,  diag_where};
     out->syms = w->fns.data;
     out->result_off = result_off;
+    out->reads_line = w->reads_line, out->reads_type = w->reads_type;
     return 0;
 }
 
-int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why)
+static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *tear, MirProgram *out,
+                      LowerStats *stats, const char **why)
 {
-    static Lw w;
-    memset(&w, 0, sizeof(w));
-    w.t = t;
-    w.ts = typed_types(t);
-    w.ms = typed_set(t);
-    w.fold = fold;
-    w.fork_text = typed_fork_message(w.t);
-    if (setjmp(w.bail))
+    w->t = t;
+    w->ts = typed_types(t);
+    w->ms = typed_set(t);
+    w->fold = fold;
+    w->fork_text = typed_fork_message(w->t);
+    if (setjmp(w->bail))
     {
-        *why = w.why;
+        *why = w->why;
         return 1;
     }
     const Mod *entry = typed_mod(t, 0);
     Sym *main_fn = scope_find(entry->r.scope, "main", 4);
     if (!main_fn || main_fn->kind != SYM_METHOD || typed_fn_params(t, main_fn))
     {
-        unsupported(&w, "a program without a main() to start from");
+        unsupported(w, "a program without a main() to start from");
     }
-    w.f.m = entry;
-    LowerJobs *jobs = REGION_ZNEW(PROG, LowerJobs, 1);
-    jobs->w = &w;
+    w->f.m = entry;
+    jobs->w = w;
     jobs->facts = getenv("MODAL3_FACTS");
     uint32_t nsyms = 0;
-    for (uint32_t i = 0; i < w.ms->mods.len; i++)
+    for (uint32_t i = 0; i < w->ms->mods.len; i++)
     {
-        nsyms += mod_at(w.ms, i)->r.syms.len;
+        nsyms += mod_at(w->ms, i)->r.syms.len;
     }
     for (jobs->mask = 63; jobs->mask < nsyms; jobs->mask = 2 * jobs->mask + 1)
     {
     }
     jobs->bucket = REGION_ZNEW(PROG, _Atomic(Reached *), jobs->mask + 1);
-    uint32_t reached = lower_all(&w, main_fn, jobs, tear), n = reached, init = UINT32_MAX;
-    if (lower_init(&w, entry, &jobs->funcs[n]))
+    uint32_t reached = lower_all(w, main_fn, jobs, tear), n = reached, init = UINT32_MAX;
+    if (lower_init(w, entry, &jobs->funcs[n]))
     {
         jobs->syms[n] = NULL;
         init = n++;
     }
-    *out = (MirProgram){jobs->funcs, n,          init,      0,           w.data.data,
-                        w.data.len,  w.data.len, w.bss_len, w.msgs.data, w.kinds.data,
-                        w.msgs.len,  diag_where};
+    *out = (MirProgram){jobs->funcs,  n,
+                        init,         0,
+                        w->data.data, w->data.len,
+                        w->data.len,  w->bss_len,
+                        w->msgs.data, w->kinds.data,
+                        w->msgs.len,  diag_where};
     if (stats)
     {
-        *stats = (LowerStats){n, w.insts, reached, jobs->syms};
+        *stats = (LowerStats){n, w->insts, reached, jobs->syms};
     }
     return 0;
+}
+
+int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats,
+                  const char **why)
+{
+    return lower_into(REGION_ZNEW(PROG, Lw, 1), REGION_ZNEW(PROG, LowerJobs, 1), t, fold, tear, out,
+                      stats, why);
+}
+
+// ---- a program kept open (serve.c) --------------------------------------------------------------
+//
+// An edit changes the text of a function, and of the others only what is asked of it by who calls
+// it. Those are lowered again, and what they give takes the place, in the program, of what they
+// gave: their messages, their calls and their texts have places in tables, the rest is in memory of
+// each one's own, and all of it is given back on the line that replaces it. No number changes: a
+// function met for the first time comes after the last. One that nobody calls any more stays in the
+// program, as its text does in the file.
+
+Lowered *lower_open(const Typed *t, int fold, Tear *tear, const char **why)
+{
+    Lowered *l = REGION_ZNEW(PROG, Lowered, 1);
+    Region *own[] = {&l->order, &l->funcs, &l->syms, &l->msgs, &l->kinds, &l->calls, &l->data};
+    for (size_t i = 0; i < sizeof(own) / sizeof(*own); i++)
+    {
+        *own[i] = region_own();
+    }
+    l->jobs.kept = l;
+    if (lower_into(&l->w, &l->jobs, t, fold, tear, &l->prog, NULL, why))
+    {
+        return NULL;
+    }
+    Lw *w = &l->w;
+    if (w->msgs.data != (const MirMsg *)(const void *)l->msgs.base)
+    {
+        l->stuck = "what runs before main() can stop";
+    }
+    l->stuck = w->reads_type ? "the program has the number of a type" : l->stuck;
+    l->nglobals = w->globals.len;
+    char *data = region_alloc(&l->data, w->data.len, 1);
+    if (w->data.len)
+    {
+        memcpy(data, w->data.data, w->data.len);
+    }
+    l->prog.data = w->data.data = (uint8_t *)data;
+    l->text_at = (Blocks){.region = &l->data, .origin = l->data.base, .unit = 1};
+    l->msg_at = (Blocks){.region = &l->msgs, .origin = l->msgs.base, .unit = sizeof(MirMsg)};
+    l->call_at = (Blocks){.region = &l->calls, .origin = l->calls.base, .unit = sizeof(CallOf)};
+    return l;
+}
+
+const MirProgram *lowered(const Lowered *l)
+{
+    return &l->prog;
+}
+
+static uint32_t data_add(Lw *w, const uint8_t *bytes, uint32_t len)
+{
+    Lowered *l = w->jobs ? w->jobs->kept : NULL;
+    if (l && l->text_at.origin) // (of a module variable: it stays as long as the program)
+    {
+        uint32_t at = block_take(&l->text_at, len).from;
+        memcpy(w->data.data + at, bytes, len);
+        return at;
+    }
+    uint32_t at = w->data.len;
+    for (uint32_t i = 0; i < len; i++)
+    {
+        VEC_PUSH(prog_of(w), &w->data, bytes[i]);
+    }
+    return at;
+}
+
+static void ask_again(Lowered *l, Reached *f)
+{
+    if (f && !f->asked)
+    {
+        f->asked = 1;
+        VEC_PUSH(PROG, &l->list, f->id);
+    }
+}
+
+static void ask_callers(Lowered *l, const LowerEdit *e)
+{
+    if (!e->nfaces)
+    {
+        return;
+    }
+    Region scratch = region_own();
+    uint8_t *face = REGION_NEW(&scratch, uint8_t, l->prog.nfuncs); // (its memory starts zero)
+    for (uint32_t i = 0; i < e->nfaces; i++)
+    {
+        const Reached *f = reached_by(&l->jobs, e->faces[i]);
+        if (f)
+        {
+            face[f->id] = 1;
+        }
+    }
+    const CallOf *c = kept_calls(l);
+    for (uint32_t k = 0, n = (uint32_t)(l->calls.used / sizeof(CallOf)); k < n; k++)
+    {
+        if (c[k].to != NOBODY && face[c[k].to])
+        {
+            ask_again(l, l->jobs.order[c[k].by]);
+        }
+    }
+    region_end(&scratch);
+}
+
+// The places of what f names, in the program: those that `old`, what it was, had are given back
+// first.
+static void join_again(Lowered *l, Reached *f, const Reached *old)
+{
+    Lw *w = &l->w;
+    FnLog *log = &f->log;
+    uint32_t n = l->prog.nfuncs;
+    l->prog.nfuncs = calls_number(&l->jobs, f, n);
+    for (; n < l->prog.nfuncs; n++)
+    {
+        VEC_PUSH(PROG, &l->list, n);
+    }
+    if (old)
+    {
+        Block calls = {old->log.call0, old->ncalls};
+        for (uint32_t k = 0; k < calls.n; k++)
+        {
+            kept_calls(l)[calls.from + k].to = NOBODY;
+        }
+        block_give(&l->call_at, calls);
+        block_give(&l->msg_at, (Block){old->log.msg0, old->log.nmsgs});
+        block_give(&l->text_at, old->own ? old->own->texts : (Block){0});
+    }
+    log->call0 = f->ncalls ? block_take(&l->call_at, f->ncalls).from : 0;
+    log->msg0 = log->nmsgs ? block_take(&l->msg_at, log->nmsgs).from : 0;
+    // A text the program has is that one; the others are the function's.
+    uint32_t bytes = 0, at;
+    for (uint32_t k = 0; k < log->ntexts; k++)
+    {
+        const Text *x = &log->texts[k];
+        const DataSlot *s = w->data_cap ? &w->data_tab[data_slot(w, x->bytes, x->len)] : NULL;
+        log->texts[k].off = s && s->len ? s->off : NOBODY;
+        bytes += s && s->len ? 0 : x->len;
+    }
+    f->own->texts = bytes ? block_take(&l->text_at, bytes) : (Block){0};
+    at = f->own->texts.from;
+    for (uint32_t k = 0; k < log->ntexts; k++)
+    {
+        Text *x = &log->texts[k];
+        if (x->off == NOBODY)
+        {
+            memcpy(w->data.data + at, x->bytes, x->len);
+            x->off = at;
+            at += x->len;
+        }
+    }
+    for (uint32_t k = 0; k < log->nvars; k++)
+    {
+        log->vars[k].off = global_of(w, log->vars[k].sym)->off;
+    }
+    kept_notes(l, f);
+}
+
+// The first values of the module variables, when one more is read.
+static void init_again(Lowered *l)
+{
+    Lw *w = &l->w;
+    Region was = l->init, mine = *PROG;
+    *PROG = region_own();
+    w->prog = &mine;
+    for (uint32_t i = 0; i < w->globals.len; i++)
+    {
+        w->globals.data[i].inited = 0;
+    }
+    MirFunc f;
+    int any = lower_init(w, typed_mod(w->t, 0), &f);
+    l->init = *PROG;
+    *PROG = mine;
+    w->prog = NULL;
+    l->nglobals = w->globals.len;
+    if (any)
+    {
+        uint32_t at = l->prog.init == UINT32_MAX ? l->prog.nfuncs++ : l->prog.init;
+        l->prog.init = at;
+        l->jobs.funcs[at] = f;
+        VEC_PUSH(PROG, &l->list, at);
+    }
+    region_end(&was);
+    if (w->msgs.data != (const MirMsg *)(const void *)l->msgs.base)
+    {
+        unsupported(w, "what runs before main() can stop");
+    }
+}
+
+LowerAgain lower_again(Lowered *l, Tear *tear, const LowerEdit *e)
+{
+    Lw *w = &l->w;
+    LowerJobs *j = &l->jobs;
+    if (l->stuck)
+    {
+        return (LowerAgain){.why = l->stuck};
+    }
+    if (setjmp(w->bail))
+    {
+        return (LowerAgain){.why = w->why}; // (the program is of no use any more)
+    }
+    l->list.len = 0;
+    for (uint32_t i = 0; i < e->nedited; i++)
+    {
+        ask_again(l, reached_by(j, e->edited[i]));
+    }
+    const uint32_t edited = l->list.len;
+    for (uint32_t i = 0; i < e->ntold; i++)
+    {
+        ask_again(l, reached_by(j, e->told[i]));
+    }
+    ask_callers(l, e);
+    for (uint32_t i = 0; e->lines_moved && i < l->lines.len; i++)
+    {
+        Reached *f = j->order[l->lines.data[i]];
+        ask_again(l, f->log.reads_line && f->sym->unit == 0 ? f : NULL);
+    }
+    const uint32_t asked = l->list.len;
+    Region scratch = region_own();
+    Reached *was = REGION_NEW(&scratch, Reached, asked + 1);
+    j->more = REGION_NEW(&scratch, Reached *, asked + 1);
+    for (uint32_t i = 0; i < asked; i++)
+    {
+        Reached *f = j->order[l->list.data[i]];
+        was[i] = *f;
+        *f = (Reached){.sym = f->sym, .next = f->next, .id = f->id, .lined = f->lined};
+        j->more[i] = f;
+    }
+    if (asked)
+    {
+        for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+        {
+            if (j->own[i])
+            {
+                j->own[i]->done = 0;
+            }
+        }
+        j->again = 1;
+        j->nmore = asked - 1;
+        void *first = j->more++[0];
+        typed_freeze(2);
+        tear_grow(tear, first, BATCH, BATCH, functions_job, j, NULL);
+        typed_freeze(0);
+    }
+    for (uint32_t i = 0; i < l->list.len; i++)
+    {
+        Reached *f = j->order[l->list.data[i]];
+        if (!f->walked || f->log.why)
+        {
+            unsupported(w, f->log.why);
+        }
+        join_again(l, f, i < asked ? &was[i] : NULL);
+    }
+    w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap =
+        (uint32_t)(l->msgs.used / sizeof(MirMsg));
+    for (uint32_t i = 0; i < l->list.len; i++)
+    {
+        place_job(j, l->list.data[i], 0);
+    }
+    if (w->globals.len != l->nglobals || (e->lines_moved && w->reads_line))
+    {
+        init_again(l);
+    }
+    for (uint32_t i = 0; i < asked; i++)
+    {
+        if (was[i].own)
+        {
+            Region mem = was[i].own->mem;
+            region_end(&mem);
+        }
+    }
+    region_end(&scratch);
+    l->prog.data_len = l->prog.data_init = (uint32_t)l->data.used;
+    l->prog.bss_len = w->bss_len;
+    l->prog.nmsgs = w->msgs.len;
+    return (LowerAgain){.fns = l->list.data, .n = l->list.len, .asked = asked - edited};
+}
+
+void lowered_facts(const Lowered *l)
+{
+    if (l->jobs.facts)
+    {
+        facts_write(&l->w, &l->jobs, l->prog.nfuncs, l->jobs.facts);
+    }
 }

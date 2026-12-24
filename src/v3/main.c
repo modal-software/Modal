@@ -219,6 +219,12 @@ static int emit_and_run(Ck *checked, Make how, int fold, int stats)
     return code;
 }
 
+// A program kept open that the machine code does not cover (serve.c).
+static int run_by_c(Ck *checked, int fold)
+{
+    return emit_and_run(checked, RUN_C, fold, 0);
+}
+
 // --tokens: one line per token, for checking the scanner. Lines are counted as the tokens go by.
 static void print_tokens(const char *src, const TokenList *toks)
 {
@@ -364,7 +370,7 @@ int main(int argc, char **argv)
         }
         if (kept_open)
         {
-            return serve(&(Serve){path, argv, mode == RUN, fold}, &ms, tear_start());
+            return serve(&(Serve){path, argv, mode == RUN, fold, run_by_c}, &ms, tear_start());
         }
         uint32_t out = 0;
         Ck *checked = NULL;

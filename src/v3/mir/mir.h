@@ -212,6 +212,18 @@ typedef struct
 } MirCutStats;
 int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats);
 
+// The same, of a program that is kept open (serve.c) and changes: p is the same one, as it is each
+// time.
+typedef struct MirCut MirCut;
+MirCut *mir_cut_open(const MirProgram *p, Tear *tear); // NULL: this machine is not covered
+// The functions `fns` are others, or new. *patched: how many calls were filled in again, as whom
+// they call went to another place. 1: there is no room for them (nothing of it is of use any more).
+int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched);
+int mir_cut_go(const MirCut *c); // it runs, in a process of its own; its status
+// A check: is the code that of the program as it is? UINT32_MAX, or a function whose code is
+// another.
+uint32_t mir_cut_check(MirCut *c);
+
 // Stencils (stencil.c): x86-64 machine code in executable memory.
 typedef struct MirCode MirCode;
 MirCode *mir_stencil_compile(const MirFunc *f); // NULL when it cannot (message on stderr)

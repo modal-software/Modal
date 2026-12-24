@@ -415,6 +415,12 @@ void fx_lists(Ck *c, Lists *l)
     l->late = &x->late.len;
 }
 
+static int returns(const Fx *x, uint32_t f)
+{
+    return (x->fns.data[f].flags & EF_SEEN) && !x->panics[f] &&
+           !(x->val[f] & (FXC_NOTWHOLE | FXC_STD));
+}
+
 FxOwn fx_own(Ck *c, const Sym *fn)
 {
     const FxFn *f = &fx_of(c)->fns.data[fn->fx - 1];
@@ -456,6 +462,24 @@ int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint
         same = a->nils[i].callee == b->nils[i].callee;
     }
     return same;
+}
+
+FxSaid fx_said(Ck *c, Region *r)
+{
+    const Fx *x = fx_of(c);
+    FxSaid s = {.nfns = x->fns.len, .narenas = x->arenas.len};
+    s.returns = REGION_ZNEW(r, uint8_t, s.nfns + 1);
+    s.rolls = REGION_ZNEW(r, uint8_t, s.narenas + 1);
+    for (uint32_t f = 0; x->panics && f < x->n; f++)
+    {
+        s.returns[f] = (uint8_t)returns(x, f);
+    }
+    for (uint32_t k = 0; k < s.narenas; k++)
+    {
+        const NodeInfo *i = ck_info(c, x->arenas.data[k].define, 0);
+        s.rolls[k] = i && i->rollback == 1;
+    }
+    return s;
 }
 
 static void fx_close(Ck *c);
@@ -1010,8 +1034,7 @@ static void errors_finish(Ck *c)
             ck_note_out(c, OUT_ERROR_SETS); // a function of std, whose body is not checked here
         }
         // what `e` can hold: nil, the errors, the panics
-        char *missing = REGION_NEW(CHECK, char, 400);
-        missing[0] = 0;
+        char missing[400] = ""; // (most have nothing to say: what is said is copied)
         size_t ml = 0;
         for (uint32_t i = 0; i < set.n + 8; i++)
         {
@@ -1046,12 +1069,16 @@ static void errors_finish(Ck *c)
             {
                 taken = em->taken[t] == id;
             }
-            if (!taken && ml + 40 < 400)
+            if (!taken && ml + 40 < sizeof(missing))
             {
                 int panic = i && id >= 1 && id <= 7;
-                ml += (size_t)snprintf(missing + ml, 400 - ml, "%s%s%s", ml ? ", " : "",
+                ml += (size_t)snprintf(missing + ml, sizeof(missing) - ml, "%s%s%s", ml ? ", " : "",
                                        panic ? "panic." : "", name);
             }
+        }
+        if (set.whole && !set.any && !missing[0])
+        {
+            continue;
         }
         Mod *saved = c->m;
         c->m = em->m;
@@ -1064,10 +1091,10 @@ static void errors_finish(Ck *c)
                              : "it calls a function not checked yet",
                      NULL, NULL);
         }
-        else if (missing[0])
+        else
         {
             ck_error(c, em->value ? DIAG_ERRORS_MISSING : DIAG_ERRORS_MISSING_WARNING, em->tok,
-                     fname, missing, NULL, NULL);
+                     fname, ck_text_n(missing, (uint32_t)strlen(missing)), NULL, NULL);
         }
         c->m = saved;
     }
@@ -1286,9 +1313,7 @@ int fx_effects(Ck *c, Sym *fn)
 int fx_returns(const Ck *c, const Sym *fn)
 {
     const Fx *x = c->fx;
-    uint32_t f = fn->fx - 1;
-    return x && fn->fx && x->panics && (x->fns.data[f].flags & EF_SEEN) && !x->panics[f] &&
-           !(x->val[f] & (FXC_NOTWHOLE | FXC_STD));
+    return x && fn->fx && x->panics && returns(x, fn->fx - 1);
 }
 
 // `prints, error`, or `none`: the names of the bits of fx, in the order --sig lists them.
