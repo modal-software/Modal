@@ -16,6 +16,9 @@ controle que a fila dá. Medido em um Ryzen 3 3200G, 4 núcleos, com `reached.mo
   da memória leva 0,6 s. Existe **recompilar em microssegundos**, com custo do tamanho da edição.
 - **O que impedia isso não era velocidade, era forma.** Pôr uma linha no topo do arquivo mudava o resultado de
   54.001 das 54.002 funções. Agora o lugar fica fora do resultado, e não muda o de nenhuma (seção 3).
+- **Um processo aberto já faz isso** (`modal3 --open`). Mudar o corpo de uma das 54 mil funções leva 0,5 ms até as
+  mensagens e 0,7 ms até o programa poder rodar, contra 62 e 120 ms do zero. Só vale para o corpo de uma função no
+  arquivo principal; o resto recomeça do zero (seção 7).
 
 ## 1. Onde o motor manda e onde não manda
 
@@ -287,14 +290,14 @@ a proposta é que todo produto tenha as quatro, com o mesmo nome em toda etapa.
 Exemplo: trocar `k * 2` por `k * 3` no corpo de `dobro` muda o conteúdo e não a face. Só `dobro` é refeita.
 Trocar o tipo do resultado muda a face, e quem chama `dobro` volta a ser perguntado.
 
-| Produto | Face | Perguntas anotadas | Guardado |
+| Produto | Face | Perguntas anotadas | Guardado no processo aberto |
 |---|---|---|---|
-| declaração (texto, árvore) | a assinatura, os campos | não precisa: vem do texto | não |
-| **resultado inferido** (`sema/inferred.c`) | o tipo | sim, com as do corpo | não |
-| checagem de um corpo | o que escreve, se volta, o que captura | sim (`checked.c`) | não |
-| efeitos no grafo de chamadas | se para, se falha, que vistas guarda | não: percorre o programa | não |
-| MIR de uma função | nenhuma: só o código dela a lê | sim (`reads.c`) | não |
-| código de máquina | o tamanho e as chamadas a preencher | não precisa: vem da MIR | não |
+| declaração (texto, árvore) | a assinatura, os campos | não precisa: vem do texto | sim, em blocos |
+| **resultado inferido** (`sema/inferred.c`) | o tipo | sim, com as do corpo | não: a edição de um corpo desses recomeça do zero |
+| checagem de um corpo | o que escreve, se volta, o que captura | sim (`checked.c`) | sim |
+| efeitos no grafo de chamadas | se para, se falha, que vistas guarda | as chamadas do grafo | sim, por grupo |
+| MIR de uma função | nenhuma: só o código dela a lê | sim (`reads.c`) | sim |
+| código de máquina | o tamanho e as chamadas a preencher | não precisa: vem da MIR | sim |
 
 ### A vida de um produto na edição
 
@@ -310,21 +313,19 @@ compiladores para manter iguais.
 
 ### O que falta para isso valer
 
-1. **O índice ao contrário.** Hoje um corpo sabe o que perguntou, mas um nome não sabe quem perguntou por ele. Sem
-   isso, mudar uma assinatura obriga a repetir as perguntas de todos os corpos. O índice vai de (escopo, nome) aos
-   corpos, inclusive quando o nome não existia.
-2. **O grafo de chamadas por grupos.** Os efeitos sobem de quem é chamado para quem chama. Cada grupo de funções
-   que se chamam em círculo vira um produto com face. Refaz-se o grupo da edição e sobe-se só enquanto a face mudar.
-   No pior caso, uma função que todos usam, ainda é o programa inteiro.
-3. **Números que não andam.** Tipos, funções e tokens guardam o número enquanto o processo está aberto, e o que
-   sai de uso deixa um buraco. A ordem do programa fica numa tabela à parte, para a saída ser igual à do zero.
-4. **Memória por produto, com dono e hora de soltar.** Hoje a memória é por etapa e some inteira. Num processo
-   aberto, cada produto tem o seu bloco, e quem põe o novo no lugar solta o antigo ali mesmo, numa linha que se lê
-   no código. **Regra do dono (23/12/2026): nenhum controle implícito de memória**, nem no compilador nem na
-   linguagem. Nada de coletor, contagem de lixo ou limpeza que começa sozinha.
-
-Nada desta lista está feito, e o ganho dela não foi medido. A ordem é a do passo 6c: o item 3 primeiro (6c.1), depois
-2 (6c.3). O item 1 só é preciso quando uma assinatura muda, e o 4 entra junto com o primeiro produto trocado (6c.2).
+1. **O índice ao contrário: falta.** Hoje um corpo sabe o que perguntou, mas um nome não sabe quem perguntou por ele.
+   Sem isso, mudar uma assinatura obriga a repetir as perguntas de todos os corpos. O índice vai de (escopo, nome) aos
+   corpos, inclusive quando o nome não existia. Até lá, mudar uma assinatura recomeça do zero.
+2. **O grafo de chamadas por grupos: feito** (6c.3). Os efeitos sobem de quem é chamado para quem chama. Cada grupo de
+   funções que se chamam em círculo é refeito junto, e sobe-se só enquanto a resposta mudar. No pior caso, uma função que
+   todos usam, ainda é o programa inteiro.
+3. **Números que não andam: feito para tokens e funções** (6c.1, 6c.2). Eles guardam o número enquanto o processo está
+   aberto. O texto que sai de uso deixa um buraco, e o próximo que couber o ocupa. A ordem do programa fica numa tabela à
+   parte, para a saída ser igual à do zero. O tipo não foi preciso: um corpo que cria um tipo recomeça do zero.
+4. **Memória por produto, com dono e hora de soltar: feito** (6c.2 a 6c.4). Cada produto tem o seu bloco, e quem põe o
+   novo no lugar solta o antigo ali mesmo, numa linha que se lê no código. **Regra do dono (23/12/2026): nenhum
+   controle implícito de memória**, nem no compilador nem na linguagem. Nada de coletor, contagem de lixo ou limpeza
+   que começa sozinha.
 
 ### O controle da v2, um a um
 
@@ -418,8 +419,9 @@ Cada passo se fecha com uma medida, e nenhum muda a linguagem.
 | 5 | Registradores por região no corte | até 3 vezes o tempo do `gcc -O1` nos laços | |
 | 6a | Anotar o que cada obra lê, no rebaixamento | feito: 0 erros em 173 mil funções (seção 3) | |
 | 6b | O mesmo na checagem de um corpo | feito: 0 erros em 340 mil corpos, erros incluídos (seção 3) | |
-| 6c | Guardar e usar de novo, num processo que fica aberto | editar um corpo de `reached` em menos de 2 ms, com os bytes de uma compilação do zero | 6a, 6b, 3 |
+| 6c | Guardar e usar de novo, num processo que fica aberto | feito para o corpo de uma função: 0,5 ms até as mensagens e 0,7 ms até poder rodar em `reached`, com os bytes de uma compilação do zero (abaixo) | |
 | 6d | Guardar em disco | só se medir que vale: hoje um programa comum compila do zero em 0,5 ms | 6c |
+| 6e | Assinatura, campo e arquivo importado sem recomeçar: o índice de quem perguntou | mudar a assinatura de uma função de `reached` refaz só quem a usa | 6c |
 | 7 | Remendar o programa em memória | menos de 100 µs depois de achada a mudança | 6c, dono |
 | 8 | Achar a estrutura do texto com instruções vetoriais | 5 ns por byte | |
 
@@ -453,28 +455,52 @@ token a mais desloca o de todas as declarações seguintes. Proposta:
 - **O grafo só se fecha de novo se mudou o que os outros leem do corpo**: se para, se falha, o que escreve, que
   vistas guarda.
 
-| | Parte | Fecha quando |
+| | Parte | Fechou com |
 |---|---|---|
-| 6c.1 | Trecho novo no fim, com a tabela de ordem | **feito**: 0 diferenças em 14.526 edições encaixadas (abaixo) |
-| 6c.2 | Checar só o corpo mudado, com as mensagens guardadas por corpo | igual ao zero, e menos de 1 ms em `reached` |
-| 6c.3 | Trocar no grafo só a parte desse corpo | igual ao zero, também quando o efeito do corpo muda |
-| 6c.4 | Rebaixar e codificar só o que mudou | os mesmos bytes por função, fora o lugar; tudo em menos de 2 ms |
+| 6c.1 | Trecho novo no fim, com a tabela de ordem | 0 diferenças em 14.526 edições encaixadas |
+| 6c.2 | Checar só o corpo mudado, com as mensagens guardadas por corpo | igual ao zero; 0,5 ms em `reached` (o pedido era 1) |
+| 6c.3 | Refazer no grafo só os grupos que a edição alcança | igual ao zero, também quando o efeito muda; 2,4 → 0,6 ms |
+| 6c.4 | Rebaixar e codificar só o que mudou | os mesmos bytes por função, fora o lugar; 0,7 ms ao todo (o pedido era 2) |
 
-**6c.1, feito** (`sema/edit.c`). O corte é numa declaração que começa a linha, com nada aberto antes dela, e o pedaço
-leva também a declaração anterior, porque o fim de uma pode depender do que vem depois. Se o pedaço não se lê sozinho, o
-arquivo é lido inteiro. `MODAL3_FROM=ANTIGO` lê o texto antigo e o transforma no novo, e `src/v3/tests/edit_diff.py`
-exige que `--check`, `--sig`, `--audit` e `--emit-c` saiam iguais aos do texto lido do zero:
+### Como ficou
 
-| 379 programas, 2 sorteios, ida e volta | |
-|---|---|
-| edições encaixadas no lugar | 14.526 |
-| arquivo lido inteiro (o pedaço não se lê sozinho) | 3.666 |
-| diferentes | **0** |
+`modal3 --open --check|--run ARQUIVO` compila, responde e fica. Cada linha na entrada pergunta de novo, sobre o arquivo
+como está. A resposta termina numa linha que diz o que foi refeito e em quanto tempo (`serve.h`).
 
-Três falhas plantadas foram vistas. O que ainda não há: o processo aberto, mais de uma edição seguida no mesmo texto,
-e edição em arquivo importado. Por isso ainda não há ganho de tempo.
+| Edição de um corpo, mediana e máximo (`--run`: até o programa poder rodar) | `--check` | `--run` |
+|---|---|---|
+| `reached`, 54 mil funções | 0,52 (1,44) ms | 0,71 (1,09) ms |
+| o corpo passa a chamar mais uma função | 0,57 (0,73) ms | 0,77 (1,05) ms |
+| o mesmo, com um erro tratado: o grafo tem de ser fechado | 0,62 (1,04) ms | 0,78 (1,58) ms |
+| do zero, `reached`, 4 operários | 62 ms | 120 ms |
 
-O juiz é o de sempre: um processo aberto recebe a edição, outro compila do zero, e os dois têm de responder igual.
+Quase tudo é ler o arquivo de novo e achar a diferença. Compilar do zero não ficou mais lento: as instruções são as
+mesmas, a menos de 0,1%.
+
+**A memória** é a do programa mais a das funções editadas. As mesmas 10 funções editadas 1.600 vezes: 174 MB no começo
+e no fim. 200 funções diferentes somam 6 MB. Texto, tokens e árvore ficam em blocos dentro do mesmo vetor
+(`base/blocks.h`), então o número do token não mudou e ler um token não ganhou nenhum passo.
+
+**O grafo por grupos** (`sema/effects_again.c`). A resposta de uma função é feita do que ela tem e das respostas de
+quem ela chama. Refazem-se as da edição, depois quem as chama, e para onde a resposta sai igual. Um grupo recomeça do
+vazio, porque um «falha» que só o círculo sustentava não pode ficar. Os grupos têm uma ordem, quem é chamado primeiro;
+uma chamada contra a ordem move só os grupos entre as duas pontas (Pearce e Kelly, 2006). Uma edição que faz ou desfaz um
+círculo fecha o grafo inteiro, como antes.
+
+**O que recomeça do zero**, no mesmo processo: qualquer mudança fora do corpo de uma função; outro arquivo do
+programa mudado, sumido ou surgido onde não havia; um arquivo com erro de sintaxe ou de nome; um `build.modal`; um corpo que cria um
+tipo, ou de uma função sem o tipo do resultado escrito. Nas edições sorteadas dos exemplos do repositório, de 27 a 30%
+são respondidas no lugar: muitos são provas de erro, e o sorteio quebra a sintaxe. Em programas gerados que compilam, todas as que são de um corpo só.
+
+**O juiz** (`tests/edit_diff.py`) edita, pergunta ao processo aberto e compila do zero. Mensagens, saída, status e o
+código de cada função têm de ser iguais, e uma edição que refaz mais do que o seu limite falha, mesmo que acerte. O
+grafo e o código guardados são refeitos à parte e comparados. Dezesseis falhas plantadas foram vistas. Uma falha
+verdadeira ele não via, porque só editava um arquivo: **a edição de um arquivo importado era ignorada**, e a resposta
+antiga voltava como certa. Os programas gerados agora importam um segundo arquivo, que muda, some e volta.
+
+**O programa roda num processo filho.** Criá-lo custa 2 ms num compilador de 190 MB, mais que a edição inteira, e
+`reached` leva de 9 a 13 ms da pergunta à saída. Tirar a memória do compilador da cópia e usar páginas grandes para o código
+rendeu 0,5 ms: medido e não adotado. A entrada do programa é vazia, porque a do processo é por onde se pergunta.
 
 ## 8. Decisões do dono
 
@@ -498,6 +524,7 @@ Em 23/12/2026:
   6. o juiz cobra também o **trabalho**: uma edição que refaz mais do que o seu limite falha, mesmo que acerte.
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
+  Feito, menos o índice: ele só serve a edições fora do corpo de uma função, que recomeçam do zero. Ficou como passo 6e.
 
 À espera:
 
