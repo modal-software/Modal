@@ -1,8 +1,5 @@
 // cut.c (v3): the cut. The program's MIR becomes machine code in memory and runs there: no C, no
-// assembler, no linker, no file. It is tier 0 of the native backend (docs/v3.md §4, stage 5): every
-// register of a function is a slot of its frame, and an instruction is its stencil (defs/mir.def).
-// What a stencil cannot say, because it needs the program, is written here by hand: calls, the
-// address of data, the output, the stops.
+// assembler, no linker, no file (docs/v3.md §4, stage 5).
 //
 // All of it is jobs of the engine, in two rounds:
 //   1. a job makes the code of one function, in its worker's memory. It does not know where the
@@ -15,17 +12,15 @@
 // calls of it are filled in again. It runs in a process of its own, so that no run finds what
 // another one wrote.
 //
-// The frame of a function, from `f` (rdi) up: its registers, 8 bytes each, then its memory
-// (nframe). The frame of who it calls starts at its end, so an argument is written once, where the
-// callee reads it. The return addresses are on the hardware's stack, apart, 16 bytes for each call.
-// Registers the C ABI keeps are never used here: a stop may jump over any number of functions.
+// What the code of a function is, its frame and its registers, is x64.c's. Here is the program
+// around it: what the code calls to do what it does not do itself, and where every function goes.
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include "v3/base/blocks.h"
 #include "v3/base/ptime.h"
 #include "v3/mir/mir.h"
-#include "v3/mir/stencil.h"
+#include "v3/mir/x64.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -115,7 +110,10 @@ static uint32_t digits(uint8_t b[24], uint64_t n) // (they end at b[24]: where t
 // Goes back to the open boundary with the kind of the stop, and never returns here.
 _Noreturn void cut_resume(void *boundary, uint64_t kind);
 // Runs `code` with the frame f on the hardware's stack that ends at `stack`.
+// (its result is left in f[0])
 void cut_enter(void *code, int64_t *f, void *stack);
+// The same from a help, on the stack it is on.
+void cut_put(int64_t *f, void *code);
 #ifdef __APPLE__
 #define SYM(n) "_" #n
 #else
@@ -126,8 +124,12 @@ __asm__(".text\n.globl " SYM(cut_resume) "\n" SYM(cut_resume) ":\n"
         ".globl " SYM(cut_enter) "\n" SYM(cut_enter) ":\n"
         "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
         "movq %rsp, %rax\nmovq %rdx, %rsp\npushq %rax\nsubq $8, %rsp\n"
-        "movq %rdi, %rax\nmovq %rsi, %rdi\ncallq *%rax\n"
+        "movq %rdi, %rax\nmovq %rsi, %rdi\ncallq *%rax\nmovq %rax, (%rdi)\n"
         "addq $8, %rsp\npopq %rsp\n"
+        "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nretq\n"
+        ".globl " SYM(cut_put) "\n" SYM(cut_put) ":\n"
+        "pushq %rbp\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\n"
+        "callq *%rsi\n"
         "popq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\nretq\n");
 
 static void keep_text(Record *r, const void *p, uint64_t n)
@@ -403,13 +405,11 @@ static int64_t help_wr_str(Run *r, int64_t a, int64_t b, int64_t k, int64_t *nex
 // The program's own `out`: function k is given each byte.
 static void sink(const Run *r, int64_t out, int64_t k, const uint8_t *p, uint64_t n, int64_t *next)
 {
-    void (*put)(int64_t *);
-    memcpy(&put, &r->at[k], sizeof(put));
     for (uint64_t i = 0; i < n; i++)
     {
         next[1] = out;
         next[2] = p[i];
-        put(next);
+        cut_put(next, r->at[k]);
     }
 }
 
@@ -469,17 +469,6 @@ static Help *const helps[MIR__COUNT] = {
 
 // ---- the code of one function -------------------------------------------------------------------
 
-typedef struct
-{
-    uint32_t at, fn; // the 32-bit field of a call, and whom it calls
-} CallAt;
-
-typedef struct
-{
-    uint32_t at, pc; // the 32-bit field of a branch, and the instruction it goes to
-    int addend;
-} JumpAt;
-
 typedef struct Chunk
 {
     struct Chunk *next;
@@ -490,20 +479,14 @@ typedef struct Chunk
 typedef struct
 {
     _Alignas(TEAR_LINE) Chunk *chunk; // finished functions: what is in one never moves
-    uint8_t *code;                    // the function being made
-    size_t len, cap;
-    CallAt *calls;
-    JumpAt *jumps;
-    uint32_t *place; // where each instruction starts
-    uint8_t *is_target;
-    uint32_t ncalls, njumps, insts; // insts: how many instructions the four arrays have room for
+    X64 x;                            // the function being made
     int bad;
 } Maker;
 
 typedef struct
 {
     const uint8_t *code;
-    const CallAt *calls;
+    const X64Call *calls;
     uint32_t size, ncalls;
 } Piece;
 
@@ -512,7 +495,8 @@ struct MirCut
 {
     const MirProgram *prog;
     Run *run;
-    uint64_t limit; // the frame of a recursion ends below it
+    X64Program with; // what every function's code is made with
+    uint64_t help[MIR__COUNT];
     Piece *piece;
     uint8_t *text; // where the program is to be
     int64_t *stack;
@@ -541,9 +525,9 @@ static Has *has(const Cut *c)
     return (Has *)(void *)c->own_of.base;
 }
 
-static CallAt *calls_of(const Cut *c)
+static X64Call *calls_of(const Cut *c)
 {
-    return (CallAt *)(void *)c->calls.base;
+    return (X64Call *)(void *)c->calls.base;
 }
 
 static _Noreturn void no_memory(void)
@@ -581,371 +565,25 @@ static void *keep_bytes(Maker *m, const void *p, size_t n)
     return n ? memcpy(to, p, n) : to;
 }
 
-#define BYTES(m, ...)                                                                              \
-    do                                                                                             \
-    {                                                                                              \
-        static const uint8_t b_[] = {__VA_ARGS__};                                                 \
-        memcpy((m)->code + (m)->len, b_, sizeof(b_));                                              \
-        (m)->len += sizeof(b_);                                                                    \
-    } while (0)
-
-static void put32(Maker *m, uint32_t v)
-{
-    memcpy(m->code + m->len, &v, 4);
-    m->len += 4;
-}
-
-static void put64(Maker *m, uint64_t v)
-{
-    memcpy(m->code + m->len, &v, 8);
-    m->len += 8;
-}
-
-enum // registers, as the encodings number them
-{
-    RAX = 0,
-    RCX = 1,
-    RDX = 2,
-    RSI = 6,
-    RDI = 7,
-};
-
-// mov reg, [base + off]; mov [base + off], reg; lea reg, [base + off] (off: 32 bits, any sign)
-static void mem_op(Maker *m, uint8_t op, int reg, int base, int64_t off)
-{
-    uint8_t b[3] = {0x48, op, (uint8_t)(0x80 | reg << 3 | base)};
-    memcpy(m->code + m->len, b, 3);
-    m->len += 3;
-    put32(m, (uint32_t)(int32_t)off);
-}
-#define LOAD(m, reg, base, off) mem_op(m, 0x8b, reg, base, off)
-#define STORE(m, reg, base, off) mem_op(m, 0x89, reg, base, off)
-#define LEA(m, reg, base, off) mem_op(m, 0x8d, reg, base, off)
-#define SLOT(r) ((int64_t)(r) * 8)
-
-static void number(Maker *m, int reg, uint64_t v)
-{
-    if (v <= UINT32_MAX) // mov r32, imm32: the high half becomes zero
-    {
-        m->code[m->len++] = (uint8_t)(0xb8 + reg);
-        put32(m, (uint32_t)v);
-        return;
-    }
-    m->code[m->len++] = 0x48;
-    m->code[m->len++] = (uint8_t)(0xb8 + reg);
-    put64(m, v);
-}
-
 static uint64_t address(const void *p)
 {
     return (uint64_t)(uintptr_t)p;
-}
-
-// call rel32: the field is filled when every function has its place
-static void call_fn(Maker *m, uint32_t fn)
-{
-    m->code[m->len++] = 0xe8;
-    m->calls[m->ncalls++] = (CallAt){(uint32_t)m->len, fn};
-    put32(m, 0);
-}
-
-// helps[op](run, a, b, k, end of the frame), and its result in d when the instruction has one.
-static void call_help(Maker *m, const Cut *c, const MirInst *i, int64_t size, int64_t b_is, int with_b)
-{
-    const MirInfo *info = &mir_info[i->op];
-    Help *help = helps[i->op];
-    uint64_t at;
-    memcpy(&at, &help, sizeof(at));
-    m->code[m->len++] = 0x57; // push rdi
-    if (info->role[1] == MIR_ROLE_R)
-    {
-        LOAD(m, RSI, RDI, SLOT(i->a));
-    }
-    if (with_b)
-    {
-        number(m, RDX, (uint64_t)b_is);
-    }
-    else if (info->role[2] == MIR_ROLE_R)
-    {
-        LOAD(m, RDX, RDI, SLOT(i->b));
-    }
-    if (info->role[3] != MIR_ROLE_N)
-    {
-        number(m, RCX, (uint64_t)i->k);
-    }
-    BYTES(m, 0x4c, 0x8d, 0x87); // lea r8, [rdi + size]
-    put32(m, (uint32_t)size);
-    number(m, RDI, address(c->run));
-    number(m, RAX, at);
-    BYTES(m, 0xff, 0xd0, 0x5f); // call rax; pop rdi
-    if (info->role[0] == MIR_ROLE_W)
-    {
-        STORE(m, RAX, RDI, SLOT(i->d));
-    }
-}
-
-// The boundary of `n, e := f()`: what must come back is pushed, and `resume` is where a stop comes
-// back to (cut_resume), with its kind in rdx.
-static void call_guarded(Maker *m, const Cut *c, const MirInst *i, int64_t size)
-{
-    const int64_t boundary = offsetof(Run, boundary), kept = offsetof(Run, keep);
-    BYTES(m, 0x57, 0xff, 0xb7); // push rdi; push [rdi + a]: where the kind is to be written
-    put32(m, (uint32_t)SLOT(i->a));
-    number(m, RAX, address(c->run));
-    BYTES(m, 0xff, 0xb0); // push [rax + keep]
-    put32(m, (uint32_t)kept);
-    BYTES(m, 0xff, 0xb0); // push [rax + boundary]
-    put32(m, (uint32_t)boundary);
-    BYTES(m, 0x48, 0x8d, 0x0d); // lea rcx, [rip + resume]
-    size_t resume = m->len;
-    put32(m, 0);
-    BYTES(m, 0x51); // push rcx
-    if (i->op == MIR_callf)
-    {
-        LOAD(m, RCX, RDI, SLOT(i->b));
-    }
-    else
-    {
-        BYTES(m, 0x31, 0xc9); // xor ecx, ecx
-    }
-    STORE(m, RCX, RAX, kept);
-    BYTES(m, 0x48, 0x89, 0xa0); // mov [rax + boundary], rsp
-    put32(m, (uint32_t)boundary);
-    LEA(m, RDI, RDI, size);
-    call_fn(m, (uint32_t)i->k);
-    BYTES(m, 0x48, 0x8b, 0x07,       // mov rax, [rdi]: its register 0
-          0x48, 0x83, 0xc4, 0x08,    // add rsp, 8
-          0xeb, 0x0a);               // jmp over the next three
-    uint32_t back = (uint32_t)(m->len - resume - 4);
-    memcpy(m->code + resume, &back, 4);
-    BYTES(m, 0x48, 0x8b, 0x4c, 0x24, 0x10, // mov rcx, [rsp + 16]
-          0x48, 0x89, 0x11,                // mov [rcx], rdx
-          0x31, 0xc0);                     // xor eax, eax
-    number(m, RDX, address(c->run));
-    BYTES(m, 0x8f, 0x82); // pop [rdx + boundary]
-    put32(m, (uint32_t)boundary);
-    BYTES(m, 0x8f, 0x82); // pop [rdx + keep]
-    put32(m, (uint32_t)kept);
-    BYTES(m, 0x59, 0x5f); // pop rcx; pop rdi
-    STORE(m, RAX, RDI, SLOT(i->d));
-}
-
-enum
-{
-    SMALL = 64,    // a copy up to this is made here, 8 bytes at a time
-    INST_MAX = 256 // no instruction becomes more bytes than this
-};
-
-static void copy_small(Maker *m, const MirInst *i)
-{
-    const int zero = i->op == MIR_zero;
-    LOAD(m, RCX, RDI, SLOT(i->a));
-    if (zero)
-    {
-        BYTES(m, 0x31, 0xc0); // xor eax, eax
-    }
-    else
-    {
-        LOAD(m, RDX, RDI, SLOT(i->b));
-    }
-    uint32_t n = (uint32_t)i->k, at = 0;
-    while (at < n)
-    {
-        uint32_t w = n - at >= 8 ? 8 : n - at >= 4 ? 4 : n - at >= 2 ? 2 : 1;
-        for (int store = zero; store < 2; store++) // mov (r)ax, [rdx + at]; mov [rcx + at], (r)ax
-        {
-            if (w == 8)
-            {
-                m->code[m->len++] = 0x48;
-            }
-            if (w == 2)
-            {
-                m->code[m->len++] = 0x66;
-            }
-            m->code[m->len++] = (uint8_t)((store ? 0x88 : 0x8a) | (w > 1));
-            m->code[m->len++] = (uint8_t)(0x40 | (store ? RCX : RDX));
-            m->code[m->len++] = (uint8_t)at;
-        }
-        at += w;
-    }
-}
-
-static int64_t frame_regs(const MirFunc *f)
-{
-    return ((int64_t)f->nregs * 8 + 15) & ~(int64_t)15;
-}
-
-static int64_t frame_size(const MirFunc *f)
-{
-    return frame_regs(f) + (((int64_t)f->nframe + 15) & ~(int64_t)15);
-}
-
-static void room(Maker *m, const MirFunc *f)
-{
-    size_t need = ((size_t)f->len + 2) * INST_MAX;
-    if (m->cap < need)
-    {
-        m->cap = 2 * need;
-        free(m->code);
-        m->code = grow(NULL, m->cap);
-    }
-    if (m->insts < f->len + 1)
-    {
-        m->insts = 2 * (f->len + 1);
-        m->calls = grow(m->calls, m->insts * sizeof(CallAt));
-        m->jumps = grow(m->jumps, (size_t)m->insts * MIR_STENCIL_JUMPS * sizeof(JumpAt));
-        m->place = grow(m->place, m->insts * sizeof(uint32_t));
-        m->is_target = grow(m->is_target, m->insts);
-    }
-}
-
-static int make(Maker *m, const Cut *c, const MirFunc *f)
-{
-    const int64_t size = frame_size(f);
-    if (size > INT32_MAX / 2)
-    {
-        return 0;
-    }
-    room(m, f);
-    m->len = m->ncalls = m->njumps = 0;
-    memset(m->is_target, 0, f->len + 1);
-    for (uint32_t pc = 0; pc < f->len; pc++)
-    {
-        if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T)
-        {
-            m->is_target[f->code[pc].k] = 1;
-        }
-    }
-    BYTES(m, 0x31, 0xc0, 0x48, 0x89, 0x07); // xor eax, eax; mov [rdi], rax: the result, if none is given
-    if (f->nframe)
-    {
-        LEA(m, RAX, RDI, frame_regs(f));
-        STORE(m, RAX, RDI, SLOT(f->fp));
-    }
-    uint32_t nargs = 0; // the `arg`s since the last call
-    for (uint32_t pc = 0; pc <= f->len; pc++)
-    {
-        const MirInst *i = pc < f->len ? &f->code[pc] : NULL;
-        m->place[pc] = (uint32_t)m->len;
-        if (!i || !(mir_info[i->op].fx & MIR_FX_RT || i->op == MIR_stack))
-        {
-            MirStencilJump own[MIR_STENCIL_JUMPS];
-            uint32_t nown = 0;
-            size_t n = mir_stencil_put(i, m->code + m->len, own, &nown);
-            if (n == SIZE_MAX)
-            {
-                return 0;
-            }
-            for (uint32_t j = 0; j < nown; j++)
-            {
-                m->jumps[m->njumps++] = (JumpAt){(uint32_t)m->len + own[j].at, (uint32_t)i->k, own[j].addend};
-            }
-            m->len += n;
-            continue;
-        }
-        switch ((MirOp)i->op)
-        {
-        case MIR_arg:
-            LOAD(m, RAX, RDI, SLOT(i->a));
-            STORE(m, RAX, RDI, size + SLOT(1 + nargs));
-            nargs++;
-            continue; // (the others are given them)
-        case MIR_data:
-        case MIR_bss:
-            number(m, RAX, address((i->op == MIR_data ? c->run->data : c->run->bss) + i->k));
-            STORE(m, RAX, RDI, SLOT(i->d));
-            continue;
-        case MIR_stack: // (no call was made yet: the arguments of this one are not touched)
-            number(m, RAX, c->limit - (uint64_t)size);
-            BYTES(m, 0x48, 0x39, 0xc7, 0x0f, 0x86); // cmp rdi, rax; jbe over the stop
-            {
-                size_t over = m->len;
-                put32(m, 0);
-                call_help(m, c, i, size, 0, 1);
-                uint32_t by = (uint32_t)(m->len - over - 4);
-                memcpy(m->code + over, &by, 4);
-            }
-            continue;
-        case MIR_call:
-        {
-            uint32_t end;
-            if (mir_tail_at(f, m->is_target, pc, &end))
-            {
-                for (uint32_t q = 1; q <= nargs; q++) // (this frame becomes the callee's)
-                {
-                    LOAD(m, RAX, RDI, size + SLOT(q));
-                    STORE(m, RAX, RDI, SLOT(q));
-                }
-                m->code[m->len++] = 0xe9; // jmp rel32
-                m->calls[m->ncalls++] = (CallAt){(uint32_t)m->len, (uint32_t)i->k};
-                put32(m, 0);
-                break;
-            }
-            m->code[m->len++] = 0x57; // push rdi
-            LEA(m, RDI, RDI, size);
-            call_fn(m, (uint32_t)i->k);
-            BYTES(m, 0x48, 0x8b, 0x07, 0x5f); // mov rax, [rdi] (its register 0); pop rdi
-            STORE(m, RAX, RDI, SLOT(i->d));
-            break;
-        }
-        case MIR_callg:
-        case MIR_callf:
-            call_guarded(m, c, i, size);
-            break;
-        case MIR_copy:
-        case MIR_zero:
-            if (i->k >= 0 && i->k <= SMALL)
-            {
-                copy_small(m, i);
-                continue;
-            }
-            call_help(m, c, i, size, 0, 0);
-            continue;
-        case MIR_trap:
-        case MIR_hold:
-            call_help(m, c, i, size, 0, 1);
-            continue;
-        case MIR_trap_str:
-        case MIR_hold_str:
-            call_help(m, c, i, size, nargs / 2, 1);
-            break;
-        default:
-            if (!helps[i->op])
-            {
-                fprintf(stderr, "modal3: unsupported: %s in machine code\n", mir_info[i->op].name);
-                return 0;
-            }
-            call_help(m, c, i, size, 0, 0);
-            if (i->op != MIR_sys)
-            {
-                continue;
-            }
-        }
-        nargs = 0;
-    }
-    for (uint32_t j = 0; j < m->njumps; j++)
-    {
-        const JumpAt *x = &m->jumps[j];
-        uint32_t by = (uint32_t)((int64_t)m->place[x->pc] + x->addend - (int64_t)x->at);
-        memcpy(m->code + x->at, &by, 4);
-    }
-    return 1;
 }
 
 static void make_job(void *ctx, uint32_t i, uint32_t worker)
 {
     Cut *c = ctx;
     Maker *m = &c->own[worker];
-    if (!make(m, c, &c->prog->funcs[i]))
+    if (!x64_make(&m->x, &c->with, &c->prog->funcs[i], i))
     {
         m->bad = 1;
         return;
     }
     Piece *p = &c->piece[i];
-    p->size = (uint32_t)m->len;
-    p->ncalls = m->ncalls;
-    p->code = keep_bytes(m, m->code, m->len);
-    p->calls = keep_bytes(m, m->calls, m->ncalls * sizeof(CallAt));
+    p->size = (uint32_t)m->x.len;
+    p->ncalls = m->x.ncalls;
+    p->code = keep_bytes(m, m->x.code, m->x.len);
+    p->calls = keep_bytes(m, m->x.calls, m->x.ncalls * sizeof(X64Call));
 }
 
 static void call_put(const Cut *c, uint8_t *field, uint32_t fn)
@@ -964,12 +602,12 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
     memset(to + p->size, 0xcc, -p->size & 15u); // (int3: nobody falls from one into the next)
     for (uint32_t k = 0; k < p->ncalls; k++)
     {
-        const CallAt *x = &p->calls[k];
+        const X64Call *x = &p->calls[k];
         call_put(c, to + x->at, x->fn);
         if (c->kept)
         {
             calls_of(c)[has(c)[i].calls.from + k] =
-                (CallAt){(uint32_t)(to - c->text) + x->at, x->fn};
+                (X64Call){(uint32_t)(to - c->text) + x->at, x->fn};
         }
     }
 }
@@ -1017,7 +655,7 @@ static void makers_end(Cut *c)
             next = k->next;
             free(k);
         }
-        free(m->code), free(m->calls), free(m->jumps), free(m->place), free(m->is_target);
+        x64_end(&m->x);
         *m = (Maker){0};
     }
 }
@@ -1062,14 +700,25 @@ static Cut *cut_make(const MirProgram *p, Tear *tear, int kept, MirCutStats *sta
     // Functions that check nothing are on the stack once each, at most, between two that check.
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
-        c->once += (size_t)frame_size(&p->funcs[i]);
+        c->once += x64_frame_most(&p->funcs[i]);
     }
     c->once_most = c->once + (kept ? (size_t)GROWS_ONCE : 0);
     const size_t frames = whole_pages((size_t)DEEP + c->once_most + (1 << 16));
     const size_t returns = 4 * (size_t)DEEP + whole_pages(4 * c->once_most);
     c->stack = (int64_t *)(void *)pages(frames);
     c->calls_end = pages(returns) + returns;
-    c->limit = address(c->stack) + DEEP;
+    for (uint32_t op = 0; op < MIR__COUNT; op++)
+    {
+        memcpy(&c->help[op], &helps[op], sizeof(c->help[op]));
+    }
+    c->with = (X64Program){.run = &run,
+                           .boundary = offsetof(Run, boundary),
+                           .keep = offsetof(Run, keep),
+                           .limit = address(c->stack) + DEEP,
+                           .data = address(run.data),
+                           .bss = address(run.bss),
+                           .help = c->help,
+                           .poison = getenv("MODAL3_CUT_POISON") != NULL};
     c->piece = grow(NULL, (p->nfuncs + 1) * sizeof(Piece));
     if (kept)
     {
@@ -1098,7 +747,7 @@ static Cut *cut_make(const MirProgram *p, Tear *tear, int kept, MirCutStats *sta
         {
             has(c)[i] = (Has){{(uint32_t)(len / UNIT), (uint32_t)(size / UNIT)},
                               {ncalls, x->ncalls},
-                              (uint32_t)frame_size(&p->funcs[i]),
+                              (uint32_t)x64_frame_most(&p->funcs[i]),
                               x->size};
             ncalls += x->ncalls;
         }
@@ -1114,10 +763,10 @@ static Cut *cut_make(const MirProgram *p, Tear *tear, int kept, MirCutStats *sta
     c->code.base = (char *)c->text, c->code.used = len;
     if (kept)
     {
-        region_alloc(&c->calls, ncalls * sizeof(CallAt), _Alignof(CallAt));
+        region_alloc(&c->calls, ncalls * sizeof(X64Call), _Alignof(X64Call));
         c->code_at = (Blocks){.region = &c->code, .origin = c->code.base, .unit = UNIT};
         c->calls_at =
-            (Blocks){.region = &c->calls, .origin = c->calls.base, .unit = sizeof(CallAt)};
+            (Blocks){.region = &c->calls, .origin = c->calls.base, .unit = sizeof(X64Call)};
     }
     for (uint32_t i = 0; i < p->nfuncs; i++)
     {
@@ -1190,7 +839,7 @@ MirCut *mir_cut_open(const MirProgram *p, Tear *tear)
 int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched)
 {
     const MirProgram *p = c->prog;
-    Maker *m = &c->own[0];
+    X64 *m = &c->own[0].x;
     *patched = 0;
     if (p->bss_len > c->bss_most || (size_t)p->nfuncs * sizeof(Has) > c->own_of.reserved)
     {
@@ -1203,8 +852,8 @@ int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched)
     {
         const MirFunc *f = &p->funcs[fns[i]];
         Has *x = &has(c)[fns[i]];
-        c->once += (size_t)frame_size(f) - x->frame;
-        if (!make(m, c, f) || c->once > c->once_most)
+        c->once += x64_frame_most(f) - x->frame;
+        if (!x64_make(m, &c->with, f, fns[i]) || c->once > c->once_most)
         {
             return 1;
         }
@@ -1234,20 +883,20 @@ int mir_cut_again(MirCut *c, const uint32_t *fns, uint32_t n, uint32_t *patched)
         for (uint32_t k = 0; k < m->ncalls; k++)
         {
             calls_of(c)[x->calls.from + k] =
-                (CallAt){(uint32_t)(to - c->text) + m->calls[k].at, m->calls[k].fn};
+                (X64Call){(uint32_t)(to - c->text) + m->calls[k].at, m->calls[k].fn};
         }
-        x->frame = (uint32_t)frame_size(f), x->size = (uint32_t)m->len;
+        x->frame = (uint32_t)x64_frame_most(f), x->size = (uint32_t)m->len;
     }
     for (uint32_t i = 0; i < n; i++) // (whom they call may have another place by now)
     {
         const Block *x = &has(c)[fns[i]].calls;
         for (uint32_t k = 0; k < x->n; k++)
         {
-            const CallAt *at = &calls_of(c)[x->from + k];
+            const X64Call *at = &calls_of(c)[x->from + k];
             call_put(c, c->text + at->at, at->fn);
         }
     }
-    const CallAt *at = calls_of(c), *end = at + c->calls.used / sizeof(CallAt);
+    const X64Call *at = calls_of(c), *end = at + c->calls.used / sizeof(X64Call);
     for (; any && at < end; at++)
     {
         if (at->fn != UINT32_MAX && moved[at->fn])
@@ -1285,13 +934,13 @@ int mir_cut_go(const MirCut *c)
 
 uint32_t mir_cut_check(MirCut *c)
 {
-    Maker *m = &c->own[0];
+    X64 *m = &c->own[0].x;
     for (uint32_t i = 0; i < c->prog->nfuncs; i++)
     {
         const Has *x = &has(c)[i];
         const uint8_t *at = c->run->at[i];
-        if (!make(m, c, &c->prog->funcs[i]) || m->len != x->size || m->ncalls != x->calls.n ||
-            at != block_at(&c->code_at, x->code))
+        if (!x64_make(m, &c->with, &c->prog->funcs[i], i) || m->len != x->size ||
+            m->ncalls != x->calls.n || at != block_at(&c->code_at, x->code))
         {
             return i;
         }

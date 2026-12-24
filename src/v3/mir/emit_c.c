@@ -101,19 +101,20 @@ static int call_is_tail(const MirFunc *f, const uint8_t *is_target, uint32_t pc,
     }
     uint32_t j = pc + 1;
     if (i->op != MIR_call || by_pointer || i->b != 1 || nargs != f->nargs || j >= f->len ||
-        f->code[j].op != MIR_move || f->code[j].d != 0 || f->code[j].a != i->d || is_target[j])
+        f->code[j].op != MIR_move || f->code[j].d != 0 || f->code[j].a != i->d ||
+        (is_target && is_target[j]))
     {
         return 0;
     }
     j++;
     *end = j;
-    return j == f->len ||
-           (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len && !is_target[j]);
+    return j == f->len || (f->code[j].op == MIR_jump && (uint32_t)f->code[j].k == f->len &&
+                           !(is_target && is_target[j]));
 }
 
-int mir_tail_at(const MirFunc *f, const uint8_t *is_target, uint32_t pc, uint32_t *end)
+int mir_tail_at(const MirFunc *f, uint32_t pc, uint32_t *end)
 {
-    return call_is_tail(f, is_target, pc, 0, end);
+    return call_is_tail(f, NULL, pc, 0, end);
 }
 
 // The same rule from outside (--audit): the call at `pc` is a tail call that does not grow the stack.

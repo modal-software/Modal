@@ -126,9 +126,9 @@ void mir_emit_c_prelude(FILE *out);
 void mir_emit_c(FILE *out, const MirFunc *f, const char *name);
 // Is the call at `pc` of f a tail call (emit_c.c decides it: the rule the C backend uses)? --audit asks.
 int mir_call_is_tail(const MirFunc *f, uint32_t pc);
-// The same, for who asks for every call: is_target[pc] says what a branch goes to. *end: the
-// instruction after the tail call and the copy of its result.
-int mir_tail_at(const MirFunc *f, const uint8_t *is_target, uint32_t pc, uint32_t *end);
+// The same, for who asks for every call and knows where the branches go: it is not one when some
+// goes to the instruction after the call, or to *end, the one after the copy of its result.
+int mir_tail_at(const MirFunc *f, uint32_t pc, uint32_t *end);
 
 // A whole program: its functions (by index), its data and the messages of its traps.
 // What a stop says: `what`, or with a place "path:line:column: what\n". Of the place only the file and
