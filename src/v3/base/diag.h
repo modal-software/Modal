@@ -2,6 +2,9 @@
 #ifndef MODAL_V3_DIAG_H
 #define MODAL_V3_DIAG_H
 
+#include "v3/base/region.h"
+#include "v3/base/vec.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -34,13 +37,13 @@ typedef struct
 // outlive the compilation (the text is in REGION_SOURCE).
 uint32_t diag_add_file(const char *name, const char *src, size_t len);
 
-// The text of a file is now these parts of `src`, one after the other. Each begins a line, and each but the
-// last ends one. An offset goes on being one in `src`.
+// The text of a file is now these parts of its `src`, one after the other. An offset goes on being one
+// in `src`; the lines and the columns are of the text as it reads.
 typedef struct
 {
     uint32_t from, to;
 } TextSpan;
-void diag_edited(uint32_t file, const char *src, size_t len, const TextSpan *spans, uint32_t n);
+void diag_edited(uint32_t file, const TextSpan *spans, uint32_t n);
 uint32_t diag_place(uint32_t file, uint32_t offset); // where that is in the text as it reads now
 
 // Print the diagnostic and remember its status for diag_status. With a span, the header is
@@ -57,6 +60,17 @@ int diag_is_warning(DiagCode code); // its status is 0
 // On: this thread's diagnostics are counted, not said. Returns how many there were since the last
 // call; off, they are said again.
 int diag_hush(int on);
+// While k is given, what this thread reports is put in it, with a copy of its texts, and not said: it is
+// said, by giving it to diag_report again, when and where who keeps it wants. NULL: no more.
+typedef struct
+{
+    Region *region;
+    VEC(Diag) said;
+    int lines; // the place of something was asked: a text may have a line's number
+} DiagKept;
+void diag_keep(DiagKept *k);
+int diag_keeping(void);
+void diag_reset(void); // nothing was reported: what is said from here on is another answer
 int diag_status(void);              // 0 when nothing was reported
 int diag_count(void);
 

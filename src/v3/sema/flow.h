@@ -180,11 +180,18 @@ const PwLog *pw_take(Ck *c, uint32_t *n); // (as effects.c: fx_take, fx_room, fx
 void pw_drop(Ck *c);
 void pw_room(Ck *c, uint32_t *n);
 void pw_put(const Ck *c, const PwLog *l, const uint32_t *num, const uint32_t *at);
+void pw_counts(const PwLog *l, uint32_t *n); // (as effects.c: fx_counts, fx_lists, fx_log_same)
+void pw_lists(Ck *c, Lists *l);
+int pw_log_same(const PwLog *a, const uint32_t *anum, const PwLog *b, const uint32_t *bnum);
 typedef struct VwLog VwLog;
 const VwLog *vw_take(Ck *c, uint32_t *n);
 void vw_drop(Ck *c);
 void vw_room(Ck *c, uint32_t *n);
 void vw_put(const Ck *c, const VwLog *l, const uint32_t *num, const uint32_t *at);
+void vw_counts(const VwLog *l, uint32_t *n);
+void vw_lists(Ck *c, Lists *l);
+void vw_open_again(Ck *c);
+int vw_log_same(const VwLog *a, const uint32_t *anum, const VwLog *b, const uint32_t *bnum);
 
 // the end (views_finish.c, forks.c)
 void views_finish(Ck *c);

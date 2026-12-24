@@ -391,7 +391,97 @@ void fx_put(const Ck *c, const FxLog *l, const uint32_t *num, const uint32_t *at
     }
 }
 
+// ---- a program kept open (again.c)
+
+void fx_counts(const FxLog *l, uint32_t *n)
+{
+    n[AT_EDGES] = l->nedges, n[AT_IDS] = l->nids, n[AT_MATCHES] = l->nmatches, n[AT_NILS] = l->nnils;
+    n[AT_ARENAS] = l->narenas;
+}
+
+uint32_t fx_functions(const FxLog *l)
+{
+    return l->nfns;
+}
+
+void fx_lists(Ck *c, Lists *l)
+{
+    Fx *x = fx_of(c);
+    l->at[AT_EDGES] = LISTED(&x->edges);
+    l->at[AT_IDS] = LISTED(&x->ids);
+    l->at[AT_MATCHES] = LISTED(&x->matches);
+    l->at[AT_NILS] = LISTED(&x->nils);
+    l->at[AT_ARENAS] = LISTED(&x->arenas);
+    l->late = &x->late.len;
+}
+
+FxOwn fx_own(Ck *c, const Sym *fn)
+{
+    const FxFn *f = &fx_of(c)->fns.data[fn->fx - 1];
+    return (FxOwn){f->flags, f->panics, f->own};
+}
+
+void fx_own_clear(Ck *c, const Sym *fn)
+{
+    Fx *x = fx_of(c);
+    uint32_t at = fn->fx - 1, kept = 0;
+    for (uint32_t i = 0; x->fns.data[at].own && i < x->where.len; i++)
+    {
+        if (x->where.data[i].fn != at)
+        {
+            x->where.data[kept++] = x->where.data[i];
+        }
+    }
+    x->where.len = x->fns.data[at].own ? kept : x->where.len;
+    x->fns.data[at] = (FxFn){.sym = x->fns.data[at].sym};
+    x->facts++;
+}
+
+int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint32_t *bnum)
+{
+    int same = a->nedges == b->nedges && a->nids == b->nids && a->nnils == b->nnils &&
+               !(a->nmatches | b->nmatches | a->narenas | b->narenas); // (an answer to these goes in the body)
+    for (uint32_t i = 0; same && i < a->nedges; i++)
+    {
+        const FxEdge *x = &a->edges[i], *y = &b->edges[i];
+        same = anum[x->from] == bnum[y->from] && anum[x->to] == bnum[y->to] && x->flags == y->flags;
+    }
+    for (uint32_t i = 0; same && i < a->nids; i++)
+    {
+        const FxId *x = &a->ids[i], *y = &b->ids[i];
+        same = anum[x->fn] == bnum[y->fn] && x->id == y->id && x->name == y->name;
+    }
+    for (uint32_t i = 0; same && i < a->nnils; i++)
+    {
+        same = a->nils[i].callee == b->nils[i].callee;
+    }
+    return same;
+}
+
 static void fx_close(Ck *c);
+
+int fx_is_closed(Ck *c)
+{
+    return fx_of(c)->closed != UINT32_MAX;
+}
+
+void fx_open_again(Ck *c, int closed)
+{
+    Fx *x = fx_of(c);
+    x->closed = UINT32_MAX;
+    x->n = 0;
+    x->adj = x->to = x->radj = x->from = x->idx = x->comp = NULL;
+    x->fl = x->rfl = x->panics = x->val = x->kfx = NULL;
+    x->sorted = NULL;
+    if (closed)
+    {
+        fx_close(c);
+    }
+    for (uint32_t k = 0; k < x->arenas.len; k++)
+    {
+        ck_info(c, x->arenas.data[k].define, 1)->rollback = 0;
+    }
+}
 
 void fx_arena_note(Ck *c, const Node *define, Sym *callee, int blocked, uint32_t tok)
 {

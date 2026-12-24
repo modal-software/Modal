@@ -9,6 +9,7 @@
 #include "v3/sema/front.h"
 #include "v3/sema/module.h"
 #include "v3/sema/typed.h"
+#include "v3/serve.h"
 #include "v3/syntax/parser.h"
 #include "v3/syntax/token.h"
 
@@ -259,7 +260,7 @@ int main(int argc, char **argv)
         RUN,
         VMRUN
     } mode = CHECK;
-    int classify = 0, fold = 3, stats = 0, by_c = 0;
+    int classify = 0, fold = 3, stats = 0, by_c = 0, kept_open = 0;
     const char *path = NULL;
     for (int i = 1; i < argc; i++)
     {
@@ -303,6 +304,10 @@ int main(int argc, char **argv)
                  (strcmp(argv[i + 1], "c") == 0 || strcmp(argv[i + 1], "native") == 0)) // (of --run)
         {
             by_c = argv[++i][0] == 'c';
+        }
+        else if (strcmp(argv[i], "--open") == 0) // (with --check or --run)
+        {
+            kept_open = 1;
         }
         else if (strcmp(argv[i], "--no-fold") == 0)
         {
@@ -356,6 +361,10 @@ int main(int argc, char **argv)
         {
             diag_report(&(Diag){.code = DIAG_NO_INPUT, .args = {path}});
             return diag_status();
+        }
+        if (kept_open)
+        {
+            return serve(&(Serve){path, argv, mode == RUN, fold}, &ms, tear_start());
         }
         uint32_t out = 0;
         Ck *checked = NULL;

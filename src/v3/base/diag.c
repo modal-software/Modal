@@ -45,10 +45,17 @@ uint32_t diag_add_file(const char *name, const char *src, size_t len)
     return nfiles++;
 }
 
-void diag_edited(uint32_t file, const char *src, size_t len, const TextSpan *spans, uint32_t n)
+typedef struct
 {
-    files[file].src = src, files[file].len = len;
+    uint32_t n;
+    uint32_t at[];
+} Lines;
+static _Atomic(Lines *) lines_made[MAX_FILES];
+
+void diag_edited(uint32_t file, const TextSpan *spans, uint32_t n)
+{
     files[file].spans = spans, files[file].nspans = n;
+    free(atomic_exchange(&lines_made[file], NULL)); // (they are of the text before)
 }
 
 uint32_t diag_place(uint32_t file, uint32_t offset)
@@ -66,42 +73,58 @@ uint32_t diag_place(uint32_t file, uint32_t offset)
     return files[file].nspans ? before : offset;
 }
 
-// Where each line of a file starts, made the first time a place in it is asked for. Two threads may
-// make it at once: both are the same, and the one that comes second gives its own up.
-typedef struct
-{
-    uint32_t n;
-    uint32_t at[];
-} Lines;
+static _Thread_local DiagKept *kept;
 
+// The parts of a file's text, in order (one, when it was not edited).
+static uint32_t parts_of(uint32_t file, const TextSpan **parts, TextSpan *whole)
+{
+    *whole = (TextSpan){0, (uint32_t)files[file].len};
+    *parts = files[file].nspans ? files[file].spans : whole;
+    return files[file].nspans ? files[file].nspans : 1;
+}
+
+// Where each line of a file starts (in the text as it reads now), made the first time a place in it is asked
+// for. Two threads may make it at once: both are the same, and the one that comes second gives its own up.
 static const Lines *lines_of(uint32_t file)
 {
-    static _Atomic(Lines *) made[MAX_FILES];
-    Lines *l = atomic_load_explicit(&made[file], memory_order_acquire);
+    Lines *l = atomic_load_explicit(&lines_made[file], memory_order_acquire);
     if (l)
     {
         return l;
     }
-    const char *src = files[file].src, *end = src + files[file].len;
-    uint32_t n = 1;
-    for (const char *p = src; p < end && (p = memchr(p, '\n', (size_t)(end - p))); p++)
+    TextSpan whole;
+    const TextSpan *parts;
+    uint32_t nparts = parts_of(file, &parts, &whole), n = 1;
+    for (int put = 0; put < 2; put++)
     {
-        n++;
-    }
-    l = malloc(sizeof(Lines) + n * sizeof(uint32_t));
-    if (!l)
-    {
-        fprintf(stderr, "modal: no memory for the lines of %s\n", files[file].name);
-        exit(70);
-    }
-    l->n = 1;
-    l->at[0] = 0;
-    for (const char *p = src; p < end && (p = memchr(p, '\n', (size_t)(end - p))); p++)
-    {
-        l->at[l->n++] = (uint32_t)(p - src) + 1;
+        uint32_t before = 0;
+        for (uint32_t k = 0; k < nparts; k++)
+        {
+            const char *from = files[file].src + parts[k].from, *end = files[file].src + parts[k].to;
+            for (const char *p = from; p < end && (p = memchr(p, '\n', (size_t)(end - p))); p++)
+            {
+                if (put)
+                {
+                    l->at[l->n++] = before + (uint32_t)(p - from) + 1;
+                }
+                n += !put;
+            }
+            before += parts[k].to - parts[k].from;
+        }
+        if (!put)
+        {
+            l = malloc(sizeof(Lines) + n * sizeof(uint32_t));
+            if (!l)
+            {
+                fprintf(stderr, "modal: no memory for the lines of %s\n", files[file].name);
+                exit(70);
+            }
+            l->n = 1;
+            l->at[0] = 0;
+        }
     }
     Lines *first = NULL;
-    if (!atomic_compare_exchange_strong_explicit(&made[file], &first, l, memory_order_acq_rel, memory_order_acquire))
+    if (!atomic_compare_exchange_strong_explicit(&lines_made[file], &first, l, memory_order_acq_rel, memory_order_acquire))
     {
         free(l);
         return first;
@@ -125,22 +148,14 @@ static uint32_t line_in(const Lines *l, uint32_t offset)
 
 void diag_position(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
 {
-    const Lines *l = lines_of(file);
-    uint32_t at = line_in(l, offset);
-    *line = at + 1;
-    *col = offset - l->at[at] + 1;
-    uint32_t before = 0;
-    for (uint32_t k = 0; k < files[file].nspans; k++)
+    if (kept)
     {
-        const TextSpan *s = &files[file].spans[k];
-        uint32_t first = line_in(l, s->from);
-        if (offset >= s->from && offset < s->to)
-        {
-            *line = before + at - first + 1;
-            return;
-        }
-        before += line_in(l, s->to) - first;
+        kept->lines = 1;
     }
+    const Lines *l = lines_of(file);
+    uint32_t place = diag_place(file, offset), at = line_in(l, place);
+    *line = at + 1;
+    *col = place - l->at[at] + 1;
 }
 
 const char *diag_where(uint32_t file, uint32_t offset, uint32_t *line, uint32_t *col)
@@ -168,14 +183,24 @@ static void print_text(const Diag *d)
 // The line of the source the span starts on, and a caret under its first byte.
 static void print_context(const Span *at, uint32_t line, uint32_t col)
 {
-    const char *src = files[at->file].src;
-    uint32_t start = at->start - (col - 1), end = at->start;
-    while (end < files[at->file].len && src[end] != '\n')
+    TextSpan whole;
+    const TextSpan *parts;
+    uint32_t nparts = parts_of(at->file, &parts, &whole), before = 0;
+    uint32_t start = lines_of(at->file)->at[line - 1];
+    fprintf(stderr, "%4u | ", line);
+    for (uint32_t k = 0, ended = 0; k < nparts && !ended; k++)
     {
-        end++;
+        uint32_t n = parts[k].to - parts[k].from;
+        if (before + n > start)
+        {
+            uint32_t skip = start > before ? start - before : 0;
+            const char *p = files[at->file].src + parts[k].from + skip, *nl = memchr(p, '\n', n - skip);
+            fwrite(p, 1, nl ? (size_t)(nl - p) : n - skip, stderr);
+            ended = nl != NULL;
+        }
+        before += n;
     }
-    fprintf(stderr, "%4u | %.*s\n     | %*s^\n", line, (int)(end - start), src + start,
-            (int)(col - 1), "");
+    fprintf(stderr, "\n     | %*s^\n", (int)(col - 1), "");
 }
 
 static _Thread_local int hush, hushed;
@@ -188,6 +213,31 @@ int diag_hush(int on)
     return n;
 }
 
+void diag_keep(DiagKept *k)
+{
+    kept = k;
+}
+
+int diag_keeping(void)
+{
+    return kept != NULL;
+}
+
+void diag_reset(void)
+{
+    first_status = reported = 0;
+}
+
+static void keep(const Diag *d)
+{
+    Diag x = *d;
+    for (int i = 0; i < DIAG_MAX_ARGS; i++) // (many are written in a buffer that is used again)
+    {
+        x.args[i] = d->args[i] ? strcpy(region_alloc(kept->region, strlen(d->args[i]) + 1, 1), d->args[i]) : NULL;
+    }
+    VEC_PUSH(kept->region, &kept->said, x);
+}
+
 void diag_report(const Diag *d)
 {
     int warning = diag_table[d->code].status == 0;
@@ -198,6 +248,11 @@ void diag_report(const Diag *d)
     if (hush)
     {
         hushed++;
+        return;
+    }
+    if (kept)
+    {
+        keep(d);
         return;
     }
     if (d->at.end)

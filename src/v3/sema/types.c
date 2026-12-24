@@ -143,12 +143,12 @@ void types_drop(Types *ts)
     ts->syms.len = ts->shared_syms;
 }
 
-void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0)
+void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0, Region *r)
 {
     *j = (TypesJoin){.log = log, .types0 = types0, .syms0 = syms0, .same = 1};
     if (log->ntypes)
     {
-        j->map = REGION_NEW(CHECK, TypeId, log->ntypes);
+        j->map = REGION_NEW(r, TypeId, log->ntypes);
     }
     j->syms = (Sym **)log->syms;
 }

@@ -32,6 +32,7 @@ struct CtStore
     CtEntry *tab; // open addressing by the symbol's address; a power of two
     uint32_t cap, used;
     VEC(const Sym *) ran; // the functions a run for a value reached (--sig says so under each)
+    int unsure; // (ct_unsure)
     VEC(uint8_t) held; // what the programs wrote while the compiler ran them: the build's output
 };
 
@@ -92,6 +93,11 @@ static void note_ran(Ck *c, const LowerCt *lc)
     }
 }
 
+int ct_unsure(const Ck *c)
+{
+    return c->ct && c->ct->unsure;
+}
+
 void ct_release(Ck *c)
 {
     struct CtStore *st = c->ct;
@@ -99,7 +105,7 @@ void ct_release(Ck *c)
     {
         fwrite(st->held.data, 1, st->held.len, stdout);
         fflush(stdout);
-        st->held.len = 0;
+        st->held.len = c->open ? st->held.len : 0; // (said at each answer)
     }
 }
 
@@ -388,6 +394,7 @@ static void ct_eval(CtRun *r, const Node *expr, TypeId type, const Sym *s, uint3
             fprintf(stderr, "comptime: not run: %s\n", why);
         }
         ck_note_out(c, OUT_COMPTIME_CALL);
+        store(c)->unsure = 1;
         region_release(&regions[REGION_LOWER], ml);
         region_release(&regions[REGION_EMIT], me);
         return;

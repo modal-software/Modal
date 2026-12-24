@@ -656,7 +656,7 @@ static Mod *read_ahead(ModuleSet *ms, Mod *first, Ahead *entry, const char *path
 Mod *modules_read(ModuleSet *ms, const char *path, Tear *t)
 {
     // (TEAR_FREEZE: what is to be frozen is what the caller's regions hold, so it makes it all)
-    int alone = getenv("TEAR_FREEZE") || getenv("MODAL3_FROM");
+    int alone = getenv("TEAR_FREEZE") != NULL;
     const char *seed = getenv("TEAR_JITTER");
     uint32_t piece = seed ? (uint32_t)16 << strtoul(seed, NULL, 10) % 6 : PIECE;
     struct stat st;

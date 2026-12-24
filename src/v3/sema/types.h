@@ -85,7 +85,7 @@ typedef struct
     uint32_t done, types0, syms0;
     int same; // so far every number is the fork's own
 } TypesJoin;
-void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0);
+void types_join_start(TypesJoin *j, const TypesLog *log, uint32_t types0, uint32_t syms0, Region *r); // (r: the map's)
 void types_join_to(Types *ts, TypesJoin *j, uint32_t n); // the first n of the log
 static inline TypeId types_joined(const TypesJoin *j, TypeId t)
 {

@@ -202,8 +202,7 @@ typedef struct
     const Token *toks;
     uint32_t ntoks; // with the EOF at the end
     Node *root;
-    const TokenSpan *live; // of an edited file (edit.h): the tokens that are in it, in its order (NULL: all)
-    uint32_t nlive;
+    const struct UnitEdits *edits; // of a program kept open (edit.h): the bodies that took the place of others
 } Unit;
 
 // Prints the tree as `modal --ast` does for one file (the `== ast:` header, the tree, a blank

@@ -12,7 +12,7 @@
 // What this stage does not cover (arms, unions, views, literals of functions...) is not an error:
 // the part of the program that holds it is typed as "anything" and its category is noted (check.h).
 #include "v3/base/ptime.h"
-#include "v3/sema/flow.h"
+#include "v3/sema/bodies.h"
 #include "v3/sema/edit.h"
 
 #include <stdio.h>
@@ -21,7 +21,6 @@
 
 // ---- diagnostics ----------------------------------------------------------------------------
 
-#define CK_MAX_REPORTED 20
 
 void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1, const char *a2,
               const char *a3)
@@ -31,7 +30,10 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
     {
         return;
     }
-    ck_alone(c);
+    if (!job_loud(c))
+    {
+        ck_alone(c);
+    }
     checked_said(c, code, tok, (const char *const[]){a0, a1, a2, a3});
     if (!diag_is_warning(code))
     {
@@ -39,8 +41,8 @@ void ck_error(Ck *c, DiagCode code, uint32_t tok, const char *a0, const char *a1
         // across a large file should not bury the first reports
         int enough = c->errors >= CK_MAX_REPORTED;
         c->errors++;
-        c->m->errors++;
-        if (enough)
+        c->m->errors += !c->job; // (a job writes nothing of the program's)
+        if (enough && !diag_keeping()) // (one that is kept is counted when it is said)
         {
             return;
         }
@@ -205,6 +207,16 @@ NodeInfo *ck_info(Ck *c, const Node *n, int add)
         }
     }
     return &c->infos[*at];
+}
+
+uint32_t *ck_info_place(const Ck *c, const Node *n)
+{
+    return NODE_PLACE(c, n) < NODE_PLACES ? &c->node_at[NODE_PLACE(c, n)] : NULL;
+}
+
+void ck_info_forget(Ck *c, const void *nodes, size_t bytes)
+{
+    memset(&c->node_at[NODE_PLACE(c, nodes)], 0, (bytes >> 3) * sizeof(uint32_t));
 }
 
 TypeId set_type(Ck *c, const Node *n, TypeId t)
@@ -3600,32 +3612,37 @@ static void calls_job(void *ctx, uint32_t i, uint32_t worker)
         return;
     }
     const char *src = o->m->unit.src;
-    uint32_t end = unit_upto(&o->m->unit, o->decls[i]->tok, i + 1 < o->n ? o->decls[i + 1] : NULL);
+    TokenSpan parts[2];
+    int nparts = unit_tokens(&o->m->unit, o->decls[i], i + 1 < o->n ? o->decls[i + 1] : NULL, parts);
     uint32_t kept[32], n = 0, cap = 32, *to = kept;
-    const Token *t = ck_tok(o->m, o->decls[i]->tok + 1);
-    for (uint32_t at = o->decls[i]->tok + 1; at < end && t->kind != TOK_EOF; at++, t++)
+    for (int k = 0; k < nparts; k++)
     {
-        if (t->kind != TOK_IDENTIFIER || at + 1 >= end || t[1].kind != TOK_LPAREN)
+        uint32_t end = parts[k].to, first = parts[k].from + !k; // (its own name is not a call)
+        const Token *t = ck_tok(o->m, first);
+        for (uint32_t at = first; at < end && t->kind != TOK_EOF; at++, t++)
         {
-            continue;
+            if (t->kind != TOK_IDENTIFIER || at + 1 >= end || t[1].kind != TOK_LPAREN)
+            {
+                continue;
+            }
+            uint32_t h = text_hash(src + t->start, t->len);
+            const OrderName *e = &o->names[h & o->mask];
+            while (e->first && !(e->hash == h && e->len == t->len && !memcmp(src + e->start, src + t->start, t->len)))
+            {
+                e = e == &o->names[o->mask] ? o->names : e + 1;
+            }
+            if (!e->first)
+            {
+                continue;
+            }
+            if (n == cap)
+            {
+                uint32_t *more = REGION_NEW(CHECK, uint32_t, 2 * (size_t)cap);
+                to = memcpy(more, to, n * sizeof(uint32_t));
+                cap *= 2;
+            }
+            to[n++] = e->first - 1;
         }
-        uint32_t h = text_hash(src + t->start, t->len);
-        const OrderName *e = &o->names[h & o->mask];
-        while (e->first && !(e->hash == h && e->len == t->len && !memcmp(src + e->start, src + t->start, t->len)))
-        {
-            e = e == &o->names[o->mask] ? o->names : e + 1;
-        }
-        if (!e->first)
-        {
-            continue;
-        }
-        if (n == cap)
-        {
-            uint32_t *more = REGION_NEW(CHECK, uint32_t, 2 * (size_t)cap);
-            to = memcpy(more, to, n * sizeof(uint32_t));
-            cap *= 2;
-        }
-        to[n++] = e->first - 1;
     }
     if (n)
     {
@@ -3739,7 +3756,7 @@ typedef struct
     const Mod *m;
     uint32_t from, to;
 } StdPiece;
-typedef struct
+typedef struct StdReach
 {
     StdFn *fns;
     StdName *names;
@@ -3901,12 +3918,7 @@ static StdReach *std_reach(Ck *c, uint32_t n)
     for (uint32_t i = 0; i < n; i++)
     {
         Mod *m = mod_at(ms, i);
-        TokenSpan all = {0, m->unit.ntoks};
-        const TokenSpan *live = m->unit.live ? m->unit.live : &all;
-        for (uint32_t k = 0; !m->broken && !m->in_std && m->unit.root && k < (m->unit.live ? m->unit.nlive : 1); k++)
-        {
-            npiece += (live[k].to - live[k].from + STD_PIECE - 1) / STD_PIECE;
-        }
+        npiece += m->broken || m->in_std || !m->unit.root ? 0 : (m->unit.ntoks + STD_PIECE - 1) / STD_PIECE;
     }
     r->pieces = REGION_NEW(CHECK, StdPiece, npiece + 1);
     r->hits = REGION_ZNEW(CHECK, uint64_t, (size_t)(npiece + 1) * words); // (and one for std's)
@@ -3921,15 +3933,10 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         }
         if (!m->in_std)
         {
-            TokenSpan all = {0, m->unit.ntoks};
-            const TokenSpan *live = m->unit.live ? m->unit.live : &all;
-            for (uint32_t k = 0; k < (m->unit.live ? m->unit.nlive : 1); k++)
+            for (uint32_t at = 0; at < m->unit.ntoks; at += STD_PIECE)
             {
-                for (uint32_t at = live[k].from; at < live[k].to; at += STD_PIECE)
-                {
-                    uint32_t left = live[k].to - at;
-                    r->pieces[npiece++] = (StdPiece){m, at, at + (left < STD_PIECE ? left : STD_PIECE)};
-                }
+                uint32_t left = m->unit.ntoks - at;
+                r->pieces[npiece++] = (StdPiece){m, at, at + (left < STD_PIECE ? left : STD_PIECE)};
             }
             continue;
         }
@@ -3955,6 +3962,28 @@ static StdReach *std_reach(Ck *c, uint32_t n)
         std_hit(r, hit);
     }
     return r;
+}
+
+// Do these tokens name a function of std that nothing did? (Of a program kept open: its body was not checked.)
+int std_newly_reached(const Ck *c, const Mod *m, TokenSpan t)
+{
+    const StdReach *r = c->reach;
+    uint32_t words = r ? r->cap / 64 : 0;
+    int found = 0;
+    uint64_t *hit = calloc(words + 1, sizeof(uint64_t));
+    if (r && hit)
+    {
+        std_scan(r, m, t.from, t.to, hit);
+    }
+    for (uint32_t w = 0; hit && w < words; w++)
+    {
+        for (; hit[w]; hit[w] &= hit[w] - 1)
+        {
+            found |= !r->names[w * 64 + (uint32_t)__builtin_ctzll(hit[w])].reached;
+        }
+    }
+    free(hit);
+    return found || !hit || !r;
 }
 
 // a file of std with a body to check (one with none has no declarations to settle before it)
@@ -4024,6 +4053,7 @@ static Ck *check_new(ModuleSet *ms)
 {
     Ck *c = REGION_ZNEW(CHECK, Ck, 1);
     c->ms = ms;
+    c->open = ms->open;
     types_init(&c->ts);
     layout_env_init(c);
     return c;
@@ -4122,7 +4152,7 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
         uint32_t out_was = c->out;
         int errors_was = c->errors;
         c->quiet++;
-        StdReach *reach = sig ? NULL : std_reach(c, n); // (--sig lists every body of std)
+        StdReach *reach = c->reach = sig ? NULL : std_reach(c, n); // (--sig lists every body of std)
         ptime_mark("std_reach");
         for (uint32_t i = 0; i < n; i++)
         {
@@ -4203,14 +4233,17 @@ int check_set(ModuleSet *ms, uint32_t *out, int sig, Tear *tear, Ck **checked)
     if (!getenv(
             "MODAL3_STOP_BEFORE_SETTLE")) // (check_diff.sh: the oracle without --settle stops here)
     {
-        fx_finish(c);
+        (c->open ? open_finish : fx_finish)(c);
     }
     ptime_mark("fx_finish");
     if (out)
     {
         *out = c->out;
     }
-    ct_release(c);
+    if (!c->open) // (it is said with each answer)
+    {
+        ct_release(c);
+    }
     ptime_mark("ct_release"); // (v2 prints what the compile ran before the contract)
     if (sig == 1)
     {

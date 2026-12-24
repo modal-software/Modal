@@ -431,6 +431,42 @@ void pw_room(Ck *c, uint32_t *n)
     ROOM(&p->relays, n[AT_RELAYS]);
 }
 
+void pw_counts(const PwLog *l, uint32_t *n)
+{
+    n[AT_OWN] = l ? l->nown : 0, n[AT_PW_EDGES] = l ? l->nedges : 0, n[AT_FORKS] = l ? l->nforks : 0;
+    n[AT_IMMS] = l ? l->nimms : 0, n[AT_RELAYS] = l ? l->nrelays : 0;
+}
+
+void pw_lists(Ck *c, Lists *l)
+{
+    Pw *p = pw_of(c);
+    l->at[AT_OWN] = LISTED(&p->own);
+    l->at[AT_PW_EDGES] = LISTED(&p->edges);
+    l->at[AT_FORKS] = LISTED(&p->forks);
+    l->at[AT_IMMS] = LISTED(&p->imms);
+    l->at[AT_RELAYS] = LISTED(&p->relays);
+}
+
+int pw_log_same(const PwLog *a, const uint32_t *anum, const PwLog *b, const uint32_t *bnum)
+{
+    static const PwLog none;
+    a = a ? a : &none, b = b ? b : &none;
+    int same = a->nown == b->nown && a->nedges == b->nedges &&
+               !(a->nforks | b->nforks | a->nimms | b->nimms | a->nrelays | b->nrelays);
+    for (uint32_t i = 0; same && i < a->nown; i++)
+    {
+        const PwOwn *x = &a->own[i], *y = &b->own[i];
+        same = anum[x->fn] == bnum[y->fn] && x->kind == y->kind && x->bits == y->bits;
+    }
+    for (uint32_t i = 0; same && i < a->nedges; i++)
+    {
+        const PwEdge *x = &a->edges[i], *y = &b->edges[i];
+        same = anum[x->from] == bnum[y->from] && anum[x->to] == bnum[y->to] && x->param == y->param &&
+               x->bits == y->bits && x->field == y->field;
+    }
+    return same;
+}
+
 void pw_put(const Ck *c, const PwLog *l, const uint32_t *num, const uint32_t *at)
 {
     if (!l)

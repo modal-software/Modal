@@ -92,6 +92,7 @@ typedef struct
 
 struct ModuleSet
 {
+    struct Open *open;   // the program is kept open (again.h); NULL: it is compiled once
     struct Front *front; // files made ahead, while the program is read (front.h); NULL: none
     VEC(EachMade *) each;
     VEC(Mod *) mods;

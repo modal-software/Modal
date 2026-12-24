@@ -242,6 +242,8 @@ struct Ck
     uint32_t depth;
     Tear *tear;           // who runs the jobs
     struct Bodies *bodies; // the rounds of bodies (jobs.c)
+    struct StdReach *reach; // the functions of std that the program names (NULL: all are checked)
+    struct Open *open;      // the program is kept open (again.c); NULL: it is checked once
     int note_checks;       // MODAL3_CHECKS: what each body read and gave is asked for (reads.c)
     struct BodyWork *job; // this is the fork of a worker, checking a body as a job (jobs.c); NULL: alone
 };
@@ -508,6 +510,7 @@ int each_binding(const Ck *c, const Node *decl); // a `grid := type.each(...)`: 
 
 // ---- the compiler's own run of module-level values and statements (comptime.c)
 int ct_ran(const Ck *c, const Sym *fn); // a run for a value reached it
+int ct_unsure(const Ck *c); // something was not run, for what the lowering does not cover
 int ct_ran_same(const Ck *c, const Sym *fn); // ... it, or another clause of the same function
 void ct_release(Ck *c); // writes the output the programs made while the compiler ran them
 void ct_unit(Ck *c, Mod *m); // after the bodies are checked: what unit m's module level computes
@@ -530,14 +533,19 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed);
 void job_writes(Ck *c, void *at, size_t size);
 void job_result(Ck *c, Sym *fn, TypeId t);
 void job_placed(Ck *c, uint32_t place);
+int job_loud(const Ck *c); // what is wrong with the body is kept, and it goes on (bodies.h)
 void job_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at);
 const Ck *job_program(const Ck *c); // the check a job's is a fork of
 void specs_check(Ck *c, uint32_t from, uint32_t to); // the bodies of these specializations
 // check.c
 void ck_info_start(Ck *c);
 void ck_info_beside(Ck *c, const Node *n, uint32_t spec, uint32_t at); // infos[at] is n's, in that specialization
+uint32_t *ck_info_place(const Ck *c, const Node *n); // which one it has (NULL: it is not of the parse region)
+void ck_info_forget(Ck *c, const void *nodes, size_t bytes); // of the nodes that are, or were, there
+#define CK_MAX_REPORTED 20 // the errors a program is told, at most (v2's MAX_REPORTED)
 void check_body(Ck *c, Node *decl, Sym *in); // in: the struct it is a member of (NULL: of the file)
 int has_body(const Node *decl);
+int std_newly_reached(const Ck *c, const Mod *m, TokenSpan t);
 uint32_t body_order(Ck *c, Node ***out);
 void generic_ahead(Ck *c, Sym *fn); // generic.c: is fn made once per type? found, and kept in it
 const Sym *spec_generic(const Spec *sp);
@@ -571,12 +579,40 @@ typedef enum
         VEC_EXTEND(CHECK, (v), (n));                                                               \
         (n) = first;                                                                               \
     } while (0)
+// One of these lists, whatever it is of; and all of them, for who replaces what one body left (again.c).
+typedef struct
+{
+    void **data;
+    uint32_t *len, *cap;
+    size_t elem;
+} AnyList;
+typedef struct
+{
+    AnyList at[AT_LISTS];
+    uint32_t *late; // how many messages wait for the end (they are only of bodies that are never replaced)
+} Lists;
+#define LISTED(v) ((AnyList){(void **)&(v)->data, &(v)->len, &(v)->cap, sizeof(*(v)->data)})
 typedef struct FxLog FxLog;
 const FxLog *fx_take(Ck *c, uint32_t *n);
 void fx_drop(Ck *c);
 uint32_t *fx_number(Ck *c, const FxLog *l);
 void fx_room(Ck *c, uint32_t *n); // n more in each list; n: the place of the first of them
 void fx_put(const Ck *c, const FxLog *l, const uint32_t *num, const uint32_t *at);
+// (again.c) How many things a log has for each list. What the program has of a function's own body: taken out,
+// to be put again. Whether two logs, both joined, leave the same but for where it is written: what was asked
+// of the program after the bodies has then the same answer.
+void fx_counts(const FxLog *l, uint32_t *n);
+uint32_t fx_functions(const FxLog *l); // how many it speaks of
+void fx_lists(Ck *c, Lists *l);
+typedef struct
+{
+    uint8_t flags, panics, own;
+} FxOwn;
+FxOwn fx_own(Ck *c, const Sym *fn);
+void fx_own_clear(Ck *c, const Sym *fn);
+int fx_log_same(const FxLog *a, const uint32_t *anum, const FxLog *b, const uint32_t *bnum);
+void fx_open_again(Ck *c, int closed); // before fx_finish is run again; closed: the graph was, before it
+int fx_is_closed(Ck *c);
 
 // ---- the check
 TypeId check_expr(Ck *c, Node *n);

@@ -146,6 +146,48 @@ void vw_room(Ck *c, uint32_t *n)
     w->link_from = w->links.len;
 }
 
+void vw_counts(const VwLog *l, uint32_t *n)
+{
+    n[AT_LINKS] = l ? l->nlinks : 0, n[AT_FACTS] = l ? l->nfacts : 0, n[AT_ESC] = l ? l->nesc : 0;
+}
+
+void vw_lists(Ck *c, Lists *l)
+{
+    Vw *w = vw_of(c);
+    l->at[AT_LINKS] = LISTED(&w->links);
+    l->at[AT_FACTS] = LISTED(&w->facts);
+    l->at[AT_ESC] = LISTED(&w->esc);
+}
+
+void vw_open_again(Ck *c)
+{
+    Vw *w = vw_of(c);
+    w->mask = w->own = w->st_head = NULL;
+    w->unknown = NULL;
+    w->nfn = 0;
+    memset(&w->st, 0, sizeof w->st);
+}
+
+int vw_log_same(const VwLog *a, const uint32_t *anum, const VwLog *b, const uint32_t *bnum)
+{
+    static const VwLog none;
+    a = a ? a : &none, b = b ? b : &none;
+    int same = a->nlinks == b->nlinks && a->nfacts == b->nfacts && !(a->nesc | b->nesc);
+    for (uint32_t i = 0; same && i < a->nlinks; i++)
+    {
+        const VwLink *x = &a->links[i], *y = &b->links[i];
+        same = anum[x->k.fn] == bnum[y->k.fn] && x->k.param == y->k.param && x->k.to == y->k.to &&
+               x->k.own == y->k.own && x->before == y->before;
+    }
+    for (uint32_t i = 0; same && i < a->nfacts; i++)
+    {
+        const VwFact *x = &a->facts[i], *y = &b->facts[i];
+        same = anum[x->fn] == bnum[y->fn] && x->bit == y->bit && x->to == y->to && x->own == y->own &&
+               x->calls == y->calls;
+    }
+    return same;
+}
+
 void vw_put(const Ck *c, const VwLog *l, const uint32_t *num, const uint32_t *at)
 {
     if (!l)
