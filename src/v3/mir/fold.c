@@ -138,7 +138,7 @@ uint32_t mir_compact(MirFunc *f, const uint8_t *dead)
     return n;
 }
 
-// ---- over the SSA form (docs/v3.md 4j) -----------------------------------------------------------
+// ---- over the SSA form (docs/v3-resultados.md 4j) -----------------------------------------------
 // A register is written once (r0, the result, is the exception: nothing is known of it), and the
 // write comes before every read on every path. So what is known of a register holds everywhere,
 // and nothing is cleared at a join: the facts reach it by the phis. A phi of one value is that

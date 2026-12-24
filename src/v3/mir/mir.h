@@ -89,9 +89,9 @@ typedef struct
     uint32_t nargs;  // registers 1..nargs hold the arguments; the result is register 0
     uint32_t nframe; // bytes of memory the function owns (0: none); register `fp` holds its address
     uint32_t fp;
-    // The SSA form (docs/v3.md 4j): every register is written once, and a `phi` joins values.
-    // phi_ops holds the operands of the phis: at a phi's k, [n, pc, reg, pc, reg, ...], one pair
-    // for each jump or branch (its pc) that takes an edge into the block the phi starts.
+    // The SSA form (docs/v3-resultados.md 4j): every register is written once, and a `phi` joins
+    // values. phi_ops holds the operands of the phis: at a phi's k, [n, pc, reg, pc, reg, ...], one
+    // pair for each jump or branch (its pc) that takes an edge into the block the phi starts.
     int32_t *phi_ops;
     uint32_t nphi_ops;
     uint8_t ssa; // 1: SSA form: every register but r0 (the result) is written once, before it is read

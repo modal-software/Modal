@@ -409,7 +409,8 @@ TypeId resolve_result_union(Ck *c, Mod *home, const Node *tn, Sym *owner, int lo
         if (c->anon_unions.data[i]->tn == tn)
         {
             // v2 (--eager, the oracle) rejects a program that makes this one for two types, which
-            // it accepts without --eager (docs/v3.md, 3n): not a program this stage compares
+            // it accepts without --eager (docs/v3-resultados.md, 3n): not a program this stage
+            // compares
             ck_note_out(c, OUT_TYPEFNS);
         }
     }

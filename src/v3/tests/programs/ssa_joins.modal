@@ -1,4 +1,4 @@
--- ssa_joins: what the SSA form (docs/v3.md 4j) has to get right: a value that meets at a join, a
+-- ssa_joins: what the SSA form (docs/v3-resultados.md 4j) has to get right: a value that meets at a join, a
 -- loop that carries several, a swap, a constant that is the same on every way in, one that is not
 print := import("std").io.print
 -- both arms give the same constant: after the join it is known, and the test below is folded

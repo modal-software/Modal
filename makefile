@@ -91,7 +91,7 @@ tear:
 modal3: $(V3_SRCS) $(V3_HDRS)
 	$(CC) $(V3_CFLAGS) $(V3_SRCS) $(V3_LDFLAGS) -o ./modal3
 
-# v3 experiment X1 (docs/v3.md §4): mir.def read by four consumers. `make v3-x1` builds and runs
+# v3 experiment X1 (docs/v3-resultados.md §6): mir.def read by four consumers. `make v3-x1` builds and runs
 # the check; `make v3-x1 ARGS=--bench` the measurements.
 V3_X1_SRCS = ./src/v3/tests/mir_x1.c $(filter-out ./src/v3/mir/lower.c,$(filter ./src/v3/mir/%,$(V3_SRCS))) ./src/v3/base/region.c \
 	./src/v3/base/vec.c ./src/v3/base/out.c ./src/v3/base/ptime.c ./src/v3/base/blocks.c $(TEAR_SRCS)

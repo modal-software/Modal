@@ -1,5 +1,5 @@
-// mir_x1.c (v3): the first experiment of docs/v3.md §4. Three small MIR programs, written by
-// hand, run through every consumer of defs/mir.def; each must give the same result.
+// mir_x1.c (v3): the first experiment of docs/v3-resultados.md §6. Three small MIR programs,
+// written by hand, run through every consumer of defs/mir.def; each must give the same result.
 //   modal3-mirx1            the checks
 //   modal3-mirx1 --bench    the measurements (best of 5)
 #include "v3/mir/mir.h"
@@ -291,11 +291,10 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
     printf("emit C + gcc -O2 %8.2f ms per function (process start included)\n", (now() - t0) / 1e6);
 }
 
-
-// ---- the SSA form (docs/v3.md 4j): programs written with phis, taken out by mir_ssa_exit ------
-// The result must be the same through the interpreter, the C emission and the stencils, and the
-// length is what the pass promises (the copies a def can be renamed into are not made, a jump to
-// the next instruction is gone).
+// ---- the SSA form (docs/v3-resultados.md 4j): programs written with phis, taken out by
+// mir_ssa_exit ------ The result must be the same through the interpreter, the C emission and the
+// stencils, and the length is what the pass promises (the copies a def can be renamed into are not
+// made, a jump to the next instruction is gone).
 
 static void mir_dump(const MirFunc *f)
 {

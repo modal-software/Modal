@@ -636,7 +636,7 @@ void spec_constant_assert(Ck *c, const Node *call, const Sym *fn); // generic.c
 void ck_note_out_at(Ck *c, uint32_t category, const char *f, int l);
 #define ck_note_out(c, k) ck_note_out_at(c, k, __FILE__, __LINE__)
 
-// ---- facts over the call graph, settled after the last body (effects.c, docs/v3.md 3f)
+// ---- facts over the call graph, settled after the last body (effects.c, docs/v3-resultados.md 3f)
 // What a body does that its callers inherit: a call (and whether the callee's errors and panics go
 // up from it, and whether it grows the stack), the errors it returns, the panics it can raise. The
 // graph is built once, here, and the passes that follow read it: fx_error_set now, and the writes

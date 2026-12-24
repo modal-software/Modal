@@ -1,7 +1,7 @@
-// ssa.c (v3): taking the SSA form out (docs/v3.md 4j). The lowering builds a function in which every
-// register is written once and a `phi` joins the values of a block's predecessors; the interpreter,
-// the C emission and the stencils only know the instructions of the table that are not `phi`. This
-// pass writes the copies instead.
+// ssa.c (v3): taking the SSA form out (docs/v3-resultados.md 4j). The lowering builds a function in
+// which every register is written once and a `phi` joins the values of a block's predecessors; the
+// interpreter, the C emission and the stencils only know the instructions of the table that are not
+// `phi`. This pass writes the copies instead.
 //
 // A phi group is the run of phis that starts a block. Each edge into it is a jump or a branch
 // (the pc the phi names); the phis give one operand per edge, and all the operands of an edge are
