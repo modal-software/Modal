@@ -139,22 +139,35 @@ com 1 operário, 9% dos ciclos com `--run` e 7% com `--emit-c`. O C gerado é o 
 `MODAL3_FACTS=ARQUIVO` escreve o resumo do que a obra de cada função deu, e `src/v3/tests/facts_diff.py` edita
 cada programa do repositório e exige que nada mude sem motivo:
 
-| Edição | Funções, em 223 programas | Mudaram | Sem motivo |
+| Edição | Funções, em 228 programas | Mudaram | Sem motivo |
 |---|---|---|---|
-| uma linha no topo | 1.561 | 4 | 0 |
-| uma função que ninguém chama, no topo | 1.561 | 59 | 0 |
-| a mesma, no fim | 1.561 | 0 | 0 |
+| uma linha no topo | 1.584 | 4 | 0 |
+| uma função que ninguém chama, no topo | 1.584 | 4 | 0 |
+| a mesma, no fim | 1.584 | 0 | 0 |
+| um erro que ninguém devolve, no topo | 1.584 | 4 | 0 |
+| um arquivo com mais um erro, importado primeiro | 1.584 | 4 | 0 |
 
-As 4 têm o próprio lugar num texto do programa (`site`), e a saída delas muda mesmo. As 59 têm no código o número
-de um erro, que vem da ordem em que todos são declarados. Esse número é algo que a obra **leu**, então o passo 6
-o anota (`FnLog.reads_error` já diz quem o lê). Com nome no lugar do número, as 59 deixariam de mudar, mas o
-C de todo programa com erro seria outro.
+As 4 têm o próprio lugar num texto do programa (`site`), e a saída delas muda mesmo.
+
+**Um erro é o seu nome** (decisão do dono, 23/12/2026). O número que o programa carrega vinha da ordem em que os erros são
+declarados: 59 dessas funções mudavam com qualquer coisa escrita acima. Agora ele é um hash do nome e do arquivo onde
+o erro foi escrito, visto da pasta do programa (`sema/module.c`).
+
+- Dois nomes podem dar o mesmo número: em cem mil erros, são 8 pares. Os dois são calculados de novo até cada número ser
+  de um só, antes de checar o primeiro corpo. Nenhum programa sai errado por acaso.
+- O `print(e)` era um teste por erro do programa, em cada função que imprime um. Agora é uma instrução (`err_name`) que
+  procura numa tabela só. Um programa com 200 erros e 2.000 funções que imprimem um: de 171 para 21 ms, da checagem à saída.
+- O número antigo era cortado em 32 bits. Com mais de 256 arquivos, dois erros diferentes eram o mesmo valor, e
+  `if e == bad` tomava o lado errado. A v2 não tem esse defeito.
+- O nome impresso é o mesmo de antes, e dois erros de mesmo nome em arquivos diferentes continuam diferentes.
+
+`tests/error_names.py` cobra isso com 300 arquivos e com cem mil erros num arquivo, na ordem direta e na contrária.
 
 **O que uma obra leu, anotado pela porta (regra 4), no rebaixamento.** Uma obra só recebe algo do resto do
 programa pela porta `typed_*` (`sema/typed.h`), e é a porta que anota o que entregou (`sema/reads.c`). Quem
 escreve a obra não declara nada, então não há como esquecer. Seis leituras passavam por fora e agora passam por
 ela: o corpo de quem é chamado (escreve no parâmetro?), quatro nomes procurados direto no escopo e a linha de um
-`site`. O juiz achou mais duas: o número de um tipo em `typeof(x).id` e a lista de todos os erros em `print(e)`.
+`site`. O juiz achou mais duas: o número de um tipo em `typeof(x).id` e a lista de todos os erros em `print(e)`, que hoje não é mais lida.
 
 Cada declaração lida entra na chave pelo que ela **mostra aos outros**: como está escrita, fora o corpo; os
 tipos; o layout ou o valor; e o que a checagem achou do corpo (o que devolve quando ninguém escreveu, se sempre
@@ -522,14 +535,15 @@ Em 23/12/2026:
   4. nada de compilador dentro do programa entregue;
   5. a memória que a edição troca fica em **blocos**, soltos na linha que os troca;
   6. o juiz cobra também o **trabalho**: uma edição que refaz mais do que o seu limite falha, mesmo que acerte.
+- **Erro identificado pelo nome**: sim, e feito (seção 3). O dono falou só de erros; o número de um tipo fica como está.
 - **Passo 6c**: aprovado como desenhado na seção 7, com o trecho editado no fim do texto na memória, o índice de quem
   perguntou, o grafo por grupos e os números que não andam.
   Feito, menos o índice: ele só serve a edições fora do corpo de uma função, que recomeçam do zero. Ficou como passo 6e.
 
 À espera:
 
-- **Erro e tipo identificados pelo nome**, no lugar do número: muda o que `typeof(x).id` e `print(e)` mostram, então é
-  mudança de linguagem. Claude é a favor.
+- **Tipo identificado pelo nome**, no lugar do número: muda o que `typeof(x).id` mostra. Hoje um programa que lê esse
+  número não pode ser guardado de uma edição para a outra.
 - **Remendo em memória** (passo 7): dois programas com o mesmo texto teriam bytes diferentes na memória, conforme
   as edições. A saída deles é a mesma.
 - **Stencil ou codificação direta.** O texto da compilação convergente põe a codificação direta como regra e o
