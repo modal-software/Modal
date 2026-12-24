@@ -1364,6 +1364,14 @@ A comparação achou dois defeitos, já corrigidos, e três que ficam abertos em
 | `v[cresce(&v)] = 3`, a chamada no índice: as duas versões gravam em memória devolvida | aberto, é regra da linguagem |
 | `stack` do `build.modal` ignorado; o C gerado morre com `clang` quando a pilha acaba (já anotado na 5a) | abertos |
 
+| Teste, com as correções | Resultado |
+|---|---|
+| run_diff | 154 cobertos, 152 iguais, 0 diferentes, 2 sem suporte; tests/programs 53 de 53 |
+| código de máquina contra o C, também com lixo nos registradores | 228 iguais, 0 diferentes |
+| `regs_diff.py` | 1.360 programas sorteados, 0 diferentes |
+| `edit_diff.py`, programas feitos e exemplos | 1.871 edições no lugar, 0 diferentes |
+| ASan e UBSan no compilador, 397 arquivos; ASan no C de `assign_place` | 0 falhas |
+
 **A revisão dessas correções (24/12).** Quatro leitores (Sonnet) tentaram refutar os documentos reescritos e as duas
 correções de código. Dos programas que eles escreveram saíram falhas maiores que as procuradas, quase todas de um mesmo
 tipo: a checagem da v3 aceitava em silêncio um programa errado, numa forma que nenhum exemplo do repositório tinha.
@@ -1381,11 +1389,7 @@ tipo: a checagem da v3 aceitava em silêncio um programa errado, numa forma que 
 | Um argumento errado de uma função que lê o tamanho do array era dito duas vezes | corrigido |
 | O `--check` não avisava que um programa usa o que ele não cobre | corrigido: «checked only in part» |
 | O corpo de um método **dentro** do struct de uma função de tipo não é checado | aberto (`v3.md` §7) |
-
-| Teste, com as correções | Resultado |
-|---|---|
-| run_diff | 154 cobertos, 152 iguais, 0 diferentes, 2 sem suporte; tests/programs 53 de 53 |
-| código de máquina contra o C, também com lixo nos registradores | 228 iguais, 0 diferentes |
-| `regs_diff.py` | 1.360 programas sorteados, 0 diferentes |
-| `edit_diff.py`, programas feitos e exemplos | 1.871 edições no lugar, 0 diferentes |
-| ASan e UBSan no compilador, 397 arquivos; ASan no C de `assign_place` | 0 falhas |
+| Um padrão de um parâmetro de união (`f(v: value = 3)`) era recusado | corrigido |
+| `n := import("./c").N + 1` no topo era recusado | corrigido |
+| `g[0] = s.(text: f)`, com `f` mudando `g` de lugar: a gravação ia para a memória antiga | corrigido |
+| `u64 f(T 0): 1`, padrão num parâmetro de tipo aberto, é recusado | aberto (`v3.md` §12) |
