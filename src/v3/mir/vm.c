@@ -12,6 +12,7 @@
 
 #include "v3/base/region.h"
 
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -109,17 +110,46 @@ static int stop_with(MirVm *vm, MirStop s, uint32_t fn)
 
 enum
 {
-    SINKS_MOST = 4 << 20, // bytes of the C stack that sink_byte may take before "the stack is full"
+    SINKS_FREE = 128 << 10, // bytes of the C stack that sink_byte takes before it asks where the stack ends
+    SINKS_ROOM = 128 << 10, // ... that it leaves for what the interpreter calls
+    SINKS_MOST = 4 << 20,   // ... that it may take of a stack whose end is not known (a task's: 8 MB)
+    SINKS_DEEP = 256 << 20, // ... and of any
 };
+
+// From where down the C stack is full.
+static uintptr_t stack_low(const MirVm *vm)
+{
+#ifdef __linux__
+    pthread_attr_t at;
+    if (!pthread_getattr_np(pthread_self(), &at))
+    {
+        void *low;
+        size_t size;
+        const int known = !pthread_attr_getstack(&at, &low, &size);
+        pthread_attr_destroy(&at);
+        if (known && vm->from - (uintptr_t)low < size)
+        {
+            const uintptr_t most = vm->from - SINKS_DEEP; // (a stack may have no limit)
+            return (uintptr_t)low + SINKS_ROOM > most ? (uintptr_t)low + SINKS_ROOM : most;
+        }
+    }
+#endif
+    return vm->from - SINKS_MOST;
+}
 
 // The put method of the program's `out`, called for each byte (sk_*). What it writes itself comes
 // here again, and it is the only thing that takes more and more of the C stack.
 static int sink_byte(MirVm *vm, uint32_t fn, int64_t out, uint8_t b)
 {
     int64_t a[2] = {out, b}, r;
-    if (vm->from - (uintptr_t)__builtin_frame_address(0) > SINKS_MOST)
+    const uintptr_t here = (uintptr_t)__builtin_frame_address(0);
+    if (vm->from - here > SINKS_FREE)
     {
-        return stop_with(vm, MVM_STACK, fn);
+        vm->low = vm->low ? vm->low : stack_low(vm);
+        if (here < vm->low)
+        {
+            return stop_with(vm, MVM_STACK, fn);
+        }
     }
     return exec(vm, fn, a, 2, &r);
 }
@@ -580,6 +610,6 @@ void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t ma
 
 int mir_vm_run(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int64_t *result)
 {
-    vm->stop = MVM_OK, vm->from = (uintptr_t)__builtin_frame_address(0);
+    vm->stop = MVM_OK, vm->from = (uintptr_t)__builtin_frame_address(0), vm->low = 0;
     return exec(vm, fn, args, nargs, result);
 }

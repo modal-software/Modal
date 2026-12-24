@@ -1,5 +1,5 @@
 -- A put method that writes through the `out` it is of never ends: the stack is full, at its site. Each
--- turn takes more of the machine's stack than of the function's own frame. (v2 stops and says nothing.)
+-- turn takes more of the machine's stack than of the function's own frame. (v2's C backend stops and says nothing.)
 print := import("std").io.print
 out: struct {
     u64 n,

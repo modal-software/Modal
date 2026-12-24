@@ -1,0 +1,58 @@
+-- The place of an assignment is found again when the value's call moves the array it is in: also
+-- when the place itself holds a reference, is in a slice, or takes many indexes to say.
+print := import("std").io.print
+vec := import("std").vec
+
+node: struct { *u64 p, u64 n }
+u64 one = 1
+u64 two = 2
+
+grow(xs: *vec(u64)): u64 {
+  vec(u64) between = {}
+  between.push(1)
+  for i: 1..5000 { xs.push(i) }
+  return 9
+}
+
+grow_nodes(xs: *vec(node)): *u64 {
+  vec(u64) between = {}
+  between.push(1)
+  for i: 1..5000 { xs.push(node{ p: &one, n: i }) }
+  return &two
+}
+
+next(k: *u64): u64 {
+  *k = *k + 1
+  return *k
+}
+
+deep: struct { [2]u64 at }
+deeper: struct { [2]deep at }
+deepest: struct { [2]deeper at }
+
+main(): u8 {
+  vec(node) ns = {}
+  ns.push(node{ p: &one, n: 0 })
+  ns[0].p = grow_nodes(&ns) -- what the place held, a reference, is not read
+  print(*ns[0].p, ns.len)
+
+  vec(u64) v = {}
+  v.push(1)
+  v.push(2)
+  v.push(3)
+  v[1..][0] = grow(&v)
+  print(v[0], v[1], v.len)
+  v[..2][1] = grow(&v)
+  print(v[0], v[1], v.len)
+  v[1..][1..][0] = grow(&v)
+  print(v[0], v[1], v[2], v.len)
+
+  u64 k = 0
+  v[next(&k)] = grow(&v) -- the index is computed once
+  print(k, v[1], v.len)
+
+  deepest d = {}
+  d.at[1].at[0].at[1] = grow(&v)
+  print(d.at[1].at[0].at[1], d.at[0].at[0].at[1], v.len)
+  return 0
+}

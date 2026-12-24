@@ -217,6 +217,7 @@ typedef struct
     void *frames;
     uint32_t frames_cap;
     uintptr_t from; // where the C stack was when the run began (vm.c, sink_byte)
+    uintptr_t low;  // from where down it is full (0: not asked yet)
 } MirVm;
 
 void mir_vm_init(MirVm *vm, const MirProgram *p, uint64_t max_steps, uint32_t max_depth,

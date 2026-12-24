@@ -2087,7 +2087,8 @@ static int is_literal_init(Lw *w, const Node *init)
     {
         return 1; // zero
     }
-    if (init->kind == AST_NumberLit || init->kind == AST_StringLit)
+    if (init->kind == AST_NumberLit || init->kind == AST_StringLit ||
+        (init->kind == AST_StructLit && init->aux == 3))
     {
         return 1;
     }
@@ -3963,13 +3964,47 @@ typedef struct Held
     int moves; // the array is found through memory that a call can write
 } Held;
 
-static void held_add(Lw *w, Held *h, const Node *n)
+static void held_add(Held *h, const Node *n)
 {
-    if (h->n == HELD_MOST)
+    if (h->n < HELD_MOST)
     {
-        unsupported(w, "assigning to a place with this many indexes, from a call");
+        h->part[h->n] = (HeldPart){n, {0}, 0};
     }
-    h->part[h->n++] = (HeldPart){n, {0}, 0};
+    h->n++; // (too many matter only when the place moves)
+}
+
+static void held_in(Lw *w, Held *h, const Node *n);
+
+// `xs[i]`, `xs[a..]` and `xs[..b]`: what xs holds, then the index. The array moves when its address
+// and its length are not a local's.
+static void held_index(Lw *w, Held *h, const Node *n)
+{
+    const Node *base = n->Index.target;
+    const Sym *body = typed_body(w->t, n);
+    TypeId t = typed_type(w->t, base);
+    if (body)
+    {
+        int idx = typed_field_index(w->t, body->owner, body);
+        t = idx < 0 ? T_NONE : typed_field_type(w->t, body->owner, (uint32_t)idx);
+    }
+    const int ref = type_kind(w->ts, t) == T_PTR;
+    t = ref ? (TypeId)type_ref(w->ts, t) : t;
+    while (base->kind == AST_ParenGroup)
+    {
+        base = base->ParenGroup.expr;
+    }
+    h->moves |= is_slice(w, t) && (body || ref || base->kind != AST_Ident || !var_find(w, base->tok));
+    held_in(w, h, n->Index.target);
+    held_add(h, n->Index.index);
+}
+
+static void held_selector(Lw *w, Held *h, const Node *n)
+{
+    const Sym *ref = typed_ref(w->t, n);
+    if (!ref || ref->kind != SYM_CONST || ref->owner) // (not `util.counter`)
+    {
+        held_in(w, h, n->Selector.target);
+    }
 }
 
 // The parts that are computed once of `n`, where a place starts, from the left.
@@ -3977,7 +4012,7 @@ static void held_in(Lw *w, Held *h, const Node *n)
 {
     if (type_kind(w->ts, typed_type(w->t, n)) == T_PTR)
     {
-        held_add(w, h, n); // (the place is what it refers to, whatever is done to it after)
+        held_add(h, n); // (the place is what it refers to, whatever is done to it after)
         return;
     }
     switch (n->kind)
@@ -3988,45 +4023,37 @@ static void held_in(Lw *w, Held *h, const Node *n)
         held_in(w, h, n->ParenGroup.expr);
         return;
     case AST_Selector:
-    {
-        const Sym *ref = typed_ref(w->t, n);
-        if (!ref || ref->kind != SYM_CONST || ref->owner) // (not `util.counter`)
-        {
-            held_in(w, h, n->Selector.target);
-        }
+        held_selector(w, h, n);
         return;
-    }
     case AST_Index:
-        if (!(n->aux & (INDEX_FROM | INDEX_TO)))
-        {
-            const Node *base = n->Index.target;
-            const Sym *body = typed_body(w->t, n);
-            TypeId t = typed_type(w->t, base);
-            if (body)
-            {
-                int idx = typed_field_index(w->t, body->owner, body);
-                t = idx < 0 ? T_NONE : typed_field_type(w->t, body->owner, (uint32_t)idx);
-            }
-            const int ref = type_kind(w->ts, t) == T_PTR;
-            t = ref ? (TypeId)type_ref(w->ts, t) : t;
-            while (base->kind == AST_ParenGroup)
-            {
-                base = base->ParenGroup.expr;
-            }
-            h->moves |= is_slice(w, t) &&
-                        (body || ref || base->kind != AST_Ident || !var_find(w, base->tok));
-            held_in(w, h, n->Index.target);
-            held_add(w, h, n->Index.index);
-            return;
-        }
-        break;
+        held_index(w, h, n);
+        return;
     case AST_UnaryOp:
-        held_add(w, h, tok_kind(w, n->tok) == TOK_STAR ? n->UnaryOp.operand : n);
+        held_add(h, tok_kind(w, n->tok) == TOK_STAR ? n->UnaryOp.operand : n);
         return;
     default:
-        break;
+        held_add(h, n); // (a call, a match: its value)
+        return;
     }
-    held_add(w, h, n); // (a call, a match: its value)
+}
+
+// The parts of the place itself, which is written and not read: what it held does not matter, not
+// even a reference.
+static void held_place(Lw *w, Held *h, const Node *n)
+{
+    while (n->kind == AST_ParenGroup)
+    {
+        n = n->ParenGroup.expr;
+    }
+    if (n->kind == AST_Selector)
+    {
+        held_selector(w, h, n);
+    }
+    else if (n->kind == AST_Index)
+    {
+        held_index(w, h, n);
+    }
+    // (a name, or `*p`: nothing in it moves)
 }
 
 static unsigned calls_visit(const Node *n, unsigned depth, void *ctx)
@@ -5350,7 +5377,11 @@ static void lower_assign(Lw *w, const Node *n)
     ast_walk(n->Assign.value, calls_visit, &calls);
     if (calls.found)
     {
-        held_in(w, &held, target);
+        held_place(w, &held, target);
+    }
+    if (held.moves && held.n > HELD_MOST)
+    {
+        unsupported(w, "assigning to a place with this many indexes, from a call");
     }
     w->f.held = held.moves ? &held : NULL;
     Place p = lower_place(w, target);
