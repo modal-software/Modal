@@ -59,3 +59,18 @@ mudança) ao lado de `modal3`. `circle.modal` é o controle: ali só o modo J ac
 | Checar em 1, 2 e 4 processos (`reached`) | 247, 138 e 123 ms; em CPU, 203 ms contra cerca de 62 por processo |
 | Resolver todos os fatos (`reached`, 54.002 funções) | 44 ms em um núcleo |
 | Achar o que mudou num arquivo (`o-que-mudou.c`, `reached`, 54.003 declarações) | 1,40 ms com 1 operário, 0,50 com 4 |
+
+# A travessia: `weave.patch`
+
+24/12/2026. Cada corpo é checado, rebaixado e virado código de máquina de uma vez, pelo mesmo operário; o que só o
+programa inteiro sabe fica como lacuna. O desenho, as medidas e o que falta decidir estão em
+[docs/v3.md](../../docs/v3.md) §16. O patch aplica sobre `0520e1c`, e o padrão da v3 não muda com ele.
+
+```
+git archive 0520e1c | tar -x -C DIR && cd DIR && patch -p1 < weave.patch && make v3
+MODAL3_WEAVE=1 ./modal3 --run X.modal         # a travessia
+MODAL3_WEAVE=stages ./modal3 --run X.modal    # as mesmas peças, etapa por etapa
+bash src/v3/tests/weave_diff.sh               # os mesmos bytes, com 1, 2 e 4 operários e ordem sorteada
+```
+
+`weave_diff.sh` nos 397 programas que o repositório tinha: 228 com código, 0 diferentes.

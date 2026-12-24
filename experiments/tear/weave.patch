@@ -1,0 +1,1622 @@
+diff --git a/src/v3/base/region.c b/src/v3/base/region.c
+index ac012ba..0d01449 100644
+--- a/src/v3/base/region.c
++++ b/src/v3/base/region.c
+@@ -1,6 +1,7 @@
+ // region.c (v3): see region.h.
+ #include "v3/base/region.h"
+ 
++#include <stdatomic.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -13,13 +14,17 @@
+ _Thread_local Region regions[REGION__COUNT];
+ 
+ // A thread's regions are reserved at once, by one mmap, the first time it needs any.
+-// The first HEAD bytes of each region use small pages only: with transparent huge pages "always",
+-// the first write would zero a whole 2 MB page (about 0.1 ms) for a file that needs a few KB.
+-// Past HEAD the kernel's default stays, so a big file still gets huge pages (fewer page faults).
++// The first HEAD bytes of each region of the first thread use small pages only: a file that needs a
++// few KB must not pay for 2 MB of zeros (about 0.1 ms). The others start when there is work for
++// many, and theirs ask for huge pages from the first byte, as the first thread's do past HEAD: a
++// page fault for each 4 KB, with every worker in the same address space, is most of what they would
++// do there.
+ #define REGION_HEAD ((size_t)2 << 20)
+ 
+ static void regions_reserve(void)
+ {
++    static _Atomic int others; // (0: this is the thread the program started with)
++    const size_t head = atomic_fetch_or(&others, 1) ? 0 : REGION_HEAD;
+     size_t total = REGION_RESERVE * REGION__COUNT;
+     char *p = mmap(NULL, total + REGION_HEAD, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+@@ -29,13 +34,19 @@ static void regions_reserve(void)
+         exit(70);
+     }
+     p = (char *)(((uintptr_t)p + REGION_HEAD - 1) & ~(uintptr_t)(REGION_HEAD - 1));
++#ifdef MADV_NOHUGEPAGE
++    madvise(p, total, head ? MADV_NOHUGEPAGE : MADV_HUGEPAGE);
++#endif
+     for (int i = 0; i < REGION__COUNT; i++)
+     {
+         regions[i].base = p + (size_t)i * REGION_RESERVE;
+         regions[i].reserved = REGION_RESERVE;
+         regions[i].used = 0;
+-#ifdef MADV_NOHUGEPAGE
+-        madvise(regions[i].base, REGION_HEAD, MADV_NOHUGEPAGE);
++#ifdef MADV_HUGEPAGE
++        if (head)
++        {
++            madvise(regions[i].base + head, REGION_RESERVE - head, MADV_HUGEPAGE);
++        }
+ #endif
+     }
+ }
+@@ -87,6 +98,9 @@ void region_slices(Region *r, size_t elem)
+         fprintf(stderr, "modal: cannot reserve %zu bytes of address space\n", slice_size * REGION_SLICES);
+         exit(70);
+     }
++#ifdef MADV_HUGEPAGE
++    madvise(p, slice_size * REGION_SLICES, MADV_HUGEPAGE);
++#endif
+     region_base(r); // (its set is reserved)
+     region_slice(r, p, 0);
+ }
+diff --git a/src/v3/main.c b/src/v3/main.c
+index 47754e3..c89ea23 100644
+--- a/src/v3/main.c
++++ b/src/v3/main.c
+@@ -30,7 +30,7 @@ static const char *read_file(const char *path, size_t *len)
+ // mod.modal. NULL: there is none, and only what the compiler itself provides is there.
+ static const char *std_folder(const char *argv0)
+ {
+-    static char dir[PATH_MAX];
++    static char dir[PATH_MAX + 8];
+     const char *env = getenv("MODAL_STD");
+     if (env && *env)
+     {
+@@ -38,7 +38,7 @@ static const char *std_folder(const char *argv0)
+     }
+     else
+     {
+-        char exe[PATH_MAX - 8];
++        char exe[PATH_MAX]; // (what realpath asks for: with _FORTIFY_SOURCE less stops the program)
+         if (!realpath(argv0, exe))
+         {
+             return NULL;
+@@ -51,7 +51,7 @@ static const char *std_folder(const char *argv0)
+         *slash = 0;
+         snprintf(dir, sizeof(dir), "%s/std", exe);
+     }
+-    char probe[PATH_MAX + 16];
++    char probe[PATH_MAX + 32];
+     snprintf(probe, sizeof(probe), "%s/mod.modal", dir);
+     return access(probe, R_OK) == 0 ? dir : NULL;
+ }
+@@ -169,6 +169,10 @@ static int emit_and_run(Ck *checked, Make how, int fold, int stats)
+     }
+     MirCutStats cs = {0};
+     int result = 0;
++    if (how == RUN_NATIVE && weaving && !weave_run(&result, &prog))
++    {
++        return result & 255;
++    }
+     if (how == RUN_NATIVE && !mir_cut_run(&prog, tear, &result, &cs))
+     {
+         if (stats)
+@@ -375,6 +379,7 @@ int main(int argc, char **argv)
+         }
+         uint32_t out = 0;
+         Ck *checked = NULL;
++        weave_asked = mode == RUN && !by_c && getenv("MODAL3_WEAVE") ? fold + 1 : 0;
+         if (mode != RESOLVE && !ms.errors)
+         {
+             check_set(&ms, &out, mode == SIG && !diag_count() ? 1 : mode == AUDIT ? 2 : 0, tear_start(), &checked);
+diff --git a/src/v3/mir/cut.c b/src/v3/mir/cut.c
+index e69feb6..70303da 100644
+--- a/src/v3/mir/cut.c
++++ b/src/v3/mir/cut.c
+@@ -189,6 +189,41 @@ static int64_t help_trap(Run *r, int64_t a, int64_t nd, int64_t k, int64_t *next
+     exit(1);
+ }
+ 
++static const MirPiece *woven; // (of a program that was woven: its functions have no MIR any more)
++
++static int recurs_woven(uint32_t nfuncs, uint32_t g)
++{
++    uint8_t *seen = calloc(nfuncs, 1);
++    uint32_t *todo = malloc(nfuncs * sizeof(uint32_t)), n = 0;
++    int found = 0;
++    if (seen && todo)
++    {
++        seen[g] = 1;
++        todo[n++] = g;
++    }
++    while (n && !found)
++    {
++        const MirPiece *f = &woven[todo[--n]];
++        for (uint32_t h = 0; h < f->nholes && !found; h++)
++        {
++            const Hole *x = &f->holes[h];
++            if (x->kind > HOLE_FN)
++            {
++                continue;
++            }
++            found = x->k == g && x->kind != HOLE_TAIL;
++            if (!seen[x->k])
++            {
++                seen[x->k] = 1;
++                todo[n++] = x->k;
++            }
++        }
++    }
++    free(seen);
++    free(todo);
++    return found;
++}
++
+ // Is g called, and not by a tail call, by what it leads to? (These are the functions that check the
+ // stack in the other backends.) Asked only when the stack is full.
+ static int recurs(const MirProgram *p, uint32_t g)
+@@ -283,7 +318,17 @@ static int64_t help_stack(Run *r, int64_t a, int64_t b, int64_t k, int64_t *next
+             continue;
+         }
+         last = lo;
+-        if (recurs(p, lo))
++        if (woven && recurs_woven(p->nfuncs, lo))
++        {
++            for (uint32_t h = 0; h < woven[lo].nholes; h++)
++            {
++                if (woven[lo].holes[h].kind == HOLE_STACK)
++                {
++                    return help_trap(r, a, b, woven[lo].holes[h].k, next);
++                }
++            }
++        }
++        if (!woven && recurs(p, lo))
+         {
+             const MirFunc *f = &p->funcs[lo];
+             for (uint32_t pc = 0; pc < f->len; pc++)
+@@ -620,7 +665,11 @@ static uint8_t *pages(size_t n)
+ #ifdef MAP_NORESERVE
+     flags |= MAP_NORESERVE; // (the stacks: a page is given when touched)
+ #endif
+-    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, flags, -1, 0);
++    static uintptr_t next = 0x100000000000; // (to compare the code of two runs: the same places)
++    static int fixed = -1;
++    fixed = fixed < 0 ? getenv("MODAL3_CUT_DUMP") != NULL : fixed;
++    uint8_t *p = mmap(fixed ? (void *)next : NULL, n, PROT_READ | PROT_WRITE, flags, -1, 0);
++    next += (n + (1 << 21)) & ~(uintptr_t)((1 << 21) - 1);
+     if (p == MAP_FAILED)
+     {
+         no_memory();
+@@ -829,6 +878,149 @@ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats
+     return 0;
+ }
+ 
++// ---- weaving ------------------------------------------------------------------------------------
++//
++// Where the program's data, variables and stack are is known before any function is: they are
++// address space, and a page is given when it is touched. So the code of a function can be made as
++// soon as the function is lowered, and the program is put together from the pieces.
++
++enum
++{
++    WEAVE_ROOM = 1 << 30,
++};
++static Cut *weave;
++static uint8_t *weave_text;
++
++int mir_piece_start(void)
++{
++    static Run run;
++    run = (Run){.bss = pages(WEAVE_ROOM), .data = pages(WEAVE_ROOM)};
++    weave = aligned_alloc(TEAR_LINE, (sizeof(Cut) + TEAR_LINE - 1) & ~(size_t)(TEAR_LINE - 1));
++    if (!weave)
++    {
++        no_memory();
++    }
++    *weave = (Cut){.run = &run};
++    const size_t returns = 4 * (size_t)DEEP + 4 * (size_t)WEAVE_ROOM;
++    weave->stack = (int64_t *)(void *)pages((size_t)DEEP + WEAVE_ROOM + (1 << 16));
++    weave->calls_end = pages(returns) + returns;
++    for (uint32_t op = 0; op < MIR__COUNT; op++)
++    {
++        memcpy(&weave->help[op], &helps[op], sizeof(weave->help[op]));
++    }
++    weave->with = (X64Program){.run = &run,
++                               .boundary = offsetof(Run, boundary),
++                               .keep = offsetof(Run, keep),
++                               .limit = address(weave->stack) + DEEP,
++                               .data = address(run.data),
++                               .bss = address(run.bss),
++                               .help = weave->help,
++                               .poison = getenv("MODAL3_CUT_POISON") != NULL,
++                               .open = 1};
++    return 1;
++}
++
++int mir_piece_make(uint32_t worker, const MirFunc *f, uint32_t fn, MirPiece *out)
++{
++    X64 *m = &weave->own[worker].x;
++    if (!x64_make(m, &weave->with, f, fn))
++    {
++        return 0;
++    }
++    out->size = (uint32_t)m->len;
++    out->nholes = m->nholes;
++    Hole *holes =
++        region_alloc(&regions[REGION_EMIT], m->nholes * sizeof(Hole) + m->len, _Alignof(Hole));
++    if (m->nholes)
++    {
++        memcpy(holes, m->holes, m->nholes * sizeof(Hole));
++    }
++    out->holes = holes;
++    out->code = memcpy(holes + m->nholes, m->code, m->len);
++    out->frame = (uint32_t)x64_frame_most(f);
++    return 1;
++}
++
++uint8_t *mir_piece_text(size_t size)
++{
++    weave_text = pages(whole_pages(size));
++#ifdef MADV_HUGEPAGE
++    if (size > ((size_t)64 << 20) + ((size_t)4 << 20))
++    {
++        madvise(weave_text, whole_pages(size), MADV_HUGEPAGE);
++    }
++#endif
++    return weave_text;
++}
++
++PiecePlaces mir_piece_places(void)
++{
++    return (PiecePlaces){.data = weave->run->data, .bss = weave->run->bss};
++}
++
++void mir_piece_fill(const PiecePlaces *p, uint32_t i, const MirPiece *x)
++{
++    uint8_t *to = p->text + p->at[i];
++    memcpy(to, x->code, x->size);
++    memset(to + x->size, 0xcc, -x->size & 15u);
++    for (uint32_t h = 0; h < x->nholes; h++)
++    {
++        const Hole *o = &x->holes[h];
++        uint8_t *at = to + o->at;
++        if (o->kind >= HOLE_TEXT)
++        {
++            uint64_t v =
++                address((o->kind == HOLE_TEXT ? p->data : p->bss) + o->k) + (uint64_t)o->past;
++            memcpy(at, &v, 8);
++            continue;
++        }
++        uint32_t v =
++            o->kind <= HOLE_TAIL ? (uint32_t)(p->at[o->k] - (uint64_t)(at + 4 - p->text)) : o->k;
++        memcpy(at, &v, 4);
++    }
++}
++
++int mir_piece_run(const MirProgram *p, const MirPiece *pieces, const PiecePlaces *at, size_t len,
++                  int *status)
++{
++    Cut *c = weave;
++    uint64_t once = 0;
++    for (uint32_t i = 0; i < p->nfuncs; i++)
++    {
++        once += pieces[i].frame;
++    }
++    if (once > WEAVE_ROOM || p->data_len > WEAVE_ROOM || p->bss_len > WEAVE_ROOM || len > INT32_MAX)
++    {
++        return 1;
++    }
++    woven = pieces;
++    c->prog = c->run->prog = p;
++    c->run->at = grow(NULL, (p->nfuncs + 1) * sizeof(void *));
++    for (uint32_t i = 0; i < p->nfuncs; i++)
++    {
++        c->run->at[i] = at->text + at->at[i];
++    }
++    if (p->data_init)
++    {
++        memcpy(c->run->data, p->data, p->data_init);
++    }
++    c->text = at->text, c->len = len;
++    const char *dump = getenv("MODAL3_CUT_DUMP");
++    FILE *f = dump ? fopen(dump, "wb") : NULL;
++    if (f)
++    {
++        fwrite(c->text, 1, len, f);
++        fclose(f);
++    }
++    c->code = (Region){.base = (char *)at->text, .used = len, .reserved = whole_pages(len)};
++    if (cut_go(c, status))
++    {
++        return 1;
++    }
++    ptime_mark("the program");
++    return 0;
++}
++
+ // ---- a program kept open ------------------------------------------------------------------------
+ 
+ MirCut *mir_cut_open(const MirProgram *p, Tear *tear)
+diff --git a/src/v3/mir/lower.c b/src/v3/mir/lower.c
+index 111dc60..59a7f7a 100644
+--- a/src/v3/mir/lower.c
++++ b/src/v3/mir/lower.c
+@@ -277,6 +277,7 @@ struct Reached
+     uint8_t walked; // (0: what stopped the walk of its body is in log.why)
+     FnLog log;
+     MirFunc mf;
++    MirPiece piece; // (weaving) its code; mf has none then
+     Reads *reads; // what its job read of the rest of the program (NULL: nobody asked)
+     Own *own;     // (NULL: it was lowered with the whole program, and is in its memory)
+     uint8_t asked; // it is to be lowered again
+@@ -295,6 +296,7 @@ typedef struct
+     Sym **syms;
+     struct Lowered *kept; // the program is kept open
+     int again; // ... and some of its functions are lowered again: `more`, after the first
++    struct Weave *weave;
+     Reached **more;
+     uint32_t nmore;
+     Lw *own[TEAR_MAX_WORKERS]; // (each worker makes its own, in its own memory)
+@@ -311,6 +313,10 @@ struct Lw
+     VEC(uint32_t) fix;
+     jmp_buf bail;
+     const char *why;
++    int jobs_weave; // the code of a function goes on to machine code, and its MIR is not kept
++    int weaves;     // (the check is not over: what it says of the whole program is not there yet)
++    int literal;    // a function literal is written in the body
++    uint32_t made;  // records this worker made for functions it was the first to meet
+     // A job lowers a program of one function: these are that function and what it calls. The whole
+     // program's are in `jobs`; the compiler's own run (lower_comptime) has them here.
+     VEC(Sym *) fns;
+@@ -1047,6 +1053,10 @@ static MirMsg site_text(const Lw *w, uint32_t tok, const char *what)
+ static int64_t type_number(Lw *w, TypeId t)
+ {
+     w->reads_type = 1;
++    if (w->weaves)
++    {
++        unsupported(w, "the number of a type");
++    }
+     return typed_type_number(w->t, t);
+ }
+ 
+@@ -1315,6 +1325,21 @@ static Var *var_find(Lw *w, uint32_t tok)
+     return NULL;
+ }
+ 
++// The variable a name is: the check has found it, and says which by the token that declares it.
++static Var *var_of(Lw *w, const Node *n)
++{
++    uint32_t tok = typed_local(w->t, n);
++    for (int i = tok ? (int)w->f.vars.len - 1 : -1; i >= 0; i--)
++    {
++        Var *v = &w->f.vars.data[i];
++        if (v->tok == tok - 1 && !v->passed)
++        {
++            return v;
++        }
++    }
++    return var_find(w, n->tok);
++}
++
+ // The value here of what a literal captures: what this function was given to pass on, or (where the
+ // literal is written) the local of that name.
+ static Var *var_hidden(Lw *w, const TypedHidden *h)
+@@ -1474,6 +1499,22 @@ static Val string_val(Lw *w, const Node *n)
+ 
+ // ---- the functions the program holds ------------------------------------------------------------
+ 
++struct Weave
++{
++    LowerJobs *jobs;
++    Lw *w;
++    PiecePlaces at;
++    size_t len;
++    MirPiece *pieces;
++    struct WeaveOwn // what a worker writes at each body: on lines of its own
++    {
++        _Alignas(2 * TEAR_LINE)
++            uint32_t round; // that own[worker] is of: a fork of the check is made for each
++        uint32_t woven, made;
++        VEC(Reached *) met; // the functions it was the first to name
++    } of[TEAR_MAX_WORKERS];
++};
++
+ static uint32_t fn_slot(const Lw *w, const Sym *s)
+ {
+     uint32_t h = (uint32_t)(((uint64_t)(uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull >> 32) & (w->fhcap - 1);
+@@ -1494,6 +1535,25 @@ static _Atomic(Reached *) *bucket_of(const LowerJobs *j, const Sym *s)
+ // run). Two workers may ask for the same function, and the exchange lets one of them make it.
+ static Reached *reached(const LowerJobs *j, Region *prog, Sym *s, int *fresh)
+ {
++    if (j->weave) // (the symbol is in this core's cache: who asks has just read it)
++    {
++        void *was = atomic_load_explicit(&s->woven, memory_order_acquire);
++        *fresh = 0;
++        if (was)
++        {
++            return was;
++        }
++        Reached *f = REGION_ZNEW(prog, Reached, 1);
++        f->sym = s;
++        f->id = UINT32_MAX;
++        if (atomic_compare_exchange_strong_explicit(&s->woven, &was, f, memory_order_release,
++                                                    memory_order_acquire))
++        {
++            *fresh = 1;
++            return f;
++        }
++        return was;
++    }
+     _Atomic(Reached *) *at = bucket_of(j, s);
+     Reached *first = atomic_load_explicit(at, memory_order_acquire), *seen = NULL, *made = NULL;
+     for (*fresh = 0;;)
+@@ -1524,6 +1584,10 @@ static Reached *reached(const LowerJobs *j, Region *prog, Sym *s, int *fresh)
+ 
+ static Reached *reached_by(const LowerJobs *j, const Sym *s)
+ {
++    if (j->weave)
++    {
++        return atomic_load_explicit(&((Sym *)s)->woven, memory_order_relaxed);
++    }
+     Reached *f = atomic_load_explicit(bucket_of(j, s), memory_order_relaxed);
+     while (f && f->sym != s)
+     {
+@@ -1943,6 +2007,15 @@ static void called(ReachCtx *rc, Sym *s)
+         int fresh;
+         Reached *f = reached(rc->jobs, prog_of(rc->w), s, &fresh);
+         VEC_PUSH(LOWER, &rc->calls, (Called){.fn = f});
++        if (!rc->g) // (weaving: its own body leads to it)
++        {
++            if (fresh)
++            {
++                rc->w->made++;
++                VEC_PUSH(PROG, &rc->jobs->weave->of[rc->worker].met, f);
++            }
++            return;
++        }
+         rc->fresh[rc->nfresh] = f;
+         rc->nfresh += (uint32_t)fresh;
+         if (rc->nfresh == FRESH)
+@@ -1957,6 +2030,7 @@ static unsigned reach_visit(const Node *n, unsigned depth, void *ctx)
+     (void)depth;
+     ReachCtx *rc = ctx;
+     Lw *w = rc->w;
++    w->literal |= n->kind == AST_FnLit;
+     if (n->kind == AST_Define && is_word(w, n->tok, "out"))
+     {
+         Sym *put = out_put_method(w, typed_type(w->t, n));
+@@ -2131,7 +2205,9 @@ static int global_literal(Lw *w, Sym *s, Val *out)
+     }
+     TypeId t = typed_value_type(w->t, s);
+     TypedConst k;
+-    if (is_scalar(w, t) && type_kind(w->ts, t) != T_PTR && typed_const(w->t, s, &k) && !k.bytes)
++    // (weaving: it may be still to compute; then it is read where the program keeps it)
++    if (!w->jobs_weave && is_scalar(w, t) && type_kind(w->ts, t) != T_PTR &&
++        typed_const(w->t, s, &k) && !k.bytes)
+     {
+         *out = konst_val(w, k.number, t); // the compiler computed it
+         return 1;
+@@ -2254,7 +2330,7 @@ static Val lower_ident(Lw *w, const Node *n, TypeId want)
+             return place_load(w, open_place(w, n, f));
+         }
+     }
+-    Var *v = var_find(w, n->tok);
++    Var *v = var_of(w, n);
+     if (v)
+     {
+         return var_value(w, v);
+@@ -2533,7 +2609,7 @@ static Place lower_place(Lw *w, const Node *n)
+                 return open_place(w, n, f); // writing it writes that side
+             }
+         }
+-        Var *v = var_find(w, n->tok);
++        Var *v = var_of(w, n);
+         if (v)
+         {
+             return v->mem ? place_mem(v->reg, 0, v->type) : place_reg(v->reg, v->type);
+@@ -2595,6 +2671,13 @@ static Val zero_value(Lw *w, TypeId t)
+     return (Val){t, slot, 1};
+ }
+ 
++// Does a call of fn come back, whatever is in what it reaches? Woven, a body asks before the others
++// are checked, and "no" is right for all: what follows is ready for a stop that never comes.
++static int comes_back(const Lw *w, const Sym *fn)
++{
++    return !w->jobs_weave && typed_fn_returns(w->t, fn);
++}
++
+ // May what a branch of a fork computes stop or fail? (An answer of "no" is exact, "yes" may not be.)
+ typedef struct
+ {
+@@ -2611,8 +2694,9 @@ static unsigned may_stop_visit(const Node *n, unsigned depth, void *ctx)
+     case AST_Call:
+     {
+         Callee c = callee_of(m->w, n);
+-        m->found |= c.kind == CALL_FN ? !typed_fn_returns(m->w->t, c.fn) || typed_fn_fails(c.fn)
+-                                      : c.kind != CALL_CONVERT && c.kind != CALL_PRINT && c.kind != CALL_WRITE;
++        m->found |= c.kind == CALL_FN
++                        ? !comes_back(m->w, c.fn) || typed_fn_fails(c.fn)
++                        : c.kind != CALL_CONVERT && c.kind != CALL_PRINT && c.kind != CALL_WRITE;
+         break;
+     }
+     case AST_BinOp:
+@@ -3577,7 +3661,7 @@ static Val lower_call_fn(Lw *w, const Node *written, Callee c, TypeId want)
+     }
+     int guarded = w->f.guard == written;
+     // in a branch of a fork: a stop below ends the branch, and is kept
+-    int kept = !guarded && w->f.branch && !typed_fn_returns(w->t, fn);
++    int kept = !guarded && w->f.branch && !comes_back(w, fn);
+     uint32_t stopped = 0;
+     int free_args = !guarded; // nothing given points into this function's frame
+     uint32_t args[64], n = 0, block = 0, gslot = 0;
+@@ -5636,8 +5720,7 @@ static MirFunc materialize(Lw *w)
+ 
+ static void *prog_alloc(void *ctx, size_t n)
+ {
+-    (void)ctx;
+-    return region_alloc(PROG, n, _Alignof(MirInst));
++    return region_alloc(((Lw *)ctx)->jobs_weave ? LOWER : PROG, n, _Alignof(MirInst));
+ }
+ 
+ // The end of the body: the stops it made, then the label every return jumps to.
+@@ -5664,7 +5747,7 @@ static MirFunc finish(Lw *w)
+         mir_fold(&mf);
+         mir_dce(&mf);
+     }
+-    mir_ssa_exit(&mf, prog_alloc, NULL);
++    mir_ssa_exit(&mf, prog_alloc, w);
+     if (w->fold & 2)
+     {
+         mir_dce(&mf); // (the copies leave the defs they copy from unread, when they were consts)
+@@ -5936,6 +6019,7 @@ static void worker_begin(LowerJobs *j, uint32_t worker)
+     w->fold = j->w->fold;
+     w->fork_text = j->w->fork_text;
+     w->local = 1;
++    w->jobs_weave = j->weave != NULL;
+ }
+ 
+ // A function that is lowered again is made in memory of its own; what is of the whole program is
+@@ -6015,7 +6099,7 @@ static void function_walk(ReachCtx *rc, Reached *f)
+     region_release(LOWER, top);
+ }
+ 
+-static void function_lower(Lw *w, Reached *f)
++static void function_lower(Lw *w, Reached *f, uint32_t worker)
+ {
+     FnLog *log = &f->log;
+     RegionMark top = region_mark(LOWER);
+@@ -6034,6 +6118,14 @@ static void function_lower(Lw *w, Reached *f)
+         fn_add(w, f->calls[k].fn->sym);
+     }
+     f->mf = lower_function(w, f->sym);
++    if (w->jobs_weave)
++    {
++        if (!mir_piece_make(worker, &f->mf, 0, &f->piece))
++        {
++            unsupported(w, "an instruction the machine code does not cover");
++        }
++        f->mf.code = NULL, f->mf.len = 0;
++    }
+     for (uint32_t pc = 0; pc < f->mf.len; pc++) // (while the code is in this core's cache)
+     {
+         const MirInst *in = &f->mf.code[pc];
+@@ -6088,6 +6180,10 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n,
+     memcpy(batch, job, n * sizeof(*batch));
+     for (uint32_t i = 0; i < n; i++)
+     {
++        if (batch[i]->piece.code) // (woven)
++        {
++            continue;
++        }
+         own_begin(j, batch[i]);
+         own_enter(w, batch[i], &mine);
+         function_walk(&rc, batch[i]);
+@@ -6106,10 +6202,10 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n,
+     }
+     for (uint32_t i = 0; i < n; i++)
+     {
+-        if (batch[i]->walked)
++        if (batch[i]->walked && !batch[i]->piece.code)
+         {
+             own_enter(w, batch[i], &mine);
+-            function_lower(w, batch[i]);
++            function_lower(w, batch[i], worker);
+             own_leave(w, batch[i], &mine);
+         }
+     }
+@@ -6120,6 +6216,39 @@ static void functions_job(TearGrow *g, void *ctx, void *const *job, uint32_t n,
+     }
+ }
+ 
++Weave *weaving;
++int weave_asked;
++
++// The holes of a piece: every place in the log becomes one in the program, and goes into the code.
++static void weave_place(LowerJobs *j, uint32_t i, const Reached *f)
++{
++    const FnLog *log = &f->log;
++    j->weave->pieces[i] = f->piece;
++    for (uint32_t h = 0; h < f->piece.nholes; h++)
++    {
++        Hole *o = &f->piece.holes[h];
++        switch ((HoleKind)o->kind)
++        {
++        case HOLE_CALL:
++        case HOLE_TAIL:
++        case HOLE_FN:
++            o->k = o->k ? f->calls[o->k - 1].id : i;
++            break;
++        case HOLE_MSG:
++        case HOLE_STACK:
++            o->k += log->msg0;
++            break;
++        case HOLE_TEXT:
++            o->k = log->texts[o->k - 1].off;
++            break;
++        case HOLE_VAR:
++            o->k = log->vars[o->k].off;
++            break;
++        }
++    }
++    mir_piece_fill(&j->weave->at, i, &f->piece);
++}
++
+ // The second round: every name of a log becomes its place in the program.
+ static void place_job(void *ctx, uint32_t i, uint32_t worker)
+ {
+@@ -6129,6 +6258,10 @@ static void place_job(void *ctx, uint32_t i, uint32_t worker)
+     const FnLog *log = &f->log;
+     j->funcs[i] = f->mf;
+     j->syms[i] = f->sym;
++    if (j->weave)
++    {
++        weave_place(j, i, f);
++    }
+     if (log->nmsgs)
+     {
+         for (uint32_t k = 0; k < log->nmsgs; k++)
+@@ -6320,20 +6453,32 @@ static uint32_t calls_number(LowerJobs *j, Reached *f, uint32_t n)
+ // The functions `first` leads to, each lowered by a job, then the union of what they add to the
+ // program. Their numbers are those one worker would give, walking from the first and numbering what
+ // each one calls in the order it is met. Returns how many they are.
++static int weave_is_whole(Weave *v, const Reached *start);
+ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
+ {
+     int fresh;
+     Reached *start = reached(jobs, PROG, first, &fresh);
+     TearGrowStats st;
+-    typed_freeze(2);
+-    tear_grow(tear, start, BATCH, BATCH, functions_job, jobs, &st);
+-    typed_freeze(0);
++    if (jobs->weave && weave_is_whole(jobs->weave, start))
++    {
++        st = (TearGrowStats){0};
++    }
++    else
++    {
++        typed_freeze(2);
++        tear_grow(tear, start, BATCH, BATCH, functions_job, jobs, &st);
++        typed_freeze(0);
++    }
+     ptime_mark("lower: functions");
+     uint32_t n = 1, nmsgs = 0, ncalls = 0, all = 0;
+     for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+     {
+         all += jobs->own[i] ? jobs->own[i]->done : 0;
++        all += jobs->weave ? jobs->weave->of[i].made : 0;
+     }
++    all += jobs->weave != NULL;
++    Weave *v = jobs->weave;
++    uint64_t *places = v ? v->at.at = REGION_NEW(PROG, uint64_t, all + 2) : NULL;
+     const char *why = NULL;
+     jobs->order = TABLE(jobs, order, Reached *, all);
+     jobs->order[0] = start;
+@@ -6348,6 +6493,11 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
+         }
+         why = why ? why : log->why;
+         n = calls_number(jobs, f, n);
++        if (v)
++        {
++            places[i] = v->len;
++            v->len += (f->piece.size + 15) & ~(size_t)15;
++        }
+         log->msg0 = nmsgs, log->call0 = ncalls;
+         nmsgs += log->nmsgs, ncalls += f->ncalls;
+         w->insts += log->insts;
+@@ -6379,6 +6529,14 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
+     {
+         TABLE(jobs, calls, CallOf, ncalls);
+     }
++    if (v)
++    {
++        places[n] = v->len;
++        v->pieces = REGION_NEW(PROG, MirPiece, n + 1);
++        const PiecePlaces at = mir_piece_places();
++        v->at.data = at.data, v->at.bss = at.bss;
++        v->at.text = mir_piece_text(v->len + ((size_t)64 << 20)); // (and the init function)
++    }
+     tear_run(tear, n, 256, place_job, jobs);
+     if (jobs->facts)
+     {
+@@ -6607,6 +6765,125 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
+     return 0;
+ }
+ 
++static void buckets_make(LowerJobs *jobs, uint32_t nsyms)
++{
++    for (jobs->mask = 63; jobs->mask < nsyms; jobs->mask = 2 * jobs->mask + 1)
++    {
++    }
++    jobs->bucket = REGION_ZNEW(PROG, _Atomic(Reached *), jobs->mask + 1);
++}
++
++Weave *weave_open(const Typed *t, int fold)
++{
++    if (!mir_piece_start())
++    {
++        return NULL;
++    }
++    Weave *v = REGION_ZNEW(PROG, Weave, 1);
++    v->jobs = REGION_ZNEW(PROG, LowerJobs, 1);
++    v->jobs->weave = v;
++    v->jobs->w = v->w = REGION_ZNEW(PROG, Lw, 1);
++    v->w->fold = fold;
++    v->w->fork_text = typed_fork_message(t);
++    return v;
++}
++
++int weave_body(Weave *v, Typed *t, uint32_t worker, Sym *fn, uint32_t round)
++{
++    LowerJobs *j = v->jobs;
++    if (v->of[worker].round != round || !j->own[worker])
++    {
++        Lw *w = j->own[worker] = REGION_ZNEW(PROG, Lw, 1);
++        w->t = t;
++        w->ts = typed_types(t);
++        w->ms = typed_set(t);
++        w->fold = v->w->fold;
++        w->fork_text = v->w->fork_text;
++        w->local = 1;
++        w->jobs_weave = w->weaves = 1;
++        v->of[worker].round = round;
++    }
++    Lw *w = j->own[worker];
++    int fresh;
++    Reached *f = reached(j, PROG, fn, &fresh);
++    v->of[worker].made += (uint32_t)fresh;
++    if (fresh)
++    {
++        VEC_PUSH(PROG, &v->of[worker].met, f);
++    }
++    ReachCtx rc = {.w = w, .jobs = j, .worker = worker};
++    w->literal = 0, w->made = 0;
++    function_walk(&rc, f);
++    v->of[worker].made += w->made;
++    if (f->walked && !w->literal)
++    {
++        function_lower(w, f, worker);
++    }
++    if (!f->piece.code)
++    {
++        f->walked = 0, f->ncalls = 0, f->calls = NULL;
++        f->log = (FnLog){0};
++        f->mf = (MirFunc){0};
++        return 0;
++    }
++    v->of[worker].woven++;
++    return 1;
++}
++
++// Was every function that was met woven? Those that were not are lowered now, as they always were.
++static int weave_is_whole(Weave *v, const Reached *start)
++{
++    LowerJobs *j = v->jobs;
++    uint32_t woven = 0, made = 0;
++    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
++    {
++        woven += v->of[i].woven, made += v->of[i].made;
++        j->own[i] = NULL; // (what they know of the check is from before the union)
++    }
++    ptime_mark("weave: done?");
++    if (getenv("MODAL3_JOBS_STATS"))
++    {
++        fprintf(stderr, "weave: %u woven of %u met\n", woven, made);
++    }
++    if (woven == made && start->piece.code)
++    {
++        return 1;
++    }
++    VEC(Reached *) more = {0};
++    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
++    {
++        for (uint32_t k = 0; k < v->of[i].met.len; k++)
++        {
++            Reached *f = v->of[i].met.data[k];
++            if (!f->piece.code && f != start)
++            {
++                VEC_PUSH(PROG, &more, f);
++            }
++        }
++    }
++    j->more = more.data, j->nmore = more.len;
++    return 0;
++}
++
++int weave_run(int *status, MirProgram *prog)
++{
++    Weave *v = weaving;
++    if (prog->init != UINT32_MAX) // (made as one piece, with the numbers the program has)
++    {
++        uint32_t i = prog->init;
++        MirPiece *x = &v->pieces[i];
++        *x = (MirPiece){0};
++        if (!mir_piece_make(0, &prog->funcs[i], i, x))
++        {
++            return 1;
++        }
++        v->at.at[i] = v->len;
++        v->len += (x->size + 15) & ~(size_t)15;
++        mir_piece_fill(&v->at, i, x);
++    }
++    return mir_piece_run(prog, v->pieces, &v->at, v->len, status);
++}
++
+ static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *tear, MirProgram *out,
+                       LowerStats *stats, const char **why)
+ {
+@@ -6634,10 +6911,10 @@ static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *te
+     {
+         nsyms += mod_at(w->ms, i)->r.syms.len;
+     }
+-    for (jobs->mask = 63; jobs->mask < nsyms; jobs->mask = 2 * jobs->mask + 1)
++    if (!jobs->weave)
+     {
++        buckets_make(jobs, nsyms);
+     }
+-    jobs->bucket = REGION_ZNEW(PROG, _Atomic(Reached *), jobs->mask + 1);
+     uint32_t reached = lower_all(w, main_fn, jobs, tear), n = reached, init = UINT32_MAX;
+     if (lower_init(w, entry, &jobs->funcs[n]))
+     {
+@@ -6663,6 +6940,10 @@ static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *te
+ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats,
+                   const char **why)
+ {
++    if (weaving)
++    {
++        return lower_into(weaving->w, weaving->jobs, t, fold, tear, out, stats, why);
++    }
+     return lower_into(REGION_ZNEW(PROG, Lw, 1), REGION_ZNEW(PROG, LowerJobs, 1), t, fold, tear, out,
+                       stats, why);
+ }
+diff --git a/src/v3/mir/lower.h b/src/v3/mir/lower.h
+index 9bd33ad..146118b 100644
+--- a/src/v3/mir/lower.h
++++ b/src/v3/mir/lower.h
+@@ -25,6 +25,17 @@ typedef struct
+ // The functions are jobs of `tear`; the program is the same with any number of workers.
+ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why);
+ 
++// ---- weaving: a body checked is lowered and made into machine code at once, by the same worker,
++// while all that is known of it is in the core's cache. What it asks that only the whole program
++// answers is a hole of its code; when a hole cannot say it, the body is left for lower_program.
++typedef struct Weave Weave;
++Weave *weave_open(const Typed *t, int fold); // before the bodies are checked
++// fn was checked by the fork `t` is of. 1: it is woven, and nothing of its nodes is asked again.
++int weave_body(Weave *v, Typed *t, uint32_t worker, Sym *fn, uint32_t round);
++extern int weave_asked;                       // 1 + the fold (0: it is not)
++extern Weave *weaving;                        // (NULL: the program goes stage by stage)
++int weave_run(int *status, MirProgram *prog); // after lower_program
++
+ // The same, of a program that is kept open (serve.c): what an edit changes in it is lowered again,
+ // and takes the place of what was there. NULL: *why.
+ typedef struct Lowered Lowered;
+diff --git a/src/v3/mir/mir.h b/src/v3/mir/mir.h
+index fe77668..b564d40 100644
+--- a/src/v3/mir/mir.h
++++ b/src/v3/mir/mir.h
+@@ -227,6 +227,61 @@ typedef struct
+ } MirCutStats;
+ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats);
+ 
++// ---- weaving: the machine code of a function, made when nothing but the function is known -------
++//
++// What only the whole program knows (a place, a number) is a hole: where in the code it goes, and
++// whose it is. The kind says how it is filled, and nothing else asks.
++typedef enum
++{
++    HOLE_CALL,  // the 32-bit distance to a function
++    HOLE_TAIL,  // ... of a tail call
++    HOLE_FN,    // the 32-bit number of a function (a sink's)
++    HOLE_MSG,   // the 32-bit number of a message
++    HOLE_STACK, // ... of the function's own, "the stack is full"
++    HOLE_TEXT,  // the 64-bit address of a text
++    HOLE_VAR,   // the 64-bit address of a module variable
++} HoleKind;
++
++typedef struct
++{
++    uint32_t at;   // in the code of the function
++    uint32_t kind; // HoleKind
++    uint32_t k;   // whose: a place in the function's own log, and once it is numbered the program's
++    int32_t past; // (an address) how far into it
++} Hole;
++
++// The address of a text or of a variable while it has none: a number that no other one of the
++// function is (its first byte is the mark), with whose it is and how far into it. What the
++// machine code adds to it stays in it.
++static inline uint64_t mir_open_address(uint32_t mark, int is_var, int64_t k)
++{
++    return (uint64_t)(mark + (uint32_t)is_var) << 56 | (uint64_t)k << 32 | 1u << 31;
++}
++
++typedef struct
++{
++    const uint8_t *code;
++    Hole *holes;
++    uint32_t size, nholes;
++    uint32_t frame;
++} MirPiece;
++
++int mir_piece_start(void); // 0: this machine is not covered
++int mir_piece_make(uint32_t worker, const MirFunc *f, uint32_t fn,
++                   MirPiece *out); // 0: something in it is not. fn: the number it calls itself by
++typedef struct
++{
++    uint8_t *text; // where the program is to be
++    uint64_t *at;  // by number, where each function is in it
++    const uint8_t *data;
++    uint8_t *bss;
++} PiecePlaces;
++uint8_t *mir_piece_text(size_t size);
++void mir_piece_fill(const PiecePlaces *p, uint32_t i, const MirPiece *x);
++int mir_piece_run(const MirProgram *p, const MirPiece *pieces, const PiecePlaces *at, size_t len,
++                  int *status);
++PiecePlaces mir_piece_places(void);
++
+ // The same, of a program that is kept open (serve.c) and changes: p is the same one, as it is each
+ // time.
+ typedef struct MirCut MirCut;
+diff --git a/src/v3/mir/regs.c b/src/v3/mir/regs.c
+index 3e8a0d8..e587f1e 100644
+--- a/src/v3/mir/regs.c
++++ b/src/v3/mir/regs.c
+@@ -73,10 +73,10 @@ static void settle(Regs *r, const RegMachine *m, const MirInst *i)
+         d->kind = VAL_NUMBER, d->k = i->k;
+         break;
+     case MIR_data:
+-        d->kind = VAL_NUMBER, d->k = (int64_t)(m->data + (uint64_t)i->k);
++        d->kind = VAL_NUMBER, d->k = (int64_t)regs_address(m, 0, i->k);
+         break;
+     case MIR_bss:
+-        d->kind = VAL_NUMBER, d->k = (int64_t)(m->bss + (uint64_t)i->k);
++        d->kind = VAL_NUMBER, d->k = (int64_t)regs_address(m, 1, i->k);
+         break;
+     case MIR_move:
+         d->kind = a->kind, d->k = a->k;
+diff --git a/src/v3/mir/regs.h b/src/v3/mir/regs.h
+index a6e733a..10fda63 100644
+--- a/src/v3/mir/regs.h
++++ b/src/v3/mir/regs.h
+@@ -104,7 +104,14 @@ typedef struct
+     uint8_t order[REG_MANY], turn[REG_MANY]; // turn: where in the order each one is
+     uint32_t n, saved;
+     uint64_t data, bss;
++    uint32_t mark; // 0: they are there. Or they have no place yet (mir_open_address)
+ } RegMachine;
++static inline uint64_t regs_address(const RegMachine *m, int is_var, int64_t k)
++{
++    return m->mark && (is_var || k) // (an empty text has no place)
++               ? mir_open_address(m->mark, is_var, k)
++               : (is_var ? m->bss : m->data) + (uint64_t)k;
++}
+ 
+ void regs_plan(Regs *r, const RegMachine *m, const MirFunc *f);
+ void regs_end(Regs *r);
+diff --git a/src/v3/mir/x64.c b/src/v3/mir/x64.c
+index 5d5f5a2..e1b1dff 100644
+--- a/src/v3/mir/x64.c
++++ b/src/v3/mir/x64.c
+@@ -231,9 +231,36 @@ static void shift(X64 *m, int digit, int r, int by)
+     }
+ }
+ 
++static void hole(X64 *m, HoleKind kind, int64_t k, int32_t past)
++{
++    if (m->nholes == m->holes_cap)
++    {
++        m->holes_cap = m->holes_cap ? 2 * m->holes_cap : 64;
++        m->holes = realloc(m->holes, m->holes_cap * sizeof(Hole));
++        if (!m->holes)
++        {
++            no_memory();
++        }
++    }
++    m->holes[m->nholes++] = (Hole){(uint32_t)m->len, kind, (uint32_t)k, past};
++}
++
++static int is_open(const X64 *m, uint64_t v)
++{
++    return m->mark && (v >> 56 == m->mark || v >> 56 == m->mark + 1);
++}
++
+ static void number(X64 *m, int r, uint64_t v) // (it may change the flags)
+ {
+-    if (!v)
++    if (is_open(m, v))
++    {
++        byte(m, r >= R8 ? 0x49 : 0x48);
++        byte(m, 0xb8 | (r & 7));
++        hole(m, v >> 56 == m->mark ? HOLE_TEXT : HOLE_VAR, v >> 32 & 0xffffff,
++             (int32_t)((uint32_t)v - (1u << 31)));
++        put64(m, 0);
++    }
++    else if (!v)
+     {
+         ins(m, 0, OP_XOR, r, in_reg(r));
+     }
+@@ -524,7 +551,7 @@ static void sum(X64 *m, const MirInst *i, int d)
+ static void difference(X64 *m, const MirInst *i, int d)
+ {
+     int64_t k;
+-    if (number_of(m, i->b, &k))
++    if (number_of(m, i->b, &k) && !is_open(m, (uint64_t)k))
+     {
+         add_number(m, d, i->a, (int64_t)(0 - (uint64_t)k));
+         return;
+@@ -896,6 +923,42 @@ static void poison(X64 *m)
+     }
+ }
+ 
++// rcx = k, which may be a number that only the program gives.
++static void help_number(X64 *m, const MirInst *i)
++{
++    HoleKind kind;
++    switch ((MirOp)i->op)
++    {
++    case MIR_stack:
++        kind = HOLE_STACK;
++        break;
++    case MIR_trap:
++    case MIR_trap_str:
++    case MIR_hold:
++    case MIR_hold_str:
++        kind = HOLE_MSG;
++        break;
++    case MIR_sk_ch:
++    case MIR_sk_uint:
++    case MIR_sk_int:
++    case MIR_sk_bool:
++    case MIR_sk_str:
++        kind = HOLE_FN;
++        break;
++    default:
++        number(m, RCX, (uint64_t)i->k);
++        return;
++    }
++    if (!m->p->open)
++    {
++        number(m, RCX, (uint64_t)i->k);
++        return;
++    }
++    byte(m, 0xb8 | RCX);
++    hole(m, kind, i->k, 0);
++    put32(m, 0);
++}
++
+ // help(run, a, b, k, where the frame ends), and what it gives in d when the instruction has one.
+ // pairs: in the place of b, when it is not negative.
+ static void help(X64 *m, const MirInst *i, int64_t pairs)
+@@ -915,7 +978,7 @@ static void help(X64 *m, const MirInst *i, int64_t pairs)
+     }
+     if (info->role[3] != MIR_ROLE_N)
+     {
+-        number(m, RCX, (uint64_t)i->k);
++        help_number(m, i);
+     }
+     ins(m, WIDE, OP_LEA, R8, at_reg(RDI, m->size));
+     move(m, RAX, RSP);
+@@ -970,6 +1033,10 @@ static int by_stencil(X64 *m, const MirInst *i, uint32_t nargs)
+ static void open_call(X64 *m, int op, uint32_t fn)
+ {
+     byte(m, op); // (rel32: filled when every function has its place)
++    if (m->p->open)
++    {
++        hole(m, op == 0xe9 ? HOLE_TAIL : HOLE_CALL, fn, 0);
++    }
+     m->calls[m->ncalls++] = (X64Call){(uint32_t)m->len, fn};
+     put32(m, 0);
+ }
+@@ -1241,11 +1308,30 @@ size_t x64_frame_most(const MirFunc *f)
+ void x64_end(X64 *m)
+ {
+     free(m->code), free(m->calls), free(m->jumps), free(m->label), free(m->turned), free(m->moved);
+-    free(m->in), free(m->is_target);
++    free(m->in), free(m->is_target), free(m->holes);
+     regs_end(&m->regs);
+     *m = (X64){0};
+ }
+ 
++// A first byte that no number of the function has (even: the next one is not there either).
++static uint32_t mark_of(const MirFunc *f)
++{
++    uint8_t has[128] = {0};
++    for (uint32_t pc = 0; pc < f->len; pc++)
++    {
++        if (f->code[pc].op == MIR_const)
++        {
++            has[(uint64_t)f->code[pc].k >> 57] = 1;
++        }
++    }
++    uint32_t n = 0x2e;
++    while (n && has[n])
++    {
++        n--;
++    }
++    return 2 * n; // (0: there is none)
++}
++
+ int x64_make(X64 *m, const X64Program *p, const MirFunc *given, uint32_t fn)
+ {
+     make_room(m, given);
+@@ -1254,11 +1340,16 @@ int x64_make(X64 *m, const X64Program *p, const MirFunc *given, uint32_t fn)
+     Regs *r = &m->regs;
+     RegMachine here = machine;
+     here.data = p->data, here.bss = p->bss;
++    here.mark = m->mark = p->open ? mark_of(f) : 0;
++    if (p->open && !m->mark)
++    {
++        return 0;
++    }
+     regs_plan(r, &here, f);
+     m->f = f, m->p = p;
+     m->memory = ((int64_t)r->nslots * 8 + 15) & ~(int64_t)15;
+     m->size = m->memory + (((int64_t)f->nframe + 15) & ~(int64_t)15);
+-    m->len = m->ncalls = m->njumps = m->cold_at = 0;
++    m->len = m->ncalls = m->njumps = m->nholes = m->cold_at = 0;
+     if (m->size > INT32_MAX / 2)
+     {
+         return 0;
+@@ -1289,7 +1380,7 @@ int x64_make(X64 *m, const X64Program *p, const MirFunc *given, uint32_t fn)
+             break;
+         case MIR_data:
+         case MIR_bss:
+-            number(m, d, (i->op == MIR_data ? p->data : p->bss) + (uint64_t)i->k);
++            number(m, d, regs_address(&here, i->op == MIR_bss, i->k));
+             break;
+         case MIR_move:
+             value_to(m, d, i->a);
+diff --git a/src/v3/mir/x64.h b/src/v3/mir/x64.h
+index 3bdea70..c63a410 100644
+--- a/src/v3/mir/x64.h
++++ b/src/v3/mir/x64.h
+@@ -20,6 +20,7 @@ typedef struct
+     uint64_t data, bss;
+     const uint64_t *help; // by instruction: the function that does what the code itself does not
+     int poison;           // every call is followed by a wrong value in every register (a check)
++    int open;             // nothing but the function is known: what the program says is a hole
+ } X64Program;
+ 
+ typedef struct
+@@ -39,6 +40,8 @@ typedef struct
+     size_t len, cap;
+     X64Call *calls;
+     uint32_t ncalls;
++    Hole *holes; // (open) all it does not know, its calls among them
++    uint32_t nholes, holes_cap, mark;
+     int64_t size; // of its frame
+     // while it is made:
+     const MirFunc *f;
+diff --git a/src/v3/sema/bodies.h b/src/v3/sema/bodies.h
+index 6b4962a..b6fe662 100644
+--- a/src/v3/sema/bodies.h
++++ b/src/v3/sema/bodies.h
+@@ -32,6 +32,8 @@ struct BodyWork
+     VEC(Written) written;
+     Sym *result; // `(k: u64): k * limit`: its result's type is known once it is checked
+     TypeId result_type;
++    VEC(Sym *) fns; // whose bodies this one is
++    Typed *typed;   // (weaving) the door of this fork
+ };
+ 
+ typedef struct
+@@ -67,6 +69,7 @@ typedef struct
+     Sym *in;            // the struct it is a member of, when it is a body by itself (NULL: a declaration of the file)
+     uint32_t turn;      // among the functions whose result nobody wrote (0: it is not one)
+     uint8_t implicit_self;
++    uint8_t woven;      // (weaving) main may lead to it: it goes on to machine code
+     uint8_t alone;      // (of a program kept open) what it left is not apart: it cannot be replaced
+     uint32_t types0, syms0; // how many the program had when it was checked: from there on they are its own
+     Checked *checked;   // what it read and gave (NULL: nobody asks)
+diff --git a/src/v3/sema/check.c b/src/v3/sema/check.c
+index 2e75c6e..47787ff 100644
+--- a/src/v3/sema/check.c
++++ b/src/v3/sema/check.c
+@@ -338,6 +338,7 @@ NameKind find_name(Ck *c, uint32_t tok, Sym **sym, TypeId *type)
+             fnlit_read_outer(c, tok, li); // a capture: the literal reads a local around it
+         }
+         *type = c->locals.data[li].type;
++        c->found_at = (uint32_t)li;
+         return NAME_LOCAL;
+     }
+     if ((s[0] == 't' && ck_tok_is(m, tok, "true")) || (s[0] == 'f' && ck_tok_is(m, tok, "false")))
+@@ -1786,7 +1787,11 @@ static TypeId check_ident(Ck *c, Node *n, int types_too)
+     NameKind kind = find_name(c, n->tok, &sym, &type);
+     if (kind == NAME_LOCAL)
+     {
+-        Local *l = &c->locals.data[local_find(c, n->tok)];
++        Local *l = &c->locals.data[c->found_at];
++        if (!c->literal && !l->side) // (who reads this node next is not to look for the name again)
++        {
++            ck_info(c, n, 1)->value = 1 + (int64_t)l->tok;
++        }
+         if (l->moved && !c->mv_target)
+         {
+             mv_used(c, n, l);
+@@ -3118,6 +3123,10 @@ void check_callable(Ck *c, Node *decl, Sym *owner, Sym *sym)
+     c->fn_base = c->locals.len;
+     c->owner = owner;
+     c->fn = sym;
++    if (c->job && sym && !literal)
++    {
++        VEC_PUSH(CHECK, &c->job->fns, sym);
++    }
+     if (literal)
+     {
+         fnlit_enter(c, sym);
+diff --git a/src/v3/sema/check_int.h b/src/v3/sema/check_int.h
+index f14054d..cd8789b 100644
+--- a/src/v3/sema/check_int.h
++++ b/src/v3/sema/check_int.h
+@@ -239,6 +239,7 @@ struct Ck
+     // the values the compiler computed (comptime.c)
+     struct CtStore *ct;
+     // domain configuration read once per module
++    uint32_t found_at; // the local that find_name found
+     uint32_t depth;
+     Tear *tear;           // who runs the jobs
+     struct Bodies *bodies; // the rounds of bodies (jobs.c)
+diff --git a/src/v3/sema/jobs.c b/src/v3/sema/jobs.c
+index 6241c27..e82fff9 100644
+--- a/src/v3/sema/jobs.c
++++ b/src/v3/sema/jobs.c
+@@ -14,6 +14,7 @@
+ #include "v3/sema/bodies.h"
+ 
+ #include "v3/base/ptime.h"
++#include "v3/mir/lower.h"
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -175,7 +176,7 @@ static void body_drop(Ck *c)
+     f->spec_at = c->spec_at, f->spec_cap = c->spec_cap, f->spec_used = c->spec_used;
+     *c = *f;
+     c->ms->uses.len = 0;
+-    w->placed.len = w->beside.len = w->written.len = 0;
++    w->placed.len = w->beside.len = w->written.len = w->fns.len = 0;
+     w->result = NULL;
+ }
+ 
+@@ -291,6 +292,62 @@ void checks_say(Ck *c)
+     }
+ }
+ 
++static unsigned calls_visit(const Node *n, unsigned depth, void *ctx)
++{
++    (void)depth;
++    *(int *)ctx |= n->kind == AST_Call;
++    return 0;
++}
++static int calls_any(const Node *d)
++{
++    int any = 0;
++    ast_walk(d, calls_visit, &any);
++    return any;
++}
++static uint32_t weave_round;
++static int weave_now;   // (not MODAL3_WEAVE=stages: the same pieces, made stage by stage)
++static int weave_frees; // nothing the compiler runs asks for the nodes of a body again
++
++// The body is checked, and what is known of it is in this core's cache: it is lowered, and made
++// into machine code, now. What the program knew before the round, and what this body found, is all
++// it may read: one that made something of the whole program (a type, a function for a type) waits.
++static void body_weave(Ck *c, BodyLog *l, RegionMark infos, uint32_t worker)
++{
++    struct BodyWork *w = c->job;
++    if (!w->fns.len || l->nspecs || l->ngenerics || l->nbeside || l->ndone || l->result ||
++        (l->lists >> AT_ARENAS & 1))
++    {
++        return;
++    }
++    if (!w->typed)
++    {
++        w->typed = typed_open(c);
++        w->fresh.job = c->job;
++    }
++    jmp_buf kept;
++    memcpy(&kept, &w->give_up, sizeof kept);
++    volatile uint32_t done = 0;
++    if (!setjmp(w->give_up))
++    {
++        c->ms->frozen = 1;
++        for (uint32_t i = 0; i < w->fns.len; i++)
++        {
++            done += (uint32_t)weave_body(weaving, w->typed, worker, w->fns.data[i], weave_round);
++        }
++    }
++    c->ms->frozen = 2;
++    memcpy(&w->give_up, &kept, sizeof kept);
++    if (weave_frees && done == w->fns.len) // what was known of its nodes is of no more use
++    {
++        for (uint32_t k = 0; k < w->placed.len; k++)
++        {
++            c->node_at[w->placed.data[k]] = 0;
++        }
++        l->info_end = l->info_at;
++        region_release(&regions[REGION_INFO], infos);
++    }
++}
++
+ int body_try(Bodies *j, Body *b, uint32_t worker)
+ {
+     Ck *c = worker_ck(j, worker);
+@@ -346,10 +403,137 @@ int body_try(Bodies *j, Body *b, uint32_t worker)
+     l->relays = (uint8_t)c->relays_pending;
+     l->info_at = info_at, l->info_end = info_next(j);
+     b->log = l;
++    if (weaving && b->woven && weave_now)
++    {
++        body_weave(c, l, infos, worker);
++    }
+     body_drop(c);
+     return 1;
+ }
+ 
++// ---- who is worth weaving: the names that main leads to -----------------------------------------
++//
++// Which bodies, and not in what order: they are woven in the order of the text, where the next one
++// is already on its way to the cache. A name that is called, or given to somebody, leads to every
++// body of that name, in any file: more than what main reaches, never relied on (what was left out
++// and is reached is lowered later).
++typedef struct
++{
++    uint32_t hash, body; // body: 1 + the first of the name (0: free)
++} NameAt;
++typedef struct
++{
++    Body *body;
++    uint32_t n;
++    struct Leads
++    {
++        const uint32_t *names;
++        uint32_t n, name, same; // same: 1 + the one before it that has its name
++        uint8_t woven;
++    } *leads;
++} NameReach;
++
++static uint32_t leads_of(const Unit *u, const Token *t, const Token *end, uint32_t *names,
++                         uint32_t most)
++{
++    uint32_t n = 0;
++    for (; t < end; t++) // (one more is there: the end of the file is a token)
++    {
++        // (called; or given to somebody who calls it)
++        const uint8_t next = t[1].kind;
++        if (t->kind == TOK_IDENTIFIER &&
++            (next == TOK_LPAREN || next == TOK_COMMA || next == TOK_RPAREN || next == TOK_RBRACE) &&
++            n++ < most)
++        {
++            names[n - 1] = (uint32_t)sym_hash(u->src + t->start, t->len, 0);
++        }
++    }
++    return n;
++}
++
++static void leads_job(void *ctx, uint32_t i, uint32_t worker)
++{
++    (void)worker;
++    NameReach *r = ctx;
++    const Body *b = &r->body[i];
++    const Unit *u = &b->m->unit;
++    const Token *t = &u->toks[b->decl->tok + 1],
++                *end = &u->toks[b->decl->next ? b->decl->next->tok : u->ntoks - 1];
++    const Token *own = &u->toks[b->decl->tok];
++    // (a struct's methods: woven when they are, as before)
++    r->leads[i].woven = b->decl->kind == AST_StructDecl;
++    r->leads[i].name = (uint32_t)sym_hash(u->src + own->start, own->len, 0), r->leads[i].same = 0;
++    uint32_t few[256], n = leads_of(u, t, end, few, 256);
++    uint32_t *names = n ? REGION_NEW(&regions[REGION_LOWER], uint32_t, n) : NULL;
++    if (n > 256)
++    {
++        leads_of(u, t, end, names, n);
++    }
++    else if (n)
++    {
++        memcpy(names, few, n * sizeof(uint32_t));
++    }
++    r->leads[i].names = names, r->leads[i].n = n;
++}
++
++static void bodies_reached(Ck *c, Body *list, uint32_t n)
++{
++    RegionMark mark = region_mark(&regions[REGION_LOWER]);
++    uint32_t mask = 255;
++    while (mask < 3 * n)
++    {
++        mask = 2 * mask + 1;
++    }
++    NameReach r = {list, n, REGION_NEW(&regions[REGION_LOWER], struct Leads, n + 1)};
++    tear_run(c->tear, n, 256, leads_job, &r);
++    NameAt *tab = REGION_ZNEW(&regions[REGION_LOWER], NameAt, mask + 1);
++    uint32_t *todo = REGION_NEW(&regions[REGION_LOWER], uint32_t, n + 1), ntodo = 0;
++    for (uint32_t i = 0; i < n; i++)
++    {
++        struct Leads *l = &r.leads[i];
++        if (l->woven)
++        {
++            continue;
++        }
++        uint32_t s = l->name & mask;
++        while (tab[s].body && tab[s].hash != l->name)
++        {
++            s = (s + 1) & mask;
++        }
++        l->same = tab[s].body;
++        tab[s] = (NameAt){l->name, i + 1};
++    }
++    uint32_t first = (uint32_t)sym_hash("main", 4, 0);
++    ptime_mark("weave: leads");
++    for (uint32_t i = UINT32_MAX;;)
++    {
++        const uint32_t *names = i == UINT32_MAX ? &first : r.leads[i].names;
++        for (uint32_t k = 0, many = i == UINT32_MAX ? 1 : r.leads[i].n; k < many; k++)
++        {
++            uint32_t s = names[k] & mask;
++            while (tab[s].body && tab[s].hash != names[k])
++            {
++                s = (s + 1) & mask;
++            }
++            for (uint32_t b = tab[s].body; b && !r.leads[b - 1].woven; b = r.leads[b - 1].same)
++            {
++                r.leads[b - 1].woven = 1;
++                todo[ntodo++] = b - 1;
++            }
++        }
++        if (!ntodo)
++        {
++            break;
++        }
++        i = todo[--ntodo];
++    }
++    for (uint32_t i = 0; i < n; i++)
++    {
++        list[i].woven = r.leads[i].woven;
++    }
++    region_release(&regions[REGION_LOWER], mark);
++}
++
+ static void body_job(void *ctx, uint32_t i, uint32_t worker)
+ {
+     Bodies *j = ctx;
+@@ -489,6 +673,7 @@ static void bodies_round(Bodies *j, Body *body, uint32_t n)
+     {
+         body_numbers(c, &body[i]);
+     }
++    weave_round++;
+     freeze(2);
+     tear_run(c->tear, n, 16, body_job, j);
+     freeze(0);
+@@ -717,11 +902,16 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
+     Region *table = &regions[REGION_EMIT];
+     Bodies *j = bodies_of(c);
+     BodyList list = {0};
++    weave_frees = 1;
+     for (uint32_t k = 0; k < nmods; k++)
+     {
+         begin_unit(c, mods[k]);
+         for (Node *d = mods[k]->unit.root->Module.decls; d; d = d->next)
+         {
++            weave_frees =
++                weave_frees &&
++                (!weave_asked || d->kind == AST_MethodDecl ||
++                 (d->kind == AST_Define && d->Define.value->kind == AST_FnLit) || !calls_any(d));
+             if (has_body(d))
+             {
+                 Body b = {.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self};
+@@ -745,6 +935,14 @@ void bodies_check(Ck *c, Mod *const *mods, uint32_t nmods, int listed)
+     j->infos = c->infos;
+     facts_ahead(j, mods, nmods);
+     ptime_mark("bodies: ahead");
++    if (weave_asked && !listed && !c->open && !c->errors &&
++        !diag_count()) // (what the bodies read is whole)
++    {
++        weave_now = strcmp(getenv("MODAL3_WEAVE"), "stages") != 0;
++        weaving = weave_open(typed_open(c), weave_asked - 1);
++        bodies_reached(c, list.data, list.len);
++        ptime_mark("weave: open");
++    }
+     c->note_checks = getenv("MODAL3_CHECKS") != NULL;
+     bodies_round(j, list.data, list.len);
+     if (!listed)
+diff --git a/src/v3/sema/scope.h b/src/v3/sema/scope.h
+index 2d36d62..403bd17 100644
+--- a/src/v3/sema/scope.h
++++ b/src/v3/sema/scope.h
+@@ -62,6 +62,7 @@ struct Sym
+     uint32_t each; // module.c: 1 + the index in ModuleSet.each of the `type.each` struct this is (0: none)
+     uint32_t made; // typefn.c: 1 + the index in Ck.made of the type function's struct this is (0: none)
+     uint32_t spec; // generic.c: 1 + the index in Ck.specs of the specialization this is (0: none)
++    _Atomic(void *) woven; // weaving: its record among the functions of the program (lower.c)
+     uint32_t home_spec; // a literal's: the spec_id of the body that holds it (what it knows is kept there)
+ };
+ 
+diff --git a/src/v3/sema/typed.c b/src/v3/sema/typed.c
+index c0237d6..cc5ffab 100644
+--- a/src/v3/sema/typed.c
++++ b/src/v3/sema/typed.c
+@@ -136,6 +136,12 @@ int typed_rollback(const Typed *t, const Node *define)
+     return (int)told(t, i && i->rollback == 1);
+ }
+ 
++uint32_t typed_local(const Typed *t, const Node *n)
++{
++    const NodeInfo *i = ck_info(t->c, n, 0);
++    return i && !i->known ? (uint32_t)i->value : 0;
++}
++
+ Sym *typed_ref(const Typed *t, const Node *n)
+ {
+     const NodeInfo *i = ck_info(t->c, n, 0);
+diff --git a/src/v3/sema/typed.h b/src/v3/sema/typed.h
+index c25f08f..e2e1df4 100644
+--- a/src/v3/sema/typed.h
++++ b/src/v3/sema/typed.h
+@@ -37,6 +37,9 @@ const Mod *typed_mod(const Typed *t, uint32_t unit);
+ // ---- nodes
+ TypeId typed_type(const Typed *t, const Node *n); // T_NONE: not recorded
+ int typed_rollback(const Typed *t, const Node *define); // `n, e := f()` gives its arena back on an error
++uint32_t
++typed_local(const Typed *t,
++            const Node *n); // 1 + the token that declares the local a name is (0: not said)
+ Sym *typed_ref(const Typed *t, const Node *n);    // the declaration a name or a member names
+ const Node *typed_made(const Typed *t, const Node *n); // the call a stage or `xs.push(v)` is, as it
+                                                        // reads (`push(&xs, v)`): n when it is none
+diff --git a/src/v3/tests/weave_diff.sh b/src/v3/tests/weave_diff.sh
+new file mode 100755
+index 0000000..d188daa
+--- /dev/null
++++ b/src/v3/tests/weave_diff.sh
+@@ -0,0 +1,30 @@
++#!/bin/bash
++# weave_diff.sh [FILE...]: the crossing (MODAL3_WEAVE=1: a body is checked, lowered and made into machine code
++# by one worker, at once) makes the bytes that the same pieces have when they are made stage by stage
++# (MODAL3_WEAVE=stages), with 1 worker, with 2, and with 4 in a drawn order (TEAR_JITTER). With
++# MODAL3_CUT_DUMP the program's memory has the same places in every run, so the code can be compared.
++# (from the root, after `make v3`; a file that the compiler refuses has no code, and is counted apart)
++export V3=${V3:-./modal3} MODAL_STD=${MODAL_STD:-$PWD/std}
++[ -x "$V3" ] || { echo "no compiler at $V3"; exit 2; }
++if [ $# -gt 0 ]; then files=("$@"); else
++    mapfile -t files < <(find examples src/v3/tests/programs src/v3/tests/jobs src/v2/tests -name '*.modal' | sort)
++fi
++t=$(mktemp -d) n=0 none=0 bad=0
++trap 'rm -rf "$t"' EXIT
++code() { # OUT WEAVE JOBS JITTER FILE
++    rm -f "$1"
++    ( [ "$4" = - ] || export TEAR_JITTER=$4
++      MODAL3_CUT_DUMP=$1 MODAL3_WEAVE=$2 MODAL_JOBS=$3 timeout 60 setarch -R "$V3" --run "$5" >/dev/null 2>&1 </dev/null )
++}
++for f in "${files[@]}"; do
++    code "$t/stages" stages 1 - "$f"
++    [ -f "$t/stages" ] || { none=$((none + 1)); continue; }
++    n=$((n + 1))
++    for cfg in "1 -" "2 -" "4 1" "4 7"; do
++        set -- $cfg
++        code "$t/weave" 1 "$1" "$2" "$f"
++        cmp -s "$t/stages" "$t/weave" || { echo "DIFF $f (workers $1, jitter $2)"; bad=$((bad + 1)); }
++    done
++done
++echo "$n programs compared, $none with no code, $bad different"
++[ "$n" -gt 0 ] && [ "$bad" = 0 ]
