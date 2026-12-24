@@ -1,0 +1,9 @@
+nil bad worse
+true true true false
+1 1000 bad
+2 2000 worse
+3 2000 worse
+4 3000 panic.division
+5 100 panic.division
+6 50 panic.division
+panic.division true false

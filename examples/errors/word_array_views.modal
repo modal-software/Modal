@@ -1,0 +1,25 @@
+-- An array of []u8 that holds a view of a local array does not leave the function: not as the
+-- result, not copied first, not one element taken out.
+[2][]u8 copied() {
+    [4]u8 buf
+    [2][]u8 r
+    r[0] = buf[..1]
+    r2 := r
+    return r2
+}
+[]u8 taken() {
+    [4]u8 buf
+    [2][]u8 r
+    r[0] = buf[..1]
+    x := r[0]
+    return x
+}
+[2][]u8 whole() {
+    [4]u8 buf
+    [2][]u8 r
+    r[0] = buf[..1]
+    return r
+}
+main(): u8 {
+    return 0
+}

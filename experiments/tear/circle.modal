@@ -1,0 +1,19 @@
+print := import("std").io.print
+u64 seed = 5
+dbg(n: u64): u64 {
+    print("debug", n)
+    return work(n, 1) + 3
+}
+work(n: u64, flag: u64): u64 {
+    if flag == 1 {
+        return dbg(n / 2)
+    }
+    if n == 0 {
+        return 0
+    }
+    return work(n - 1, flag) + n
+}
+main(): u8 {
+    print(work(seed, 0))
+    return 0
+}

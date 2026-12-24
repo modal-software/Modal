@@ -1,0 +1,30 @@
+-- study §5.10: a capture that must stay with its activation when the producer is re-entered.
+-- Prints outer 97, inner 105, outer 98, inner 105.
+
+print := import("std").io.print
+
+visit(first: u8, count: u8, take: function(u8)): u8 {
+    take(first)
+    if count > 1 { take(first + 1) }
+    return count
+}
+
+show(item: u8, level: u8): u8 {
+    if level > 0 {
+        print("outer", item)
+        render(105, 1, 0)
+    } else {
+        print("inner", item)
+    }
+    return 0
+}
+
+render(first: u8, count: u8, level: u8): u8 {
+    take := (item: u8): u8 { return show(item, level) }
+    return visit(first, count, take)
+}
+
+main(): u8 {
+    render(97, 2, 1)
+    return 0
+}

@@ -1,0 +1,17 @@
+-- Two files: the functions of one print to an `out` of its own, and the one here to the program's
+-- output. A worker lowers them one after the other, and the `out` that one holds is not the next one's:
+-- its `put` would be lowered for nobody.
+print := import("std").io.print
+quiet := import("own_out_other.modal").quiet
+still := import("own_out_other.modal").still
+
+loud(n: u64): u64 {
+    print("loud", n)
+    return n
+}
+main(): u8 {
+    a := quiet(1)
+    b := loud(2)
+    print(a, b, still(3))
+    return 0
+}

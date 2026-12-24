@@ -1,0 +1,7 @@
+-- Files that import each other. A body that is given up asks what a function of the other file does,
+-- and by then all that were finished are joined, whichever file they are in.
+util := import("./util")
+
+u64 add(u64 a, u64 b) { return a + b }
+
+main(): u8 { return u8(util.twice(2)) }

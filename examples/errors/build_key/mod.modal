@@ -1,0 +1,2 @@
+-- a budget is the build's, not the domain's: here it is refused, and the error says where it goes
+max_ram := 4096

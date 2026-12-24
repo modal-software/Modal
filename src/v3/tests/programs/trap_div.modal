@@ -1,0 +1,10 @@
+-- a zero divisor stops the program: the output so far, then the place, status 1
+print := import("std").io.print
+u32 d(u32 a, u32 b): a / b
+main(): u8 {
+    print(d(10, 2))
+    u32 z = 0
+    print(d(1, z))
+    print("never")
+    return 0
+}

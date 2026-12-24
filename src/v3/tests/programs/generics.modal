@@ -1,0 +1,30 @@
+-- one generic made twice: a specialization per type the calls give (T is not passed), and one
+-- more for a type that is a struct; T.size is read where the specialization is made.
+print := import("std").io.print
+type := import("std").type
+pair: struct {
+    u32 a,
+    u32 b,
+}
+first(T: type, a: T, b: T): T {
+    return a
+}
+larger(T: type, a: T, b: T): T {
+    if a > b {
+        true: return a
+        false: return b
+    }
+}
+width(T: type, v: *T): u64 {
+    return T.size
+}
+main(): u8 {
+    p := pair{ a: 1, b: 2 }
+    q := pair{ a: 3, b: 4 }
+    x: u8 = 200
+    y: u8 = 100
+    print(first(u8, x, y), first(u64, 7, 8), first(pair, p, q).b)
+    print(larger(u8, x, y), larger(i32, -5, -9), larger(u64, 1, 2))
+    print(width(pair, &p), width(u8, &x))
+    return 0
+}

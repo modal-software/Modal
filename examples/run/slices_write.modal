@@ -1,0 +1,28 @@
+-- A slice that writes, as Rust's `&mut y[1..]` (the owner, after R44): `&y[1..]` is a *[..]T over
+-- y's elements, and `parte_mut[0] = 99` writes y[1]. It takes an array declared type-first
+-- (mutable), what a pointer points to, or another slice that writes; `&y` of an array is one too.
+print := import("std").io.print
+nil fill(xs: *[..]u32, v: u32) {
+    for i: 0..xs.len - 1 { xs[i] = v }
+}
+u64 sum(xs: [..]u32) {
+    u64 t
+    for x: xs { t = t + u64(x) }
+    return t
+}
+main(): u8 {
+    [4]u32 y
+    y[0] = 1
+    y[1] = 2
+    y[2] = 3
+    y[3] = 4
+    parte_mut := &y[1..]
+    parte_mut[0] = 99
+    print(y[0], y[1], y[2], y[3])
+    fill(&y[2..], 7)
+    print(y[0], y[1], y[2], y[3])
+    fill(&y, 5)
+    fill(&parte_mut[..1], 8)
+    print(y[0], y[1], y[2], y[3], sum(parte_mut), sum(y[..2]))
+    return 0
+}

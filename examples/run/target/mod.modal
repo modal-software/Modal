@@ -1,0 +1,2 @@
+-- the domain's configuration: its files read it by name, at module level
+version := "2.1"

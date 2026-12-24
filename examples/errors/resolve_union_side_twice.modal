@@ -1,0 +1,5 @@
+-- two sides of one type in a union: a side is told by its type
+twice: u8, u8, nil
+main(): u8 {
+    return 0
+}

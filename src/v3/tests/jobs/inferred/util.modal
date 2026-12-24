@@ -1,0 +1,4 @@
+m := import("./main")
+
+scaled := (k: u64): m.grown(k) + 3
+far := (k: u64): scaled(m.grown(k)) > 5

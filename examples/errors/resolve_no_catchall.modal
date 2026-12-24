@@ -1,0 +1,6 @@
+-- clauses with patterns and none after them that takes every value
+u8 f(u8 0): 1
+u8 f(u8 1): 2
+main(): u8 {
+    return f(1)
+}

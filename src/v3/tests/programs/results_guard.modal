@@ -1,0 +1,14 @@
+-- a stop inside a call that is bound with its error (`n, e := f()`) comes back as the error. The
+-- check does not cover this yet (what a call can raise is a fact of the call graph, stage 3e), so
+-- run_diff leaves it out; it was compared by hand with v2.
+print := import("std").io.print
+divide(u64 a, u64 b): u64 { return a / b }
+main(): u8 {
+    a, f := divide(6, 0)
+    print(a)
+    f.(nil: print("no stop"), _: print("a stop came back"))
+    b, g := divide(8, 2)
+    print(b)
+    g.(nil: print("no stop"))
+    return 0
+}

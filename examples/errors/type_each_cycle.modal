@@ -1,0 +1,8 @@
+-- A struct type.each makes cannot be made from itself.
+type := import("std").type
+
+loop := type.each(loop, F: F)
+
+main(): u8 {
+    return 0
+}

@@ -1,0 +1,31 @@
+-- `[.]T` results (study, I3): the length is the array the body returns, a local declared
+-- `[N]T name`, an array parameter or a call with an array result; a call of the function itself
+-- gives nothing (the other returns say). Every return is held to the type found.
+print := import("std").io.print
+
+[.]u32 squares(u32 n) {
+    [11]u32 out
+    out[0] = n * n
+    out[10] = n
+    return out
+}
+[.]u32 again(u32 n): squares(n + 1)
+[.]u16 keep(a: [3]u16): a
+[.]u32 find(u32 n) {
+    if n {
+        0..5: return find(n + 1),
+        _: {}
+    }
+    r := squares(n)
+    return r
+}
+main(): u8 {
+    a := squares(3)
+    b := again(3)
+    [3]u16 c
+    c[1] = 7
+    d := keep(c)
+    e := find(0)
+    print(a.len, a[0], a[10], b[0], d[1], d.len, e[0], e.len)
+    return 0
+}

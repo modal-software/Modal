@@ -1,0 +1,25 @@
+-- a union: a value of one side, matched by side; a side is built from a value of its type; an
+-- anonymous result union; a function named as an arm takes the side's value
+print := import("std").io.print
+text: []u8
+value: u64, text, nil
+point: struct { u64 x, u64 y }
+shape: u64, point
+double(n: u64): u64 { return n * 2 }
+show(v: value): u64 { return if v { u64: v + 1, text: v.len, nil: 0 } }
+make(k: u64): value { return if k { 0: nil, 1: 7, _: "hello" } }
+pick(k: u64): u64, text, nil { if k { 0: return nil, 1: return 5, _: return "ab" } }
+area(s: shape): u64 { return s.(u64: double, point: s.x * s.y) }
+main(): u8 {
+    print(show(make(0)), show(make(1)), show(make(2)))
+    print(pick(0).(nil: 100, u64: double, text: 7), pick(1).(nil: 100, u64: double, text: 7), pick(2).(nil: 100, u64: double, text: 7))
+    value v = 3
+    if v { u64: print(v), _: print("not a number") }
+    v = "abc"
+    print(show(v))
+    v = {}
+    print(show(v))
+    shape s = point{ x: 3, y: 4 }
+    print(area(s), area(21))
+    return 0
+}

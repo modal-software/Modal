@@ -1,0 +1,19 @@
+-- `==` of two structs compares them field by field: numbers, bools, structs and arrays of those.
+-- A view, a reference or an owner in one has no one meaning of equal. (A field nothing else reads
+-- is read by `==`, and keeps its bytes: examples/run/equal_unread.modal.)
+print := import("std").io.print
+pt: struct { u16 x, i8 y }
+named: struct { []u8 name, u8 k }
+own: struct { *[..]u8, u64 cap }
+holder: struct { u8 k, items: own }
+wrap: struct { pt p, *pt r }
+main(): u8 {
+    pt a = pt{ x: 4, y: 5 }
+    named n = named{ name: "a", k: 1 }
+    print(n == n, n.name, n.k)
+    holder h = {}
+    print(h == h, h.k)
+    wrap w = wrap{ p: a, r: &a }
+    print(w == w, w.p.x, w.p.y, w.r.x)
+    return 0
+}

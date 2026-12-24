@@ -1,0 +1,85 @@
+-- The branches of a fork that may stop or fail, in the places where the text of the program puts them.
+print := import("std").io.print
+panic := import("std").panic
+assert := import("std").assert
+two: struct { u64 a, u64 b }
+four: struct { two x, u64 y, two z, u64 w }
+none: error
+late: error
+
+div(v: u64): u64 { print("div", v)
+  return 100 / v }
+low(v: u64): u64, error { print("low", v)
+  if v { 0..4: return late, _: return v } }
+gone(v: u64): u64, error { print("gone", v)
+  if v { 7: return none, _: return v } }
+u64 deep(u64 n, d: u64): if n { 0: 1 / d, _: deep(n - 1, d) + 1 }
+
+-- several calls and stops of its own in one branch: the first that fails ends it
+mix(v: u64, d: u64): u64 {
+  [3]u64 t = {}
+  t[1] = 5
+  o := v.two{ a: div(v) + t[v] / d + div(d), b: v * 2 }
+  return o.a + o.b
+}
+-- a declared error and a stop: the one the text has first
+both(v: u64): two, error { return v.two{ a: low, b: div(v - v) } }
+turned(v: u64): two, error { return v.two{ a: div(v - v), b: low } }
+-- a failure taken inside a branch is not the branch's
+taken(v: u64): two { return v.two{ a: low(v).(error: 40), b: deep(v, 1) } }
+-- a fork in the branch of another, and what each hands over
+inside(v: u64, d: u64): four, error {
+  return v.four{ x: v.two{ a: gone, b: deep(3, d) }, y: div(v), z: v.two{ a: low, b: div }, w: div(d) }
+}
+-- in a loop: each turn has a record of its own turn
+turns(n: u64): u64 {
+  u64 sum = 0
+  for i: 0..n {
+    r, e := both(i + 3)
+    sum = sum + e.(nil: r.a, late: 1000, panic.division: 100000, _: 1)
+  }
+  return sum
+}
+nil say(name: []u8, error e) {
+  print(name, e.(nil: "nil", none: "none", late: "late", panic.division: "division", panic.index: "index",
+                 panic.raised: "raised", panic.assert: "assert", _: "other"))
+}
+-- a text made while the program runs, kept while the next branches run
+loud(v: u64): u64 {
+  [40]u8 t = {}
+  for k: 0..39 { t[k] = u8(97 + k / 2) }
+  (v == 0).(false: panic("loud ", t[0..], " end\n"))
+  return v
+}
+
+main(): u8 {
+  a, e1 := mix(1, 2)
+  say("mix", e1)
+  print(a)
+  b, e2 := mix(1, 0)
+  say("mix by 0", e2)
+  c, e3 := mix(9, 2)
+  say("mix past the end", e3)
+  d, e4 := both(2)
+  say("both", e4)
+  f, e5 := both(6)
+  say("both, the second", e5)
+  g, e6 := turned(2)
+  say("turned", e6)
+  h, e7 := taken(3)
+  say("taken", e7)
+  print(h.a, h.b)
+  i, e8 := inside(7, 0)
+  say("inside, none", e8)
+  j, e9 := inside(8, 0)
+  say("inside, division", e9)
+  k, e10 := inside(3, 2)
+  say("inside, late", e10)
+  l, e11 := inside(8, 2)
+  say("inside", e11)
+  print(l.x.a, l.x.b, l.y, l.z.a, l.z.b, l.w)
+  print(turns(4))
+  m := a.two{ a: loud, b: div }
+  print("not here", m.a)
+  return 0
+}

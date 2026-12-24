@@ -1,0 +1,45 @@
+-- structs at module level: a constant (home), and a variable (seg cur), read and written by any
+-- function, field by field (cur.a.x = ...) or whole (cur = seg{ ... }). A reference to an
+-- immutable one (`&far`) goes to a function that only reads through it.
+print := import("std").io.print
+pt: struct {
+    u16 x,
+    u8 y,
+}
+seg: struct {
+    u8 tag,
+    pt a,
+    pt b,
+}
+home := pt{ x: 1, y: 2 }
+seg cur = seg{ tag: 5, a: home, b: pt{ x: 300, y: 9 } }
+u32 moves = 0
+step(d: u16) {
+    cur.a.x = cur.a.x + d
+    cur.tag = cur.tag + 1
+    moves = moves + 1
+}
+total(s: seg): u32 {
+    return u32(s.a.x) + u32(s.a.y) + u32(s.b.x) + u32(s.b.y) + u32(s.tag)
+}
+-- a reference to an immutable one, its field too, for a function that only reads through it
+u32 seen(s: *seg): u32(s.tag) + u32(s.b.x)
+u32 at(p: *pt): u32(p.x) * 10 + u32(p.y)
+far := seg{ tag: 3, a: pt{ x: 4, y: 5 }, b: pt{ x: 6, y: 7 } }
+main(): u8 {
+    print(cur.tag, cur.a.x, cur.a.y, cur.b.x, cur.b.y, total(cur))
+    step(10)
+    step(20)
+    print(cur.tag, cur.a.x, moves, total(cur))
+    cur.b = cur.a
+    pt p = cur.b
+    p.y = 77
+    cur.a = p
+    print(cur.a.x, cur.a.y, cur.b.x, cur.b.y)
+    seg copy = cur
+    copy.tag = 0
+    cur = seg{ tag: 1, a: home, b: home }
+    print(copy.tag, copy.a.y, cur.tag, cur.b.x, total(cur))
+    print(seen(&far), at(&far.b), at(&home), seen(&cur))
+    return 0
+}

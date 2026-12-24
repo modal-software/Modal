@@ -1,0 +1,16 @@
+-- study §1.2: `.(+ 2)` puts the value that reaches the stage on the left of the operator, once.
+print := import("std").io.print
+u8 dobrar(u8 v) { return v * 2 }
+u8 ler() { print("ler ")
+ return 3 }
+i32 neg(i32 x) { return x.(-2) }
+u8 f(u8 x) { return x.(+ 2) }
+u8 g(u8 x) { return x.(dobrar).(+ 2) }
+u8 h() { return ler().(+ 2).(dobrar) }
+u8 k(u8 x) { return x.(+ 2 * 3) }
+bool big(u8 x) { return x.(+ 1 > 4) }
+u8 arm(u8 x) { return x.(2: 7).(+ 1) }
+main(): u8 {
+    print(f(1), g(3), h(), k(1), big(3), big(4), arm(2), arm(3), neg(3))
+    return 0
+}

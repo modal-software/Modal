@@ -1,0 +1,108 @@
+-- An expression is computed as it reads, from left to right, on every backend: operands,
+-- arguments, the fields of a literal as written; an assignment finds its place and then computes
+-- the value (assign_place). What is read before a call is what was there before it, whatever the call writes.
+print := import("std").io.print
+pt: struct { u64 x, u64 y }
+two(a: u64, b: u64): u64 { return a * 1000 + b }
+inc(p: *u64): u64 { *p = *p + 10
+  return 1 }
+f(n: u64): u64 { u64 k = n
+  return k + inc(&k) }
+a1(n: u64): u64 { u64 k = n
+  return two(k, inc(&k)) }
+a2(n: u64): u64 { u64 k = n
+  pt q = pt{ x: k, y: inc(&k) }
+  return q.x * 1000 + q.y }
+a3(n: u64): u64 { u64 k = n
+  [30]u64 t = {}
+  t[inc(&k)] = k
+  return t[1] }
+a4(n: u64): u64 { u64 k = n
+  pt q = pt{ x: 0, y: 0 }
+  q.x = k + inc(&k) * k
+  return q.x }
+a5(n: u64): bool { u64 k = n
+  return k < inc(&k) * 10 }
+a6(n: u64): u64 { u64 k = n
+  return (k + 0) + inc(&k) }
+u64 g = 5
+bump(): u64 { g = g + 10
+  return 1 }
+bumpr(p: *pt): u64 { p.x = p.x + 10
+  return 1 }
+box: struct { pt a, u64 n, sum(self: box): u64 { return self.a.x * 10 + self.n } }
+shout(v: u64): u64 { print("shout", v)
+  return v }
+name(n: u64): []u8 { print("name", n)
+  return if n == 1 { true: "one", _: "two" } }
+yes(n: u64): bool { print("yes", n)
+  return n > 0 }
+psum(p: *pt): u64 { return p.x + p.y }
+-- a loop reads, at its top, what the call at its end wrote
+loop(): u64 { u64 sum = 0
+  u64 k = 1
+  for i: 0..3 { sum = sum + k
+    sum = sum + inc(&k) }
+  return sum }
+small(p: *i8): u64 { *p = 0 - *p
+  return 1 }
+signed(): u64 { i8 k = 5
+  u64 below = 0
+  for i: 0..3 { if k < 0 { below = below + 1 }
+    below = below + small(&k) * 10 }
+  return below }
+reads(): u64 {
+  print(g + bump())
+  print(bump() + g)
+  print(two(g, bump()))
+  print(two(bump(), g))
+  pt v = pt{ x: 5, y: 0 }
+  print(v.x + bumpr(&v))
+  print(bumpr(&v) + v.x)
+  print(two(v.x, bumpr(&v)))
+  [40]u64 t = {}
+  t[bump()] = g
+  print(t[1])
+  pt q = pt{ x: g, y: bump() }
+  print(q.x)
+  print(g < bump() * 46)
+  return 0 }
+written(): u64 {
+  [4]u64 t = {}
+  u64 i = shout(2)
+  [3]pt ps = {}
+  t[2] = 9
+  pt a = pt{ y: shout(3), x: t[i] }
+  print(a.x, a.y)
+  h: *pt = &pt{ y: shout(5), x: shout(6) }
+  print(psum(h))
+  print(box{ n: shout(7), a: pt{ y: shout(8), x: shout(9) } }.sum())
+  ps[i].x = shout(4)
+  ps[shout(1)].x = shout(0)
+  ps[shout(1)] = pt{ y: shout(11), x: shout(12) }
+  print(ps[1].x, ps[1].y, ps[2].x)
+  print(name(1) == name(2))
+  print(name(1) != name(1))
+  print(yes(1) == yes(0))
+  p := &ps[0]
+  p.x = shout(3) + p.x
+  print(ps[0].x)
+  return 0 }
+-- and the same when the compiler runs it
+built := a3(5) * 100 + a4(2)
+main(): u8 {
+  print(built)
+  print(f(5))
+  print(a1(5))
+  print(a2(5))
+  print(a3(5))
+  print(a4(5))
+  print(a5(5))
+  print(a6(5))
+  print(loop(), signed())
+  print(reads(), written())
+  u64 z = shout(0)
+  -- two that stop: the left one says where
+  print((10 / z) / (z / z))
+  return 0
+}

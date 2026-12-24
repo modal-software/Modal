@@ -1,0 +1,24 @@
+-- a struct's nameless field (the body), a function typed by its one-line body, an empty struct
+print := import("std").io.print
+bag: struct {
+    *[..]u32
+    u64 cap
+}
+math: struct { }
+twice := (a: u64): a * 2
+u64 pow(self: math, b: u64): twice(b) * b
+total(b: *bag): u64 {
+    u64 t
+    for x: b { t = t + u64(x) }
+    return t
+}
+main(): u8 {
+    [4]u32 a
+    a[2] = 5
+    bag e = {}
+    print(e.len, e.cap)
+    bag b = bag{ &a[1..], cap: 4 }
+    b[0] = 9
+    print(b.len, b[0], b[1], total(&b), b[1..].len, math.pow(3))
+    return 0
+}

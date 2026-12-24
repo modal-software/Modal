@@ -1,0 +1,77 @@
+-- A branch of a fork that fails does not stop the others: all of them run, then the failure of
+-- the first one in the text goes on, a panic or an error, with its message and its place (study
+-- G2 to G4). The results of the others are dropped.
+print := import("std").io.print
+panic := import("std").panic
+assert := import("std").assert
+par: struct { u64 a, u64 b, u64 c }
+bad: error
+worse: error
+
+div(v: u64): u64 { print("div", v)
+  return 10 / (v - v) }
+two(v: u64): u64 { print("two", v)
+  return 2 }
+ok(v: u64): u64 { assert(v > 100)
+  return v }
+cry(v: u64): u64 { print("cry")
+  panic("cry baby\n")
+  return v }
+no(v: u64): u64, error { print("no")
+  if v { 0: return 1, _: return bad } }
+nah(v: u64): u64, error { print("nah")
+  if v { 0: return 1, _: return worse } }
+first(v: u64): u64 { o := v.par{ a: div, b: two, c: cry }
+  return o.a }
+asserts(v: u64): u64 { o := v.par{ a: two, b: ok, c: cry }
+  return o.a }
+inline(v: u64, z: u64): u64 { 
+  [4]u64 t = {}
+  o := v.par{ a: v / z, b: t[v], c: two }
+  return o.a + o.b + o.c }
+errs(v: u64): u64, error { o := v.par{ a: two, b: no, c: nah }
+  return o.a }
+mixed(v: u64): u64, error { o := v.par{ a: no, b: div, c: nah }
+  return o.a }
+nested(v: u64): u64 { 
+  o := v.par{ a: asserts, b: first, c: two }
+  return o.a }
+good(v: u64): u64 { o := v.par{ a: v / 2, b: two, c: ok }
+  return o.a + o.b + o.c }
+nil say(error e) { if e { nil: print("nil"), bad: print("bad"), worse: print("worse"), panic.division: print("division"), panic.assert: print("assert")
+   panic.raised: print("raised"), panic.index: print("index"), _: print("other") } }
+-- the same while compiling
+quarter(v: u64): u64 { return v / 4 }
+by_zero(v: u64): u64 { return 10 / (v - v) }
+run(v: u64): u64 { o := v.par{ a: quarter, b: by_zero, c: by_zero }
+  return o.a }
+safe(v: u64): u64 { a, e := run(v)
+  return e.(nil: a, panic.division: 77, _: 99) }
+known := safe(8)
+
+main(): u8 {
+  print(known)
+  print(good(200))
+  a, e1 := first(3)
+  say(e1)
+  b, e2 := asserts(3)
+  say(e2)
+  c, e3 := inline(3, 0)
+  say(e3)
+  c2, e4 := inline(3, 1)
+  say(e4)
+  print(c2)
+  c3, e5 := inline(9, 1)
+  say(e5)
+  d, e6 := errs(3)
+  say(e6)
+  f, e7 := mixed(3)
+  say(e7)
+  g, e8 := nested(3)
+  say(e8)
+  h, e9 := first(4)
+  say(e9)
+  -- nobody takes this one: its message, in parts, and its place are the first failure's
+  print(asserts(5))
+  return 0
+}

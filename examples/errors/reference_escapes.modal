@@ -1,0 +1,95 @@
+-- a reference to a local ends with it: it is not kept in the result, a field, or a longer-lived local
+any := import("std").any
+holder: struct { u64 k, []u8 name }
+box: struct { *holder r }
+node: struct { u64 k, *node next }
+text: []u8
+pick(u8 i, h: *holder): *holder { return h }
+inner(b: *box): *holder { return b.r }
+keep(*box b, h: *holder) { b.r = h }
+cell: struct { u64 k
+    me(self): self { return &self }
+}
+direct(): *holder {
+    holder h = {}
+    return &h
+}
+bound(): *holder {
+    holder h = {}
+    p := &h
+    return p
+}
+number(): *u64 {
+    u64 k = 3
+    return &k
+}
+given(holder h): box {
+    return box{ r: pick(0, &h) }
+}
+method(): *cell {
+    cell c = {}
+    return c.me()
+}
+through(): *holder {
+    holder h = {}
+    box b = box{ r: &h }
+    return inner(&b)
+}
+reread(): *node {
+    node a = {}
+    node b = {}
+    q := &b
+    b.next = &a
+    return q.next
+}
+stored(*box b) {
+    holder h = {}
+    keep(b, &h)
+}
+starred(*box b) {
+    holder h = {}
+    *b = box{ r: &h }
+}
+shorter(): u64 {
+    holder h = {}
+    box b = box{ r: &h }
+    if h.k {
+        0: {
+            holder i = {}
+            b.r = &i
+        }
+        _: {}
+    }
+    return b.r.k
+}
+captured(): *holder {
+    holder h = {}
+    p := &h
+    g := (n: u64): p
+    return g(1)
+}
+cast(): *holder {
+    holder h = {}
+    a: *any = &h
+    return holder(a)
+}
+side(x: []u8): u64, text { return x }
+same_text(t: []u8): []u8 { return t }
+sided(): []u8 {
+    [4]u8 a = {}
+    return side(a[0..]).(text: same_text, _: "")
+}
+failing(x: []u8): []u8, error { return x }
+paired(): []u8 {
+    [4]u8 a = {}
+    v, e := failing(a[0..])
+    return v
+}
+slice_by(): []u8 {
+    [4]u8 a = {}
+    holder h = {}
+    p := &h
+    h.name = a[0..]
+    return p.name
+}
+main(): u8 { return 0 }

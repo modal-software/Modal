@@ -1,0 +1,43 @@
+print := import("std").io.print
+text: []u8
+id: u64
+value: u64, text, nil
+twice: u64, id
+loud: u8, error
+itself: u8, itself
+small: u64, u8, nil
+owned: struct { *[..]u8 b }
+box: owned, text
+take(o: owned): u64 { return o.b.len }
+f(k: u64): u64, text, error { return k }
+g(k: u64): value { return true }
+main(): u8 {
+    value v = 5
+    if v { u64: print(v) }
+    if v { u64: print(1), u64: print(2), _: print(0) }
+    if v { u32: print(1), _: print(0) }
+    if v { 5: print(1), _: print(0) }
+    print(v.u64)
+    w := value{ u64: 4 }
+    small s = 5
+    u64 k = 1
+    if v, k { (u64, 1): print(1), _: print(0) }
+    f(1).(u64: 1, text: 2, error: 3)
+    fixed: value = 5
+    if fixed { u64: fixed = 6, _: print(0) }
+    print(text)
+    return 0
+}
+moved(box c): u64 {
+    if c { owned: take(c), _: 0 }
+    return if c { owned: 1, _: 0 }
+}
+fine(value v): u64 {
+    v = 7
+    v = nil
+    small s = u8(3)
+    s = nil
+    return if v { u64: v, text: v.len, nil: s.(u8: 1, _: 0) }
+}
+half(k: u64): id, nil { return k }
+wrong(k: u64): u64 { return half(k).(text: 1, nil: 0) }

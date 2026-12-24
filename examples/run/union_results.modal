@@ -1,0 +1,65 @@
+-- A result `: A, B, nil` is a union with no name (U2): the same sides are the same type wherever they
+-- are written, and a function an arm names is given the side of the call's value.
+print := import("std").io.print
+vec := import("std").vec
+T := import("std").T
+text: []u8
+bad: error
+point: struct { i32 x, i32 y }
+owner: struct { vec(u8) v, u64 k }
+read(k: u64): u64, text, point, nil {
+    if k { 0: return nil, 1: return "one", 2: return point{ x: 7, y: 8 }, _: return k * 2 }
+}
+again(k: u64): u64, text, point, nil { return read(k + 1) }
+either(v: T, k: u64): T, text { if k { 0: return v, _: return "other" } }
+full(k: u64): owner {
+    owner o = owner{ k: k, v: {} }
+    o.v.push(u8(k))
+    o.v.push(9)
+    return o
+}
+make(k: u64): owner, text { if k { 0: return "empty", _: return full(k) } }
+spend(o: owner): u64 {
+    owner e = o
+    u64 n = e.v.len + e.k
+    e.v.free()
+    return n
+}
+fails(k: u64): u64, text, error {
+    if k { 0: return bad, 1: return "one", _: return k }
+}
+u64 double(a: u64): a * 2
+u64 size(t: []u8): t.len
+u64 sum(p: point): u64(p.x + p.y)
+u64 all(k: u64): read(k).(u64: double, text: size, point: sum, nil: 0)
+inside(k: u64): u64 {
+    return read(k).(u64: double, text: size, point: sum, nil: read(k + 2).(point: sum, _: 1))
+}
+fixed := read(2).(u64: double, text: size, point: sum, nil: 0)
+count(x: u64) { print("count", x) }
+say(x: []u8) { print("say", x) }
+show(k: u64) {
+    v, e := fails(k)
+    if e {
+        nil: { if v { u64: print(v), text: print(v) } }
+        _: print("error")
+    }
+}
+main(): u8 {
+    print(all(0), all(1), all(2), all(9), inside(0), fixed)
+    v := again(1)
+    if v { point: print(v.x, v.y), _: print("-") }
+    read(5).(u64: count, text: say, _: {})
+    if read(1) { text: print("text"), _: print("other") }
+    a := either(i32(-4), 0)
+    if a { i32: print(a), text: print(a) }
+    b := either(true, 1)
+    if b { bool: print(b), text: print(b) }
+    print(make(0).(owner: spend, text: size), make(5).(owner: spend, text: size))
+    o := make(8)
+    if o { owner: print(spend(o)), text: print(o) }
+    show(0)
+    show(1)
+    show(7)
+    return 0
+}

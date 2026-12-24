@@ -1,0 +1,53 @@
+-- arms that cannot be written as they are: each is an error at its place, saying what to write
+big: u64 = 300
+cond(u8 x): u8 {
+    return if x {
+        (x): 1
+        _: 0
+    }
+}
+count(u8 a, u8 b): u8 {
+    return if a, b {
+        (0, 1, 2): 1
+        _: 0
+    }
+}
+shadowed(u8 a, u8 b): u8 {
+    return if a, b {
+        (_, _): 1
+        (0, 0): 2
+    }
+}
+wide(u8 x): u8 {
+    return if x {
+        big: 1
+        _: 0
+    }
+}
+number(bool b): u8 {
+    return if b {
+        1: 1
+        _: 0
+    }
+}
+unknown(u8 x, u8 hi): u8 {
+    return if x {
+        0..hi: 1
+        _: 0
+    }
+}
+too_big(u8 x): u8 {
+    return if x {
+        0..big: 1
+        _: 0
+    }
+}
+not_integer(bool b, u8 lo, u8 hi): u8 {
+    return if b {
+        lo..hi: 1
+        _: 0
+    }
+}
+main(): u8 {
+    return 0
+}

@@ -1,0 +1,10 @@
+target := import("target")
+release(): []u8 {
+    return version
+}
+bits(): u64 {
+    return target.ptr_size * 8
+}
+main(): u8 {
+    return 0
+}

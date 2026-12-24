@@ -1,0 +1,11 @@
+-- Pattern clauses that take a function: what a clause does not take goes to the next with the same
+-- captures. (v3 against itself: the C that v2 writes for this names a parameter that is not there.)
+print := import("std").io.print
+u64 turns(u64 0, u64 acc, f: function(u64): u64): acc
+u64 turns(u64 n, u64 acc, f: function(u64): u64): turns(n - 1, f(acc), f)
+
+main(): u8 {
+    u64 base = 20
+    print(turns(5, 1, x: x + base), turns(3, 1, x: x * 2))
+    return 0
+}

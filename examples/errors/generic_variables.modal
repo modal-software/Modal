@@ -1,0 +1,15 @@
+-- Type variables (context.md §67): the arguments must agree on one, and some argument must give it
+-- (an untyped number takes the type the others give). Write the type of one of them: `u64(3)`.
+print := import("std").io.print
+T := import("std").T
+
+max(a: T, b: T): T {
+    return if a > b { true: a, _: b }
+}
+main(): u8 {
+    u8 x = 7
+    u64 y = 9
+    print(max(x, y))
+    print(max(3, 4))
+    return 0
+}

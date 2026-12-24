@@ -1,0 +1,7 @@
+m := import("./main")
+
+-- 'f' is always nil, and --warn says it, whichever of the two files is checked first
+u64 twice(u64 k) {
+    b, f := m.add(k, k)
+    return f.(nil: b, _: 0)
+}

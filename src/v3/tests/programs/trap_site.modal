@@ -1,0 +1,36 @@
+-- trap and panic with literal text; a `site` parameter filled by the compiler and passed on
+print := import("std").io.print
+panic := import("std").panic
+
+bool check(bool true, site: site): true
+bool check(bool ok, site: site) {
+    trap(site, " is false\n")
+    return ok
+}
+
+u64 half(u64 n, site: site) {
+    if n {
+        0: panic("half of nothing at ", site, "!\n")
+        _: return n / 2
+    }
+    return 0
+}
+u64 twice(u64 n, site: site): half(n, site) + half(n)
+
+u64 caught(u64 n) {
+    a, e := half(n)
+    return e.(nil: a, _: 999)
+}
+safe := caught(0)
+
+main(): u8 {
+    print(safe, caught(8))
+    print(twice(4))
+    b, e := half(0)
+    print(e.(panic.raised: "raised", _: "other"))
+    check(b < 1)
+    print("then")
+    check(b > 1)
+    print("never")
+    return 0
+}

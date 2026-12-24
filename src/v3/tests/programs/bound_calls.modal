@@ -1,0 +1,41 @@
+-- `a := f(x)` that the body calls as `a()`: the call itself, its arguments as they were at the binding.
+print := import("std").io.print
+point: struct { u64 x, u64 y }
+
+pick(xs: []u8, i: u64): u8 { return xs[i] }
+spoil(p: point): u64 {
+    point q = p
+    q.x = q.x + 1
+    return q.x + q.y
+}
+u64 eat(point p) {          -- writes its own parameter
+    p.x = p.x + 1
+    return p.x
+}
+make(k: u64): point { return point{ x: k, y: k * 2 } }
+u64 down(u64 n, u64 acc) {
+    (0, _): acc
+    _: down(n - 1, acc + n)
+}
+double(n: u64): u64 { return n * 2 }
+
+main(): u8 {
+    u64 x = 3
+    c := pick("abc", 1)
+    print(c(), c)
+    point p = point{ x: 1, y: 2 }
+    s := spoil(p)
+    e := eat(p)
+    p.x = 50
+    print(s(), s(), e(), e(), p.x)
+    for i: 0..2 {
+        d := down(i, 0)
+        print(d(), d())
+    }
+    m := make(x)
+    x = 1
+    print(m().x, m().y)
+    f := double
+    print(f(4), f, m)
+    return 0
+}

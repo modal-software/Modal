@@ -1,0 +1,12 @@
+-- No protecting arm. The last valid index succeeds, the next one traps.
+print := import("std").io.print
+u64 k = 3
+main(): u8 {
+    [4]u8 a
+    a[3] = 200
+    print(a[k])
+    k = k + 1
+    print(a[k])
+    print("unreachable")
+    return 0
+}

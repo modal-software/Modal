@@ -1,0 +1,60 @@
+-- methods: self through helpers, results that are structs, structs holding strings and arrays
+print := import("std").io.print
+vec2: struct {
+    i32 x, y
+    add(self, o: vec2): vec2 { return vec2{ x: self.x + o.x, y: self.y + o.y } }
+    scaled(self, i32 k): vec2 { return vec2{ x: self.x * k, y: self.y * k } }
+    dot(self, o: vec2): i32 { return self.x * o.x + self.y * o.y }
+    norm1(self): i32 { return self.abs(self.x) + self.abs(self.y) }
+    abs(self, i32 v): i32 {
+        if v < 0 { return -v }
+        return v
+    }
+    reset(self) {
+        self.x = 0
+        self.y = 0
+    }
+}
+named: struct {
+    []u8 name
+    u16 age
+    [3]u8 code
+    describe(self) {
+        print(self.name, self.age, self.code[0], self.code[2])
+    }
+    birthday(self) { self.age = self.age + 1 }
+}
+vec2 sum_all([5]vec2 vs) {
+    vec2 acc = {}
+    for v: vs { acc = acc.add(v) }
+    return acc
+}
+u64 depth(u64 n) {
+    if n == 0 { return 0 }
+    vec2 a = vec2{ x: i32(n), y: 1 }
+    return 1 + depth(n - 1) + u64(a.scaled(0).x)
+}
+main(): u8 {
+    vec2 a = vec2{ x: 3, y: -4 }
+    vec2 b = vec2{ x: 10, y: 20 }
+    print(a.add(b).x, a.add(b).y, a.dot(b), a.norm1(), a.scaled(3).add(b.scaled(-1)).y)
+    [5]vec2 vs
+    for i: 0..4 {
+        vs[i].x = i32(i)
+        vs[i].y = i32(i) * i32(i)
+    }
+    vec2 s = sum_all(vs)
+    print(s.x, s.y)
+    s.reset()
+    print(s.x, s.y, depth(30))
+    named n = {}
+    n.name = "ana"
+    n.age = 30
+    n.code[0] = 7
+    n.code[2] = 9
+    n.describe()
+    n.birthday()
+    n.birthday()
+    n.describe()
+    return 0
+}

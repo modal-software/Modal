@@ -1,0 +1,15 @@
+-- A slice's `.len` and `.at` are assigned only where a field holds it, a mutable one, to a u64.
+vec := import("std").vec
+bag: struct { xs: *[..]u32 }
+u64 f(ys: [..]u32) {
+    ys.len = 2
+    return ys.at
+}
+nil g(b: *bag) {
+    b.xs.len = 1
+}
+main(): u8 {
+    xs: vec(u8) = {}
+    xs.len = true
+    return 0
+}

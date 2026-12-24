@@ -1,0 +1,13 @@
+-- A side of a result's union that is a type variable, made for nil: the side is there, and its type is
+-- nil. (The type of the side after it was read from beyond the end of the list of them.)
+print := import("std").io.print
+T := import("std").T
+text: []u8
+
+either(v: T, k: u64): T, text { if k { 0: return v, _: return "other" } }
+
+main(): u8 {
+    e := either(nil, 0)
+    if e { bool: print(e), text: print(e) }
+    return 0
+}

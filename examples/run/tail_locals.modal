@@ -1,0 +1,62 @@
+-- A call that is a function's last act is a jump on every backend also when the function has a
+-- struct or a union of its own: a million turns in one frame. It is a call when a
+-- reference to one of them goes with it.
+print := import("std").io.print
+pair: struct { u64 a, u64 b }
+side: u64, bool, nil
+
+step(n: u64): pair { return if n { 0: pair{ a: 0, b: 1 }, _: pair{ a: n - 1, b: 0 } } }
+by_struct(n: u64, acc: u64): u64 {
+    p := step(n)
+    if p.b {
+        0: return by_struct(p.a, acc + 1)
+        _: return acc
+    }
+}
+next(n: u64): side { if n { 0: return nil, _: return n - 1 } }
+by_union(n: u64): u64 {
+    v := next(n)
+    return v.(u64: by_union, bool: 1, nil: 42)
+}
+by_call(n: u64): u64 { return next(n).(u64: by_call, bool: 1, nil: 43) }
+bump(*pair p) { p.b = p.b + 1 }
+by_writer(n: u64, acc: u64): u64 {
+    pair p = pair{ a: n, b: acc }
+    p.b = p.b + p.a
+    if n { 0: return p.b, _: return by_writer(n - 1, p.b) }
+}
+by_array(n: u64, acc: u64): u64 {
+    [4]u64 t = {}
+    t[0] = n
+    t[3] = 1
+    u64 i = n - n / 4 * 4
+    t[i] = t[i] + 1
+    if n { 0: return acc + t[i], _: return by_array(n - 1, acc + t[i] - t[0] + t[3]) }
+}
+last(p: *pair): u64 { return p.a }
+-- the same slots hold a reference on one way and a number on the other
+by_ways(n: u64, acc: u64): u64 {
+    [4]u64 t = {}
+    pair p = pair{ a: n, b: 2 }
+    u64 i = n - n / 4 * 4
+    if i {
+        0: p.a = last(&p) + t[i]
+        1: t[i] = p.b
+        _: t[3] = t[i] + 1
+    }
+    if n { 0: return acc, _: return by_ways(n - 1, acc + t[i] + t[3]) }
+}
+-- the reference goes with the call: each turn needs its frame
+sum_up(p: *pair, n: u64): u64 {
+    pair q = pair{ a: p.a + n, b: p.b + 1 }
+    if n { 0: return q.a + p.b, _: return sum_up(&q, n - 1) }
+}
+main(): u8 {
+    print(by_struct(1000000, 0), by_union(1000000), by_call(1000000))
+    print(by_writer(1000, 0))
+    print(by_array(1000000, 0), by_ways(1000000, 0))
+    pair p = pair{ a: 5, b: 0 }
+    bump(&p)
+    print(sum_up(&p, 100))
+    return 0
+}

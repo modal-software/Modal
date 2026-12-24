@@ -1,0 +1,68 @@
+-- structs: fields of every size, nested, arrays inside, copies, methods, returns
+print := import("std").io.print
+point: struct {
+    u32 x, y
+    sum(self): u32 { return self.x + self.y }
+    move(self, u32 dx, u32 dy) {
+        self.x = self.x + dx
+        self.y = self.y + dy
+    }
+}
+mixed: struct {
+    u8 a
+    u64 b
+    u16 c
+    bool flag
+    i8 sign
+}
+line: struct {
+    point from, to
+    [4]u8 tags
+    u64 len() : 3
+}
+point make(u32 x, u32 y) {
+    return point{ x: x, y: y }
+}
+u32 manhattan(a: point, b: point) {
+    u32 dx = a.x
+    if b.x > dx { dx = b.x - dx } else { dx = dx - b.x }
+    u32 dy = a.y
+    if b.y > dy { dy = b.y - dy } else { dy = dy - b.y }
+    return dx + dy
+}
+point bumped(p: point) {
+    point q = p
+    q.x = q.x + 1000
+    return q
+}
+mixed tweak(m: mixed) {
+    mixed r = m
+    r.b = r.b + 1
+    r.sign = 0 - 3
+    r.flag = !m.flag
+    return r
+}
+main(): u8 {
+    point p = make(3, 4)
+    point q = p
+    q.x = 10
+    print(p.x, p.y, q.x, q.y, p.sum(), q.sum())
+    p.move(1, 2)
+    print(p.x, p.y, manhattan(p, q), bumped(p).x, p.x)
+    mixed m = mixed{ a: 200, b: 5000000000, c: 60000, flag: true, sign: 0 - 100 }
+    mixed t = tweak(m)
+    print(m.a, m.b, m.c, m.flag, m.sign)
+    print(t.a, t.b, t.c, t.flag, t.sign)
+    line l = {}
+    l.from = p
+    l.to = q
+    l.tags[2] = 9
+    l.to.y = 77
+    print(l.from.x, l.to.x, l.to.y, l.tags[0], l.tags[2])
+    point z = {}
+    print(z.x, z.sum())
+    z = p
+    z.y = 0
+    print(z.x, z.y, p.y)
+    return 0
+}

@@ -1,4 +1,4 @@
 -std=c17
+-D_GNU_SOURCE
 -I.
--Ilib/compiler
--Ilib
+-Isrc

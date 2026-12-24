@@ -1,0 +1,8 @@
+-- a domain under a limit: build.modal, beside this file, says what net may do (study C2)
+print := import("std").io.print
+wire := import("./net/wire")
+
+main(): u8 {
+    print(wire.send(3), wire.half(4))
+    return 0
+}

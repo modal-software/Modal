@@ -1,0 +1,143 @@
+--- a/src/v3/mir/lower.c
++++ b/src/v3/mir/lower.c
+@@ -273,6 +273,8 @@
+     _Atomic(Reached *) *bucket; // every function reached, by its symbol
+     uint32_t mask;
+     Reached **order; // by number, after the union
++    struct LogSum *sums; // of each LOG_PART functions of order
++    uint32_t n;          // how many are in order
+     MirFunc *funcs;  // of the program, by number too
+     Sym **syms;
+     Lw *own[TEAR_MAX_WORKERS]; // (each worker makes its own, in its own memory)
+@@ -6030,6 +6032,19 @@
+     }
+ }
+ 
++// What the logs of LOG_PART functions, one after the other in `order`, add up to.
++enum
++{
++    LOG_PART = 512
++};
++typedef struct LogSum
++{
++    uint32_t nmsgs, insts;
++    uint32_t nnamed;  // those whose log names a text or a variable
++    uint32_t named[LOG_PART];
++    const char *why; // of the first that is not covered
++} LogSum;
++
+ // The second round: every name of a log becomes its place in the program.
+ static void place_job(void *ctx, uint32_t i, uint32_t worker)
+ {
+@@ -6037,12 +6052,13 @@
+     (void)worker;
+     const Reached *f = j->order[i];
+     const FnLog *log = &f->log;
++    const uint32_t msg0 = log->msg0 + j->sums[i / LOG_PART].nmsgs;
+     j->funcs[i] = f->mf;
+     j->syms[i] = f->sym;
+     if (log->nmsgs)
+     {
+-        memcpy(j->w->msgs.data + log->msg0, log->msgs, log->nmsgs * sizeof(char *));
+-        memcpy(j->w->kinds.data + log->msg0, log->kinds, log->nmsgs);
++        memcpy(j->w->msgs.data + msg0, log->msgs, log->nmsgs * sizeof(char *));
++        memcpy(j->w->kinds.data + msg0, log->kinds, log->nmsgs);
+     }
+     for (uint32_t k = 0; k < log->nfix; k++)
+     {
+@@ -6056,7 +6072,7 @@
+             in->k = log->vars[in->k].off;
+             break;
+         case NAMES_MSG:
+-            in->k += log->msg0;
++            in->k += msg0;
+             break;
+         default:
+             in->k = in->k ? f->calls[in->k - 1].id : i;
+@@ -6064,6 +6080,28 @@
+     }
+ }
+ 
++static void sum_job(void *ctx, uint32_t i, uint32_t worker)
++{
++    (void)worker;
++    LowerJobs *j = ctx;
++    LogSum *s = &j->sums[i];
++    s->nmsgs = s->insts = s->nnamed = 0;
++    s->why = NULL;
++    uint32_t end = (i + 1) * LOG_PART < j->n ? (i + 1) * LOG_PART : j->n;
++    for (uint32_t k = i * LOG_PART; k < end; k++)
++    {
++        FnLog *log = &j->order[k]->log;
++        s->why = s->why ? s->why : log->why;
++        log->msg0 = s->nmsgs; // (from the start of its part)
++        s->nmsgs += log->nmsgs;
++        s->insts += log->insts;
++        if (log->ntexts || log->nvars)
++        {
++            s->named[s->nnamed++] = k;
++        }
++    }
++}
++
+ // The functions `first` leads to, each lowered by a job, then the union of what they add to the
+ // program. Their numbers are those one worker would give, walking from the first and numbering what
+ // each one calls in the order it is met. Returns how many they are.
+@@ -6088,12 +6126,10 @@
+     for (uint32_t i = 0; i < n; i++)
+     {
+         Reached *f = jobs->order[i];
+-        FnLog *log = &f->log;
+         if (!f->walked)
+         {
+-            unsupported(w, log->why); // (before what stopped the lowering of any)
++            unsupported(w, f->log.why); // (before what stopped the lowering of any)
+         }
+-        why = why ? why : log->why;
+         for (uint32_t k = 0; k < f->ncalls; k++)
+         {
+             Reached *c = f->calls[k].fn;
+@@ -6104,18 +6140,34 @@
+             }
+             f->calls[k].id = c->id;
+         }
+-        log->msg0 = nmsgs;
+-        nmsgs += log->nmsgs;
+-        w->insts += log->insts;
+-        for (uint32_t k = 0; k < log->ntexts; k++)
+-        {
+-            log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
+-        }
+-        for (uint32_t k = 0; k < log->nvars; k++)
++    }
++    ptime_mark("num: walk");
++    uint32_t nparts = (n + LOG_PART - 1) / LOG_PART;
++    jobs->n = n;
++    jobs->sums = REGION_NEW(PROG, LogSum, nparts);
++    tear_run(tear, nparts, 1, sum_job, jobs);
++    for (uint32_t i = 0; i < nparts; i++)
++    {
++        LogSum *s = &jobs->sums[i];
++        why = why ? why : s->why;
++        w->insts += s->insts;
++        uint32_t here = s->nmsgs;
++        s->nmsgs = nmsgs; // (what place_job adds to the msg0 of each)
++        nmsgs += here;
++        for (uint32_t q = 0; q < s->nnamed; q++)
+         {
+-            log->vars[k].off = global_of(w, log->vars[k].sym)->off;
++            FnLog *log = &jobs->order[s->named[q]]->log;
++            for (uint32_t k = 0; k < log->ntexts; k++)
++            {
++                log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
++            }
++            for (uint32_t k = 0; k < log->nvars; k++)
++            {
++                log->vars[k].off = global_of(w, log->vars[k].sym)->off;
++            }
+         }
+     }
++    ptime_mark("num: sums, texts");
+     if (why)
+     {
+         unsupported(w, why);

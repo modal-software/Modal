@@ -1,3 +1,10 @@
 # Ignoring outputs
 *.o
+*.d
 *.exe
+.modal-cache/
+src/v2/tools/stencilgen
+/modal3
+/modal3-mirx1
+/src/v3/tools/mirgen
+/modal

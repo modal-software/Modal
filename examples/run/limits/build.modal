@@ -1,0 +1,9 @@
+-- build.modal (study C2): the build's own configuration, in Modal, beside the entry file. The
+-- compiler runs it while compiling and reads what it computes; none of it is in the program.
+-- A limit says what the functions of a domain may do, seen from outside it: here net may print
+-- and stop the program (a division it cannot prove safe), and nothing else. When net does more
+-- (writes a module variable, takes the arena), this build breaks, here, with the chain of calls
+-- to the effect; a build without the limit does not, and --audit shows what net brings in.
+build := import("std").build
+
+net := build.domain("net").allow("prints").allow("stops")

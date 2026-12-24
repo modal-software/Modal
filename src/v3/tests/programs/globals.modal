@@ -1,0 +1,36 @@
+-- module variables and constants: numbers, arrays, structs, strings
+print := import("std").io.print
+pair: struct {
+    u32 a, b
+}
+u64 counter
+holder: struct {
+    [3]u8 cells
+}
+holder gh
+pair gp = pair{ a: 7, b: 9 }
+greeting := "hi there"
+limit: u8 = 12
+big := 300
+neg := 0 - 5
+flag: bool = true
+bump(): u64 {
+    counter = counter + 1
+    return counter
+}
+touch(u64 i) {
+    gh.cells[i] = gh.cells[i] + 5
+}
+main(): u8 {
+    bump()
+    bump()
+    touch(1)
+    touch(1)
+    touch(2)
+    gp.b = gp.b + gp.a
+    print(counter, gh.cells[0], gh.cells[1], gh.cells[2], gp.a, gp.b)
+    print(greeting, limit, big, neg, flag)
+    u8 small = limit
+    print(small + 1)
+    return 0
+}

@@ -1,0 +1,27 @@
+-- a function made once per type that has clauses: making the first makes the one it goes on to, in
+-- the same job. Only v3 is compared, with itself (jobs_diff.sh): v2's C for this does not compile
+-- (the call the clause makes of itself passes T, which is no parameter).
+print := import("std").io.print
+type := import("std").type
+pair: struct {
+    u32 a,
+    u32 b,
+}
+T again(T: type, u64 0, T v) {
+    return v
+}
+T again(T: type, u64 n, T v) {
+    return again(T, n - 1, v)
+}
+one(n: u32): u32 {
+    q := pair{ a: 3, b: n }
+    return again(u32, 3, n) + again(pair, 1, q).b
+}
+other(n: u32): u32 {
+    q := pair{ a: 3, b: n }
+    return again(pair, 2, q).a + again(u32, 0, n)
+}
+main(): u8 {
+    print(one(4), other(5))
+    return 0
+}

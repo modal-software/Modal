@@ -1,0 +1,19 @@
+-- (own_out.modal's other file)
+out: struct {
+    u64 bytes,
+}
+new(self: out): self {
+    self.bytes = 5
+    return &self
+}
+put(self: out, b: u8) { self.bytes = self.bytes + 1 + u64(b) }
+held(out: out): u64 { return out.bytes }
+
+quiet(n: u64): u64 {
+    out := out.new()
+    return held(out) + n
+}
+still(n: u64): u64 {
+    out := out.new()
+    return held(out) * n
+}

@@ -1,0 +1,24 @@
+-- Whether `outer` owns memory is said by a struct two steps inside it, of the same size either way:
+-- `twice` names neither, and what its check finds hangs on it (keys_diff.py --check changes `plain`
+-- for `owner` in the middle one: `o` was given away then).
+print := import("std").io.print
+vec := import("std").vec
+
+plain: struct { u64 a, u64 b, u64 c }
+owner: struct { vec(u64) xs }
+inner: struct { plain at }
+outer: struct { inner in }
+
+size(o: outer): u64 { return sizeof(o) }
+
+twice(o: outer): u64 {
+    p := o
+    return size(p) + size(o)
+}
+
+main(): u8 {
+    outer o = {}
+    owner w = {}
+    print(twice(o), sizeof(w))
+    return 0
+}

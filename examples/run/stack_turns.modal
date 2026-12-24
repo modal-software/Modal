@@ -1,0 +1,67 @@
+-- The C of a small recursion checks the stack once a turn, or once every two (study R83): the check
+-- that is left still comes before the stack ends, and the values are the same.
+print := import("std").io.print
+panic := import("std").panic
+
+u64 many = 2000000000 -- a variable: known only when the program runs
+
+-- (the call that goes deep is the first of each: in a statement, its order is the source's)
+-- calls itself twice: a copy of it has no check
+twice(n, s: u64): u64 {
+    if n == 0 { return s }
+    u64 a = twice(n - 1, s + 1)
+    return twice(n / 2, a + n)
+}
+-- its own name is also in a text
+said_twice(n: u64): u64 {
+    if n == 0 { return 1 }
+    text: []u8 = "m_said_twice(\"n\")"
+    u64 a = said_twice(n - 1)
+    u64 b = said_twice(n / 2)
+    return a * 3 + b + text.len
+}
+-- two that call each other: one checks
+ping(n, s: u64): u64 {
+    if n == 0 { return s }
+    u64 a = pong(n - 1, s * 3 + 1)
+    return a + pong(n / 2, s)
+}
+pong(n, s: u64): u64 {
+    if n == 0 { return s + 1 }
+    u64 a = ping(n - 1, s + 7)
+    return a * 5 + ping(n / 2, s * n)
+}
+-- and three, with a short way back
+one(n: u64): u64 {
+    if n == 0 { return 1 }
+    u64 a = two(n - 1)
+    return a + three(n / 2)
+}
+two(n: u64): u64 {
+    if n == 0 { return 2 }
+    u64 a = three(n - 1)
+    return a * 3 + one(n / 2)
+}
+three(n: u64): u64 {
+    if n == 0 { return 3 }
+    u64 a = one(n - 1)
+    return a + two(n / 2)
+}
+
+said(name: []u8, e: error) {
+    e.(nil: print(name, "ok"), panic.stack: print(name, "panic.stack"), _: print(name, "another"))
+}
+
+main(): u8 {
+    print(twice(40, 1), said_twice(40), ping(40, 1), one(40))
+    a, e1 := twice(many, 1)
+    said("twice", e1)
+    b, e2 := said_twice(many)
+    said("said_twice", e2)
+    c, e3 := ping(many, 1)
+    said("ping", e3)
+    d, e4 := one(many)
+    said("one", e4)
+    print(twice(40, 1), said_twice(40), ping(40, 1), one(40))
+    return 0
+}

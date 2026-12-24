@@ -1,0 +1,52 @@
+-- Functions given to functions: the one given is known while compiling, so it is not passed; what a
+-- literal captures is, through every function that only gives it on.
+print := import("std").io.print
+type := import("std").type
+T := import("std").T
+map := import("std").map
+fold := import("std").fold
+size_of(t: type): u64 { return t.size }
+
+box: struct { u64 k, u64 n }
+scaled(self: box, x: u64): u64 { return x * self.k + self.n }
+summary: struct { u64 low, u64 high, u64 twice }
+
+apply(x: u64, f: function(u64): u64): u64 { return f(x) }
+again(x: u64, f: function(u64): u64): u64 { return apply(apply(x, f), f) }
+both(x: u64, f: function(u64): u64, g: function(u64): u64): u64 { return again(x, f) + g(x) }
+u64 turns(u64 n, u64 acc, f: function(u64): u64): if n { 0: acc, _: turns(n - 1, f(acc), f) }
+nil walk(xs: []T, out: *[]T, u64 i, f: function(T): T) {
+    if i {
+        xs.len: return
+        _: { out[i] = f(xs[i]); walk(xs, out, i + 1, f) }
+    }
+}
+double(x: u64): u64 { return x * 2 }
+low(x: u64): u64 { return x - 1 }
+high(x: u64): u64 { return x + 1 }
+near(x: u64): summary { return x.summary{ low, high, twice: double(x) } }
+
+main(): u8 {
+    u64 base = 10
+    b := box{ k: 3, n: 1 }
+    print(again(1, double), again(1, x: x + base), again(2, x: b.scaled(x)))
+    base = 20                                   -- a capture has the value of the call
+    print(both(1, x: x + base, x: x * base), turns(5, 1, x: x + base))
+    u64 seen = 0
+    at := &seen
+    print(apply(4, (x: u64) u64 { *at = *at + x; return *at }), seen)
+    [2000]u64 xs
+    for i: 0..1999 { xs[i] = i }
+    [2000]u64 ys
+    walk(xs, &ys, 0, x: x + base)
+    print(ys[0], ys[1999], xs[1999])
+    zs := map(xs, x: x * b.k)
+    print(zs[1999], fold(zs, u64(0), (s, x): s + x))
+    [3]u32 few = {}
+    few[2] = 7
+    few.(each(v: print("v", v)))                -- two overloads of one name, told by the literal
+    few.(each((i, v): print(i, v)))
+    n := near(8)
+    print(n.low, n.high, n.twice, size_of(box), size_of(u16))
+    return 0
+}

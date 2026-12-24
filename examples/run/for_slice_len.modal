@@ -1,0 +1,77 @@
+-- `for x: xs` over a slice: the length is read once, when the loop starts, and each element is
+-- checked against the slice as it is now. When nobody gives the slice another value the two are
+-- the same, and the check is gone from the code (R96). Where somebody does, it is not.
+print := import("std").io.print
+
+-- nobody changes xs: no check
+sum(xs: [..]u64): u64 {
+    u64 s = 0
+    for x: xs { s = s + x }
+    return s
+}
+
+-- two loops over the same slice, one inside the other
+pairs(xs: [..]u64): u64 {
+    u64 s = 0
+    for x: xs {
+        for y: xs { s = s + x * y }
+    }
+    return s
+}
+
+-- another slice of the same length: the length read at the start counts the turns
+swapped(a: []u8, b: []u8): u64 {
+    []u8 xs = a
+    u64 s = 0
+    for x: xs {
+        s = s * 1000 + u64(x)
+        xs = b
+    }
+    return s
+}
+
+-- a longer one: no more turns than there were at the start
+longer(a: []u8, b: []u8): u64 {
+    []u8 xs = a
+    u64 turns = 0
+    for x: xs {
+        xs = b
+        turns = turns + 1
+    }
+    return turns
+}
+
+-- changed in the loop inside only: the one outside is checked too
+inner(a: []u8, b: []u8): u64 {
+    []u8 xs = a
+    u64 s = 0
+    for x: xs {
+        for y: b { xs = b }
+        s = s * 1000 + u64(x)
+    }
+    return s
+}
+
+-- a shorter one: the element that is not there stops the program
+shorter(a: []u8): u64 {
+    []u8 xs = a
+    u64 s = 0
+    for i, x: xs {
+        print("turn", i, x)
+        s = s + u64(x)
+        if i == 1 { xs = a[..2] }
+    }
+    return s
+}
+
+main(): u8 {
+    [4]u64 a = {}
+    for i: 0..3 { a[i] = i + 1 }
+    print("sum", sum(a), sum(a[1..]), sum(a[4..]))
+    print("pairs", pairs(a))
+    print("swapped", swapped("abcd", "efgh"))
+    print("longer", longer("abcd", "efghijkl"))
+    print("inner", inner("abcd", "efgh"))
+    print("shorter", shorter("abcd"))
+    return 0
+}

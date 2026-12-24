@@ -1,0 +1,50 @@
+-- a function an arm names is a call of it: what it gives back of the value is held to the array's
+-- life (R104), and so is the value itself where no arm takes it
+text: []u8
+in: struct { u64 k, []u8 name }
+arr: struct { [2]in xs }
+side(x: []u8): u64, text { return x }
+fails(x: []u8): []u8, error { return x }
+same(t: []u8): []u8 { return t }
+deep(t: []u8): []u8 { return same(t[1..]) }
+fixed(t: []u8): []u8 { return "fixo" }
+e1(): []u8 {
+    [4]u8 a = {}
+    return side(a[0..]).(text: same, _: "")
+}
+e2(): []u8 {
+    [4]u8 a = {}
+    v := side(a[0..])
+    return v.(text: deep, _: "")
+}
+e3(): []u8 {
+    [4]u8 a = {}
+    return fails(a[0..]).(text: deep, error: "")
+}
+e4(): []u8 {
+    [4]u8 a = {}
+    return fails(a[0..]).(error: "")
+}
+e5(): []u8 {
+    [4]u8 a = {}
+    return side(a[0..]).(text: fixed, _: side(a[1..]).(text: deep, _: ""))
+}
+e6(): []u8 {
+    [4]u8 a = {}
+    return same(a[0..]).("": "vazio")
+}
+e7(): []u8 {
+    [4]u8 a = {}
+    s := a[0..]
+    return s.("": "vazio")
+}
+put(s: []u8): arr {
+    arr r = {}
+    r.xs[0].name = s
+    return r
+}
+e8(): arr {
+    [4]u8 a = {}
+    return put(a[0..])
+}
+main(): u8 { return 0 }

@@ -1,0 +1,26 @@
+-- == and != of views, of a view and an array, and a match arm by the name of a view (v3-4g):
+-- equal lengths and equal bytes; both sides are evaluated left to right.
+print := import("std").io.print
+
+[]u8 key = "key"
+u8 named([]u8 s): if s { key: 1, _: 0 }
+bool same(a: [..]u32, b: [..]u32): a == b
+name(n: u64): []u8 { print("name", n)
+  return if n == 1 { true: "one", _: "two" } }
+
+main(): u8 {
+    s := "hello"
+    t := "hello"
+    print(s == t, s != t, s == "help", s[2..] == "llo", s[..1] == "he", "" == s[5..])
+    print(named("key"), named(s[..2]), named("kez"))
+    [3]u32 a = {}
+    [3]u32 b = {}
+    print(same(a, b), a == b)
+    b[2] = 7
+    print(same(a, b), a == b, a[..1] == b[..1], &a[1..] == b[1..])
+    [4]u8 c = {}
+    c[0] = 104
+    print(c[..0] == "h", c == "h", c[1..] == "\0\0\0", c == "h\0\0\0")
+    print(name(1) == name(2), name(1) != name(1))
+    return 0
+}

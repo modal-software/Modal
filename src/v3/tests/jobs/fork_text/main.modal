@@ -1,0 +1,23 @@
+-- How much a fork keeps of a failed branch's message is build.modal's, so each function with a fork
+-- in it is made again when that changes, though no name in it says so (keys_diff.py edits that file).
+print := import("std").io.print
+panic := import("std").panic
+
+two: struct { u64 a, u64 b }
+
+fails(v: u64): u64 {
+    (v < 9).(true: panic("less than nine"))
+    return v
+}
+same(v: u64): u64 { return v + 1 }
+both(v: u64): two { return v.two{ a: fails, b: same } }
+
+taken(v: u64): u64 {
+    n, e := both(v)
+    return e.(nil: n.b, panic.raised: 1, _: 2)
+}
+
+main(): u8 {
+    print(taken(3), taken(9))
+    return 0
+}

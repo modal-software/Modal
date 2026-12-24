@@ -1,0 +1,254 @@
+--- a/src/v3/mir/lower.c
++++ b/src/v3/mir/lower.c
+@@ -276,7 +276,14 @@
+     MirFunc *funcs;  // of the program, by number too
+     Sym **syms;
+     Lw *own[TEAR_MAX_WORKERS]; // (each worker makes its own, in its own memory)
++    // numbering by place of declaration
++    Reached **slot;     // by the place of the declaration (NULL: not reached)
++    uint32_t *base;     // of each unit in slot
++    uint32_t nslots;
++    struct Part *parts; // of slot, NUM_PART places each
+ } LowerJobs;
++enum { NUM_PART = 1024 };
++typedef struct Part { uint32_t n, nmsgs, insts, bad, nnamed; Reached **named; } Part;
+ 
+ struct Lw
+ {
+@@ -304,6 +311,7 @@
+     Fn f;
+     uint32_t insts;
+     uint32_t done; // functions this worker walked
++    VEC(Reached *) mine, odd;
+     uint32_t init_any;
+     // the compiler's own run (lower_comptime): the program is one expression and what it reaches
+     int ct;
+@@ -6015,6 +6023,19 @@
+         }
+     }
+     w->done += n;
++    for (uint32_t i = 0; i < n; i++)
++    {
++        Sym *s = batch[i]->sym;
++        const Mod *m = mod_at(w->ms, s->unit);
++        if (!s->spec && s->id < m->r.syms.len && m->r.syms.data[s->id] == s)
++        {
++            j->slot[j->base[s->unit] + s->id] = batch[i];
++        }
++        else
++        {
++            VEC_PUSH(PROG, &w->odd, batch[i]);
++        }
++    }
+     int more = rc.nfresh && w->done > ALONE;
+     give_fresh(&rc);
+     if (more)
+@@ -6059,11 +6080,75 @@
+             in->k += log->msg0;
+             break;
+         default:
+-            in->k = in->k ? f->calls[in->k - 1].id : i;
++            in->k = in->k ? f->calls[in->k - 1].fn->id : i;
+         }
+     }
+ }
+ 
++static void part_count(void *ctx, uint32_t i, uint32_t worker)
++{
++    (void)worker;
++    LowerJobs *j = ctx;
++    Part *p = &j->parts[i];
++    uint32_t lo = i * NUM_PART, hi = lo + NUM_PART < j->nslots ? lo + NUM_PART : j->nslots;
++    Reached *named[NUM_PART];
++    for (uint32_t k = lo; k < hi; k++)
++    {
++        Reached *f = j->slot[k];
++        if (!f)
++        {
++            continue;
++        }
++        p->bad |= f->log.why != NULL;
++        f->id = p->n++; // (in its part, until the sums are known)
++        f->log.msg0 = p->nmsgs;
++        p->nmsgs += f->log.nmsgs;
++        p->insts += f->log.insts;
++        if (f->log.ntexts + f->log.nvars)
++        {
++            named[p->nnamed++] = f;
++        }
++    }
++    p->named = p->nnamed ? memcpy(REGION_NEW(PROG, Reached *, p->nnamed), named, p->nnamed * sizeof(*named)) : NULL;
++}
++typedef struct { LowerJobs *j; const uint32_t *id0, *msg0; } Shift;
++static void part_shift(void *ctx, uint32_t i, uint32_t worker)
++{
++    (void)worker;
++    Shift *s = ctx;
++    LowerJobs *j = s->j;
++    uint32_t lo = i * NUM_PART, hi = lo + NUM_PART < j->nslots ? lo + NUM_PART : j->nslots;
++    for (uint32_t k = lo; k < hi; k++)
++    {
++        Reached *f = j->slot[k];
++        if (f)
++        {
++            f->id += s->id0[i];
++            f->log.msg0 += s->msg0[i];
++            j->order[f->id] = f;
++        }
++    }
++}
++static int odd_cmp(const void *a, const void *b)
++{
++    const Sym *x = (*(Reached *const *)a)->sym, *y = (*(Reached *const *)b)->sym;
++    uint32_t p[] = {x->unit, x->tok, x->spec, x->home_spec, x->owner ? x->owner->made : 0};
++    uint32_t q[] = {y->unit, y->tok, y->spec, y->home_spec, y->owner ? y->owner->made : 0};
++    for (int i = 0; i < 5; i++)
++    {
++        if (p[i] != q[i])
++        {
++            return p[i] < q[i] ? -1 : 1;
++        }
++    }
++    if (x != y)
++    {
++        fprintf(stderr, "TWO OF ONE PLACE\n");
++        abort();
++    }
++    return 0;
++}
++
+ // The functions `first` leads to, each lowered by a job, then the union of what they add to the
+ // program. Their numbers are those one worker would give, walking from the first and numbering what
+ // each one calls in the order it is met. Returns how many they are.
+@@ -6076,50 +6161,66 @@
+     tear_grow(tear, start, BATCH, BATCH, functions_job, jobs, &st);
+     typed_freeze(0);
+     ptime_mark("lower: functions");
+-    uint32_t n = 1, nmsgs = 0, all = 0;
++    uint32_t n = 0, nmsgs = 0, all = 0, nodd = 0, at = 0;
+     for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+     {
+         all += jobs->own[i] ? jobs->own[i]->done : 0;
++        nodd += jobs->own[i] ? jobs->own[i]->odd.len : 0;
+     }
+-    const char *why = NULL;
+     jobs->order = REGION_NEW(PROG, Reached *, all);
+-    jobs->order[0] = start;
+-    start->id = 0;
+-    for (uint32_t i = 0; i < n; i++)
++    Reached **odd = REGION_NEW(PROG, Reached *, nodd + 1);
++    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+     {
+-        Reached *f = jobs->order[i];
+-        FnLog *log = &f->log;
+-        if (!f->walked)
++        for (uint32_t k = 0; jobs->own[i] && k < jobs->own[i]->odd.len; k++)
+         {
+-            unsupported(w, log->why); // (before what stopped the lowering of any)
++            odd[at++] = jobs->own[i]->odd.data[k];
+         }
+-        why = why ? why : log->why;
+-        for (uint32_t k = 0; k < f->ncalls; k++)
++    }
++    qsort(odd, nodd, sizeof(*odd), odd_cmp);
++    memcpy(jobs->slot + jobs->nslots, odd, nodd * sizeof(*odd));
++    jobs->nslots += nodd;
++    ptime_mark("num: odd");
++    uint32_t np = (jobs->nslots + NUM_PART - 1) / NUM_PART;
++    jobs->parts = REGION_ZNEW(PROG, Part, np + 1);
++    tear_run(tear, np, 1, part_count, jobs);
++    ptime_mark("num: count");
++    uint32_t *id0 = REGION_NEW(PROG, uint32_t, np + 1), *msg0 = REGION_NEW(PROG, uint32_t, np + 1), bad = 0;
++    for (uint32_t i = 0; i < np; i++)
++    {
++        Part *p = &jobs->parts[i];
++        id0[i] = n, msg0[i] = nmsgs;
++        n += p->n, nmsgs += p->nmsgs, w->insts += p->insts, bad |= p->bad;
++    }
++    Shift sh = {jobs, id0, msg0};
++    tear_run(tear, np, 1, part_shift, &sh);
++    ptime_mark("num: shift");
++    for (int walk = 0; bad && walk < 2; walk++)
++    {
++        for (uint32_t i = 0; i < n; i++)
+         {
+-            Reached *c = f->calls[k].fn;
+-            if (c->id == UINT32_MAX)
++            Reached *f = jobs->order[i];
++            if (f->log.why && (walk || !f->walked))
+             {
+-                c->id = n;
+-                jobs->order[n++] = c;
++                unsupported(w, f->log.why);
+             }
+-            f->calls[k].id = c->id;
+-        }
+-        log->msg0 = nmsgs;
+-        nmsgs += log->nmsgs;
+-        w->insts += log->insts;
+-        for (uint32_t k = 0; k < log->ntexts; k++)
+-        {
+-            log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
+-        }
+-        for (uint32_t k = 0; k < log->nvars; k++)
+-        {
+-            log->vars[k].off = global_of(w, log->vars[k].sym)->off;
+         }
+     }
+-    if (why)
++    for (uint32_t i = 0; i < np; i++)
+     {
+-        unsupported(w, why);
++        for (uint32_t q = 0; q < jobs->parts[i].nnamed; q++)
++        {
++            FnLog *log = &jobs->parts[i].named[q]->log;
++            for (uint32_t k = 0; k < log->ntexts; k++)
++            {
++                log->texts[k].off = data_intern(w, log->texts[k].bytes, log->texts[k].len);
++            }
++            for (uint32_t k = 0; k < log->nvars; k++)
++            {
++                log->vars[k].off = global_of(w, log->vars[k].sym)->off;
++            }
++        }
+     }
++    ptime_mark("num: texts and vars");
+     w->msgs.data = REGION_NEW(PROG, const char *, nmsgs + 1);
+     w->kinds.data = REGION_NEW(PROG, uint8_t, nmsgs + 1);
+     w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap = nmsgs;
+@@ -6317,6 +6418,12 @@
+     return 0;
+ }
+ 
++static uint32_t reached_id(LowerJobs *j, Sym *s)
++{
++    int fresh;
++    return reached(j, s, &fresh)->id;
++}
++
+ int lower_program(const Typed *t, int fold, Tear *tear, MirProgram *out, LowerStats *stats, const char **why)
+ {
+     static Lw w;
+@@ -6349,13 +6456,21 @@
+     {
+     }
+     jobs->bucket = REGION_ZNEW(PROG, _Atomic(Reached *), jobs->mask + 1);
++    jobs->base = REGION_NEW(PROG, uint32_t, w.ms->mods.len + 1);
++    for (uint32_t i = 0, at = 0; i < w.ms->mods.len; i++)
++    {
++        jobs->base[i] = at;
++        at += mod_at(w.ms, i)->r.syms.len;
++    }
++    jobs->nslots = nsyms;
++    jobs->slot = REGION_ZNEW(PROG, Reached *, 2 * nsyms + 65536); // PROTOTYPE bound
+     uint32_t reached = lower_all(&w, main_fn, jobs, tear), n = reached, init = UINT32_MAX;
+     if (lower_init(&w, entry, &jobs->funcs[n]))
+     {
+         jobs->syms[n] = NULL;
+         init = n++;
+     }
+-    *out = (MirProgram){jobs->funcs, n,          init,      0,           w.data.data,
++    *out = (MirProgram){jobs->funcs, n,          init,      reached_id(jobs, main_fn),           w.data.data,
+                         w.data.len,  w.data.len, w.bss_len, w.msgs.data, w.kinds.data,
+                         w.msgs.len};
+     if (stats)

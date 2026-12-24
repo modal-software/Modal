@@ -1,0 +1,13 @@
+-- Refused: structs that hold one another by value have no end. Each is told once, where it is
+-- declared, and what walks over the fields of one (its arrays, `==`) comes to an end all the same.
+one: struct { u64 v, one next }
+same(x: one, y: one): bool { return x == y }
+
+outer: struct { inner in }
+inner: struct { outer out }
+last(x: outer): bool {
+    outer o = {}
+    return x == o
+}
+
+main(): u8 { return 0 }

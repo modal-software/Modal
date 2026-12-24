@@ -1,0 +1,125 @@
+--- src/v3/sema/jobs.c
++++ src/v3/sema/jobs.c
+@@ -383,6 +383,10 @@
+     (void)worker;
+     Bodies *j = ctx;
+     const Body *b = &j->body[j->first + i];
++    if (!b->log)
++    {
++        return;
++    }
+     for (uint32_t k = b->log->info_at; b->map && k < b->log->info_end; k++)
+     {
+         TypeId t = j->infos[k].type;
+@@ -461,6 +465,52 @@
+ }
+ 
+ // One round: every body of the list, as jobs, then the union in the list's order.
++// Those that ask what others can do, after the ones they call. (They are together by file.)
++static void callees_first(Ck *c, Body **list, uint32_t n)
++{
++    for (uint32_t from = 0, to; from < n; from = to)
++    {
++        Mod *m = list[from]->m;
++        for (to = from; to < n && list[to]->m == m; to++)
++        {
++        }
++        if (to - from < 2)
++        {
++            continue;
++        }
++        begin_unit(c, m);
++        uint32_t cap = 16, at = from;
++        while (cap < (to - from) * 2 + 2)
++        {
++            cap *= 2;
++        }
++        Body **set = REGION_ZNEW(CHECK, Body *, cap);
++        for (uint32_t i = from; i < to; i++)
++        {
++            uint32_t h = (uint32_t)((uintptr_t)list[i]->decl >> 3) * 2654435761u;
++            while (set[h & (cap - 1)])
++            {
++                h++;
++            }
++            set[h & (cap - 1)] = list[i];
++        }
++        Node **decls;
++        uint32_t nd = body_order(c, &decls);
++        for (uint32_t i = 0; i < nd; i++)
++        {
++            uint32_t h = (uint32_t)((uintptr_t)decls[i] >> 3) * 2654435761u;
++            while (set[h & (cap - 1)] && set[h & (cap - 1)]->decl != decls[i])
++            {
++                h++;
++            }
++            if (set[h & (cap - 1)])
++            {
++                list[at++] = set[h & (cap - 1)];
++            }
++        }
++    }
++}
++
+ static void bodies_round(Bodies *j, Body *body, uint32_t n)
+ {
+     Ck *c = j->c;
+@@ -475,22 +525,31 @@
+     tear_run(c->tear, n, 16, body_job, j);
+     freeze(0);
+     ptime_mark("bodies: round");
+-    for (uint32_t i = 0; i <= n; i++)
++    uint32_t nalone = 0;
++    Body **alone = REGION_NEW(CHECK, Body *, n + 1);
++    for (uint32_t i = 0; i < n; i++) // what is finished is joined first: nobody asks it to be in order
+     {
+-        if (i < n && body[i].log)
++        if (body[i].log)
+         {
+             body_join(j, &body[i]);
+-            continue;
+         }
+-        tear_run(c->tear, i - j->first, 256, types_job, j); // (the ones before the one that comes alone)
+-        j->first = i + 1;
+-        if (i < n)
+-        {
+-            begin_unit(c, body[i].m);
+-            body_check(c, &body[i]);
+-            j->alone++;
++        else
++        {
++            alone[nalone++] = &body[i];
+         }
+     }
++    tear_run(c->tear, n, 256, types_job, j);
++    ptime_mark("bodies: numbers");
++    if (nalone > 1 && !body[0].spec)
++    {
++        callees_first(c, alone, nalone);
++    }
++    for (uint32_t i = 0; i < nalone; i++)
++    {
++        begin_unit(c, alone[i]->m);
++        body_check(c, alone[i]);
++        j->alone++;
++    }
+     j->all += n;
+ }
+ 
+@@ -510,13 +569,11 @@
+     for (uint32_t k = 0; k < nmods; k++)
+     {
+         begin_unit(c, mods[k]);
+-        Node **decls;
+-        uint32_t n = body_order(c, &decls);
+-        for (uint32_t i = 0; i < n; i++)
++        for (Node *d = mods[k]->unit.root->Module.decls; d; d = d->next)
+         {
+-            if (has_body(decls[i]))
++            if (has_body(d))
+             {
+-                VEC_PUSH(table, &list, ((Body){.m = mods[k], .decl = decls[i], .implicit_self = (uint8_t)c->implicit_self}));
++                VEC_PUSH(table, &list, ((Body){.m = mods[k], .decl = d, .implicit_self = (uint8_t)c->implicit_self}));
+             }
+         }
+     }

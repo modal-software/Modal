@@ -1,0 +1,2 @@
+-- domain slow_ct: a compile-time loop long enough to be stopped by a signal (run.sh)
+comptime_steps := 100000000000

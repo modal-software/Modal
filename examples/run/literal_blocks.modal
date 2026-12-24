@@ -1,0 +1,23 @@
+-- A short function literal with a body (study, I1): `(i, v): { ... }` and `v: { ... }` give
+-- nothing, as a callee's `function(T)` without a result asks.
+print := import("std").io.print
+nil each_i(xs: []u32, u64 i, f: function(u64, u32)) {
+    if i { xs.len: return, _: { f(i, xs[i]); each_i(xs, i + 1, f) } }
+}
+nil each(xs: []u32, f: function(u64, u32)): each_i(xs, 0, f)
+nil each_v(xs: []u32, u64 i, f: function(u32)) {
+    if i { xs.len: return, _: { f(xs[i]); each_v(xs, i + 1, f) } }
+}
+main(): u8 {
+    [3]u32 den
+    den[1] = 7
+    u32 limit = 5
+    each(den, (i, v): {
+        print("item", i)
+        print(v + limit)
+    })
+    each_v(den, 0, v: {
+        print("v", v)
+    })
+    return 0
+}

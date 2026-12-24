@@ -1,0 +1,19 @@
+3000 functions requested, 3009 found, text 1425746 B
+number  a (today)      kept mean  0.512 min  0.018 | patch mean  0.331 max  0.403 | diff mean   745069 | written mean  12299
+number  pow2/load1     kept mean  0.999 min  0.994 | patch mean  0.002 max  0.010 | diff mean     1493 | written mean    479 empty  0.547 bands/text 2.207
+number  quarter/load1  kept mean  0.999 min  0.995 | patch mean  0.002 max  0.008 | diff mean     1813 | written mean    489 empty  0.344 bands/text 1.524
+number  quarter/geo    kept mean  0.816 min  0.182 | patch mean  0.065 max  0.276 | diff mean   329729 | written mean   2749 empty  0.206 bands/text 1.259
+number  pow2/geo       kept mean  0.996 min  0.986 | patch mean  0.007 max  0.025 | diff mean     3358 | written mean    651 empty  0.392 bands/text 1.644
+number  quarter/geo4   kept mean  0.818 min  0.191 | patch mean  0.063 max  0.273 | diff mean   335223 | written mean   2662 empty  0.317 bands/text 1.463
+grow    a (today)      kept mean  0.596 min  0.039 | patch mean  0.353 max  0.403 | diff mean   532085 | written mean  13204
+grow    pow2/load1     kept mean  0.999 min  0.991 | patch mean  0.002 max  0.014 | diff mean     1633 | written mean    581 empty  0.547 bands/text 2.207
+grow    quarter/load1  kept mean  0.998 min  0.994 | patch mean  0.003 max  0.009 | diff mean     1783 | written mean    597 empty  0.344 bands/text 1.524
+grow    quarter/geo    kept mean  0.990 min  0.703 | patch mean  0.019 max  0.555 | diff mean    26246 | written mean   1187 empty  0.206 bands/text 1.259
+grow    pow2/geo       kept mean  0.951 min  0.445 | patch mean  0.065 max  0.702 | diff mean    90429 | written mean   2842 empty  0.392 bands/text 1.644
+grow    quarter/geo4   kept mean  0.999 min  0.995 | patch mean  0.002 max  0.008 | diff mean     1572 | written mean    562 empty  0.317 bands/text 1.463
+newfn   a (today)      kept mean  0.998 min  0.998 | patch mean  0.000 max  0.000 | diff mean      614 | written mean 123370
+newfn   pow2/load1     kept mean  0.999 min  0.999 | patch mean  0.001 max  0.001 | diff mean     1008 | written mean 123414 empty  0.547 bands/text 2.207
+newfn   quarter/load1  kept mean  1.000 min  1.000 | patch mean  0.001 max  0.001 | diff mean      649 | written mean 123394 empty  0.344 bands/text 1.524
+newfn   quarter/geo    kept mean  1.000 min  1.000 | patch mean  0.000 max  0.000 | diff mean      197 | written mean 123366 empty  0.206 bands/text 1.259
+newfn   pow2/geo       kept mean  0.989 min  0.989 | patch mean  0.016 max  0.016 | diff mean     3998 | written mean 123954 empty  0.392 bands/text 1.644
+newfn   quarter/geo4   kept mean  0.999 min  0.999 | patch mean  0.001 max  0.001 | diff mean      541 | written mean 123410 empty  0.317 bands/text 1.463

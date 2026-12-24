@@ -1,0 +1,8 @@
+-- an index past a string's end
+print := import("std").io.print
+u8 at(s: []u8, u64 i): s[i]
+main(): u8 {
+    print(at("abc", 2))
+    print(at("abc", 3))
+    return 0
+}

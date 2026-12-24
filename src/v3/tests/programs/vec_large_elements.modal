@@ -1,0 +1,19 @@
+-- A growing array of structs larger than the descriptor `sizeof(T)` was once taken for: it asks the
+-- system for the bytes its elements take.
+print := import("std").io.print
+vec := import("std").vec
+part: struct { u64 a, u64 b, u64 c, u64 d }
+big: struct { part p, part q }
+main(): u8 {
+    vec(big) xs = {}
+    for i: 0..999 {
+        big one = {}
+        one.p.a = i
+        one.q.d = i
+        xs.(push: one)
+    }
+    u64 n = 0
+    for i: 0..999 { n = n + xs[i].q.d - xs[i].p.a }
+    print(xs.len, n, xs[999].q.d)
+    return 0
+}

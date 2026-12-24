@@ -1,0 +1,24 @@
+-- texts: text patterns in clauses and arms; a method called on a struct's name
+print := import("std").io.print
+u8 code([]u8 "red"): 1
+u8 code([]u8 "green"): 2
+u8 code([]u8 ""): 9
+u8 code([]u8 s): 0
+rec: struct {
+    u8 a,
+    i64 d,
+}
+fill(self: rec, x: i64): rec {
+    self.a = 250
+    self.d = x
+    return self
+}
+main(): u8 {
+    print(code("red"), code("green"), code("blue"), code(""), code("re"))
+    []u8 w = "green"
+    []u8 m = if w { "red": "R", "green": "G", _: "?" }
+    print(m)
+    rec r = rec.fill(-7)
+    print(r.a, r.d)
+    return 0
+}

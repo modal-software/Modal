@@ -1,0 +1,53 @@
+-- the program's own `out`: print and write send every byte to its put method; a context
+-- parameter takes the caller's value; std.sys.put is the system's byte output
+print := import("std").io.print
+sysput := import("std").sys.put
+
+out: struct {
+    u64 bytes,
+}
+
+new(self: out): self {
+    self.bytes = 0
+    return &self
+}
+
+put(self: out, b: u8) {
+    self.bytes = self.bytes + 1
+    sysput(b)
+}
+
+bytes(self: out): u64 {
+    return self.bytes
+}
+
+arena: struct {
+    u64 used,
+}
+
+grab(self: arena, n: u64): u64 {
+    at := self.used
+    self.used = self.used + n
+    return at
+}
+
+take(arena: arena, n: u64): u64 {
+    return arena.grab(n)
+}
+
+report(out: out, i32 n, ok: bool) {
+    print("n is", n, "and -n is", 0 - n, ok, 18446744073709551615)
+}
+
+main(): u8 {
+    out := out.new()
+    arena a
+    print("first", take(&a, 8), take(&a, 16))
+    print("hello", 43, "x")
+    write("no newline;", " then one\n")
+    report(-12345, false)
+    report(0, true)
+    sysput(65)
+    sysput(10)
+    return 7
+}
