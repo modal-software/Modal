@@ -1,7 +1,9 @@
 -- fields by use (std.md §10): a field nothing reads has no bytes, and one every write gives the
 -- same constant is that constant. Here item keeps only hits (4 bytes, not 24); noisy() still
 -- runs. made keeps both: sizeof looks at it, and made.new makes one at zero (kind is 0 there).
+-- assert's `true: {}` (std/debug.modal) is an empty block, not an item made at zero.
 print := import("std").io.print
+assert := import("std").assert
 item: struct {
     u64 id,
     u32 hits,
@@ -35,6 +37,7 @@ main(): u8 {
         bias: -4,
     }
     b := bump(a)                   -- a is a reference already (a value would need &)
+    assert(b.hits == 10)
     print(a.id, a.hits, a.version, a.bias, sizeof(made))
     print(b.id, b.hits, b.version, b.bias, sizeof(made))
     m := made.new(5)

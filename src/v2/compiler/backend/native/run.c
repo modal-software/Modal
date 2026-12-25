@@ -19,6 +19,7 @@
 // The program's output goes through write(1, ...) as in the executable; its buffer is its own,
 // on its stack, so nothing of the compiler's is mixed in (the driver flushes before calling).
 #include "v2/compiler/backend/native/run.h"
+#include "v2/compiler/cx.h"
 #include <dlfcn.h>
 #include <pthread.h>
 #include <signal.h>
@@ -60,6 +61,26 @@ static void set32(uint8_t *p, uint32_t w)
     memcpy(p, &w, 4);
 }
 
+// The C library functions the stencils call (stencil_externs) are taken from this table: a
+// statically linked compiler (Linux) has no dynamic symbols for dlsym to find. Any other name
+// is looked up with dlsym.
+static void *host_function(const char *name)
+{
+    static const struct
+    {
+        const char *name;
+        void *fn;
+    } known[] = {{"write", (void *)write}, {"exit", (void *)exit}};
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++)
+    {
+        if (strcmp(known[i].name, name) == 0)
+        {
+            return known[i].fn;
+        }
+    }
+    return dlsym(RTLD_DEFAULT, name);
+}
+
 static void fault(int sig)
 {
     (void)sig;
@@ -94,7 +115,9 @@ static void *start(void *arg)
     {
         sigaction(sigs[i], &sa, &old[i]);
     }
+    span_enter(SPAN_RUN);
     s->status = s->entry() & 0xff; // what a parent sees of exit(main())
+    span_leave(SPAN_THREAD);
     for (int i = 0; i < NSIGS; i++)
     {
         sigaction(sigs[i], &old[i], NULL);
@@ -127,7 +150,7 @@ int run_in_memory(MachoCpu cpu, const uint8_t *code, size_t len, size_t entry,
 
     for (size_t i = 0; i < nimports; i++)
     {
-        void *fn = dlsym(RTLD_DEFAULT, imports[i]);
+        void *fn = host_function(imports[i]);
         if (!fn)
         {
             munmap(mem, size);
@@ -156,6 +179,7 @@ int run_in_memory(MachoCpu cpu, const uint8_t *code, size_t len, size_t entry,
         set32(mem + at, (uint32_t)(int32_t)((int64_t)target - (int64_t)(at + 4))); // call rel32
 #endif
     }
+    span_enter(SPAN_PROTECT);
     if (mprotect(mem, size, PROT_READ | PROT_EXEC) != 0)
     {
         munmap(mem, size);
@@ -165,6 +189,7 @@ int run_in_memory(MachoCpu cpu, const uint8_t *code, size_t len, size_t entry,
     sys_icache_invalidate(mem, size);
 #endif
 
+    span_enter(SPAN_THREAD);
     // The stack a new process's main thread would get.
     struct rlimit rl;
     size_t stack = 8u << 20;

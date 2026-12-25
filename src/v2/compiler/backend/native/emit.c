@@ -22,8 +22,10 @@
 #include "v2/compiler/backend/native/elf.h"
 #include "v2/compiler/backend/native/macho.h"
 #include "v2/compiler/backend/native/regalloc.h"
+#include "v2/compiler/backend/native/vector.h"
 #include "v2/compiler/backend/native/run.h"
 #include "v2/compiler/backend/native/stencil.h"
+#include "v2/compiler/backend/stack_plan.h"
 #include "v2/compiler/mir/mir.h"
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +71,7 @@ typedef struct
             saved; // bytes of registers it saves on the machine stack (generated with registers)
         uint32_t call_frame; // machine-stack bytes each of its calls takes
         uint64_t out;        // most bytes it writes to the system output itself (OUT_UNKNOWN)
+        uint64_t starts;     // where in a cache line it may start (x_loop_starts; 0: anywhere)
     } *order;
     size_t norder, order_cap;
     MachoImportCall *externs; // calls to the C library
@@ -77,6 +80,7 @@ typedef struct
     Fixup *rtcalls; // calls into the runtime, which is placed (only what is used) at the end
     size_t nrtcalls, rtcalls_cap;
 
+    int far;      // the function being emitted is too long for arm64's short branches
     Fixup *jumps; // branches of the function being emitted
     size_t njumps, jumps_cap;
     size_t *labels; // per label of the function being emitted (grown to its nlabels: no limit)
@@ -89,7 +93,24 @@ typedef struct
     size_t const_len;
     uint64_t const_status;
 
+    // The functions that check the stack when they are called (panic.stack, see the stack guard).
+    struct StackGuard
+    {
+        uint32_t fn;          // its index in `order`
+        uint64_t need, mneed; // value-stack slots and machine-stack bytes until the next check
+        size_t to_trap[2];    // the prefix's branches to its trap, filled when that is placed
+    } *guards;
+    size_t nguards;
+    uint8_t *guarded;        // per symbol: is it one? (NULL: the program has none)
+    uint32_t guard_size;     // bytes of the prefix: a tail call enters after it
+    int guard_machine;       // the machine stack can fill first: the prefix checks it too
+    uint64_t guard_slots;    // the value stack's slots, module-level variables included
+    int64_t guard_room;      // machine-stack bytes there are below the value stack
+
+    int line; // where in a cache line the code starts when the program runs; -1: not known
+    uint32_t leaf_emitted; // fresh emissions only, excluding cached fragments
     uint32_t regs_functions; // functions generated with registers (--stats)
+    uint32_t vector_loops;   // loops that take several elements at a time (--stats)
     uint32_t folded;         // functions dropped as identical to another (shake)
     SymId main_sym;          // the entry's main (found once)
 } Native;
@@ -338,14 +359,29 @@ static const int st_write[] = {
     [MW_BOOL] = ST_write_bool, [MW_SPACE] = ST_write_space, [MW_NL] = ST_write_nl,
     [MW_BYTE] = ST_write_byte,
 };
+static const int st_trap[] = { // by MIR_TRAP's sub; each _a form follows
+    [0] = ST_trap,
+    [MIR_TRAP_PART] = ST_write_trap_part,
+    [MIR_TRAP_OPEN] = ST_write_fork_open,
+    [MIR_TRAP_KEEP] = ST_write_fork_keep,
+};
 
 static void a64_imm(int d, uint64_t v);
 
+static void string_data(const MirString *str, int bytes, size_t padded)
+{
+    uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
+    put_bytes(&len, bytes ? 0 : 8);
+    put_bytes(str->bytes, str->len);
+    static const uint8_t zero[4] = {0};
+    put_bytes(zero, padded - (bytes ? 0 : 8) - str->len);
+}
+
 // A string: its length and bytes are placed in the code, right after the instructions that
 // store their address in slot d; the code jumps over them. No absolute address is written.
-static void emit_string(uint32_t d, const MirString *str)
+static void emit_string(uint32_t d, const MirString *str, int bytes)
 {
-    size_t data = 8 + str->len;
+    size_t data = (bytes ? 0 : 8) + str->len; // (MIR_STR_BYTES: a []u8's, no length word)
     size_t padded = (data + 3) & ~(size_t)3;
     if (nat.arch->cpu == CPU_ARM64)
     {
@@ -373,11 +409,40 @@ static void emit_string(uint32_t d, const MirString *str)
         put_bytes("\xe9", 1); // jmp over the data
         put32((uint32_t)padded);
     }
-    uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
-    put_bytes(str->bytes, str->len);
-    static const uint8_t zero[4] = {0};
-    put_bytes(zero, padded - data);
+    string_data(str, bytes, padded);
+}
+
+// ---- alignment (an experiment, x86-64 only: docs/study-layout.md). MODAL_ALIGN=16 (or 8, 4): each
+// function starts on a 16-byte boundary and so does each loop head (a label a later branch goes
+// back to), padded with int3 between functions and nop before a head. The image's code starts on
+// a 16-byte boundary on every system (ELF 0xb0, Mach-O and memory a page), so no bias is needed.
+// Without it a function starts wherever the one before ended, and the same loop can run 18% slower
+// or faster from one build to the next only because of where it falls.
+static size_t code_align;
+
+static void put_fill(size_t n, uint8_t byte)
+{
+    while (n--)
+    {
+        put_bytes(&byte, 1);
+    }
+}
+
+static void align_loop_head(const MirFunc *f, const MirInst *in)
+{
+    if (!code_align || !nat.norder)
+    {
+        return;
+    }
+    for (size_t q = (size_t)(in - f->code) + 1; q < f->n; q++)
+    {
+        if (MIR_BRANCHES(&f->code[q]) && f->code[q].imm == in->imm)
+        {
+            size_t rel = nat.len - nat.order[nat.norder - 1].at;
+            put_fill((code_align - rel % code_align) % code_align, 0x90);
+            return;
+        }
+    }
 }
 
 // ---- keeping only what is reached
@@ -390,7 +455,7 @@ static void begin_range(SymId sym)
         nat.order = (struct FnRange *)region_grow_array(
             REGION_FNS, nat.order, sizeof(struct FnRange), &nat.order_cap, nat.norder + 1);
     }
-    nat.order[nat.norder++] = (struct FnRange){sym, nat.len, nat.ncalls, 0, 0, 0, 0, 0};
+    nat.order[nat.norder++] = (struct FnRange){sym, nat.len, nat.ncalls, 0, 0, 0, 0, 0, 0};
 }
 
 // The function holding code offset `at`: an index in nat.order (they are in code order).
@@ -521,9 +586,10 @@ static uint32_t *fold_identical(uint8_t *keep)
             ext++;
         }
         fx[i].ext_hi = (uint32_t)ext;
-        if (!keep[i] || i + 1 == nf || !nat.order[i].sym)
+        if (!keep[i] || i + 1 == nf || !nat.order[i].sym ||
+            (nat.guarded && nat.guarded[nat.order[i].sym]))
         {
-            continue; // the entry stays itself
+            continue; // the entry stays itself, and a guarded function: its trap names it
         }
         uint64_t h = 1469598103934665603ull ^ (end - at);
         for (size_t k = at; k < end; k++)
@@ -554,8 +620,123 @@ static uint32_t *fold_identical(uint8_t *keep)
     return alias;
 }
 
+// ---- the stack guard (panic.stack, guards.md §5) ------------------------------------------------
+//
+// A function that a growing recursion enters (backend/stack_plan.c) starts with a prefix that
+// checks what it and its callees need, until the next check, against what is left:
+//   value stack:   f + need <= its end, as  f - (slots - need) * 8 <= ctx.globals  (its start)
+//   machine stack: sp - mneed >= its end, as  sp + (room - mneed) >= ctx.globals
+// The second is written only when the machine stack could fill first (guard_machine). Which
+// functions need one is known when all are generated, so shake() puts the prefixes in: a program
+// that does not recurse has the same bytes as before. A tail call enters after the prefix.
+
+// The stack a process gets is 8 MB on Linux and macOS unless the user changed it; the rest is for
+// its arguments and environment, above the program's first frame, and the runtime.
+#define PROCESS_STACK (7u << 20)
+
+static int64_t guard_clamp(int64_t v) // (a branch taken earlier, never later)
+{
+    int64_t most = nat.arch->cpu == CPU_ARM64 ? (1 << 24) - 1 : INT32_MAX - 8;
+    return v > most ? most : v < -most ? -most : v;
+}
+
+static void put_at(size_t *at, const void *p, size_t n)
+{
+    memcpy(nat.code + *at, p, n);
+    *at += n;
+}
+
+static void put32_at(size_t *at, uint32_t w)
+{
+    put_at(at, &w, 4);
+}
+
+static void guard_prefix(struct StackGuard *g, size_t at)
+{
+    int64_t left = guard_clamp(((int64_t)nat.guard_slots - (int64_t)g->need) * 8); // < 0: never fits
+    int64_t mleft = guard_clamp(nat.guard_room - (int64_t)g->mneed);
+    if (nat.arch->cpu == CPU_X86_64)
+    {
+        put_at(&at, "\x48\x8d\x87", 3); // lea rax, [rdi - left]
+        put32_at(&at, (uint32_t)(int32_t)-left);
+        put_at(&at, "\x48\x3b\x46\x10\x0f\x87", 6); // cmp rax, [rsi + globals]; ja trap
+        g->to_trap[0] = at;
+        at += 4;
+        if (nat.guard_machine)
+        {
+            put_at(&at, "\x48\x8d\x84\x24", 4); // lea rax, [rsp + mleft]
+            put32_at(&at, (uint32_t)(int32_t)mleft);
+            put_at(&at, "\x48\x3b\x46\x10\x0f\x82", 6); // cmp rax, [rsi + globals]; jb trap
+            g->to_trap[1] = at;
+        }
+        return;
+    }
+    uint32_t v = left > 0 ? (uint32_t)left : 0;
+    put32_at(&at, 0xd1400010u | (v >> 12 & 0xfff) << 10); // sub x16, x0, #left >> 12, lsl 12
+    put32_at(&at, 0xd1000210u | (v & 0xfff) << 10);       // sub x16, x16, #left & 0xfff
+    put32_at(&at, 0xf9400831u);                           // ldr x17, [x1, #globals]
+    put32_at(&at, 0xeb11021fu);                           // cmp x16, x17
+    put32_at(&at, left > 0 ? 0x54000049u : 0xd503201fu);  // b.ls over the next (or nop)
+    g->to_trap[0] = at;
+    put32_at(&at, 0x14000000u); // b trap
+    if (nat.guard_machine)
+    {
+        uint32_t m = mleft > 0 ? (uint32_t)mleft : 0;
+        put32_at(&at, 0x914003f0u | (m >> 12 & 0xfff) << 10); // add x16, sp, #mleft >> 12, lsl 12
+        put32_at(&at, 0x91000210u | (m & 0xfff) << 10);       // add x16, x16, #mleft & 0xfff
+        put32_at(&at, 0xeb11021fu);                           // cmp x16, x17
+        put32_at(&at, 0x54000042u);                           // b.hs over the next
+        g->to_trap[1] = at;
+        put32_at(&at, 0x14000000u); // b trap
+    }
+}
+
+// After the code: each guard's trap (its message as `rt_trap` takes it, after the jump there).
+static void guard_traps(void)
+{
+    int arm = nat.arch->cpu == CPU_ARM64;
+    for (size_t k = 0; k < nat.nguards; k++)
+    {
+        const struct StackGuard *g = &nat.guards[k];
+        SymId fn = nat.order[g->fn].sym;
+        char text[700];
+        uint64_t len = stack_panic_text(fn, text, sizeof(text));
+        while (nat.len & 3)
+        {
+            put_bytes("", 1);
+        }
+        for (int c = 0; c <= nat.guard_machine; c++)
+        {
+            fill_branch(g->to_trap[c], arm ? SR_BRANCH26 : SR_REL32, arm ? 0 : -4, nat.len);
+        }
+        if (arm)
+        {
+            put32(0xaa0103e0u); // mov x0, x1 (the context)
+            put32(0x10000041u); // adr x1, the message, after the jump
+        }
+        else
+        {
+            put_bytes("\x48\x89\xf7", 3);                 // mov rdi, rsi
+            put_bytes("\x48\x8d\x35\x05\x00\x00\x00\xe9", 8); // lea rsi, [rip + 5]; jmp rt_trap
+        }
+        push_fixup(REGION_RTCALLS, &nat.rtcalls, &nat.nrtcalls, &nat.rtcalls_cap,
+                   (Fixup){nat.len, arm ? SR_BRANCH26 : SR_REL32, arm ? 0 : -4, RT_trap});
+        put32(arm ? 0x14000000u : 0);
+        uint64_t word = len | (uint64_t)PANIC_STACK << 56; // the panic's number, in the top byte
+        put_bytes(&word, 8);
+        put_bytes(text, len);
+    }
+}
+
+// Is the call at `at` a tail call (a jump to the callee)? Asked before it is filled.
+static int jumps_to_callee(const Fixup *c)
+{
+    return c->reloc == SR_BRANCH26 ? get32(c->at) >> 26 == 5 : nat.code[c->at - 1] == 0xe9;
+}
+
 // Dead-code elimination: only the functions the entry reaches, through calls, stay. They are
 // moved down over the ones dropped; branches inside a function are relative, so they move with it.
+#define CACHE_LINE 64
 static void shake(void)
 {
     ArenaMark mark = arena_mark(); // its tables are its own
@@ -597,17 +778,47 @@ static void shake(void)
 
     uint32_t *alias = fold_identical(keep);
 
-    size_t to = nat.order[0].at;
+    // The guards' prefixes and the places of the loops take room: the code moves up by what they
+    // add at most, then down into place.
+    size_t room = nat.nguards * nat.guard_size, len = nat.len;
     for (size_t i = 0; i < nf; i++)
     {
-        size_t end = i + 1 < nf ? nat.order[i + 1].at : nat.len;
+        room += keep[i] && nat.order[i].starts ? CACHE_LINE - 1 : 0;
+    }
+    for (size_t k = 0; k < room; k++)
+    {
+        put_bytes("", 1);
+    }
+    memmove(nat.code + nat.order[0].at + room, nat.code + nat.order[0].at, len - nat.order[0].at);
+    size_t to = nat.order[0].at, g = 0, kept_guards = 0;
+    for (size_t i = 0; i < nf; i++)
+    {
+        size_t end = i + 1 < nf ? nat.order[i + 1].at : len;
+        int guard = g < nat.nguards && nat.guards[g].fn == i;
+        uint64_t starts = nat.order[i].starts;
+        if (keep[i] && starts && nat.line >= 0) // the nearest place where its loops fit in lines
+        {
+            uint32_t now = (uint32_t)(nat.line + to + (guard ? nat.guard_size : 0)) % CACHE_LINE;
+            starts = now ? starts >> now | starts << (CACHE_LINE - now) : starts;
+            size_t pad = (size_t)__builtin_ctzll(starts);
+            memset(nat.code + to, 0xcc, pad); // (int3: nothing runs it)
+            to += pad;
+        }
+        if (guard && keep[i])
+        {
+            nat.guards[kept_guards] = nat.guards[g];
+            guard_prefix(&nat.guards[kept_guards++], to);
+            to += nat.guard_size;
+        }
+        g += guard;
         start[i] = to;
         if (keep[i])
         {
-            memmove(nat.code + to, nat.code + nat.order[i].at, end - nat.order[i].at);
+            memmove(nat.code + to, nat.code + room + nat.order[i].at, end - nat.order[i].at);
             to += end - nat.order[i].at;
         }
     }
+    nat.nguards = kept_guards;
     nat.ncalls = remap(nat.calls, nat.ncalls, sizeof(Fixup), keep, start);
     nat.nrtcalls = remap(nat.rtcalls, nat.nrtcalls, sizeof(Fixup), keep, start);
     nat.nexterns = remap(nat.externs, nat.nexterns, sizeof(MachoImportCall), keep, start);
@@ -615,7 +826,8 @@ static void shake(void)
     {
         if (nat.order[i].sym)
         {
-            nat.fn_at[nat.order[i].sym] = keep[i]                ? start[i]
+            uint32_t prefix = nat.guarded && nat.guarded[nat.order[i].sym] ? nat.guard_size : 0;
+            nat.fn_at[nat.order[i].sym] = keep[i]                ? start[i] - prefix
                                           : alias[i] != UINT32_MAX ? start[alias[i]]
                                                                  : NOT_EMITTED;
         }
@@ -718,6 +930,11 @@ static Loop *loops; // grown: past a fixed 256 the whole function lost its accum
 static uint32_t nloops, loops_cap;
 static int loops_overflow; // (no longer set: kept so a cap can come back without new code)
 static uint32_t *label_index; // as nat.labels: grown to the function's nlabels
+// How many instructions of the function read each slot (2: two or more). A value with one reader
+// needs no search of the code after it, nor of the loops around it: a tail call of a function to
+// itself makes the whole function a loop, and searching it for every value was quadratic.
+static uint8_t *slot_readers;
+static uint32_t slot_readers_cap;
 
 static int reads(const MirInst *in, MirSlot s, uint32_t frame_size)
 {
@@ -775,6 +992,59 @@ static int writes(const MirInst *in, MirSlot s)
     }
 }
 
+static void count_readers(const MirFunc *f)
+{
+    if (f->frame_size > slot_readers_cap)
+    {
+        slot_readers_cap = f->frame_size * 2;
+        free(slot_readers);
+        slot_readers = (uint8_t *)malloc(slot_readers_cap);
+        if (!slot_readers)
+        {
+            fatal("out of memory");
+        }
+    }
+    memset(slot_readers, 0, f->frame_size);
+#define READER(s) \
+    if ((s) < f->frame_size && slot_readers[s] < 2) \
+    { \
+        slot_readers[s]++; \
+    }
+    for (size_t i = 0; i < f->n; i++)
+    {
+        const MirInst *in = &f->code[i];
+        uint64_t from = in->a, count = in->imm; // a block (as in `reads`)
+        switch (in->op)
+        {
+        case MIR_ADDR:
+        case MIR_MOVE:
+            break;
+        case MIR_RET:
+            from = 0;
+            count = ret_slots;
+            break;
+        default:
+            count = 0;
+            if (reads(in, in->a, f->frame_size))
+            {
+                READER(in->a);
+            }
+            if ((in->op == MIR_BIN || in->op == MIR_STORE) && in->b != in->a)
+            {
+                READER(in->b);
+            }
+        }
+        for (uint64_t s = from; s < from + count && s < f->frame_size; s++)
+        {
+            READER(s);
+        }
+    }
+#undef READER
+}
+
+// Instructions read to know whether a value has another reader.
+#define ACC_SEARCH 1024
+
 // Does instruction k leave its value in acc for instruction k + 1?
 static int to_acc(const MirFunc *f, size_t k)
 {
@@ -792,42 +1062,57 @@ static int to_acc(const MirFunc *f, size_t k)
     {
         return 0;
     }
+    if (slot_readers[in->d] == 1)
+    {
+        return 1; // only the next instruction reads it
+    }
+    // Written again, or the function ends, before any branch or label: whatever loop this is in,
+    // nobody else reads the value.
+    size_t j = k + 2, stop = k + 2 + ACC_SEARCH;
+    for (int straight = !MIR_BRANCHES(next) && !MIR_ENDS(next); straight; j++)
+    {
+        if (j >= f->n || j >= stop)
+        {
+            return 0;
+        }
+        const MirInst *later = &f->code[j];
+        if (reads(later, in->d, f->frame_size))
+        {
+            return 0;
+        }
+        if (writes(later, in->d) || MIR_ENDS(later))
+        {
+            return 1;
+        }
+        straight = later->op != MIR_LABEL && !MIR_BRANCHES(later);
+    }
+    // Past a branch or a label, a write may be jumped over: any later read, and any read in a
+    // loop around it, keeps the value in its slot. A search that gets long does too: a temporary
+    // of a big loop is nearly always read somewhere else in it.
     if (loops_overflow)
     {
         return 0;
     }
+    size_t budget = ACC_SEARCH;
     for (uint32_t l = 0; l < nloops; l++)
     {
         if (k < loops[l].lo || k > loops[l].hi)
         {
             continue;
         }
-        for (uint32_t j = loops[l].lo; j <= loops[l].hi; j++)
+        for (uint32_t i = loops[l].lo; i <= loops[l].hi; i++)
         {
-            if (j != k + 1 && reads(&f->code[j], in->d, f->frame_size))
+            if (i != k + 1 && (budget-- == 0 || reads(&f->code[i], in->d, f->frame_size)))
             {
                 return 0;
             }
         }
     }
-    // Nobody else may read the slot before it is written again. A write only ends the search
-    // while the code is straight: past a branch or a label, the write may be jumped over, so any
-    // later read keeps the value in its slot.
-    int straight = !MIR_BRANCHES(next);
-    for (size_t j = k + 2, n = 0; j < f->n; j++, n++)
+    for (; j < f->n; j++)
     {
-        const MirInst *later = &f->code[j];
-        if (n == 1024 || reads(later, in->d, f->frame_size))
+        if (j >= stop || reads(&f->code[j], in->d, f->frame_size))
         {
             return 0;
-        }
-        if (later->op == MIR_LABEL || MIR_BRANCHES(later))
-        {
-            straight = 0;
-        }
-        if (straight && writes(later, in->d))
-        {
-            return 1;
         }
     }
     return 1;
@@ -948,15 +1233,41 @@ static int div_magic(const MirInst *in, uint64_t *m, int *s, int *add)
     return 1;
 }
 
+// Signed division by a constant of 2 or more, toward zero. A power of two (m = 0): n plus d - 1
+// when n is negative, shifted by s. Else the high half of n * m, plus n (m, taken as signed, is
+// 2^64 too small when its top bit is set), shifted by s, plus 1 when n is negative (Granlund and
+// Montgomery, with a 64-bit n: the narrower variants are sign-extended in their slots).
+static int div_signed(const MirInst *in, uint64_t *m, int *s)
+{
+    int64_t d = in->op == MIR_BINI ? (int64_t)mir_normalize(in->imm, in->var) : 0;
+    if (in->op != MIR_BINI || in->sub != MB_DIV || in->var < MV_I8 || d < 2)
+    {
+        return 0;
+    }
+    if ((d & (d - 1)) == 0)
+    {
+        *m = 0;
+        *s = __builtin_ctzll((uint64_t)d);
+        return 1;
+    }
+    *s = 63 - __builtin_clzll((uint64_t)d); // 2^s < d < 2^(s + 1)
+    *m = (uint64_t)(((u128)1 << (64 + *s)) / (uint64_t)d + 1); // between 2^63 and 2^64
+    return 1;
+}
+
 // Does instruction `in` run a stencil or call out, which may change the scratch registers?
 static int clobbers(const MirInst *in)
 {
+    uint64_t sm;
+    int ss;
     int x86 = nat.arch->cpu == CPU_X86_64;
     switch (in->op)
     {
     case MIR_CALL:
     case MIR_WRITE:
         return 1;
+    case MIR_TRAP: // (one that goes on: the code after it has values of its own)
+        return in->sub != 0;
     case MIR_ZERO:
         return in->imm > 16;
     case MIR_MOVE:
@@ -967,7 +1278,7 @@ static int clobbers(const MirInst *in)
     { // (a division by a constant is a multiplication, in place)
         uint64_t m;
         int sh, add;
-        return x86 && in->sub == MB_DIV && !div_magic(in, &m, &sh, &add);
+        return x86 && in->sub == MB_DIV && !div_magic(in, &m, &sh, &add) && !div_signed(in, &sm, &ss);
     }
     case MIR_LOAD:
     case MIR_STORE:
@@ -987,7 +1298,204 @@ static void push_jump(size_t at, uint8_t reloc, int8_t addend, uint32_t label)
                (Fixup){at, reloc, addend, label});
 }
 
+// ---- x86-64: short branches ----
+//
+// A branch is written before its target has a place, with 32 bits of distance. Most go less than
+// 128 bytes away, where 8 bits are enough: 2 bytes instead of 6 (a jump: of 5). So when all of the
+// function is written, those are shortened and the code after each moves back. Shortening one can
+// bring another near, so it is asked again until no more are.
+
+#define X_JUMP 0xfe  // in Fixup.reloc: an SR_REL32 that may be shortened (a stencil's may not)
+#define X_SHORT 0xfd // one that was, with its distance
+
+// The vector loops of the function being written: they go with no label (x_vector_try).
+typedef struct
+{
+    size_t top, end;
+    uint8_t depth;
+} PlacedLoop;
+static PlacedLoop vec_at[32];
+static int nvec_at;
+static uint8_t *label_depth; // per label: the loops around it
+
+typedef struct
+{
+    size_t start;            // the function's code
+    size_t calls, rts, exts; // its first call, runtime call and C call
+} CodeMark;
+
+static CodeMark code_mark(void)
+{
+    return (CodeMark){nat.len, nat.ncalls, nat.nrtcalls, nat.nexterns};
+}
+
+// How many branches are before `at`.
+static size_t jumps_before(size_t at)
+{
+    size_t lo = 0, hi = nat.njumps;
+    while (lo < hi)
+    {
+        size_t mid = (lo + hi) / 2;
+        lo = nat.jumps[mid].at < at ? mid + 1 : lo;
+        hi = nat.jumps[mid].at < at ? hi : mid;
+    }
+    return lo;
+}
+
+static void x_shorten(const MirFunc *f, CodeMark from)
+{
+    size_t n = nat.njumps;
+    uint32_t *saved = (uint32_t *)arena_alloc((n + 1) * sizeof(uint32_t)); // by the jumps before each
+    uint8_t *cut = (uint8_t *)arena_alloc(n + 1);                          // bytes this one loses
+    uint32_t *after = (uint32_t *)arena_alloc((f->nlabels + 1) * sizeof(uint32_t)); // jumps before a label
+    memset(cut, 0, n + 1);
+    for (uint32_t l = 0; l < f->nlabels; l++)
+    {
+        after[l] = (uint32_t)jumps_before(nat.labels[l]);
+    }
+    for (int more = 1; more;)
+    {
+        more = 0;
+        saved[0] = 0;
+        for (size_t i = 0; i < n; i++)
+        {
+            saved[i + 1] = saved[i] + cut[i];
+        }
+        for (size_t i = 0; i < n; i++)
+        {
+            const Fixup *j = &nat.jumps[i];
+            if (cut[i] || j->reloc != X_JUMP)
+            {
+                continue;
+            }
+            uint8_t own = nat.code[j->at - 1] == 0xe9 ? 3 : 4; // jmp, jcc
+            int64_t to = (int64_t)nat.labels[j->ref] - saved[after[j->ref]];
+            int64_t next = (int64_t)j->at + 4 - saved[i];
+            int64_t far = to > next ? to - next : to - (next - own);
+            if (far >= -128 && far <= 127)
+            {
+                cut[i] = own;
+                more = 1;
+            }
+        }
+    }
+    if (!saved[n])
+    {
+        return;
+    }
+    // What has a place after a short branch moves back by what those before it lost.
+    struct
+    {
+        void *list;
+        size_t n, stride;
+    } placed[3] = {{nat.calls + from.calls, nat.ncalls - from.calls, sizeof(*nat.calls)},
+                   {nat.rtcalls + from.rts, nat.nrtcalls - from.rts, sizeof(*nat.rtcalls)},
+                   {nat.externs + from.exts, nat.nexterns - from.exts, sizeof(*nat.externs)}};
+    for (int k = 0; k < 3; k++)
+    {
+        size_t i = 0;
+        for (size_t c = 0; c < placed[k].n; c++)
+        {
+            size_t *at = (size_t *)(void *)((char *)placed[k].list + c * placed[k].stride);
+            while (i < n && nat.jumps[i].at < *at)
+            {
+                i++;
+            }
+            *at -= saved[i];
+        }
+    }
+    for (int k = 0; k < nvec_at; k++)
+    {
+        uint32_t less = saved[jumps_before(vec_at[k].top)];
+        vec_at[k].top -= less;
+        vec_at[k].end -= less;
+    }
+    for (uint32_t l = 0; l < f->nlabels; l++)
+    {
+        nat.labels[l] -= nat.labels[l] == NOT_EMITTED ? 0 : saved[after[l]];
+    }
+    size_t to = from.start, read = from.start;
+    for (size_t i = 0; i <= n; i++)
+    {
+        size_t end = i < n ? nat.jumps[i].at : nat.len; // up to the distance
+        memmove(nat.code + to, nat.code + read, end - read);
+        to += end - read;
+        read = end;
+        if (i == n)
+        {
+            break;
+        }
+        Fixup *j = &nat.jumps[i];
+        if (cut[i])
+        {
+            to -= cut[i] - 3u; // the opcode of a jcc has two bytes, of which one is left
+            nat.code[to - 1] = cut[i] == 3 ? 0xeb : (uint8_t)(nat.code[to] - 0x10); // jmp; 0f 8x: 7x
+            nat.code[to] = (uint8_t)(int8_t)((int64_t)nat.labels[j->ref] - (int64_t)(to + 1));
+            to++;
+            read += 4;
+            j->at = to - 1;
+            j->reloc = X_SHORT;
+        }
+        else
+        {
+            j->at = to;
+        }
+    }
+    nat.len = to;
+}
+
+// Where in a cache line the function may start so that its loops of a line or less do not cross
+// into another: bit p for p bytes into it. A tight loop in two lines runs up to 45% slower. The
+// innermost are asked for first, and one that cannot have its way with those before it is left as
+// it falls. Nothing is added inside the function: the space goes before it (shake).
+static uint64_t x_loop_starts(size_t start)
+{
+    uint64_t all = 0;
+    for (int depth = 7; depth > 0; depth--)
+    {
+        for (size_t k = 0; k < (size_t)nvec_at + nat.njumps; k++)
+        {
+            PlacedLoop loop;
+            if (k < (size_t)nvec_at)
+            {
+                loop = vec_at[k];
+            }
+            else
+            {
+                const Fixup *j = &nat.jumps[k - (size_t)nvec_at];
+                loop = (PlacedLoop){nat.labels[j->ref], j->at + (j->reloc == X_SHORT ? 1 : 4), label_depth[j->ref]};
+            }
+            if (loop.depth != depth || loop.top >= loop.end || loop.end - loop.top > CACHE_LINE)
+            {
+                continue;
+            }
+            uint64_t fits = UINT64_MAX >> (loop.end - loop.top - 1); // where the loop may start
+            uint32_t in = (uint32_t)(loop.top - start) % CACHE_LINE;
+            fits = in ? fits >> in | fits << (CACHE_LINE - in) : fits; // where the function may
+            all = !all ? fits : all & fits ? all & fits : all;
+        }
+    }
+    return all == UINT64_MAX ? 0 : all;
+}
+
 // ---- arm64 ----
+
+// A branch on a condition reaches 1 MB, and the body of a function this long can be larger: there
+// it is the opposite condition over a plain branch, which reaches 128 MB.
+#define A64_NEAR_INSTS 50000
+static void a64_branch_if(uint32_t w, uint32_t label)
+{
+    if (nat.far)
+    {
+        uint32_t opposite = w ^ (w >> 24 == 0x54 ? 1u : 1u << 24); // b.cond; cbz / cbnz
+        put32(opposite | 2u << 5);
+        push_jump(nat.len, SR_BRANCH26, 0, label);
+        put32(0x14000000u);
+        return;
+    }
+    push_jump(nat.len, SR_BRANCH19, 0, label);
+    put32(w);
+}
 
 static void a64_mov(int d, int n)
 {
@@ -1154,14 +1662,12 @@ static void a64_compare_branch(const MirInst *cmp, const MirInst *br)
     {
         int r = a64_src(cmp->a, 9);
         int nonzero = (cmp->sub == MB_NE) == when_true;
-        push_jump(nat.len, SR_BRANCH19, 0, (uint32_t)br->imm);
-        put32((nonzero ? 0xb5000000u : 0xb4000000u) | (uint32_t)r); // cbnz / cbz
+        a64_branch_if((nonzero ? 0xb5000000u : 0xb4000000u) | (uint32_t)r, (uint32_t)br->imm); // cbnz / cbz
         return;
     }
     a64_compare(cmp);
     uint32_t cond = a64_cond(cmp->sub, cmp->var) ^ (when_true ? 0u : 1u);
-    push_jump(nat.len, SR_BRANCH19, 0, (uint32_t)br->imm);
-    put32(0x54000000u | cond); // b.cond
+    a64_branch_if(0x54000000u | cond, (uint32_t)br->imm); // b.cond
 }
 
 static void a64_compare(const MirInst *in);
@@ -1227,6 +1733,26 @@ static void a64_bin(const MirInst *in)
             else
             {
                 a64_mov(rd, t);
+            }
+            a64_fin(in->d, rd);
+            return;
+        }
+        if (div_signed(in, &m, &sh))
+        {
+            uint32_t n = (uint32_t)ra_ << 5;
+            if (m)
+            {
+                a64_imm(16, m);
+                put32(0x9b407c00u | 16u << 16 | n | 17u);        // smulh x17, xn, x16
+                put32(0x8b000000u | (uint32_t)ra_ << 16 | 17u << 5 | 17u); // add x17, x17, xn
+                put32(0x9340fc00u | (uint32_t)sh << 16 | 17u << 5 | 17u);  // asr x17, x17, #s
+                put32(0x8b40fc00u | (uint32_t)ra_ << 16 | 17u << 5 | (uint32_t)rd); // add xd, x17, xn, lsr #63
+            }
+            else
+            {
+                put32(0x9340fc00u | 63u << 16 | n | 17u);                             // asr x17, xn, #63
+                put32(0x8b400000u | 17u << 16 | (uint32_t)(64 - sh) << 10 | n | 17u); // add x17, xn, x17, lsr #(64 - s)
+                put32(0x9340fc00u | (uint32_t)sh << 16 | 17u << 5 | (uint32_t)rd);    // asr xd, x17, #s
             }
             a64_fin(in->d, rd);
             return;
@@ -1297,6 +1823,22 @@ static void a64_mem(const MirInst *in, int store)
     }
 }
 
+// base[i]: the access `in`, of the sum `add`, of the product `mul` (or NULL).
+static void a64_element(const MirInst *mul, const MirInst *add, const MirInst *in)
+{
+    int store = in->op == MIR_STORE;
+    MirSlot at = !mul ? add->b : mul->a, from = mul && add->a == mul->d ? add->b : add->a;
+    int base = a64_src(from, 9), i = a64_src(at, 11);
+    int t = store ? a64_src(in->b, 10) : a64_dst(in->d, 10);
+    uint32_t size;
+    uint32_t op = a64_mem_op(in->var, store, &size); // [base, #imm] to [base, i, lsl #size]
+    put32(op - 0x01000000u + 0x00206800u + (mul ? 0x1000u : 0) + ((uint32_t)i << 16 | (uint32_t)base << 5 | (uint32_t)t));
+    if (!store)
+    {
+        a64_fin(in->d, t);
+    }
+}
+
 static void a64_global(const MirInst *in, int store)
 {
     put32(0xf9400000u | 2u << 10 | 1u << 5 | 9u); // ldr x9, [x1, #16]: c->globals
@@ -1325,16 +1867,21 @@ static void xb(uint8_t b)
     put_bytes(&b, 1);
 }
 
+// The next x_op's memory operand has this index register, times 1 << x_scale (-1: none).
+static int x_index = -1, x_scale;
+
 // An instruction with a register operand `reg` and an r/m operand: register `rm`, or [rm + disp]
 // when `mem`. `byte`: an 8-bit register operand (spl..dil need a REX prefix).
 static void x_op(int w, int p66, const char *op, int nop, int reg, int rm, int mem, int32_t disp,
                  int byte)
 {
+    int index = mem ? x_index : -1;
+    x_index = mem ? -1 : x_index;
     if (p66)
     {
         xb(0x66);
     }
-    uint8_t rex = (uint8_t)(0x40 | (w ? 8 : 0) | (reg & 8 ? 4 : 0) | (rm & 8 ? 1 : 0));
+    uint8_t rex = (uint8_t)(0x40 | (w ? 8 : 0) | (reg & 8 ? 4 : 0) | (index >= 8 ? 2 : 0) | (rm & 8 ? 1 : 0));
     if (rex != 0x40 || (byte && reg >= 4 && reg < 8))
     {
         xb(rex);
@@ -1349,30 +1896,22 @@ static void x_op(int w, int p66, const char *op, int nop, int reg, int rm, int m
         xb((uint8_t)(0xc0 | r << 3 | low));
         return;
     }
-    if (disp == 0 && low != 5)
+    int mod = disp == 0 && low != 5 ? 0 : disp >= -128 && disp <= 127 ? 0x40 : 0x80;
+    xb((uint8_t)(mod | r << 3 | (index >= 0 ? 4 : low)));
+    if (index >= 0)
     {
-        xb((uint8_t)(r << 3 | low));
-        if (low == 4)
-        {
-            xb(0x24);
-        }
+        xb((uint8_t)(x_scale << 6 | (index & 7) << 3 | low));
     }
-    else if (disp >= -128 && disp <= 127)
+    else if (low == 4)
     {
-        xb((uint8_t)(0x40 | r << 3 | low));
-        if (low == 4)
-        {
-            xb(0x24);
-        }
+        xb(0x24);
+    }
+    if (mod == 0x40)
+    {
         xb((uint8_t)disp);
     }
-    else
+    else if (mod == 0x80)
     {
-        xb((uint8_t)(0x80 | r << 3 | low));
-        if (low == 4)
-        {
-            xb(0x24);
-        }
         put32((uint32_t)disp);
     }
 }
@@ -1564,7 +2103,7 @@ static void x_compare_branch(const MirInst *cmp, const MirInst *br)
     cc ^= when_true ? 0 : 1;
     xb(0x0f);
     xb((uint8_t)(0x80 | cc)); // jcc rel32
-    push_jump(nat.len, SR_REL32, -4, (uint32_t)br->imm);
+    push_jump(nat.len, X_JUMP, -4, (uint32_t)br->imm);
     put32(0);
 }
 
@@ -1607,6 +2146,158 @@ static void reload_write(MirSlot d)
     }
 }
 
+static void x_bin_imm(const MirInst *in)
+{
+    uint64_t v = mir_normalize(in->imm, in->var);
+    int64_t sv = (int64_t)v;
+    static const uint8_t ext[MB__COUNT] = {[MB_ADD] = 0, [MB_SUB] = 5, [MB_EQ] = 7,
+                                           [MB_NE] = 7,  [MB_LT] = 7,  [MB_LE] = 7,
+                                           [MB_GT] = 7,  [MB_GE] = 7};
+    if (sv >= INT32_MIN && sv <= INT32_MAX)
+    {
+        int small = sv >= -128 && sv <= 127;
+        if (in->sub == MB_MUL)
+        {
+            x_op(1, 0, small ? "\x6b" : "\x69", 1, XAX, XAX, 0, 0, 0); // imul rax, rax, imm
+        }
+        else
+        {
+            x_op(1, 0, small ? "\x83" : "\x81", 1, ext[in->sub], XAX, 0, 0,
+                 0); // add/sub/cmp rax, imm
+        }
+        if (small)
+        {
+            xb((uint8_t)sv);
+        }
+        else
+        {
+            put32((uint32_t)sv);
+        }
+    }
+    else
+    {
+        x_imm(XCX, v);
+        static const char *const ops[MB__COUNT] = {
+            [MB_ADD] = "\x03", [MB_SUB] = "\x2b", [MB_MUL] = "\x0f\xaf",
+            [MB_EQ] = "\x3b",  [MB_NE] = "\x3b",  [MB_LT] = "\x3b",
+            [MB_LE] = "\x3b",  [MB_GT] = "\x3b",  [MB_GE] = "\x3b"};
+        x_op(1, 0, ops[in->sub], in->sub == MB_MUL ? 2 : 1, XAX, XCX, 0, 0, 0);
+    }
+}
+
+// The value in t as type var holds it. What a 32-bit instruction wrote is a u32 already.
+static void x_norm_in(int var, int t, int wide)
+{
+    switch (var)
+    {
+    case MV_U8:
+        x_op(0, 0, "\x0f\xb6", 2, t, t, 0, 0, 1); // movzx t32, t8
+        break;
+    case MV_U16:
+        x_op(0, 0, "\x0f\xb7", 2, t, t, 0, 0, 0); // movzx t32, t16
+        break;
+    case MV_U32:
+        if (wide)
+        {
+            x_op(0, 0, "\x89", 1, t, t, 0, 0, 0); // mov t32, t32
+        }
+        break;
+    case MV_I8:
+        x_op(1, 0, "\x0f\xbe", 2, t, t, 0, 0, 1); // movsx t, t8
+        break;
+    case MV_I16:
+        x_op(1, 0, "\x0f\xbf", 2, t, t, 0, 0, 0); // movsx t, t16
+        break;
+    case MV_I32:
+        x_op(1, 0, "\x63", 1, t, t, 0, 0, 0); // movsxd t, t32
+        break;
+    default:
+        break;
+    }
+}
+
+static void x_imm_after(int64_t v, int small)
+{
+    if (small)
+    {
+        xb((uint8_t)v);
+    }
+    else
+    {
+        put32((uint32_t)v);
+    }
+}
+
+// d = a op b (add, sub, mul), computed in d's own register: x86 writes over its first operand, so
+// the choice is which one can be d (or lea, which writes a third). rax only when d is in the frame.
+static void x_arith(const MirInst *in)
+{
+    int t = R(in->d) >= 0 ? R(in->d) : XAX, a = R(in->a), sub = in->sub;
+    int w = in->var == MV_U64 || in->var == MV_I64; // narrower: 32 bits hold all that counts
+    int b = -1;                                     // b's register, or -1: in the frame
+    if (in->op == MIR_BINI)
+    {
+        int64_t v = (int64_t)mir_normalize(in->imm, in->var);
+        if (sub == MB_SUB && v != INT64_MIN)
+        {
+            v = -v;
+            sub = MB_ADD;
+        }
+        if (v >= INT32_MIN && v <= INT32_MAX)
+        {
+            int small = v >= -128 && v <= 127;
+            if (sub == MB_MUL)
+            {
+                x_slot(w, small ? "\x6b" : "\x69", 1, t, in->a); // imul t, a, v
+                x_imm_after(v, small);
+            }
+            else if (a >= 0 && a != t)
+            {
+                x_op(w, 0, "\x8d", 1, t, a, 1, (int32_t)v, 0); // lea t, [a + v]
+            }
+            else
+            {
+                x_load(t, in->a);
+                x_op(w, 0, small ? "\x83" : "\x81", 1, 0, t, 0, 0, 0); // add t, v
+                x_imm_after(v, small);
+            }
+            x_norm_in(in->var, t, w);
+            x_store(t, in->d);
+            return;
+        }
+        x_imm(XCX, (uint64_t)v);
+        b = XCX;
+    }
+    else
+    {
+        b = R(in->b);
+    }
+    if (b == t && a != t && sub == MB_SUB)
+    {
+        x_op(w, 0, "\xf7", 1, 3, t, 0, 0, 0); // neg t
+        x_slot(w, "\x03", 1, t, in->a);       // add t, a
+    }
+    else if (b == t && a != t)
+    {
+        x_slot(w, sub == MB_ADD ? "\x03" : "\x0f\xaf", sub == MB_ADD ? 1 : 2, t, in->a);
+    }
+    else
+    {
+        const char *op = sub == MB_ADD ? "\x03" : sub == MB_SUB ? "\x2b" : "\x0f\xaf";
+        x_load(t, in->a);
+        if (b >= 0)
+        {
+            x_op(w, 0, op, sub == MB_MUL ? 2 : 1, t, b, 0, 0, 0);
+        }
+        else
+        {
+            x_slot(w, op, sub == MB_MUL ? 2 : 1, t, in->b);
+        }
+    }
+    x_norm_in(in->var, t, w);
+    x_store(t, in->d);
+}
+
 static void x_bin(const MirInst *in)
 {
     uint64_t m;
@@ -1642,6 +2333,35 @@ static void x_bin(const MirInst *in)
         x_store(XAX, in->d);
         return;
     }
+    if (div_signed(in, &m, &sh))
+    {
+        int n = x_src(in->a, XCX);
+        if (m)
+        {
+            x_imm(XAX, m);
+            x_op(1, 0, "\xf7", 1, 5, n, 0, 0, 0);    // imul n: rdx = the high half
+            x_op(1, 0, "\x01", 1, n, XDX, 0, 0, 0);  // add rdx, n
+            x_op(1, 0, "\x89", 1, n, XAX, 0, 0, 0);  // mov rax, n
+            x_op(1, 0, "\xc1", 1, 7, XDX, 0, 0, 0);  // sar rdx, s
+            xb((uint8_t)sh);
+            x_op(1, 0, "\xc1", 1, 5, XAX, 0, 0, 0);  // shr rax, 63
+            xb(63);
+            x_op(1, 0, "\x01", 1, XDX, XAX, 0, 0, 0); // add rax, rdx
+        }
+        else
+        {
+            x_op(1, 0, "\x89", 1, n, XAX, 0, 0, 0); // mov rax, n
+            x_op(1, 0, "\xc1", 1, 7, XAX, 0, 0, 0); // sar rax, 63
+            xb(63);
+            x_op(1, 0, "\xc1", 1, 5, XAX, 0, 0, 0); // shr rax, 64 - s: d - 1 when n < 0
+            xb((uint8_t)(64 - sh));
+            x_op(1, 0, "\x01", 1, n, XAX, 0, 0, 0); // add rax, n
+            x_op(1, 0, "\xc1", 1, 7, XAX, 0, 0, 0); // sar rax, s
+            xb((uint8_t)sh);
+        }
+        x_store(XAX, in->d);
+        return;
+    }
     if (in->sub == MB_DIV)
     {
         spill_reads(in);
@@ -1663,78 +2383,23 @@ static void x_bin(const MirInst *in)
         x_store(XAX, in->d);
         return;
     }
-    x_load(XAX, in->a);
-    if (in->op == MIR_BINI)
-    {
-        uint64_t v = mir_normalize(in->imm, in->var);
-        int64_t sv = (int64_t)v;
-        static const uint8_t ext[MB__COUNT] = {[MB_ADD] = 0, [MB_SUB] = 5, [MB_EQ] = 7,
-                                               [MB_NE] = 7,  [MB_LT] = 7,  [MB_LE] = 7,
-                                               [MB_GT] = 7,  [MB_GE] = 7};
-        if (sv >= INT32_MIN && sv <= INT32_MAX)
-        {
-            int small = sv >= -128 && sv <= 127;
-            if (in->sub == MB_MUL)
-            {
-                x_op(1, 0, small ? "\x6b" : "\x69", 1, XAX, XAX, 0, 0, 0); // imul rax, rax, imm
-            }
-            else
-            {
-                x_op(1, 0, small ? "\x83" : "\x81", 1, ext[in->sub], XAX, 0, 0,
-                     0); // add/sub/cmp rax, imm
-            }
-            if (small)
-            {
-                xb((uint8_t)sv);
-            }
-            else
-            {
-                put32((uint32_t)sv);
-            }
-        }
-        else
-        {
-            x_imm(XCX, v);
-            static const char *const ops[MB__COUNT] = {
-                [MB_ADD] = "\x03", [MB_SUB] = "\x2b", [MB_MUL] = "\x0f\xaf",
-                [MB_EQ] = "\x3b",  [MB_NE] = "\x3b",  [MB_LT] = "\x3b",
-                [MB_LE] = "\x3b",  [MB_GT] = "\x3b",  [MB_GE] = "\x3b"};
-            x_op(1, 0, ops[in->sub], in->sub == MB_MUL ? 2 : 1, XAX, XCX, 0, 0, 0);
-        }
-    }
-    else
-    {
-        switch (in->sub)
-        {
-        case MB_ADD:
-            x_slot(1, "\x03", 1, XAX, in->b);
-            break;
-        case MB_SUB:
-            x_slot(1, "\x2b", 1, XAX, in->b);
-            break;
-        case MB_MUL:
-            x_slot(1, "\x0f\xaf", 2, XAX, in->b);
-            break;
-        default:
-            x_slot(1, "\x3b", 1, XAX, in->b); // cmp rax, b
-            break;
-        }
-    }
-    if (is_compare(in->sub))
-    {
-        x_setcc(in->sub, in->var);
-    }
-    else
-    {
-        x_norm(in->var);
-    }
-    x_store(XAX, in->d);
+    x_arith(in);
 }
 
-static void x_mem(const MirInst *in, int store)
+// The access `in`: at the address its slot holds, or at base[i] (the sum `add`, of the product
+// `mul` or NULL) when `add` is given.
+static void x_mem(const MirInst *in, int store, const MirInst *mul, const MirInst *add)
 {
-    int base = x_src(in->a, XCX);
-    int32_t disp = (int32_t)in->imm;
+    MirSlot from = !add ? in->a : (mul ? add->a == mul->d : ra.frame[ra_index(&ra, add->b)]) ? add->b : add->a;
+    uint32_t local = ra.frame[ra_index(&ra, from)]; // 1 + the slot it is the address of
+    int base = local ? XDI : x_src(from, XCX);
+    int32_t disp = (int32_t)in->imm + (local ? (int32_t)(H(local - 1) * 8) : 0);
+    int value = store && add ? x_src(in->b, XDX) : 0; // (rax is the index's)
+    if (add)
+    {
+        x_index = x_src(mul ? mul->a : add->a == from ? add->b : add->a, XAX);
+        x_scale = mul ? __builtin_ctzll(mul->imm) : 0;
+    }
     if (!store)
     {
         int t = R(in->d) >= 0 ? R(in->d) : XAX;
@@ -1765,7 +2430,7 @@ static void x_mem(const MirInst *in, int store)
         x_store(t, in->d);
         return;
     }
-    int v = x_src(in->b, XAX);
+    int v = add ? value : x_src(in->b, XAX);
     switch (in->var & 3)
     {
     case 0:
@@ -1780,6 +2445,366 @@ static void x_mem(const MirInst *in, int store)
     default:
         x_op(1, 0, "\x89", 1, v, base, 1, disp, 0);
         break;
+    }
+}
+
+// ---- x86-64: several elements at a time ----
+//
+// A loop that only adds up what it reads (vector.h) gets a second one before it, which takes
+// VEC_UNROLL times 16 bytes of elements a turn with SSE2, which every x86-64 has. It stops while
+// there is at least one element left, and the scalar loop, unchanged, does the rest: it always
+// runs, so every other slot it writes ends as it did. Nothing in the loop can fail, so there is no
+// failure to report from the wrong place.
+
+#define VEC_UNROLL 2
+#define VEC_MIN 4 // a loop known to take fewer turns of the vector one than this is left alone
+
+// 66 0F op: xmm `reg`, xmm `rm`.
+static void x_sse(uint8_t op, int reg, int rm)
+{
+    char bytes[2] = {0x0f, (char)op};
+    x_op(0, 1, bytes, 2, reg, rm, 0, 0, 0);
+}
+
+static void x_sse_imm(uint8_t op, int reg, int rm, uint8_t imm)
+{
+    x_sse(op, reg, rm);
+    xb(imm);
+}
+
+enum
+{
+    SSE_MOVE = 0x6f, // movdqa
+    SSE_ZERO = 0xef, // pxor
+    SSE_SAD = 0xf6,  // psadbw: the sum of 8 bytes in each half (against zero)
+    SSE_LOW = 0x62,  // punpckldq: the two lower 32-bit lanes of each, interleaved
+    SSE_HIGH = 0x6a, // punpckhdq: the two upper ones
+    SSE_MORE = 0x66, // pcmpgtd: all ones where reg > rm
+    SSE_MIX = 0x70,  // pshufd
+};
+
+typedef struct
+{
+    uint32_t free;           // xmm registers free
+    int sum[VEC_SUMS][2];    // each sum's registers: two, so one turn's additions do not wait in line
+    int zero;                // a register of zeros (wide sums)
+    int same[VEC_BODY];      // a VS_SAME's
+    int base[VEC_BODY];      // a VS_LOAD's base
+} VecRegs;
+
+static int xmm_take(VecRegs *r)
+{
+    if (!r->free)
+    {
+        return -1;
+    }
+    int x = __builtin_ctz(r->free);
+    r->free &= r->free - 1;
+    return x;
+}
+
+// One turn's share: 16 bytes of each array, `u` times 16 from the index. 0: out of registers.
+static int x_vector_body(const VecLoop *v, VecRegs *r, int u)
+{
+    static const uint8_t add[4] = {0xfc, 0xfd, 0xfe, 0xd4}, sub[4] = {0xf8, 0xf9, 0xfa, 0xfb};
+    int size = v->elem & 3, lane = v->wide ? 3 : size;
+    int at[VEC_BODY], left[VEC_BODY];
+    uint32_t before = r->free;
+    for (int k = 0; k < v->nsteps; k++)
+    {
+        const VecStep *s = &v->step[k];
+        left[k] = s->uses;
+        if (s->op == VS_SAME)
+        {
+            at[k] = r->same[k];
+            left[k] = VEC_BODY + 1; // never the last use
+            continue;
+        }
+        if (s->op == VS_LOAD)
+        {
+            if ((at[k] = xmm_take(r)) < 0)
+            {
+                return 0;
+            }
+            xb(0xf3); // movdqu
+            x_index = R(v->i);
+            x_scale = size;
+            x_op(0, 0, "\x0f\x6f", 2, at[k], r->base[k], 1, s->disp + u * 16, 0);
+            continue;
+        }
+        int a = at[s->a], last = --left[s->a] == 0;
+        if (s->op == VS_ADD || s->op == VS_SUB)
+        {
+            int b = at[s->b], last_b = --left[s->b] == 0 && s->b != s->a;
+            last = last || (s->a == s->b && left[s->a] == 0);
+            if (!last && last_b && s->op == VS_ADD)
+            {
+                int t = a;
+                a = b, b = t, last = 1, last_b = 0;
+            }
+            at[k] = a;
+            if (!last)
+            {
+                if ((at[k] = xmm_take(r)) < 0)
+                {
+                    return 0;
+                }
+                x_sse(SSE_MOVE, at[k], a);
+            }
+            x_sse(s->op == VS_ADD ? add[size] : sub[size], at[k], b);
+            r->free |= last_b ? 1u << b : 0;
+            continue;
+        }
+        int to = r->sum[s->to][u & 1], op = s->op == VS_SUM ? add[lane] : sub[lane];
+        if (v->wide)
+        {
+            int part = a;
+            if (!last)
+            {
+                if ((part = xmm_take(r)) < 0)
+                {
+                    return 0;
+                }
+                x_sse(SSE_MOVE, part, a);
+            }
+            if (size == 0)
+            {
+                x_sse(SSE_SAD, part, r->zero);
+            }
+            else // 4 lanes of 32 bits: 2 and 2 of 64, extended as the elements are
+            {
+                int high = xmm_take(r), sign = v->elem == MV_I32 ? xmm_take(r) : r->zero;
+                if (high < 0 || sign < 0)
+                {
+                    return 0;
+                }
+                if (v->elem == MV_I32)
+                {
+                    x_sse(SSE_ZERO, sign, sign);
+                    x_sse(SSE_MORE, sign, part);
+                }
+                x_sse(SSE_MOVE, high, part);
+                x_sse(SSE_LOW, part, sign);
+                x_sse(SSE_HIGH, high, sign);
+                x_sse((uint8_t)op, to, high);
+                r->free |= 1u << high | (v->elem == MV_I32 ? 1u << sign : 0);
+            }
+            x_sse((uint8_t)op, to, part);
+            r->free |= 1u << part;
+            continue;
+        }
+        x_sse((uint8_t)op, to, a);
+        r->free |= last ? 1u << a : 0;
+    }
+    r->free = before;
+    return 1;
+}
+
+// The lanes of a sum, added to its slot.
+static void x_vector_end(const VecLoop *v, VecRegs *r, int m)
+{
+    static const uint8_t add[4] = {0xfc, 0xfd, 0xfe, 0xd4};
+    int lane = v->wide ? 3 : v->elem & 3, x = r->sum[m][0], t = r->sum[m][1];
+    x_sse(add[lane], x, t);
+    if (lane == 0) // 16 bytes: their sum, in two halves
+    {
+        x_sse(SSE_ZERO, t, t);
+        x_sse(SSE_SAD, x, t);
+        lane = 3;
+    }
+    x_sse_imm(SSE_MIX, t, x, 0xee); // the upper half
+    x_sse(add[lane], x, t);
+    if (lane < 3)
+    {
+        x_sse_imm(SSE_MIX, t, x, 0x55); // the second 32 bits
+        x_sse(add[lane], x, t);
+    }
+    x_op(1, 1, "\x0f\x7e", 2, x, XAX, 0, 0, 0); // movq rax, x
+    if (lane == 1)
+    {
+        put_bytes("\x89\xc1\xc1\xe9\x10\x01\xc8", 7); // mov ecx, eax; shr ecx, 16; add eax, ecx
+    }
+    x_slot(1, "\x03", 1, XAX, v->sum[m].s); // add rax, the sum so far
+    x_norm(v->sum[m].var);
+    x_store(XAX, v->sum[m].s);
+}
+
+static int x_vector_try(const VecLoop *v, uint8_t depth, int near)
+{
+    int size = v->elem & 3;
+    uint64_t turn = (uint64_t)VEC_UNROLL * 16 >> size; // elements
+    int i = R(v->i);
+    VecRegs r = {.free = 0xffff, .zero = -1};
+    if (i < 0 || (v->n == RA_NOWHERE && v->limit < turn * VEC_MIN))
+    {
+        return 0;
+    }
+    MirSlot loaded[2] = {RA_NOWHERE, RA_NOWHERE}; // bases in the frame: rax and rcx hold them
+    for (int k = 0; k < v->nsteps; k++)
+    {
+        const VecStep *s = &v->step[k];
+        if (s->op != VS_LOAD)
+        {
+            continue;
+        }
+        r.base[k] = R(s->base);
+        for (int b = 0; b < 2 && r.base[k] < 0; b++)
+        {
+            if (loaded[b] == RA_NOWHERE || loaded[b] == s->base)
+            {
+                loaded[b] = s->base;
+                r.base[k] = b ? XCX : XAX;
+            }
+        }
+        if (r.base[k] < 0)
+        {
+            return 0;
+        }
+    }
+    // rdx: the last index a turn may start from, when one element must be left after it
+    if (v->n == RA_NOWHERE)
+    {
+        x_imm(XDX, v->limit - turn);
+    }
+    else
+    {
+        x_load(XDX, v->n);
+        x_op(1, 0, "\x83", 1, 5, XDX, 0, 0, 0); // sub rdx, turn
+        xb((uint8_t)turn);
+    }
+    size_t skips[2];
+    int nskips = 0;
+    for (int part = v->n == RA_NOWHERE; part < 2; part++)
+    {
+        uint8_t cc = 2; // jb: fewer elements than a turn takes
+        if (part)
+        {
+            x_op(1, 0, "\x3b", 1, i, XDX, 0, 0, 0); // cmp i, rdx
+            cc = 3;                                 // jae
+        }
+        if (!near)
+        {
+            xb(0x0f);
+        }
+        xb((uint8_t)((near ? 0x70 : 0x80) | cc));
+        skips[nskips++] = nat.len;
+        put_bytes("\0\0\0", near ? 1 : 4);
+    }
+    for (int m = 0; m < v->nsums; m++)
+    {
+        for (int p = 0; p < 2; p++)
+        {
+            r.sum[m][p] = xmm_take(&r);
+            x_sse(SSE_ZERO, r.sum[m][p], r.sum[m][p]);
+        }
+    }
+    if (v->wide && v->elem != MV_I32)
+    {
+        r.zero = xmm_take(&r);
+        x_sse(SSE_ZERO, r.zero, r.zero);
+    }
+    for (int k = 0; k < v->nsteps; k++) // one value in every lane
+    {
+        const VecStep *s = &v->step[k];
+        if (s->op != VS_SAME)
+        {
+            continue;
+        }
+        if ((r.same[k] = xmm_take(&r)) < 0)
+        {
+            return 0;
+        }
+        if (s->base == RA_NOWHERE)
+        {
+            x_imm(XAX, s->imm);
+        }
+        else
+        {
+            x_load(XAX, s->base);
+        }
+        if (size < 2) // 8 or 16 bits: first repeated in 32
+        {
+            put_bytes(size ? "\x0f\xb7\xc0" : "\x0f\xb6\xc0", 3); // movzx eax, ax / al
+            put_bytes("\x69\xc0", 2);                             // imul eax, eax, 0x00010001...
+            put32(size ? 0x00010001u : 0x01010101u);
+        }
+        x_op(1, 1, "\x0f\x6e", 2, r.same[k], XAX, 0, 0, 0);          // movq x, rax
+        x_sse_imm(SSE_MIX, r.same[k], r.same[k], size == 3 ? 0x44 : 0); // in both halves, or all four
+    }
+    for (int b = 0; b < 2; b++)
+    {
+        if (loaded[b] != RA_NOWHERE)
+        {
+            x_load(b ? XCX : XAX, loaded[b]);
+        }
+    }
+    size_t top = nat.len;
+    for (int u = 0; u < VEC_UNROLL; u++)
+    {
+        if (!x_vector_body(v, &r, u))
+        {
+            return 0;
+        }
+    }
+    x_op(1, 0, "\x83", 1, 0, i, 0, 0, 0); // add i, turn
+    xb((uint8_t)turn);
+    x_op(1, 0, "\x3b", 1, i, XDX, 0, 0, 0); // cmp i, rdx
+    int64_t back = (int64_t)top - (int64_t)(nat.len + 2);
+    if (back >= -128)
+    {
+        xb(0x72); // jb
+        xb((uint8_t)back);
+    }
+    else
+    {
+        xb(0x0f);
+        xb(0x82);
+        put32((uint32_t)(back - 4));
+    }
+    size_t end = nat.len;
+    for (int m = 0; m < v->nsums; m++)
+    {
+        x_vector_end(v, &r, m);
+    }
+    for (int k = 0; k < nskips; k++)
+    {
+        size_t over = nat.len - skips[k] - (near ? 1 : 4);
+        if (near && over > 127)
+        {
+            return 0;
+        }
+        if (near)
+        {
+            nat.code[skips[k]] = (uint8_t)over;
+        }
+        else
+        {
+            set32(skips[k], (uint32_t)over);
+        }
+    }
+    if (nvec_at < (int)(sizeof(vec_at) / sizeof(vec_at[0])))
+    {
+        vec_at[nvec_at++] = (PlacedLoop){top, end, depth};
+    }
+    return 1;
+}
+
+static void x_vector_loop(const MirFunc *f, size_t label)
+{
+    VecLoop v;
+    if (!vec_loop(ra.code, f->n, label, &v))
+    {
+        return;
+    }
+    size_t from = nat.len;
+    for (int near = 1; near >= 0; near--) // its jumps over it in two bytes, when they reach
+    {
+        if (x_vector_try(&v, ra.depth[label], near))
+        {
+            nat.vector_loops++;
+            return;
+        }
+        nat.len = from;
     }
 }
 
@@ -1874,7 +2899,10 @@ static void regs_runtime_call(MirSlot value, uint32_t rt, int returns)
         }
         return;
     }
-    x_load(XSI, value);
+    if (value != RA_NOWHERE) // (regs_trap: it is there)
+    {
+        x_load(XSI, value);
+    }
     put_bytes("\x4c\x89\xf7", 3); // mov rdi, r14
     xb(0x50);                     // push rax: the stack aligned for the call
     xb(0xe8);
@@ -1983,10 +3011,38 @@ static void regs_restore(void)
     }
 }
 
+// Is the next instruction the trap that says the text of `in`? It does not come back, so on x86-64
+// the text goes after it and nothing has to jump over it.
+static int trap_text(const MirInst *in)
+{
+    return nat.arch->cpu == CPU_X86_64 && in->sub != MIR_STR_BYTES && in[1].op == MIR_TRAP && in[1].sub == 0 &&
+           in[1].a == in->d;
+}
+
+static void regs_trap(const MirString *str)
+{
+    // The address goes where the trap wants it: rsi for the runtime, called from here when f and c
+    // are in preserved registers; rdx for the stencil.
+    put_bytes(ra_base ? "\x48\x8d\x35" : "\x48\x8d\x15", 3); // lea rsi/rdx, [rip + disp]
+    size_t disp_at = nat.len;
+    put32(0);
+    if (ra_base)
+    {
+        regs_runtime_call(RA_NOWHERE, RT_trap, 0);
+    }
+    else
+    {
+        emit(ST_trap_a, 0, 0, 0, 0, 0);
+    }
+    set32(disp_at, (uint32_t)(nat.len - (disp_at + 4)));
+    string_data(str, 0, 8 + str->len);
+}
+
 // A string: its length and bytes in the code, after the instruction that takes its address.
 static void regs_string(const MirInst *in, const MirString *str)
 {
-    size_t data = 8 + str->len;
+    int bytes = in->sub == MIR_STR_BYTES; // a []u8's: no length word
+    size_t data = (bytes ? 0 : 8) + str->len;
     size_t padded = (data + 3) & ~(size_t)3;
     int r = R(in->d);
     if (nat.arch->cpu == CPU_ARM64)
@@ -2006,15 +3062,11 @@ static void regs_string(const MirInst *in, const MirString *str)
         size_t disp_at = nat.len;
         put32(0);
         x_store(t, in->d);
-        xb(0xe9); // jmp over the data
-        put32((uint32_t)padded);
+        xb(padded < 128 ? 0xeb : 0xe9); // jmp over the data
+        put_bytes(&(uint32_t){(uint32_t)padded}, padded < 128 ? 1 : 4);
         set32(disp_at, (uint32_t)(nat.len - (disp_at + 4)));
     }
-    uint64_t len = str->len | (uint64_t)str->panic << 56; // a panic's number in the top byte
-    put_bytes(&len, 8);
-    put_bytes(str->bytes, str->len);
-    static const uint8_t zero[4] = {0};
-    put_bytes(zero, padded - data);
+    string_data(str, bytes, padded);
 }
 
 // A call: the callee's frame is this one's window, so f moves up by the frame for the call and
@@ -2141,6 +3193,10 @@ static void plan_homes(const MirFunc *f)
 
 static void emit_regs(const MirFunc *f)
 {
+    CodeMark from = code_mark();
+    label_depth = (uint8_t *)arena_alloc(f->nlabels + 1);
+    memset(label_depth, 0, f->nlabels + 1);
+    nvec_at = 0;
     nat.njumps = 0;
     for (uint32_t i = 0; i < f->nlabels; i++)
     {
@@ -2151,10 +3207,43 @@ static void emit_regs(const MirFunc *f)
     plan_homes(f);
     regs_prologue();
     int arm = nat.arch->cpu == CPU_ARM64;
+    // The branches to each label: a loop's has one, the jump back (x_vector_loop). On a bare
+    // machine nobody may have turned the vector registers on.
+    uint32_t *comes = NULL;
+    if (!arm && f->nlabels && target_get()->os != TOS_NONE)
+    {
+        comes = (uint32_t *)arena_alloc(f->nlabels * sizeof(uint32_t));
+        memset(comes, 0, f->nlabels * sizeof(uint32_t));
+        for (size_t k = 0; k < f->n; k++)
+        {
+            if (MIR_BRANCHES(&f->code[k]))
+            {
+                comes[f->code[k].imm]++;
+            }
+        }
+    }
     for (size_t k = 0; k < f->n; k++)
     {
         const MirInst *in = &ra.code[k];
-        if (ra.fused[k])
+        if (ra.fused[k] == RA_LEFT_OUT)
+        {
+            continue;
+        }
+        if (ra.fused[k] == RA_PRODUCT || ra.fused[k] == RA_SUM) // an element, with its address
+        {
+            const MirInst *mul = ra.fused[k] == RA_PRODUCT ? in : NULL, *add = mul ? in + 1 : in;
+            if (arm)
+            {
+                a64_element(mul, add, add + 1);
+            }
+            else
+            {
+                x_mem(add + 1, add[1].op == MIR_STORE, mul, add);
+            }
+            k += mul ? 2 : 1;
+            continue;
+        }
+        if (ra.fused[k] == RA_COMPARE)
         {
             if (arm)
             {
@@ -2303,7 +3392,7 @@ static void emit_regs(const MirFunc *f)
             }
             else
             {
-                x_mem(in, in->op == MIR_STORE);
+                x_mem(in, in->op == MIR_STORE, NULL, NULL);
             }
             break;
         case MIR_BIN:
@@ -2361,6 +3450,11 @@ static void emit_regs(const MirFunc *f)
             }
             break;
         case MIR_LABEL:
+            if (comes && comes[in->imm] == 1 && (k == 0 || !MIR_NO_FALLTHROUGH(in - 1)))
+            {
+                x_vector_loop(f, k);
+            }
+            label_depth[in->imm] = ra.depth[k];
             nat.labels[in->imm] = nat.len;
             break;
         case MIR_JZ:
@@ -2368,8 +3462,7 @@ static void emit_regs(const MirFunc *f)
             if (arm)
             {
                 int r = a64_src(in->a, 9);
-                push_jump(nat.len, SR_BRANCH19, 0, (uint32_t)in->imm);
-                put32((in->op == MIR_JZ ? 0xb4000000u : 0xb5000000u) | (uint32_t)r); // cbz / cbnz
+                a64_branch_if((in->op == MIR_JZ ? 0xb4000000u : 0xb5000000u) | (uint32_t)r, (uint32_t)in->imm); // cbz / cbnz
             }
             else
             {
@@ -2386,7 +3479,7 @@ static void emit_regs(const MirFunc *f)
                 }
                 xb(0x0f);
                 xb(in->op == MIR_JZ ? 0x84 : 0x85);
-                push_jump(nat.len, SR_REL32, -4, (uint32_t)in->imm);
+                push_jump(nat.len, X_JUMP, -4, (uint32_t)in->imm);
                 put32(0);
             }
             break;
@@ -2399,7 +3492,7 @@ static void emit_regs(const MirFunc *f)
             else
             {
                 xb(0xe9); // jmp label
-                push_jump(nat.len, SR_REL32, -4, (uint32_t)in->imm);
+                push_jump(nat.len, X_JUMP, -4, (uint32_t)in->imm);
                 put32(0);
             }
             break;
@@ -2414,28 +3507,46 @@ static void emit_regs(const MirFunc *f)
                 emit(ST_guarded_call, H(f->frame_size), in->var, 0, (SymId)in->imm, 0);
                 break;
             }
+            if (in->sub == MIR_CALL_FORK)
+            {
+                emit(ST_fork_call, H(f->frame_size), 0, 0, (SymId)in->imm, 0);
+                break;
+            }
+            if (in->sub == MIR_CALL_SYS) // a system call: its values in the window, as a call's
+            {
+                emit(ST_sys, H(f->frame_size), 0, 0, 0, 0);
+                break;
+            }
             regs_call(f, (SymId)in->imm);
             break;
         case MIR_RET:
             regs_epilogue(f);
             break;
         case MIR_STR:
+            if (trap_text(in))
+            {
+                regs_trap(&f->strings[in->imm]);
+                k++; // (the trap)
+                break;
+            }
             regs_string(in, &f->strings[in->imm]);
             break;
         case MIR_WRITE:
         case MIR_TRAP:
         {
-            int part = in->op == MIR_TRAP && in->sub == MIR_TRAP_PART;
-            int st = part ? ST_write_trap_part : in->op == MIR_TRAP ? ST_trap : st_write[in->sub];
+            int part = in->op == MIR_TRAP && in->sub != 0; // it goes on
+            int open = part && in->sub == MIR_TRAP_OPEN;   // (only a store: no call out)
+            int st = in->op == MIR_TRAP ? st_trap[in->sub] : st_write[in->sub];
             int operand = in->op == MIR_TRAP || (in->sub != MW_SPACE && in->sub != MW_NL);
-            if (ra_base && (in->op == MIR_TRAP || in->sub != MW_BYTE) && operand)
+            if (ra_base && (in->op == MIR_TRAP || in->sub != MW_BYTE) && operand && !open)
             {
                 static const uint8_t rt_of[] = {[MW_STR] = RT_write_str,
                                                 [MW_INT] = RT_write_int,
                                                 [MW_UINT] = RT_write_uint,
                                                 [MW_BOOL] = RT_write_bool};
                 regs_runtime_call(in->a,
-                                  part                 ? RT_trap_part
+                                  part && in->sub == MIR_TRAP_KEEP ? RT_fork_keep
+                                  : part                           ? RT_trap_part
                                   : in->op == MIR_TRAP ? RT_trap
                                                        : rt_of[in->sub],
                                   in->op != MIR_TRAP || part);
@@ -2515,10 +3626,18 @@ static void emit_regs(const MirFunc *f)
             break;
         }
     }
+    if (!arm)
+    {
+        x_shorten(f, from);
+        nat.order[nat.norder - 1].starts = x_loop_starts(from.start);
+    }
     for (size_t i = 0; i < nat.njumps; i++)
     {
         const Fixup *j = &nat.jumps[i];
-        fill_branch(j->at, j->reloc, j->addend, nat.labels[j->ref]);
+        if (j->reloc != X_SHORT)
+        {
+            fill_branch(j->at, j->reloc == X_JUMP ? SR_REL32 : j->reloc, j->addend, nat.labels[j->ref]);
+        }
     }
 }
 
@@ -2564,6 +3683,7 @@ static void emit_stencils(const MirFunc *f)
         }
     }
 
+    count_readers(f);
     int in_acc = 0; // the previous instruction left this one's operand in acc
     for (size_t k = 0; k < f->n; k++)
     {
@@ -2627,6 +3747,7 @@ static void emit_stencils(const MirFunc *f)
             emit(st_norm[in->var] + v, in->d, in->a, 0, 0, 0);
             break;
         case MIR_LABEL:
+            align_loop_head(f, in);
             nat.labels[in->imm] = nat.len;
             break;
         case MIR_JZ:
@@ -2647,25 +3768,28 @@ static void emit_stencils(const MirFunc *f)
                 emit(ST_tail, 0, 0, 0, (SymId)in->imm, 0);
                 break;
             }
-            emit(in->sub == MIR_CALL_GUARD ? ST_guarded_call : ST_call, f->frame_size,
+            if (in->sub == MIR_CALL_SYS)
+            {
+                emit(ST_sys, f->frame_size, 0, 0, 0, 0);
+                break;
+            }
+            emit(in->sub == MIR_CALL_GUARD  ? ST_guarded_call
+                 : in->sub == MIR_CALL_FORK ? ST_fork_call
+                                            : ST_call,
+                 f->frame_size,
                  in->sub == MIR_CALL_GUARD ? in->var : 0, 0, (SymId)in->imm, 0);
             break;
         case MIR_RET:
             emit(ST_ret, 0, 0, 0, 0, 0);
             break;
         case MIR_STR:
-            emit_string(in->d, &f->strings[in->imm]);
+            emit_string(in->d, &f->strings[in->imm], in->sub == MIR_STR_BYTES);
             break;
         case MIR_WRITE:
             emit(st_write[in->sub] + (in_acc && acc_operand(in) ? 1 : 0), in->a, 0, 0, 0, 0);
             break;
         case MIR_TRAP:
-            if (in->sub == MIR_TRAP_PART)
-            {
-                emit(in_acc ? ST_write_trap_part_a : ST_write_trap_part, in->a, 0, 0, 0, 0);
-                break;
-            }
-            emit(in_acc ? ST_trap_a : ST_trap, in->a, 0, 0, 0, 0);
+            emit(st_trap[in->sub] + (in_acc ? 1 : 0), in->a, 0, 0, 0, 0);
             break;
         case MIR_GLOAD:
             emit(out ? ST_gload_r : ST_gload, in->d, in->imm, 0, 0, 0);
@@ -2780,9 +3904,96 @@ static int regs_mode(void)
     if (mode < 0)
     {
         const char *e = getenv("MODAL_REGS");
-        mode = e && e[0] == '0' ? 0 : 1;
+        mode = e && e[0] == '0' ? 0 : e && !strcmp(e, "leaf") ? 2 : 1;
     }
     return mode;
+}
+
+// EXP-05: one live value, from the argument to the result. Check the entire
+// chain before writing anything so rejection needs no rollback.
+static int x_leaf(const MirFunc *f)
+{
+    if (f->param_slots != 1 || f->ret_slots != 1 || f->n < 2 || f->code[f->n - 1].op != MIR_RET)
+    {
+        return 0;
+    }
+    MirSlot live = 0;
+    for (size_t k = 0; k + 1 < f->n; k++)
+    {
+        const MirInst *in = &f->code[k];
+        if (in->op != MIR_BINI || in->a != live ||
+            (in->sub != MB_ADD && in->sub != MB_SUB && in->sub != MB_MUL))
+        {
+            return 0;
+        }
+        live = in->d;
+    }
+    if (live != 0)
+    {
+        return 0;
+    }
+    put_bytes("\x48\x8b\x07", 3); // mov rax, [rdi]
+    for (size_t k = 0; k + 1 < f->n; k++)
+    {
+        x_bin_imm(&f->code[k]);
+        x_norm(f->code[k].var);
+    }
+    put_bytes("\x48\x89\x07\xc3", 4); // mov [rdi], rax; ret
+    return 1;
+}
+
+// A guard (`jnz t, ok; str s; trap s; ok:`) inside a loop: `jz t, out`, with the trap at `out`, after
+// the function's last instruction. The loop then runs straight through, in fewer bytes. Only when
+// nobody else goes to `ok`, whose label `out` takes.
+static int loop_guard(const MirFunc *f, size_t k, const uint32_t *comes)
+{
+    const MirInst *in = &f->code[k];
+    return k + 3 < f->n && (in->op == MIR_JNZ || in->op == MIR_JZ) && in[1].op == MIR_STR && in[2].op == MIR_TRAP &&
+           in[2].sub == 0 && in[2].a == in[1].d && in[3].op == MIR_LABEL && in[3].imm == in->imm &&
+           (!comes || comes[in->imm] == 1);
+}
+
+static const MirFunc *guards_last(const MirFunc *f, MirFunc *out)
+{
+    size_t n = 0;
+    for (size_t k = 0; k < f->n; k++)
+    {
+        n += (size_t)loop_guard(f, k, NULL);
+    }
+    if (!n || !MIR_NO_FALLTHROUGH(&f->code[f->n - 1]))
+    {
+        return f;
+    }
+    const uint8_t *depth = loop_depths(f);
+    uint32_t *comes = (uint32_t *)arena_alloc(f->nlabels * sizeof(uint32_t));
+    memset(comes, 0, f->nlabels * sizeof(uint32_t));
+    for (size_t k = 0; k < f->n; k++)
+    {
+        if (MIR_BRANCHES(&f->code[k]))
+        {
+            comes[f->code[k].imm]++;
+        }
+    }
+    *out = *f;
+    out->code = (MirInst *)arena_alloc(f->n * sizeof(MirInst));
+    MirInst *rest = (MirInst *)arena_alloc(3 * n * sizeof(MirInst));
+    size_t to = 0, nrest = 0;
+    for (size_t k = 0; k < f->n; k++)
+    {
+        const MirInst *in = &f->code[k];
+        out->code[to++] = *in;
+        if (depth[k] && loop_guard(f, k, comes))
+        {
+            out->code[to - 1].op = in->op == MIR_JZ ? MIR_JNZ : MIR_JZ;
+            rest[nrest++] = in[3];
+            rest[nrest++] = in[1];
+            rest[nrest++] = in[2];
+            k += 3;
+        }
+    }
+    memcpy(out->code + to, rest, nrest * sizeof(MirInst));
+    out->n = to + nrest;
+    return out;
 }
 
 static void emit_mir(const MirFunc *f)
@@ -2824,14 +4035,45 @@ static void emit_mir(const MirFunc *f)
         }
         uses = top + 1 > uses ? top + 1 : uses;
     }
+    uint32_t boundary = 0; // a boundary's call: its frame, its saved registers, the red zone
+    for (size_t k = 0; k < f->n; k++)
+    {
+        const MirInst *in = &f->code[k];
+        if (in->op == MIR_CALL && in->sub == MIR_CALL_GUARD)
+        {
+            uint32_t own = frame_bytes(&nat.arch->stencils[ST_guarded_call]) + 160;
+            boundary = own > boundary ? own : boundary;
+            uint32_t top = f->frame_size + (uint32_t)(in->var >> 1) + 1; // the value and the error
+            uses = top > uses ? top : uses;
+        }
+        if (in->op == MIR_CALL && in->sub == MIR_CALL_FORK)
+        {
+            uint32_t own = frame_bytes(&nat.arch->stencils[ST_fork_call]) + 160;
+            boundary = own > boundary ? own : boundary;
+        }
+    }
     nat.order[nat.norder - 1].uses = uses;
     nat.order[nat.norder - 1].out = out_bound(f);
 
     ArenaMark mark = arena_mark();
     nat.order[nat.norder - 1].call_frame = frame_bytes(&nat.arch->stencils[ST_call]);
+    if (regs_mode() == 2 && nat.arch->cpu == CPU_X86_64 && x_leaf(f))
+    {
+        nat.order[nat.norder - 1].frame = 1;
+        nat.order[nat.norder - 1].uses = 1;
+        nat.order[nat.norder - 1].call_frame = 16;
+        nat.leaf_emitted++;
+        nat.regs_functions++;
+        return;
+    }
+    MirFunc moved;
+    f = regs_mode() ? guards_last(f, &moved) : f;
     uint8_t *clobber = NULL;
     int runtime = 0, modal = 0; // calls the runtime with a value; calls a Modal function
-    if (regs_mode() && uses <= 4096)
+    // A function with a large array has its other slots after it. x86-64 reaches any of them in one
+    // instruction, arm64 the first 4,096 (past them it has a longer way, not yet run on a machine).
+    uint32_t reach = nat.arch->cpu == CPU_ARM64 ? 4096 : 1u << 20;
+    if (regs_mode() && uses <= reach)
     {
         clobber = (uint8_t *)arena_alloc(f->n + 1);
         for (size_t k = 0; k < f->n; k++)
@@ -2850,12 +4092,14 @@ static void emit_mir(const MirFunc *f)
     // stay saved under every nested call (RAM along the deepest chain).
     ra_base = clobber && runtime && !modal ? 2 : 0;
     ra_lr = clobber && nat.arch->cpu == CPU_ARM64 && (runtime || modal);
-    if (!clobber || !regalloc(f, regs_count() - ra_base, scratch_count(), clobber, &ra))
+    if (!clobber || !regalloc(f, regs_count() - ra_base, scratch_count(), reach, clobber, nat.arch->cpu == CPU_ARM64, &ra))
     {
         emit_stencils(f);
+        nat.order[nat.norder - 1].call_frame += boundary;
         arena_release(mark);
         return;
     }
+    nat.far = f->n > A64_NEAR_INSTS;
     emit_regs(f);
     nat.order[nat.norder - 1].saved =
         (uint32_t)(nat.arch->cpu == CPU_ARM64 ? a64_nsave : ra_saved) * 8;
@@ -2863,7 +4107,7 @@ static void emit_mir(const MirFunc *f)
     nat.order[nat.norder - 1].uses = uses - ra_removed;
     ra_shift = NULL;
     // regs_call: the link register / the alignment push (arm64 ra_lr: in `saved`, below)
-    nat.order[nat.norder - 1].call_frame = ra_lr ? 0 : 16;
+    nat.order[nat.norder - 1].call_frame = (ra_lr ? 0 : 16) + boundary;
     nat.regs_functions++;
     arena_release(mark);
 }
@@ -2873,8 +4117,15 @@ static void emit_mir(const MirFunc *f)
 static void native_begin(const BackendJob *job, const NativeArch *arch)
 {
     Unit *u = job->entry;
+    free(nat.guards);
+    free(nat.guarded);
     size_t *labels = nat.labels, labels_cap = nat.labels_cap; // kept from the last program
     nat = (Native){.arch = arch, .u = u, .labels = labels, .labels_cap = labels_cap};
+    {
+        const char *al = getenv("MODAL_ALIGN");
+        size_t a = al && arch->cpu != CPU_ARM64 ? (size_t)atoi(al) : 0;
+        code_align = a == 4 || a == 8 || a == 16 ? a : 0;
+    }
     if (arch->set_hash != STENCIL_SET_HASH)
     {
         fatal("its stencils are out of date: run `make stencils`");
@@ -2945,11 +4196,160 @@ static void note_const_main(const MirFunc *f)
     nat.const_status = status;
 }
 
+// What a function's emission left in `nat`, from where it started (the marks): its code, its
+// calls (to Modal functions, by symbol; into the runtime; to the C library), its range's facts
+// and whether it got registers. Emission reads the MIR and nothing else, and the code holds no
+// absolute address (strings live in it): the same bytes fit wherever the function starts.
+static struct
+{
+    size_t start, calls, rts, exts, order;
+    uint32_t regs;
+} mark;
+
 static void native_function(const BackendJob *job, const MirFunc *f)
 {
     (void)job;
     note_const_main(f);
+    mark.start = nat.len;
+    mark.calls = nat.ncalls;
+    mark.rts = nat.nrtcalls;
+    mark.exts = nat.nexterns;
+    mark.order = nat.norder;
+    mark.regs = nat.regs_functions;
     emit_mir(f);
+}
+
+typedef struct
+{
+    uint32_t len, ncalls, nrt, next;
+    uint32_t frame, uses, saved, call_frame;
+    uint64_t out;
+    uint32_t regs, pad;
+    uint64_t starts;
+} FragmentHead;
+
+typedef struct
+{
+    uint32_t at, ref; // at: from the function's start; ref: the callee (ref()) or the runtime call
+    int8_t addend;
+    uint8_t reloc;
+    uint16_t pad;
+} FragmentFix;
+
+static size_t native_fragment_take(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId))
+{
+    (void)job;
+    *out = NULL;
+    if (nat.norder != mark.order + 1)
+    {
+        return 0;
+    }
+    const struct FnRange *r = &nat.order[nat.norder - 1];
+    FragmentHead h = {(uint32_t)(nat.len - mark.start), (uint32_t)(nat.ncalls - mark.calls),
+                      (uint32_t)(nat.nrtcalls - mark.rts), (uint32_t)(nat.nexterns - mark.exts),
+                      r->frame, r->uses, r->saved, r->call_frame, r->out,
+                      nat.regs_functions - mark.regs, 0, r->starts};
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    size_t total = sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix);
+    uint8_t *b = (uint8_t *)calloc(1, total);
+    memcpy(b, &h, sizeof(h));
+    memcpy(b + sizeof(h), nat.code + mark.start, h.len);
+    FragmentFix *x = (FragmentFix *)(void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        const Fixup *c = &nat.calls[mark.calls + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), ref(c->ref), c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        const Fixup *c = &nat.rtcalls[mark.rts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->ref, c->addend, c->reloc, 0};
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        const MachoImportCall *c = &nat.externs[mark.exts + k];
+        *x = (FragmentFix){(uint32_t)(c->at - mark.start), c->sym, 0, 0, 0};
+    }
+    *out = b;
+    return total;
+}
+
+static size_t native_fragment_named(const uint8_t *b, size_t size, SymId (*sym)(uint32_t), uint8_t **out)
+{
+    FragmentHead h;
+    *out = NULL;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    uint8_t *c = (uint8_t *)malloc(size);
+    memcpy(c, b, size);
+    FragmentFix *x = (FragmentFix *)(void *)(c + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        x[k].ref = sym(x[k].ref);
+    }
+    *out = c;
+    return size;
+}
+
+static int native_fragment_put(const BackendJob *job, SymId fn, const uint8_t *b, size_t size,
+                               SymId (*sym)(uint32_t))
+{
+    (void)job;
+    FragmentHead h;
+    if (size < sizeof(h))
+    {
+        return 0;
+    }
+    memcpy(&h, b, sizeof(h));
+    size_t code = ((size_t)h.len + 7) & ~(size_t)7;
+    if (size != sizeof(h) + code + ((size_t)h.ncalls + h.nrt + h.next) * sizeof(FragmentFix))
+    {
+        return 0;
+    }
+    const FragmentFix *x = (const FragmentFix *)(const void *)(b + sizeof(h) + code);
+    for (uint32_t k = 0; k < h.ncalls; k++)
+    {
+        if (!sym(x[k].ref))
+        {
+            return 0;
+        }
+    }
+    fn_at_fit();
+    nat.fn_at[fn] = nat.len;
+    begin_range(fn);
+    struct FnRange *r = &nat.order[nat.norder - 1];
+    r->frame = h.frame;
+    r->uses = h.uses;
+    r->saved = h.saved;
+    r->call_frame = h.call_frame;
+    r->out = h.out;
+    r->starts = h.starts;
+    size_t start = nat.len;
+    put_bytes(b + sizeof(h), h.len);
+    for (uint32_t k = 0; k < h.ncalls; k++, x++)
+    {
+        push_fixup(REGION_CALLS, &nat.calls, &nat.ncalls, &nat.calls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, sym(x->ref)});
+    }
+    for (uint32_t k = 0; k < h.nrt; k++, x++)
+    {
+        push_fixup(REGION_RTCALLS, &nat.rtcalls, &nat.nrtcalls, &nat.rtcalls_cap,
+                   (Fixup){start + x->at, x->reloc, x->addend, x->ref});
+    }
+    for (uint32_t k = 0; k < h.next; k++, x++)
+    {
+        push_extern(start + x->at, x->ref);
+    }
+    nat.regs_functions += h.regs;
+    return 1;
 }
 
 // The entry of a constant program: write(1, text, len), then return the status. No value stack,
@@ -3018,9 +4418,10 @@ static size_t const_entry(void)
 //   - the runtime context and its output buffer, in the entry's frame;
 //   - the runtime functions at the bottom of the deepest chain.
 // So the value stack is sized exactly instead of a fixed 512 KB, and a program over the budgets
-// its mod.modal sets (max_code, max_ram) is an error now, not a crash on the device.
-// A program that calls itself has no known depth: it gets `stack` bytes (mod.modal, 512 KB if
-// not set), and the report names a function of the cycle.
+// its build.modal sets (max_code, max_ram) is an error now, not a crash on the device.
+// A program that calls itself has no known depth: it gets `stack` bytes (build.modal, 512 KB if
+// not set), the report names a function of the cycle, and the functions the recursion enters
+// check what is left (guard_plan; panic.stack).
 
 typedef struct
 {
@@ -3189,6 +4590,18 @@ static uint32_t frame_bytes(const Stencil *s)
     return total;
 }
 
+// The runtime function a call of `ref` is: what a fork keeps is as build.modal's `fork_message` says.
+static uint32_t runtime_ref(uint32_t ref)
+{
+    if (ref != RT_fork_hold && ref != RT_fork_trap)
+    {
+        return ref;
+    }
+    uint64_t keep = build_fork_message();
+    int all = keep == FORK_MESSAGE_ALL;
+    return ref == RT_fork_trap ? (all ? RT_fork_trap_all : ref) : all ? RT_fork_hold_all : keep ? ref : RT_fork_hold_none;
+}
+
 // The machine stack runtime function i takes, with the deepest of the functions it calls.
 static uint64_t runtime_depth(uint32_t i)
 {
@@ -3198,7 +4611,7 @@ static uint64_t runtime_depth(uint32_t i)
     {
         uint16_t t = s->relocs[r].target;
         uint64_t d = t >= ST_EXTERN    ? 64
-                     : t >= ST_RUNTIME ? runtime_depth(t - ST_RUNTIME)
+                     : t >= ST_RUNTIME ? runtime_depth(runtime_ref(t - ST_RUNTIME))
                                        : 0; // 64: the system call
         deepest = d > deepest ? d : deepest;
     }
@@ -3210,6 +4623,129 @@ static uint64_t round16(uint64_t v)
     return (v + 15) & ~(uint64_t)15;
 }
 
+// The deepest the runtime goes on the machine stack: from a stencil that calls it (its own frame
+// first) down to the system call.
+static uint64_t runtime_need(void)
+{
+    uint64_t most = 0;
+    for (size_t i = 0; i < nat.nrtcalls; i++)
+    {
+        uint64_t d =
+            frame_bytes(&nat.arch->stencils[ST_write_int]) + runtime_depth(nat.rtcalls[i].ref);
+        most = d > most ? d : most;
+    }
+    return most;
+}
+
+// A program that recurses: which functions check the stack, and what each needs until the next
+// check. The value stack has `stack` bytes (build.modal), or what main needs before the first
+// check if that is more. The machine stack has what the system gives a process, or the RAM of
+// the board or of max_ram, less what is above it.
+static uint64_t guard_plan(SymId main_sym, uint64_t entry_frame)
+{
+    size_t nf = nat.norder;
+    ArenaMark mark = arena_mark();
+    uint32_t *index_of = (uint32_t *)arena_alloc(cx.syms.cap * sizeof(uint32_t));
+    memset(index_of, 0xff, cx.syms.cap * sizeof(uint32_t));
+    for (size_t i = 0; i < nf; i++)
+    {
+        if (nat.order[i].sym)
+        {
+            index_of[nat.order[i].sym] = (uint32_t)i;
+        }
+    }
+    uint32_t *first = (uint32_t *)arena_alloc((nf + 1) * sizeof(uint32_t));
+    StackEdge *edges = (StackEdge *)arena_alloc(nat.ncalls * sizeof(StackEdge) + 1);
+    uint32_t ne = 0;
+    for (size_t i = 0; i < nf; i++)
+    {
+        first[i] = ne;
+        size_t end = i + 1 < nf ? nat.order[i + 1].first_call : nat.ncalls;
+        for (size_t c = nat.order[i].first_call; c < end; c++)
+        {
+            SymId callee = nat.calls[c].ref;
+            if (callee < cx.syms.cap && index_of[callee] != UINT32_MAX)
+            {
+                edges[ne++] = (StackEdge){index_of[callee], (uint8_t)jumps_to_callee(&nat.calls[c])};
+            }
+        }
+    }
+    first[nf] = ne;
+    StackPlan p = {.n = nf, .first = first, .edges = edges};
+    p.guard = (uint8_t *)arena_alloc(nf + 1);
+    p.order = (uint32_t *)arena_alloc((nf + 1) * sizeof(uint32_t));
+    size_t guarded = stack_plan(&p, index_of[main_sym]);
+    uint64_t *own = (uint64_t *)arena_alloc((nf + 1) * sizeof(uint64_t));
+    uint64_t *call = (uint64_t *)arena_alloc((nf + 1) * sizeof(uint64_t));
+    uint64_t *need = (uint64_t *)arena_alloc((nf + 1) * sizeof(uint64_t));
+    uint64_t *mneed = (uint64_t *)arena_alloc((nf + 1) * sizeof(uint64_t));
+    for (size_t i = 0; i < nf; i++)
+    {
+        own[i] = nat.order[i].uses > nat.order[i].frame ? nat.order[i].uses : nat.order[i].frame;
+        call[i] = nat.order[i].frame;
+    }
+    stack_plan_needs(&p, own, call, need);
+    for (size_t i = 0; i < nf; i++)
+    {
+        own[i] = nat.order[i].saved;
+        call[i] = nat.order[i].saved + nat.order[i].call_frame;
+    }
+    stack_plan_needs(&p, own, call, mneed);
+
+    uint64_t slots = build_config_int("stack", 512 * 1024) / 8, top = need[index_of[main_sym]];
+    slots = mir_global_count() + (top > slots ? top : slots);
+    if (guarded)
+    {
+        int bare = target_get()->os == TOS_NONE;
+        uint64_t ram = bare ? build_config_int("ram_size", 0) : PROCESS_STACK;
+        uint64_t max_ram = build_config_int("max_ram", ram);
+        ram = max_ram && max_ram < ram ? max_ram : ram;
+        nat.guard_slots = slots;
+        nat.guard_room = (int64_t)ram - (int64_t)entry_frame - (int64_t)round16(slots * 8);
+        uint64_t below = runtime_need() + (bare ? 64 : 1024); // (and the trap's own, the system's)
+        // The most machine stack there can be when the value stack fills: the calls of the
+        // recursion that take the least of one for the most of the other.
+        uint64_t most = mneed[index_of[main_sym]] + below;
+        for (uint32_t i = 0; i < nf; i++)
+        {
+            for (uint32_t e = first[i]; e < first[i + 1]; e++)
+            {
+                if (p.guard[edges[e].to] && !edges[e].tail)
+                {
+                    // (and the functions between two checks, whose frames are in need and mneed)
+                    uint64_t turns = nat.order[i].frame ? slots / nat.order[i].frame + 1 : slots * 64;
+                    uint64_t bytes = turns * (call[i] + mneed[edges[e].to]);
+                    most = bytes + below > most ? bytes + below : most;
+                }
+            }
+        }
+        nat.guard_machine = (int64_t)most > nat.guard_room;
+        nat.guard_size = nat.arch->cpu == CPU_X86_64 ? (nat.guard_machine ? 35 : 17)
+                                                    : (nat.guard_machine ? 44 : 24);
+        // (kept past this function's tables: shake and the calls read them)
+        struct StackGuard *list = (struct StackGuard *)malloc(guarded * sizeof(*list));
+        uint8_t *is = (uint8_t *)calloc(cx.syms.cap, 1);
+        if (!list || !is)
+        {
+            fatal("out of memory");
+        }
+        size_t k = 0;
+        for (uint32_t i = 0; i < nf; i++)
+        {
+            if (p.guard[i])
+            {
+                list[k++] = (struct StackGuard){.fn = i, .need = need[i], .mneed = mneed[i] + below};
+                is[nat.order[i].sym] = 1;
+            }
+        }
+        nat.guards = list;
+        nat.nguards = k;
+        nat.guarded = is;
+    }
+    arena_release(mark);
+    return slots;
+}
+
 static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outbuf, int entry_st,
                             uint32_t at)
 {
@@ -3217,26 +4753,16 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
         frame_bytes(&nat.arch->stencils[entry_st]) + round16(slots * 8) + round16(outbuf);
     // Each nested call: the call stencil's frame and the registers the callee saves (main's too).
     uint64_t calls = sn.machine;
-    // The runtime: the deepest chain of its functions from a stencil that calls one (its own
-    // frame first), down to the system call.
-    uint64_t runtime = 0;
-    for (size_t i = 0; i < nat.nrtcalls; i++)
-    {
-        uint64_t d =
-            frame_bytes(&nat.arch->stencils[ST_write_int]) + runtime_depth(nat.rtcalls[i].ref);
-        runtime = d > runtime ? d : runtime;
-    }
+    uint64_t runtime = runtime_need();
     uint64_t ram = entry + calls + runtime;
     uint64_t code = nat.len;
-    // On bare metal the memory map is the budget unless mod.modal asks for less.
+    // On bare metal the memory map is the budget unless build.modal asks for less.
     int bare = target_get()->os == TOS_NONE;
-    uint64_t max_code = domain_config_int(u->domain, "max_code",
-                                          bare ? domain_config_int(u->domain, "flash_size", 0) : 0);
-    uint64_t max_ram = domain_config_int(u->domain, "max_ram",
-                                         bare ? domain_config_int(u->domain, "ram_size", 0) : 0);
+    uint64_t max_code = build_config_int("max_code", bare ? build_config_int("flash_size", 0) : 0);
+    uint64_t max_ram = build_config_int("max_ram", bare ? build_config_int("ram_size", 0) : 0);
     int len = 0;
     const char *rec = sn.recursive ? symbol_name(sn.recursive, &len) : "";
-    if (cx.stats)
+    if (opt.stats)
     {
         printf("memory    code %llu B, ram %llu B: value stack %llu B (%llu slots, %s), output "
                "%llu B, %u nested calls %llu B, runtime %llu B, entry %llu B\n",
@@ -3253,29 +4779,37 @@ static size_t memory_report(Unit *u, StackNeed sn, uint64_t slots, uint64_t outb
         printf("functions %u with registers, %u folded into an identical one, %u calls computed by "
                "the compiler\n",
                nat.regs_functions, nat.folded, comptime_folded());
+        if (nat.vector_loops)
+        {
+            printf("loops     %u take several elements at a time\n", nat.vector_loops);
+        }
+        if (regs_mode() == 2)
+        {
+            printf("leaf emitted %u\n", nat.leaf_emitted);
+        }
     }
     size_t errors = 0;
     if (max_code && code > max_code)
     {
         diag_at(u, at, "error",
-                "the program's code is %llu bytes, over max_code = %llu (mod.modal)",
+                "the program's code is %llu bytes, over max_code = %llu (build.modal)",
                 (unsigned long long)code, (unsigned long long)max_code);
         errors++;
     }
     if (max_ram && ram > max_ram)
     {
         diag_at(u, at, "error",
-                "the program needs %llu bytes of memory, over max_ram = %llu (mod.modal): value "
+                "the program needs %llu bytes of memory, over max_ram = %llu (build.modal): value "
                 "stack %llu, output buffer %llu, %u nested calls %llu, runtime %llu, entry "
                 "%llu%s%.*s%s",
                 (unsigned long long)ram, (unsigned long long)max_ram,
                 (unsigned long long)(slots * 8), (unsigned long long)outbuf, sn.levels,
                 (unsigned long long)calls, (unsigned long long)runtime,
                 (unsigned long long)(entry - round16(slots * 8) - round16(outbuf)),
-                sn.recursive ? ". The value stack is `stack` from mod.modal, because '" : "", len,
+                sn.recursive ? ". The value stack is `stack` from build.modal, because '" : "", len,
                 rec,
                 sn.recursive
-                    ? "' calls itself: set `stack` in mod.modal to the bytes its calls may take"
+                    ? "' calls itself: set `stack` in build.modal to the bytes its calls may take"
                     : "");
         errors++;
     }
@@ -3481,13 +5015,13 @@ static int memory_map(Unit *u, MemoryMap *map, uint32_t at)
     int missing = 0;
     for (int i = 0; i < 4; i++)
     {
-        *v[i] = domain_config_int(u->domain, keys[i], UINT64_MAX);
+        *v[i] = build_config_int(keys[i], UINT64_MAX);
         missing |= *v[i] == UINT64_MAX;
     }
     if (missing)
     {
         diag_at(u, at, "error",
-                "target %s runs without a system: its mod.modal gives the memory map "
+                "target %s runs without a system: its build.modal gives the memory map "
                 "(flash_origin, flash_size, ram_origin, ram_size)",
                 target_get()->name);
         return 0;
@@ -3499,6 +5033,12 @@ static int memory_map(Unit *u, MemoryMap *map, uint32_t at)
         return 0;
     }
     return 1;
+}
+
+// Runtime functions that write nothing of the program's own output.
+static int only_traps(uint32_t rt)
+{
+    return rt == RT_trap || rt == RT_trap_part || rt == RT_fork_keep || rt == RT_fork_back;
 }
 
 static int native_end(const BackendJob *job)
@@ -3524,23 +5064,28 @@ static int native_end(const BackendJob *job)
     uint64_t slots = mir_global_count() + (sn.slots ? sn.slots : 1);
     if (sn.recursive)
     {
-        slots = mir_global_count() + domain_config_int(u->domain, "stack", 512 * 1024) / 8;
+        slots = guard_plan(run_from, frame_bytes(&nat.arch->stencils[ST_entry]));
+        if (target_get()->os != TOS_NONE && slots * 8 > PROCESS_STACK)
+        {
+            diag_at(u, SYM(entry)->tok, "warning",
+                    "`stack` is %llu bytes: more than the %llu a process usually has for all of its stack",
+                    (unsigned long long)(slots * 8), (unsigned long long)PROCESS_STACK);
+        }
     }
     int writes_out =
         0; // a stencil writes to the system output (a trap only flushes what they wrote)
     for (size_t i = 0; i < nat.nrtcalls && !writes_out; i++)
     {
-        writes_out = nat.rtcalls[i].ref != RT_trap && nat.rtcalls[i].ref != RT_trap_part;
+        writes_out = !only_traps(nat.rtcalls[i].ref);
     }
     // Output that is only constant text, a few times, with no recursion: each string goes straight
     // to the system. No buffer (RAM), no rt_put / rt_flush (code); the same bytes, in the same
-    // order.
-    int direct = writes_out && !sn.recursive;
+    // order. A program that writes nothing (its traps aside) is direct too: no buffer to flush.
+    int direct = !sn.recursive;
     size_t sites = 0;
     for (size_t i = 0; i < nat.nrtcalls && direct; i++)
     {
-        direct = nat.rtcalls[i].ref == RT_write_str || nat.rtcalls[i].ref == RT_trap ||
-                 nat.rtcalls[i].ref == RT_trap_part;
+        direct = nat.rtcalls[i].ref == RT_write_str || only_traps(nat.rtcalls[i].ref);
         sites += nat.rtcalls[i].ref == RT_write_str;
     }
     direct = direct && sites <= 16;
@@ -3555,7 +5100,7 @@ static int native_end(const BackendJob *job)
         }
         writes_out = 0;
     }
-    uint64_t outbuf = writes_out ? domain_config_int(u->domain, "output_buffer", 4096)
+    uint64_t outbuf = writes_out ? build_config_int("output_buffer", 4096)
                       : direct   ? 0
                                  : 16;
     if (writes_out && sn.out != OUT_UNKNOWN && sn.out < outbuf)
@@ -3598,12 +5143,35 @@ static int native_end(const BackendJob *job)
         }
         return nat.errors + 1;
     }
+    // A Linux executable is mapped whole; in memory, the code starts a page. (Elsewhere the place is
+    // not known here, and a bare CPU may have no lines.)
+    nat.line = nat.arch->cpu != CPU_X86_64           ? -1
+               : !job->out                           ? 0
+               : target_get()->os == TOS_LINUX       ? (int)ELF_CODE_OFFSET
+                                                     : -1;
     shake();
+    guard_traps();
 
     // The runtime: only the functions the program reaches, after the program's code.
     uint8_t used[RT__COUNT] = {0};
+    int forks = 0; // a call in a branch of a fork: a panic may have one to go back to
+    int all = build_fork_message() == FORK_MESSAGE_ALL, keeps = 0;
     for (size_t i = 0; i < nat.nrtcalls; i++)
     {
+        keeps |= nat.rtcalls[i].ref == RT_fork_keep;
+        forks |= nat.rtcalls[i].ref == RT_fork_back;
+    }
+    forks |= all && keeps; // (a boundary gives the text back)
+    if (forks && all && target_get()->os != TOS_LINUX)
+    {
+        diag_at(u, 0, "error", "backend native: fork_message := \"all\" takes memory with Linux's system calls, and "
+                "the target is %s: say how many bytes to keep (0: none)", target_get()->name);
+        return nat.errors + 1;
+    }
+    for (size_t i = 0; i < nat.nrtcalls; i++)
+    {
+        uint32_t *ref = &nat.rtcalls[i].ref;
+        *ref = !forks ? *ref : *ref == RT_trap ? runtime_ref(RT_fork_trap) : *ref == RT_trap_part ? RT_fork_part : *ref;
         used[nat.rtcalls[i].ref] = 1;
     }
     for (int changed = 1; changed;) // and what those call
@@ -3614,9 +5182,9 @@ static int native_end(const BackendJob *job)
             for (uint32_t r = 0; used[i] && r < nat.arch->runtime[i].nrelocs; r++)
             {
                 uint16_t t = nat.arch->runtime[i].relocs[r].target;
-                if (t >= ST_RUNTIME && t < ST_EXTERN && !used[t - ST_RUNTIME])
+                if (t >= ST_RUNTIME && t < ST_EXTERN && !used[runtime_ref(t - ST_RUNTIME)])
                 {
-                    used[t - ST_RUNTIME] = 1;
+                    used[runtime_ref(t - ST_RUNTIME)] = 1;
                     changed = 1;
                 }
             }
@@ -3655,7 +5223,7 @@ static int native_end(const BackendJob *job)
             }
             else if (rel->target >= ST_RUNTIME)
             {
-                fill_branch(pos, rel->kind, rel->addend, nat.runtime_at[rel->target - ST_RUNTIME]);
+                fill_branch(pos, rel->kind, rel->addend, nat.runtime_at[runtime_ref(rel->target - ST_RUNTIME)]);
             }
             else
             {
@@ -3696,7 +5264,8 @@ static int native_end(const BackendJob *job)
             nat.errors++;
             continue;
         }
-        fill_branch(c->at, c->reloc, c->addend, nat.fn_at[c->ref]);
+        size_t skip = nat.guarded && nat.guarded[c->ref] && jumps_to_callee(c) ? nat.guard_size : 0;
+        fill_branch(c->at, c->reloc, c->addend, nat.fn_at[c->ref] + skip);
     }
     if (nat.errors)
     {
@@ -3730,12 +5299,16 @@ static int native_end(const BackendJob *job)
         }
         return 0;
     }
-    if (target_get()->os != TOS_LINUX &&
+    // (a Linux executable is measured with its system layer, below; run in memory, without it)
+    if ((target_get()->os != TOS_LINUX || !job->out) &&
         memory_report(u, sn, slots, outbuf, entry_st, SYM(entry)->tok))
     {
         return 1;
     }
-
+    if (!job->out)
+    {
+        return 0; // `--run` in memory: the code stays in nat for native_run
+    }
     // An executable, written and signed here; or an object file when asked for one (x.o).
     if (target_get()->os == TOS_LINUX)
     {
@@ -3756,10 +5329,6 @@ static int native_end(const BackendJob *job)
             return 1;
         }
         return 0;
-    }
-    if (!job->out)
-    {
-        return 0; // `--run` in memory: the code stays in nat for native_run
     }
     const char *base = job->path ? strrchr(job->path, '/') : NULL;
     const char *ident = base ? base + 1 : job->path ? job->path : "a.out";
@@ -3798,19 +5367,23 @@ static int native_end(const BackendJob *job)
     return 0;
 }
 
-// `--run`: a macOS program for this CPU runs in the compiler's process (run.c).
+// `--run`: a program for this CPU and this system runs in the compiler's process (run.c). Its
+// calls to `write` and `exit` go to the compiler's own, on macOS and on Linux alike.
 static int native_can_run(void)
 {
     const MachineTarget *t = target_get();
-    return t->os == TOS_MACOS && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
+    return t->os == target_host()->os && t->os != TOS_NONE && run_host_can(t->cpu == TCPU_X86_64 ? MACHO_X86_64 : MACHO_ARM64);
 }
 
 static int native_run(const BackendJob *job)
 {
     (void)job;
     MachoCpu cpu = nat.arch->cpu == CPU_ARM64 ? MACHO_ARM64 : MACHO_X86_64;
-    return run_in_memory(cpu, nat.code, nat.len, nat.entry_at, nat.externs, nat.nexterns,
+    Span was = span_enter(SPAN_LOAD);
+    int status = run_in_memory(cpu, nat.code, nat.len, nat.entry_at, nat.externs, nat.nexterns,
                          nat.arch->externs);
+    span_leave(was);
+    return status;
 }
 
 // One Init for three names (Go's archInits does the same): the name chooses the CPU.
@@ -3828,6 +5401,9 @@ void backend_native_init(Backend *b)
     b->begin = x86 ? begin_x86_64 : begin_arm64;
     b->function_mir = native_function;
     b->end = native_end;
+    b->fragment_take = native_fragment_take;
+    b->fragment_put = native_fragment_put;
+    b->fragment_named = native_fragment_named;
     b->can_run = native_can_run;
     b->run = native_run;
 }

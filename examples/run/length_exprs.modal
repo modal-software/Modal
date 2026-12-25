@@ -1,0 +1,13 @@
+-- [EXPR]T: an array's length written as an expression of numbers and module constants (the
+-- owner, after R41), worked out while compiling. `[N + 1]u8` is one longer than `[N]u8`.
+print := import("std").io.print
+N := 4
+M := N * 2
+main(): u8 {
+    [N + 1]u8 a
+    [(M - 1) / 2]u32 b
+    [N - 1]u16 c
+    a[N] = 9
+    print(a.len, b.len, c.len, a[4])
+    return 0
+}

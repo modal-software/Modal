@@ -1,0 +1,38 @@
+-- names that the generated C uses for itself (index, ret, panic, i1...) or that another of the program
+-- could turn into (a method, a specialization, a literal) are the program's to use
+print := import("std").io.print
+type := import("std").type
+str: struct { u64 a }
+dyn: struct { u64 b }
+holder: struct { u64 k
+    get(self): u64 { return self.k }
+}
+index(u64 x): u64 { return x + 1 }
+i1(u64 x): u64 { return x * 2 }
+ret(u64 x): u64 { return x + 3 }
+panic(u64 x): u64 { return x * 4 }
+fork(u64 x): u64 { return x + 5 }
+write_uint(u64 x): u64 { return x * 6 }
+trap_k(u64 x): u64 { return x + 7 }
+holder_get(u64 x): u64 { return x * 8 }
+_lit5(u64 x): u64 { return x + 9 }
+twice(T: type, x: T): T { return x + x }
+twice__s1(u64 x): u64 { return x + 10 }
+apply(f: function(u64): u64, u64 x): u64 { return f(x) }
+nil put(u64 n) { print("put", n) }
+put__1(u64 x): u64 { return x + 11 }
+main(): u8 {
+    u64 s = 0
+    for k: 0..3 {
+        s = s + i1(index(k))
+    }
+    print(s)
+    str a = str{ a: 2 }
+    dyn b = dyn{ b: 3 }
+    holder h = holder{ k: 4 }
+    print(h.get(), holder_get(h.k))
+    print(ret(a.a), panic(b.b), fork(1), write_uint(1), trap_k(1), _lit5(1))
+    print(twice(u64, 4), twice__s1(4), apply(y: y * 5, 2))
+    put(put__1(1))
+    return 0
+}

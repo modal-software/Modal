@@ -1,0 +1,24 @@
+-- study §1.6, proposal: `bytes.(par campo: f, ...)` fills a struct from two calls. Rejected today.
+print := import("std").io.print
+
+resumo: struct { u8 primeiro, u8 ultimo }
+
+u8 primeiro(bytes: [4]u8) { return bytes[0] }
+u8 ultimo(bytes: [4]u8) { return bytes[3] }
+u8 par(u8 x) { return x + 1 }
+
+main(): u8 {
+    [4]u8 bytes
+    bytes[0] = 3
+    bytes[3] = 9
+    resumo r = bytes.(par
+        primeiro: primeiro,
+        ultimo: ultimo
+    )
+    a := &bytes
+    b := &bytes
+    a[1] = 7
+    b[1] = 11
+    print(r.primeiro, r.ultimo, bytes[1], u8(2).(par))
+    return 0
+}

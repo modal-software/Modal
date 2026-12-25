@@ -1,0 +1,35 @@
+-- study §1.2: grouped and chained arms, an arm as a statement and as an expression, and the
+-- two stages that already work on a signed input. Same output on every backend.
+
+print := import("std").io.print
+
+u8 inc(u8 v) { return v + 1 }
+
+nil grouped(u8 x) {
+    x.(
+        2: print("é dois"),
+        _: print("nunca foi dois")
+    )
+}
+
+nil single(u8 x) {
+    x.(2: print("só o dois"))
+}
+
+u8 chained(u8 x) { return x.(2: u8(10)).(_: u8(20)).(inc) }
+u8 closed(u8 x) { return (x.(2: u8(10), _: u8(20))).(inc) }
+u8 partial(u8 x) { return x.(2: 7) }
+i64 plus(i64 x) { return x.(x + 2) }
+i64 minus(i64 x) { return x.(-2) }
+
+main(): u8 {
+    grouped(2)
+    grouped(3)
+    single(2)
+    single(3)
+    print(chained(2), chained(3))
+    print(closed(2), closed(3))
+    print(partial(2), partial(3))
+    print(plus(3), minus(3))
+    return 0
+}

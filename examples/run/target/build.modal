@@ -1,0 +1,2 @@
+-- the build's settings (study C2): a file reads them by importing this one
+max_ram := 4096

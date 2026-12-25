@@ -8,4 +8,4 @@ assert: error       -- an assert that is false
 anytype: error      -- an *any that holds another type (T(a))
 unhandled: error    -- an error no line handled (`n, e := f()` with e never read)
 raised: error       -- panic("why")
-stack: error        -- (not raised yet: the stack guard)
+stack: error        -- a recursion whose next call does not fit in the stack

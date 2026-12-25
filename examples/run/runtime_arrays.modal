@@ -1,0 +1,81 @@
+-- `[n]T buf`: an array whose length n is known when it runs. Its memory is the system's, as a
+-- vec's (std/local.modal), zeroed, and given back when the function returns or the block ends:
+-- buf is a `*[..]T`, so it is indexed, walked with `for`, and passed where a slice goes.
+print := import("std").io.print
+point: struct { u32 x, u32 y }
+
+nil fill(xs: *[..]u8, u64 i) {
+    if i {
+        xs.len: return
+        _: {
+            xs[i] = u8(i + 1)
+            fill(xs, i + 1)
+        }
+    }
+}
+
+u64 sum(xs: [..]u8) {
+    u64 s = 0
+    for x: xs {
+        s = s + u64(x)
+    }
+    return s
+}
+
+-- a return in a block gives back both arrays; the one after, only the first
+u64 early(u64 n) {
+    [n]u8 a
+    fill(a, 0)
+    if n > 3 {
+        [n * 2]u8 b
+        b[0] = 50
+        return sum(a) + u64(b[0]) + b.len
+    }
+    return sum(a)
+}
+
+u64 points(u64 n) {
+    [n]point ps
+    ps[n - 1].y = 8
+    return u64(ps[n - 1].y) + u64(ps[0].x) + ps.len
+}
+
+u64 empty(u64 n) {
+    [n]u8 z
+    return z.len
+}
+
+-- one array per pass of the for: taken and given back each time
+u64 rounds(u64 n) {
+    u64 s = 0
+    [4]u8 ks
+    ks[0] = 1
+    ks[1] = 2
+    ks[2] = 3
+    ks[3] = 4
+    for k: ks {
+        [u64(k) * n]u8 b
+        b[b.len - 1] = k
+        s = s + b.len + u64(b[b.len - 1])
+    }
+    return s
+}
+
+nil last(u64 n) {
+    [n]u8 a
+    a[n - 1] = 9
+    print(a.len, sum(a))
+}
+
+u64 many(u64 k, u64 acc): if k {
+    0: acc
+    _: many(k - 1, acc + early(5))
+}
+
+main(): u8 {
+    print(early(3), early(5), points(4), empty(0))
+    print(rounds(10))
+    last(3)
+    print(many(10000, 0))
+    return 0
+}

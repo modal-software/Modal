@@ -1,0 +1,11 @@
+0 12
+quatro
+seen 1 0
+seen 10 6
+seen 106 10
+seen 1070 12
+seen 10712 12
+107132
+2026 0 907 40
+-2
+./examples/run/fold_kinds.modal:33:40: division by zero

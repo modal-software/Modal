@@ -66,7 +66,7 @@ bent in passing.
 | check | `sema/check.c` | names, calls and types in bodies; function kinds; std members (to shrink, §2) |
 | compile time | `sema/comptime.c` | the MIR interpreter, module-level values and statements, the optimizer's call folds |
 | layout | `sema/layout.c` | targets, C layout, field offsets |
-| cache | `sema/cache.c` | `--cache`: unchanged files are not checked again |
+| cache | `sema/cache.c`, `sema/pack.c` | `--cache`: a file is not checked again while its text, the declarations it imports and the bodies it reaches by calls are unchanged; with `-o`, each function's machine code and card (what its body does, study R106) are kept, the body of a function that did not change is not checked again (R107), and a build that would read and write what the last one did does nothing (START-03). The file is packed in 256 KB blocks (`pack.c`) |
 | lower | `mir/lower.c`, `mir/mir.h` | checked tree → MIR, one function at a time, inlining of small bodies |
 | optimise | `mir/opt.c` | fold (with calls run by the compiler), output merging, dead stores, scalar fields, DCE |
 | native | `backend/native/emit.c`, `regalloc.c`, `stencils.c` (→ generated `stencils_*.h`), `macho.c`, `elf.c`, `run.c` | copy-and-patch machine code, registers, executables written directly, `--run` in memory |
@@ -117,16 +117,16 @@ make bench                            # the numbers of p.md, best of N
 make stencils                         # after editing stencils.c (needs clang)
 ```
 
-Useful flags: `--stats` (code, RAM, compiler memory, calls computed), `--time`, `--mir`, `--sig`,
+Useful flags: `--stats` (code, RAM, compiler memory, calls computed), `--time`, `--spans` (only in a beta or
+nightly version, `MODAL_NIGHTLY` in scanner.h: the whole process's time, each phase without what it called, on stderr; `src/v2/tools/spans.py` measures it
+from outside, with edits, the cache and cold files), `--mir`, `--sig`,
 `--repeat N`, `--backend native|x86_64|c`, `--target arm64-linux|x86_64-linux|arm64-none|...`.
 
-**Known failing checks** (failing since before 2026-11-12; do not count them as yours):
-
-| Check | Why |
-|---|---|
-| example program compiles cleanly; import alias | `examples/main.modal` uses `nil` as a return type |
-| v1 example still parses | `examples/add.modal` is v1 syntax |
-| output.modal on 5 backends | the owner's edit prints `43`; the expected file says `42` |
+**Regression baseline (2026-12-16).** On Linux x86-64 all 939 checks pass, also under ASan and UBSan. Count only
+the targets that ran. The [study report](study-proofs.md) records 46 separate proofs.
+For the board and device checks, the suite builds `elfrun` on Linux as well as macOS.
+Keep compiler output, program output and exit status distinct when testing an ELF.
+[The QA record](study.md#validação-da-fila-em-14122026) accounts for the earlier 37 failures.
 
 ## 5. How to add a feature
 
@@ -174,7 +174,7 @@ code in Modal on the `trap` and `site` primitives.
     is the case where finding what main reaches gains nothing and only costs (§70).
   - a change with a cost per declaration: the generators of context.md §70 (a feature at n and
     4n). Instructions retired (`/usr/bin/time -l`) separate a 0.5% change from the noise.
-- The known failing checks of §4 are the only failures.
+- The suite passes on the targets exercised. Record any unavailable targets separately.
 - Commit only when the owner asks. Work on the feature branch (`feat/...`), never on `main`.
 
 ## 7. Documenting every phase
@@ -235,9 +235,11 @@ worse, say so; don't present that version as the "before".
   regenerates the headers byte-identically when nothing changed: check that before and after.
 - **A trap that is a part ends no block.** Use `MIR_ENDS(in)`, never `op == MIR_TRAP`, wherever a
   block or a live range ends.
-- **Names in the generated C:** a program's names become `m_<name>` and `g_<name>`, and those of
-  other files `m_u<file>_<name>`. Runtime helpers use `mrt_`, which no Modal name can become
-  (`m_out` clashed with a program's `out`).
+- **Names in the generated C:** a program's functions and structs become
+  `p[<file>][s<specialization>][a<parameters>][c<clause>]_<name>` (a method: `p_<length>_<struct>_<name>`),
+  its globals `g_<name>` and its parameters `v_<name>`. What the runtime and the emitter write
+  uses `m_` or `mrt_`. No two Modal names give the same C name: a program's `index`, `str`, `ret`
+  or `i1` used to clash with the runtime's, and `holder_get` with `holder`'s method `get`.
 - **The interpreter keeps its own call stack** (`struct CtFrame` in comptime.c): a Modal call is
   not a C call, so `comptime_depth` is not bounded by the compiler's stack. Keep it that way,
   and format messages in `stopf`.
@@ -315,9 +317,10 @@ runs the program in memory. What keeps `c` the default is what native does not d
     and `backend/native/emit.c`, run on both backends. A site C also refuses (strings compared
     with `==`, for example) does not block the switch.
 - **Safety native lacks:**
-  - a stack guard. A program that calls itself gets a 512 KB value stack (`stack` in mod.modal),
-    and going past it crashes instead of stopping with a message (context.md §64; Phase E);
-  - tail calls with struct blocks (100M calls end in status 139; Phase E).
+  - ~~a stack guard~~ done (context.md §74): a recursion that does not fit in the stack stops
+    with `panic.stack`, in both backends. The depth it reaches depends on the backend;
+  - ~~tail calls with struct blocks~~: native runs 100M of them as a loop. The C backend does not
+    (a struct is no word for musttail) and stops with `panic.stack`.
 - **Then:** `backend_default()` picks the native backend for the host (C stays available with
   `-b c`), `--run` no longer needs `cc`, and the docs and examples that assume C change with it.
 
@@ -370,7 +373,7 @@ Also missing, found in the `unsupported(...)` sites of `mir/lower.c` and in the 
 | **A struct inside a struct** | lower.c refuses it ("a struct inside a struct"). A node holds a position, a symbol holds a type. |
 | **Operations on strings** | `[]u8` compared (`==` is refused on both backends) and sliced: every keyword and symbol lookup. |
 | **Mutable module variables that are not literals** | Otherwise all compiler state goes through context parameters. That may be the design; it has to be decided. |
-| **The stack guard; tail calls with struct blocks** (Phase E) | A recursive-descent parser passes the 512 KB value stack easily, and that crashes with no message. Loops are recursion, and the compiler's loops carry structs. |
+| **~~The stack guard~~ (done, §74); tail calls with struct blocks in C** (Phase E) | A recursive-descent parser passes the 512 KB value stack easily, and that stops with `panic.stack`. Loops are recursion, and the compiler's loops carry structs. |
 | **Bytes written to a file** | The backends write executables, not text on the output. |
 | **Number formatting in std** (std.md step 4) | Error messages, `--sig`. |
 

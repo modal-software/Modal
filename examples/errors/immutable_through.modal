@@ -1,0 +1,56 @@
+-- References to what is immutable (study R82). `&w` goes to a parameter that reads, or that writes
+-- fields declared mutable (`h: *holder`); never to one that asks for a reference that writes
+-- (`*holder h`), nor where it is kept.
+holder: struct { u8 k, [2]u8 room, fix: [2]u8 }
+main(): u8 {
+    holder z = {}
+    w := z
+    ask := (*holder h) { h.k = 9 }
+    ask(&w)
+    given(&w)
+    on(&w)
+    put(&w.fix)
+    p := &w
+    return w.k
+}
+given(*holder h) { h.k = 9 }
+on(h: *holder) { given(h) }
+put(p: *[2]u8) { p[0] = 1 }
+keeper: struct { *holder p }
+keeper lit_ref() {
+    holder z = {}
+    w := z
+    x := keeper{ p: &w }
+    return x
+}
+*holder ret_ref() {
+    holder z = {}
+    w := z
+    return &w
+}
+array(): u8 {
+    [2]u8 z = {}
+    a := z
+    put(&a)
+    set := (p: *[2]u8) { p[1] = 2 }
+    set(&a)
+    return a[0]
+}
+-- legal:
+field(h: *holder) { h.k = 9 }
+u8 reads(h: *holder): h.k
+u8 legal() {
+    holder z = {}
+    w := z
+    set := (h: *holder) { h.k = 9 }
+    get := (h: *holder): h.k
+    copy := (holder h) { h.k = 9 }
+    set(&w)
+    field(&w)
+    copy(w)
+    put(&w.room)
+    ask := (*holder h) { h.k = 9 }
+    holder m = w
+    ask(&m)
+    return get(&w) + reads(&w)
+}

@@ -10,6 +10,11 @@
 #include <stdint.h>
 
 #define MODAL_VERSION "0.0.4"
+// 1 in a beta or nightly version, 0 in a stable one: --spans, which is for who works on the
+// compiler, is only in the first. Set here when a version is made, as its number is.
+#ifndef MODAL_NIGHTLY
+#define MODAL_NIGHTLY 1
+#endif
 
 typedef enum
 {
@@ -49,6 +54,7 @@ typedef enum
     TOK_WRITE,
     TOK_IF,   // if cond branch [else branch] (the owner's choice: a statement, apart from arms)
     TOK_ELSE,
+    TOK_FOR, // for x: xs { }, for i, x: xs { }, for i: lo..hi { } (study, I1)
     // Multi-char operators
     TOK_Q_DOT,
     TOK_EQ,

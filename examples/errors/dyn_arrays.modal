@@ -1,0 +1,13 @@
+-- [..]T, a slice: read only, and for now not a result, a module variable or a mutable local.
+nil set(xs: [..]u32) {
+    xs[0] = 1
+}
+[..]u32 make(xs: [..]u32): xs
+nil local(xs: [..]u32) {
+    [..]u32 ys = xs
+}
+nil mutable([..]u32 xs) {
+}
+main(): u8 {
+    return 0
+}

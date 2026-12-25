@@ -1,0 +1,29 @@
+-- Integers of any widths and signs compare by value, exactly (study, «Iteração»): `i32 -1 < u32 0`
+-- is true, a u64 against a signed value tests the sign first, and a name pattern of another
+-- width matches by value (`if v { n: ... }`, v a u32, n a u64). Arithmetic stays explicit.
+print := import("std").io.print
+bool lt_s32_u32(i32 a, u32 b): a < b
+bool lt_u64_s8(u64 a, i8 b): a < b
+bool ge_s64_u64(i64 a, u64 b): a >= b
+bool eq_u8_u64(u8 a, u64 b): a == b
+bool ne_s16_u64(i16 a, u64 b): a != b
+u8 arm(u32 v, u64 n) {
+    return if v { n: 1, _: 0 }
+}
+u8 arm_s(i8 v, u64 n) {
+    return if v { n: 1, _: 0 }
+}
+main(): u8 {
+    int x = 0 - 1
+    u32 z = 0
+    u64 big = 18446744073709551615
+    i8 m = 0 - 3
+    print(x < z, lt_s32_u32(0 - 1, 0), lt_s32_u32(5, 4))
+    print(lt_u64_s8(big, m), lt_u64_s8(2, 3), m < big, big > m)
+    print(ge_s64_u64(0 - 1, 0), ge_s64_u64(7, 7), eq_u8_u64(200, 200), ne_s16_u64(0 - 1, big))
+    print(arm(5, 5), arm(5, 6), arm(7, 4294967303), arm_s(0 - 1, big), arm_s(4, 4))
+    u8 small = 9
+    u32 mid = 9
+    print(small == mid, small < mid, mid <= small)
+    return 0
+}

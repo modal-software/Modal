@@ -1,0 +1,15 @@
+-- A program compiled twice (`==` reads echoed, a field the structs were first laid out without: the
+-- compiler finds it once main is checked) that has a warning: `f` is always nil. It is reported
+-- once, by the first compilation (run.sh).
+p: struct { u8 lead, u8 echoed }
+mk(u8 x): p { return p{ lead: 1, echoed: x } }
+u64 add(u64 a, u64 b) { return a + b }
+hello(): u8 {
+    return mk(1).lead
+}
+h := hello()
+main(): u8 {
+    b, f := add(1, 2)
+    if mk(1) == mk(2) { return 1 }
+    return h - 1 + u8(b) - 3
+}

@@ -6,7 +6,7 @@ point: struct {
 }
 
 main(): u8 {
-    p := point{ x: 3, y: 4 }
+    point p = point{ x: 3, y: 4 }
     q := point{ x: 1 }
     r := point{ x: 3, y: 4, x: 1 }
     p.y = 2

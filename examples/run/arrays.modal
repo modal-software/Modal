@@ -49,8 +49,6 @@ main(): u8 {
     print(a[k])
     k = 4
     print(k.(k >= a.len: 0, _: a[k]))
-    -- out of range: the program stops here
-   
-    print("unreachable")                              
+    print("guarded")
     return 0
 }

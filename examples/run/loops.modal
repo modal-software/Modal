@@ -16,8 +16,6 @@ bool odd(u64 n): even(n - 1)
 bool count(u64 0): true
 bool count(u64 n) {
     quiet := n > 3 or say(n)
-
-    print("sum")
     return count(n - 1)
 }
 bool say(n: u64) {

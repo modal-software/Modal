@@ -1,0 +1,46 @@
+-- for (study, I1): `for x: xs`, `for i, x: xs` and `for i: lo..hi`. A range includes both ends, as
+-- an arm's does, gives nothing when lo > hi and ends at hi without wrapping (250..255 of a u8).
+-- The index is the loop's own; the body writes the locals around it.
+print := import("std").io.print
+person: struct { u64 id }
+u64 sum(xs: []u32) {
+    u64 total
+    for x: xs {
+        total = total + u64(x)
+    }
+    return total
+}
+main(): u8 {
+    [5]u32 den
+    den[1] = 7
+    den[4] = 3
+    for i, v: den {
+        print(i, v)
+    }
+    for i: 2..4 {
+        print("range", i)
+    }
+    for i: 4..2 {
+        print("never")
+    }
+    u8 n
+    for k: u8(250)..255 {
+        n = n + 1
+    }
+    print(n, sum(den))
+    [3]person ps
+    ps[2].id = 9
+    for p: ps {
+        print("id", p.id)
+    }
+    s := "hey"
+    for c: s {
+        print(c)
+    }
+    for i: 0..2 {
+        for j: 0..1 {
+            print(i, j)
+        }
+    }
+    return 0
+}

@@ -11,6 +11,7 @@
 // Bodies are not resolved yet; that needs types and is the next phase.
 #include "v2/compiler/cx.h"
 #include <string.h>
+#include <stdlib.h>
 
 static void redeclared(Unit *u, uint32_t tok, SymId previous, const char *hint)
 {
@@ -446,6 +447,25 @@ static Scope *callable_home(Unit *u, NodeId params, SymId *owner)
             return scope_at(SYM(target)->scope_ref);
         }
 
+        // `show(self: grid)` with `grid := type.each(...)` bound in this file: the struct is made
+        // after every file is declared (module.c), and the method is attached to it then.
+        for (NodeId d = NODE(u, u->root)->a; d; d = NEXT(u, d))
+        {
+            const AstNode *dn = NODE(u, d);
+            const AstNode *v = dn->kind == AST_DEFINE ? NODE(u, dn->a) : NULL;
+            const Token *dt = TOK(u, dn->tok);
+            if (v && v->kind == AST_CALL && NODE(u, v->a)->kind == AST_SELECTOR && dt->len == t->len &&
+                memcmp(TSTART(dt), TSTART(t), t->len) == 0)
+            {
+                const Token *callee = TOK(u, NODE(u, v->a)->tok);
+                if (callee->len == 4 && memcmp(TSTART(callee), "each", 4) == 0)
+                {
+                    *owner = d; // (a node, not a symbol: module_each_method takes it from here)
+                    return NULL;
+                }
+            }
+        }
+
         if (is_self_token(TSTART(t), t->len) ||
             (t->len == u->name_len && memcmp(TSTART(t), u->name, (size_t)t->len) == 0) ||
             (strlen(domain) == (size_t)t->len && memcmp(TSTART(t), domain, (size_t)t->len) == 0))
@@ -554,6 +574,7 @@ static void declare_struct(Unit *u, Scope *scope, SymId owner, NodeId decl)
         return;
     }
 
+    cx.unions |= (NODE(u, decl)->aux & DECL_UNION) != 0;
     SymId self = symbol_new(u, SYM_STRUCT, 0, tok, owner, decl);
     Scope *members =
         scope_new(scope, self, bucket_count(u, NODE(u, decl)->a, SCOPE_STRUCT_BUCKETS));
@@ -569,6 +590,13 @@ static void declare_struct(Unit *u, Scope *scope, SymId owner, NodeId decl)
             declare_struct(u, members, self, m);
             break;
         case AST_FIELD_DECL:
+            if ((NODE(u, decl)->aux & DECL_UNION) && scope_find_token(members, TOK(u, n->tok)))
+            {
+                const Token *side = TOK(u, n->tok);
+                diag_at(u, n->tok, "error", "'%.*s' has two sides of one type, %.*s: a side is told by its type. Give "
+                        "one of them a struct of its own", (int)t->len, TSTART(t), (int)side->len, TSTART(side));
+                break;
+            }
             declare_value(u, members, self, SYM_FIELD, (n->flags & AST_F_MUT) ? SYM_F_MUT : 0,
                           n->tok, m);
             if (n->flags & AST_F_PLACED)
@@ -648,9 +676,15 @@ void sema_declare(Unit *u)
         const AstNode *n = NODE(u, d);
         switch (n->kind)
         {
+        case AST_TYPEFN_DECL: // `vec(T: type): struct { ... }`
+            declare_value(u, u->scope, 0, SYM_TYPEFN, 0, n->tok, d);
+            break;
         case AST_FIELD_DECL:
             declare_value(u, u->scope, 0, SYM_CONST, (n->flags & AST_F_MUT) ? SYM_F_MUT : 0, n->tok,
                           d);
+            break;
+        case AST_TYPE_ALIAS: // `text: []u8`
+            declare_value(u, u->scope, 0, SYM_CONST, 0, n->tok, d);
             break;
         case AST_METHOD_DECL:
         {
@@ -659,6 +693,10 @@ void sema_declare(Unit *u)
             if (home)
             {
                 declare_callable(u, home, owner, n->tok, d, n->flags & AST_F_MUT, owner != 0);
+            }
+            else if (owner)
+            {
+                module_each_method(u, d, owner); // attached when the struct is made
             }
             break;
         }
@@ -890,7 +928,10 @@ static void clause_group(Unit *u, const ClauseKey *group, uint32_t n)
         }
         i = j;
     }
-    qsort(chain_pairs, pairs_n, sizeof(ClausePair), pair_order);
+    if (pairs_n) // (none: no array, and qsort is not given NULL)
+    {
+        qsort(chain_pairs, pairs_n, sizeof(ClausePair), pair_order);
+    }
     for (size_t i = 0; i < pairs_n; i++)
     {
         int line, col;
@@ -950,4 +991,20 @@ static void clause_chain(Unit *u, SymId head, uint8_t *seen, SymId first_sym)
             i = end;
         }
     }
+}
+
+// A method whose self is a struct type.each made (module.c): attached to it now that it is made.
+void sema_declare_method(Unit *u, NodeId decl, SymId owner)
+{
+    const AstNode *n = NODE(u, decl);
+    declare_callable(u, scope_at(SYM(owner)->scope_ref), owner, n->tok, decl, n->flags & AST_F_MUT, 1);
+}
+
+// The error callable_home holds back for a method whose self names a binding that turned out
+// not to be a type.each.
+void sema_method_self_error(Unit *u, NodeId decl)
+{
+    diag_at(u, NODE(u, NODE(u, NODE(u, decl)->a)->a)->tok, "error",
+            "the type of `self` must be this module or a struct declared in this file: a "
+            "method can only be attached to a type of its own domain");
 }

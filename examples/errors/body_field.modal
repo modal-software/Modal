@@ -1,0 +1,13 @@
+-- The nameless field: one per struct, an array or a slice.
+two: struct {
+    *[..]u32
+    [4]u8
+}
+ptr: struct {
+    *u32
+}
+point: struct { u32 x }
+main(): u8 {
+    p := point{ 3 }
+    return 0
+}

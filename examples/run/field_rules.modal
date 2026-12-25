@@ -1,0 +1,87 @@
+-- Who says what may be written (the owner, 2026-12-15, study R82): a name declared immutable is
+-- never given another value, and a field follows its own declaration, whatever holds it.
+print := import("std").io.print
+
+inner: struct { u32 a, [4]u8 buf }
+holder: struct { u32 k, u64 z, inner i, fix: u32 }
+count: struct {
+    u64 n
+    add(self, by: u64) { self.n = self.n + by }
+}
+
+make(k: u32): holder {
+    [4]u8 b = {}
+    return holder{ k: k, z: 100, i: inner{ a: 3, buf: b }, fix: 7 }
+}
+
+set(h: *holder, v: u32) { h.k = v }
+below(h: *holder, v: u32) {
+    set(h, v)
+    h.i.a = v + 1
+}
+asks(*holder h) { h.k = 9 }
+
+-- a struct given by value is the function's own, though its name is immutable
+bump(h: holder): u32 {
+    h.k = h.k + 10
+    h.i.buf[3] = 9
+    return h.k + u32(h.i.buf[3])
+}
+both(a: holder, b: *holder): u32 {
+    set(b, 5)
+    return a.k * 100 + b.k
+}
+turn(h: holder, n: u64): u64 {
+    if n == 0 { return h.z + u64(h.k) }
+    h.z = h.z * 3 + n
+    return turn(h, n - 1)
+}
+calc(n: u32): u32 {
+    w := make(n)
+    x := w
+    x.k = x.k + 5
+    w.k = w.k * 2
+    return w.k * 1000 + x.k
+}
+fixed := calc(3) -- the compiler runs it
+
+main(): u8 {
+    w := make(1)
+    copy := (holder h) { h.k = 9 }
+    copy(w)
+    print(w.k)
+    change := (h: *holder) { h.k = 9 }
+    change(&w)
+    print(w.k)
+    read := (h: *holder): h.k
+    print(read(&w))
+    holder m = w
+    asks(&m)
+    m.k = m.k + 1
+    print(w.k, m.k)
+
+    x := w
+    x.k = 2
+    x.i.a = 8
+    x.i.buf[1] = 6
+    print(w.k, w.i.a, w.i.buf[1], x.k, x.i.a, x.i.buf[1])
+    below(&w, 20)
+    print(w.k, w.i.a, x.i.a)
+    print(bump(w), w.k, w.i.buf[3])
+    print(both(w, &w), w.k)
+    print(turn(w, 12), w.z)
+
+    f := (n: u32): w.k + n
+    w.k = 50
+    print(f(1))
+    if w.k { 0: w.k = 3, _: w.k = 0 }
+    print(if w.k { 0: 1, _: 2 })
+
+    c := count{ n: 1 }
+    c.add(4)
+    d := c
+    c.add(5)
+    print(c.n, d.n)
+    print(fixed, calc(3))
+    return 0
+}

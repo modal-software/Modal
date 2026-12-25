@@ -1,0 +1,30 @@
+-- A []u8 field nothing reads has no bytes (std.md §10), so a struct holding one is smaller than
+-- its literal. The module variables below are computed by the compiler: their literals must not
+-- store the unread slice (a method that writes self keeps k's bytes, and the slice's two words
+-- would land on them).
+print := import("std").io.print
+holder: struct {
+    []u8 b
+    u8 k
+    set(self, u8 v) { self.k = v }
+}
+reader: struct {
+    []u8 b
+    u8 k
+    get(self): u8 { return self.k }
+}
+pair: struct {
+    []u8 a
+    []u8 b
+    u8 k
+    set(self, u8 v) { self.k = v }
+}
+g := holder{ b: "x", k: 3 }
+r := reader{ b: "x", k: 4 }
+p := pair{ a: "x", b: "yz", k: 5 }
+main() {
+    print(g.k, r.get(), p.k)
+    holder h = holder{ b: "w", k: 1 }
+    h.set(9)
+    print(h.k)
+}

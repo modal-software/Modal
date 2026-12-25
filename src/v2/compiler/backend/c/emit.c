@@ -19,6 +19,9 @@
 // Output is streamed: types, globals and prototypes first (they need only declarations),
 // then each function as the checker hands it over, then the entry point.
 #include "v2/compiler/backend/backend.h"
+#include "v2/compiler/backend/stack_plan.h"
+#include "v2/compiler/sema/order.h"
+#include "v2/compiler/ast/visitor.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,10 +43,22 @@ typedef struct
     int tail;       // the statement being written is a void function's last act (a call there: M_TAIL)
     // An array result is written in the caller's place: the function takes it as `m_ret` (sret).
     const char *dest; // emit_call: that place for the call being written, or NULL: a temporary
+    int musttail;     // emit_call: the call is written as a tail call (M_TAIL before it)
     NameId result;    // the local the function returns, which lives in m_ret itself (0: none)
     int piece_open; // a piece is being written: started at piece_at
     size_t piece_at;
     char piece_name[96];
+    SymId piece_fn;       // the function whose body the piece is (0: a prototype, a descriptor)
+    uint64_t piece_frame; // and an estimate of its frame, from above (frame_estimate)
+    uint32_t piece_checks; // where its stack check can go (stack_checks, from here on)
+    NodeId check_arms;     // the arms being written hold their own checks (stack_check_open)
+    NodeId given[2];       // operands already computed, in m_l<given_of> and m_r<given_of> (EVAL-01)
+    unsigned given_of;
+    const NodeId *held;    // the parts of a place found twice (sema/order.h), or NULL
+    uint32_t nheld;
+    int held_known;        // they are in m_h<node>; else each is put there as it is computed
+    struct CFork *fork;    // the fork whose branch is being written, when its failure is kept
+    uint64_t fork_frame;   // the bytes the function's forks take of its frame
 } Emit;
 
 typedef struct
@@ -51,7 +66,18 @@ typedef struct
     size_t from, to; // bytes of Emit.mem
     uint32_t name;   // offset of its name in piece_names
     uint8_t kept;
+    SymId fn;
+    uint64_t frame;
+    uint32_t checks, nchecks; // its places in stack_checks (none: the check is where it is entered)
 } Piece;
+// A place of a function's stack check, and the text after it that only runs past it. Bytes from
+// the start of the piece.
+typedef struct
+{
+    size_t at, until;
+} StackCheck;
+static StackCheck *stack_checks;
+static size_t nstack_checks, stack_checks_cap;
 static Piece *pieces;
 static size_t npieces, pieces_cap;
 static char *piece_names;
@@ -60,6 +86,7 @@ static size_t piece_names_len, piece_names_cap;
 static void emit_expr(Emit *e, NodeId id);
 static void emit_match(Emit *e, NodeId id);
 static void emit_match_as(Emit *e, NodeId id, int returned);
+static int arms_call_nothing_first(const Unit *u, NodeId id);
 
 
 // ---- output helpers --------------------------------------------------------------------------
@@ -148,6 +175,29 @@ static void out_tok(Emit *e, uint32_t tok)
     put_n(e, TSTART(t), t->len);
 }
 
+// A field's name in C: its own; a union's sides are named by their types (`bool` and `int` are C's
+// words too), so those have a prefix, and its side word and a nameless body names of their own.
+static void out_field(Emit *e, SymId field)
+{
+    const Unit *home = &cx.units[SYM(field)->unit];
+    const Token *t = TOK(home, SYM(field)->tok);
+    if (NODE(home, SYM(field)->decl)->aux == FIELD_BODY)
+    {
+        PUT(e, "m_body"); // a name Modal cannot write
+        return;
+    }
+    if (sema_is_union(SYM(field)->owner))
+    {
+        if (TSTART(t)[0] == ':')
+        {
+            PUT(e, "m_side");
+            return;
+        }
+        PUT(e, "m_is_");
+    }
+    put_n(e, TSTART(t), t->len);
+}
+
 static void unsupported(Emit *e, uint32_t tok, const char *what)
 {
     diag_at(e->u, tok, "error", "backend c: %s is not supported yet", what);
@@ -223,72 +273,67 @@ static int clause_index(const Unit *home, SymId fn)
     return found ? (int)clause_places[fn] - 1 : sema_clause_index((Unit *)home, fn);
 }
 
+// A program's function or struct in C: p[<file>][s<specialization>][a<parameters>][c<clause>]_,
+// then for a method the length of its struct's name and that name, then its own. Everything that
+// tells two apart but the names themselves is before the first '_', where no Modal name goes, and
+// a name does not start with a digit: no two are the same, and none is the runtime's (m_, mrt_).
+static void out_program_name(Emit *e, uint32_t unit, int spec, int arity, int clause)
+{
+    char prefix[64];
+    size_t n = 0;
+    prefix[n++] = 'p';
+    if (unit)
+    {
+        n += (size_t)snprintf(prefix + n, sizeof(prefix) - n, "%u", (unsigned)unit);
+    }
+    if (spec)
+    {
+        n += (size_t)snprintf(prefix + n, sizeof(prefix) - n, "s%d", spec);
+    }
+    if (arity >= 0)
+    {
+        n += (size_t)snprintf(prefix + n, sizeof(prefix) - n, "a%d", arity);
+    }
+    if (clause > 0)
+    {
+        n += (size_t)snprintf(prefix + n, sizeof(prefix) - n, "c%d", clause + 1);
+    }
+    snprintf(prefix + n, sizeof(prefix) - n, "_");
+    put(e, prefix);
+}
+
 static void out_fn_name(Emit *e, SymId fn)
 {
     if (SYM(fn)->flags & SYM_F_LITERAL) // anonymous: named by its symbol
     {
         char name[32];
-        snprintf(name, sizeof(name), "m__lit%u", (unsigned)fn);
+        snprintf(name, sizeof(name), "pL%u", (unsigned)fn);
         put(e, name);
         return;
     }
     const Unit *home = &cx.units[SYM(fn)->unit];
-    PUT(e, "m_");
-    if (home->id != 0) // a function of another file: its file's number keeps the names apart
-    {
-        char prefix[16];
-        snprintf(prefix, sizeof(prefix), "u%u_", (unsigned)home->id);
-        put(e, prefix);
-    }
-    if (SYM(fn)->owner)
-    {
-        out_sym_name(e, SYM(fn)->owner);
-        PUT(e, "_");
-    }
-    out_sym_name(e, fn);
-    if (sema_spec_index(fn)) // made for one type: one C function per specialization
-    {
-        char k[16];
-        snprintf(k, sizeof(k), "__s%d", sema_spec_index(fn));
-        put(e, k);
-    }
+    int arity = -1, clause = 0; // (the type-first form is overloaded by its number of parameters)
     if (SYM(fn)->flags & SYM_F_MUT)
     {
-        int arity = 0;
+        arity = 0;
         for (NodeId p = sema_fn_params(home, fn); p; p = NEXT(home, p))
         {
             arity++;
         }
-        char digits[12];
-        int n = 0;
-        do
-        {
-            digits[n++] = (char)('0' + arity % 10);
-            arity /= 10;
-        } while (arity);
-        PUT(e, "__");
-        while (n)
-        {
-            put_c(e, digits[--n]);
-        }
-        // a later clause of the same arity: _2, _3, ... (calls go to the first)
-        int clause = clause_index(home, fn);
-        if (clause > 0)
-        {
-            put_c(e, '_');
-            clause++;
-            n = 0;
-            do
-            {
-                digits[n++] = (char)('0' + clause % 10);
-                clause /= 10;
-            } while (clause);
-            while (n)
-            {
-                put_c(e, digits[--n]);
-            }
-        }
+        clause = clause_index(home, fn); // a later clause of the same arity (calls go to the first)
     }
+    out_program_name(e, (uint32_t)home->id, sema_spec_index(fn), arity, clause);
+    if (SYM(fn)->owner)
+    {
+        int len;
+        symbol_name(SYM(fn)->owner, &len);
+        char digits[16];
+        snprintf(digits, sizeof(digits), "%d_", len);
+        put(e, digits);
+        out_sym_name(e, SYM(fn)->owner);
+        PUT(e, "_");
+    }
+    out_sym_name(e, fn);
 }
 
 // ---- errors (guards.md §5) ---------------------------------------------------------------------
@@ -349,7 +394,7 @@ static int is_array_type(TypeId t)
 // Is fn's result an array written in the caller's place? (Its C result is void; `m_ret` first.)
 static int returns_array(SymId fn)
 {
-    return fn && !sema_fn_fails(fn) && is_array_type(sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
+    return fn && !sema_fn_two(fn) && is_array_type(sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
 }
 
 static uint8_t *arr_emitted;
@@ -394,11 +439,299 @@ static void emit_arr_type(Emit *e, TypeId t)
     PUT(e, ";\n");
 }
 
+// An array value as its struct `m_arr_t` (an array field holds one, emit_struct): a call gives
+// one already; an array where it is (a local, a parameter, a field) is read through the struct.
+static void emit_expr(Emit *e, NodeId id);
+static void emit_call(Emit *e, NodeId id);
+// ---- forks (study G2 to G4) --------------------------------------------------------------------
+//
+// The branches of `bytes.summary{ crc: crc32, lines: count }` run one after the other under one
+// setjmp: a failure comes back to it, is kept when it is the first, and the next branch runs; after
+// them it goes on (m_fork, in the prelude). What is written for that stands between FORK_FROM and
+// FORK_TO until the branches are: it goes away when none of them can fail, and the last one, when
+// only it can, fails as any code does.
+typedef struct CFork
+{
+    struct CFork *outer;
+    unsigned id;
+    int used, errors; // can a branch written so far fail; with a declared error
+} CFork;
+#define FORK_FROM "\x01"
+#define FORK_TO "\x02"
+
+static void emit_as(Emit *e, NodeId id, TypeId want);
+static void emit_error_up(Emit *e, const char *err);
+
+// Text written for the failures of a fork: kept when `keep`, blank otherwise.
+static void fork_settle(Emit *e, size_t from, int keep)
+{
+    flush(e);
+    int in = 0;
+    for (size_t i = from; i < e->mem_len; i++)
+    {
+        char c = e->mem[i];
+        in = c == FORK_FROM[0] ? 1 : c == FORK_TO[0] ? 0 : in;
+        if (c == FORK_FROM[0] || c == FORK_TO[0] || (in && !keep))
+        {
+            e->mem[i] = ' ';
+        }
+    }
+}
+
+// Does the text from `from` on call the part of the prelude that can stop the program?
+static int text_stops(Emit *e, size_t from)
+{
+    static const char *const stops[] = {"m_div_", "m_index(", "m_unany(", "m_trap", "m_fork_fail("};
+    flush(e);
+    for (size_t i = from; i + 8 < e->mem_len; i++)
+    {
+        for (size_t k = 0; e->mem[i] == 'm' && k < sizeof(stops) / sizeof(stops[0]); k++)
+        {
+            if (memcmp(e->mem + i, stops[k], strlen(stops[k])) == 0)
+            {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static void emit_arr_value(Emit *e, NodeId id, TypeId t);
+static void put_c_bytes(Emit *e, const uint8_t *b, size_t n);
+
+// The number a panic raised in fn has: std's assert stops with panic.assert.
+static int raised_in(SymId fn)
+{
+    int len = 0;
+    const char *name = fn ? symbol_name(fn, &len) : "";
+    return len == 6 && memcmp(name, "assert", 6) == 0 && strstr(cx.units[SYM(fn)->unit].path, "std/") ? PANIC_ASSERT
+                                                                                                     : PANIC_RAISED;
+}
+
+// Is p, a parameter of fn in its file home, the `site` context, a []u8 the compiler fills?
+static int is_site_param(Unit *home, SymId fn, NodeId p)
+{
+    const AstNode *n = NODE(home, p);
+    const Token *t = TOK(home, n->tok);
+    return (n->flags & AST_F_CONTEXT) && t->len == 4 && !memcmp(TSTART(t), "site", 4) &&
+           sema_param_type(home, fn, p) == T_STR;
+}
+
+// Is it a site's text as it came: 1, the compiler's (AST_SITE); 2, the function's own `site`?
+static int site_word(const Emit *e, NodeId a)
+{
+    Unit *u = e->u;
+    const AstNode *n = NODE(u, a);
+    const Token *t = TOK(u, n->tok);
+    if (n->kind != AST_IDENT || u->refs[a] || !e->fn || t->len != 4 || memcmp(TSTART(t), "site", 4))
+    {
+        return n->kind == AST_SITE;
+    }
+    for (NodeId p = sema_fn_params(u, e->fn); p; p = NEXT(u, p))
+    {
+        if (is_site_param(u, e->fn, p))
+        {
+            return 2;
+        }
+    }
+    return 0;
+}
+
+// A part of a trap, or a `site` given to fn at tok. With `fork_message := 0` a fork keeps where a text
+// is, so one made while the program runs goes with what stands for it once its frame is gone
+// (m_site_made, in the prelude; mir/lower.c, trap_made).
+static void emit_site(Emit *e, NodeId a, uint32_t tok, SymId fn)
+{
+    Unit *u = e->u;
+    int word = build_fork_message() ? 1 : site_word(e, a);
+    if (word == 2)
+    {
+        PUT(e, "v_site");
+        return;
+    }
+    if (word)
+    {
+        emit_as(e, a, T_STR);
+        return;
+    }
+    int line, col;
+    source_pos(u->src, TSTART(TOK(u, tok)), &line, &col);
+    char text[600];
+    int n = snprintf(text, sizeof(text), "%s:%d:%d: %s\n", u->path, line, col,
+                     raised_in(fn) == PANIC_ASSERT ? "assert is false" : "panic");
+    PUT(e, "m_site_made(");
+    emit_as(e, a, T_STR);
+    PUT(e, ", M_STR(");
+    put_c_bytes(e, (const uint8_t *)text, n < 0 ? 0 : (size_t)n >= sizeof(text) ? sizeof(text) - 1 : (size_t)n);
+    PUT(e, "), (m_str[2]){{0}})");
+}
+
+// Argument a, for parameter p of fn (in its file, home).
+static void emit_argument(Emit *e, NodeId a, Unit *home, SymId fn, NodeId p, uint32_t tok)
+{
+    if (is_site_param(home, fn, p))
+    {
+        emit_site(e, a, tok, fn);
+        return;
+    }
+    emit_as(e, a, sema_param_type(home, fn, p));
+}
+
+// A literal whose fields are computed one by one, as written. `plain`: not a fork, or one no
+// branch of can fail: nothing is kept. Its value is no place: emit_held gives it one.
+static void emit_fields(Emit *e, NodeId id, int plain)
+{
+    Unit *u = e->u;
+    const AstNode *n = NODE(u, id);
+    CFork k = {.outer = e->fork, .id = (unsigned)id};
+    char text[200];
+    PUT(e, "({ ");
+    flush(e);
+    size_t from = e->mem_len;
+    if (!plain)
+    {
+        snprintf(text, sizeof(text), FORK_FROM "m_fork m_fk%u; m_fork_open(&m_fk%u); " FORK_TO, k.id, k.id);
+        put(e, text);
+    }
+    out_type(e, u->types[id], n->tok);
+    snprintf(text, sizeof(text), " m_fv%u = {0}; ", k.id);
+    put(e, text);
+    if (!plain)
+    {
+        snprintf(text, sizeof(text), FORK_FROM "if (setjmp(m_fk%u.jb)) { } switch (m_fk%u.at) { case 0: " FORK_TO,
+                 k.id, k.id);
+        put(e, text);
+    }
+    int at = 0, settled = plain;
+    for (NodeId f = n->a; f; f = NEXT(u, f))
+    {
+        SymId field = u->refs[f];
+        if (!settled && !NEXT(u, f) && !k.used) // only the last one is left: it fails as any code does
+        {
+            fork_settle(e, from, 0);
+            settled = 1;
+        }
+        if (!settled)
+        {
+            snprintf(text, sizeof(text), FORK_FROM "m_fk%u.at = %d; " FORK_TO, k.id, ++at);
+            put(e, text);
+            e->fork = &k;
+        }
+        flush(e);
+        size_t start = e->mem_len;
+        if (field)
+        {
+            TypeId t = sema_value_type(&cx.units[SYM(field)->unit], field);
+            if (layout_field_use(field, NULL) == FIELD_KEPT)
+            {
+                snprintf(text, sizeof(text), "m_fv%u.", k.id);
+                put(e, text);
+                out_field(e, field);
+                PUT(e, " = ");
+            }
+            else
+            {
+                PUT(e, "(void)"); // a field nothing reads: what computes it still runs
+            }
+            PUT(e, "(");
+            if (is_array_type(t))
+            {
+                emit_arr_value(e, NODE(u, f)->a, t);
+            }
+            else
+            {
+                emit_as(e, NODE(u, f)->a, t);
+            }
+            PUT(e, "); ");
+        }
+        e->fork = k.outer;
+        if (!settled)
+        {
+            k.used |= text_stops(e, start);
+            snprintf(text, sizeof(text), FORK_FROM "case %d: ; " FORK_TO, at);
+            put(e, text);
+        }
+        else if (e->fork)
+        {
+            e->fork->used |= text_stops(e, start);
+        }
+    }
+    if (!settled)
+    {
+        snprintf(text, sizeof(text), FORK_FROM "} m_fork_close(&m_fk%u); " FORK_TO, k.id);
+        put(e, text);
+        if (k.errors)
+        {
+            snprintf(text, sizeof(text), "if (m_fk%u.state == 2) { ", k.id);
+            put(e, text);
+            snprintf(text, sizeof(text), "m_fk%u.err", k.id);
+            emit_error_up(e, text);
+            PUT(e, "} ");
+        }
+        snprintf(text, sizeof(text), FORK_FROM "if (m_fk%u.state) m_fork_fail(&m_fk%u); " FORK_TO, k.id, k.id);
+        put(e, text);
+        fork_settle(e, from, 1);
+        uint64_t keep = build_fork_message();
+        e->fork_frame += 512 + (keep == FORK_MESSAGE_ALL ? 0 : keep); // (the jmp_buf, and the message)
+    }
+    snprintf(text, sizeof(text), "m_fv%u; })", k.id);
+    put(e, text);
+}
+
+static void emit_arr_value(Emit *e, NodeId id, TypeId t)
+{
+    const AstNode *n = NODE(e->u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(e->u, id);
+    }
+    if (n->kind == AST_CALL && sema_primitive(e->u, id) == PRIM_NONE)
+    {
+        emit_call(e, id);
+        return;
+    }
+    PUT(e, "(*(const ");
+    out_arr_name(e, t);
+    PUT(e, " *)(");
+    emit_expr(e, id);
+    PUT(e, "))");
+}
+
 // `return` of the function being written, when it says `, error`: the value with no error, or an
 // error and no value.
 static void emit_as(Emit *e, NodeId id, TypeId want);
 static void emit_fail_return(Emit *e, NodeId value, TypeId ret)
 {
+    if (e->fn && sema_fn_nil(e->fn)) // `, nil`: .e is the side, 1 for nil
+    {
+        if (value && NODE(e->u, value)->kind == AST_CALL && sema_fn_nil(e->u->refs[value]))
+        {
+            NodeId saved = e->handled;
+            e->handled = value;
+            PUT(e, "return ");
+            emit_expr(e, value); // `return find(k)`: its value and its side, as they are
+            e->handled = saved;
+            PUT(e, ";\n");
+            return;
+        }
+        PUT(e, "return (");
+        out_res_name(e, ret);
+        if (value && e->u->types[value] == T_NIL)
+        {
+            PUT(e, "){ .e = 1 };\n");
+            return;
+        }
+        PUT(e, "){ ");
+        if (value)
+        {
+            PUT(e, ".v = ");
+            emit_as(e, value, ret);
+            PUT(e, ", ");
+        }
+        PUT(e, ".e = 0 };\n");
+        return;
+    }
     PUT(e, "return (");
     out_res_name(e, ret);
     PUT(e, "){ ");
@@ -423,6 +756,18 @@ static void emit_fail_return(Emit *e, NodeId value, TypeId ret)
 // An error not handled here (`err`, a C expression): this function returns it.
 static void emit_error_up(Emit *e, const char *err)
 {
+    if (e->fork) // the branch of a fork ends: the fork has it
+    {
+        char name[48];
+        snprintf(name, sizeof(name), ") m_fork_error(&m_fk%u, ", e->fork->id);
+        e->fork->used = e->fork->errors = 1;
+        PUT(e, "if (");
+        put(e, err);
+        put(e, name);
+        put(e, err);
+        PUT(e, "); ");
+        return;
+    }
     TypeId ret = e->fn ? sema_fn_ret(&cx.units[SYM(e->fn)->unit], e->fn) : T_VOID;
     PUT(e, "if (");
     put(e, err);
@@ -498,8 +843,12 @@ static void piece_end(Emit *e)
         exit(2);
     }
     memcpy(piece_names + piece_names_len, e->piece_name, n);
-    pieces[npieces++] = (Piece){e->piece_at, e->mem_len, (uint32_t)piece_names_len, 0};
+    pieces[npieces++] = (Piece){e->piece_at, e->mem_len, (uint32_t)piece_names_len, 0, e->piece_fn, e->piece_frame,
+                                e->piece_checks, (uint32_t)nstack_checks - e->piece_checks};
     piece_names_len += n;
+    e->piece_checks = (uint32_t)nstack_checks;
+    e->piece_fn = 0;
+    e->piece_frame = 0;
 }
 
 static int is_name_byte(char c)
@@ -507,10 +856,415 @@ static int is_name_byte(char c)
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
 }
 
-// Keeps every piece named in kept text, from the text outside any piece (the prelude, the
+// Keeps every piece named in kept text, from the text outside any piece (the
 // types, the module values, the entry point that calls main) on, then writes what is kept.
 // A function only the compiler ran (a module-level value's), or that nothing calls, is not in
 // the program: the same as the machine-code backends, which link only what main reaches.
+// Structs made after the types were written: a type function's, when a body named it
+// (`p: pair(u8) = {}`). They are written at the end, then moved to where the types end, and the
+// pieces after that place move with them.
+static size_t types_end;
+static SymId types_syms;
+static void emit_struct_after_fields(Emit *e, SymId st, uint8_t *defined);
+static int heap_used; // a `[n]T` local was written: m__heap_give is defined at the end
+static int c_struct(SymId st);
+static void out_struct_name(Emit *e, SymId st);
+
+static void late_structs(Emit *e)
+{
+    if (types_syms >= cx.syms.size)
+    {
+        return;
+    }
+    Unit *saved = e->u;
+    size_t from = e->mem_len;
+    for (SymId st = types_syms; st < cx.syms.size; st++)
+    {
+        if (c_struct(st))
+        {
+            PUT(e, "typedef struct ");
+            out_struct_name(e, st);
+            put_c(e, ' ');
+            out_struct_name(e, st);
+            PUT(e, ";\n");
+        }
+    }
+    uint8_t *defined = calloc(cx.syms.size, 1);
+    for (SymId st = 1; st < types_syms; st++)
+    {
+        defined[st] = 1; // written with the others
+    }
+    for (SymId st = types_syms; st < cx.syms.size; st++)
+    {
+        emit_struct_after_fields(e, st, defined);
+    }
+    free(defined);
+    flush(e);
+    e->u = saved;
+    size_t n = e->mem_len - from;
+    if (!n)
+    {
+        return;
+    }
+    char *moved = malloc(n);
+    memcpy(moved, e->mem + from, n);
+    memmove(e->mem + types_end + n, e->mem + types_end, from - types_end);
+    memcpy(e->mem + types_end, moved, n);
+    free(moved);
+    for (size_t k = 0; k < npieces; k++)
+    {
+        pieces[k].from += pieces[k].from >= types_end ? n : 0;
+        pieces[k].to += pieces[k].to > types_end ? n : 0;
+    }
+}
+
+// ---- the stack guard (panic.stack, guards.md §5) -------------------------------------------------
+//
+// Written only in a program whose recursion grows the stack, and only in the functions it enters
+// (stack_plan.c), as the machine-code backends do. The stack is the system's, 8 MB as a rule: its
+// end is found at the first check. What a C compiler's frame takes is not known here, so `need`
+// is estimated from above, from the text of the functions until the next check and their arrays
+// and structs; an overestimate only stops a recursion a little earlier.
+static const char *const stack_support =
+    "#include <sys/resource.h>\n"
+    "#define M_NEAR 131072u\n" // what most functions need: for them, the pointer as it is
+    "extern char **environ;\n"
+    "static uintptr_t m_stack_end = UINTPTR_MAX;\n"
+    "#if defined(__x86_64__) && defined(__GNUC__) && !defined(__TINYC__)\n"
+    "register uintptr_t m_sp __asm__(\"rsp\");\n" // (read in place: an asm here costs inlining)
+    "#define M_SP\n"
+    "#elif defined(__aarch64__) && defined(__GNUC__) && !defined(__TINYC__)\n"
+    "register uintptr_t m_sp __asm__(\"sp\");\n"
+    "#define M_SP\n"
+    "#else\n"
+    "#define M_SP volatile char m_here; uintptr_t m_sp = (uintptr_t)&m_here;\n"
+    "#endif\n"
+    "#ifdef __GNUC__\n"
+    "#define M_RARE(x) __builtin_expect(x, 0)\n"
+    "#define M_COLD __attribute__((cold, noinline))\n"
+    "#else\n"
+    "#define M_RARE(x) (x)\n"
+    "#define M_COLD\n"
+    "#endif\n"
+    "static bool m_stack_full(uintptr_t at) {\n"
+    "    if (m_stack_end != UINTPTR_MAX) return at < m_stack_end;\n"
+    "    struct rlimit r; uintptr_t top = at, size = (uintptr_t)1 << 30;\n"
+    "    if (getrlimit(RLIMIT_STACK, &r) == 0 && r.rlim_cur < size) size = (uintptr_t)r.rlim_cur;\n"
+    "    for (char **p = environ; p && *p; p++) if ((uintptr_t)*p > top) top = (uintptr_t)*p;\n"
+    "    m_stack_end = top - size + 65536 + M_NEAR;\n"
+    "    return at < m_stack_end;\n"
+    "}\n"
+    "M_COLD static void m_stack_low(uintptr_t at, const char *m) {\n"
+    "    if (m_stack_full(at)) m_trap_k(7, m);\n"
+    "}\n"
+    "#define M_STACK(need, m) do { M_SP \\\n"
+    "    if (M_RARE(m_sp - (need) < m_stack_end)) m_stack_low(m_sp - (need), m); } while (0)\n\n"; // (0: past M_NEAR)
+#define STACK_NEED_MAX (3u << 20) // (a wrong estimate never takes all of the stack)
+#define STACK_NEAR 131072u        // M_NEAR
+#define STACK_FEW_MAX (256u << 10) // one check a turn, unless the turn needs more than this
+#define TWIN_FRAME_MAX 4096u       // a function joined with itself (Guarded.twin): its frame
+#define TWIN_TEXT_MAX 4096u        // and its text
+
+// ast_child_mask, and the children of arms, conditions and a loop's head.
+static uint8_t body_child_mask(uint8_t kind)
+{
+    if (kind == AST_MATCH || kind == AST_ARM || kind == AST_IF || kind == AST_FOR)
+    {
+        return 3;
+    }
+    return kind < AST__COUNT ? ast_child_mask[kind] : 0;
+}
+
+// The bytes of the arrays and structs a body holds or makes: each can be a place of its own.
+static uint64_t frame_blocks(const Unit *u, NodeId id, int list)
+{
+    uint64_t sum = 0;
+    for (; id; id = list ? NEXT(u, id) : 0)
+    {
+        const AstNode *n = NODE(u, id);
+        if (n->kind == AST_FN_LIT)
+        {
+            continue; // a function of its own
+        }
+        TypeId t = u->types[id];
+        if ((n->kind == AST_FIELD_DECL || n->kind == AST_DEFINE || n->kind == AST_CALL ||
+             n->kind == AST_STRUCT_LIT || n->kind == AST_MATCH) &&
+            (type_kind(t) == T_ARRAY || type_kind(t) == T_STRUCT))
+        {
+            sum += type_layout(t).size;
+        }
+        uint8_t mask = body_child_mask(n->kind);
+        sum += (mask & 1) && n->a ? frame_blocks(u, n->a, 1) : 0;
+        sum += (mask & 2) && n->b ? frame_blocks(u, n->b, 1) : 0;
+    }
+    return sum;
+}
+
+// Is the name at `at`, in a function's text that starts at `from`, the one its signature gives it?
+static int in_signature(const char *mem, size_t from, size_t at)
+{
+    for (size_t i = from; i < at; i++)
+    {
+        if (mem[i] == '{')
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+typedef struct
+{
+    uint32_t from; // a piece, or npieces: the text between them (main)
+    StackEdge to;
+} TextCall;
+
+// The recursions of a program, by piece. The C compiler makes one function of several turns of a
+// small one, and a check in each turn is what stopped it. So a turn has one check (few), a
+// function that calls itself twice has a twin with none (each calls the other: a check every two
+// turns), and they are `inline`: worth joining though each is larger than before.
+typedef struct
+{
+    uint64_t *need;  // what each needs to go on (0: it does not check)
+    uint8_t *joined; // `inline`
+    uint8_t *twin;
+} Guarded;
+
+// Is the piece small enough to be written twice, or joined into another? (A frame with arrays is
+// not: the C compiler would take all of it at once, before the first check.)
+static int small_piece(const Piece *p)
+{
+    return p->fn && p->frame <= TWIN_FRAME_MAX && p->to - p->from <= TWIN_TEXT_MAX;
+}
+
+// Does a turn of the function call itself twice? One that does it once (`f(n - 1) + n`) is a loop
+// to a C compiler, and with a twin it would not be. A call in a `return` is its path's last
+// statement: one after it is of another.
+static int calls_itself_twice(const Emit *e, const Piece *p)
+{
+    const char *text = e->mem + p->from, *own = piece_names + p->name;
+    size_t n = p->to - p->from, len = strlen(own), seen = 0;
+    for (size_t i = 1; i + len < n; i++)
+    {
+        seen = text[i] == ';' && seen == 1 ? 0 : seen; // (1: one in a return; 2: one in no return)
+        if (text[i] != own[0] || is_name_byte(text[i - 1]) || memcmp(text + i, own, len) != 0 || text[i + len] != '(' ||
+            in_signature(text, 0, i))
+        {
+            continue;
+        }
+        if (seen)
+        {
+            return 1;
+        }
+        size_t from = i;
+        while (from && !strchr(";{}\n", text[from - 1]))
+        {
+            from--;
+        }
+        from += strspn(text + from, " ");
+        seen = strncmp(text + from, "return ", 7) == 0 || strncmp(text + from, "M_TAIL ", 7) == 0 ? 1 : 2;
+    }
+    return 0;
+}
+
+// Which of the kept functions check the stack. 0: none.
+static int stack_guards(const Emit *e, const TextCall *calls, size_t ncalls, Guarded *out)
+{
+    size_t n = npieces + 1;
+    uint32_t *first = calloc(n + 2, sizeof(uint32_t));
+    StackEdge *edges = malloc((ncalls + 1) * sizeof(StackEdge));
+    uint32_t *order = malloc(n * sizeof(uint32_t));
+    uint32_t *group = malloc(n * sizeof(uint32_t));
+    uint8_t *guard = malloc(n);
+    *out = (Guarded){NULL, calloc(n, 1), calloc(n, 1)};
+    uint64_t *frame = malloc(n * sizeof(uint64_t)), *need = malloc(n * sizeof(uint64_t));
+    if (!first || !edges || !order || !group || !guard || !out->joined || !out->twin || !frame || !need)
+    {
+        fprintf(stderr, "fatal: out of memory\n");
+        exit(2);
+    }
+    for (size_t c = 0; c < ncalls; c++)
+    {
+        first[calls[c].from + 2]++;
+    }
+    for (size_t k = 0; k < n; k++)
+    {
+        first[k + 2] += first[k + 1];
+        frame[k] = k < npieces ? pieces[k].frame : 0;
+    }
+    for (size_t c = 0; c < ncalls; c++)
+    {
+        edges[first[calls[c].from + 1]++] = calls[c].to; // (then first[f] is where f's start)
+    }
+    StackPlan p = {.n = n, .first = first, .edges = edges, .inside = 1, .few = 1};
+    p.guard = guard;
+    p.order = order;
+    p.group = group;
+    size_t guarded = stack_plan(&p, (uint32_t)npieces);
+    uint64_t most = 0;
+    if (guarded)
+    {
+        stack_plan_needs(&p, frame, frame, need);
+        for (size_t k = 0; k < npieces; k++)
+        {
+            most = guard[k] && need[k] > most ? need[k] : most;
+        }
+    }
+    if (most > STACK_FEW_MAX) // large frames on the way: each checks for itself
+    {
+        p.few = 0;
+        stack_plan(&p, (uint32_t)npieces);
+        stack_plan_needs(&p, frame, frame, need);
+    }
+    for (size_t k = 0; k < npieces && guarded; k++)
+    {
+        out->joined[k] = group[k] && small_piece(&pieces[k]) && memcmp(e->mem + pieces[k].from, "static ", 7) == 0;
+    }
+    for (size_t c = 0; c < ncalls && guarded; c++)
+    {
+        uint32_t k = calls[c].from;
+        if (calls[c].to.to == k && !calls[c].to.tail && guard[k] && out->joined[k] && !out->twin[k] &&
+            calls_itself_twice(e, &pieces[k]))
+        {
+            out->twin[k] = 1;
+            need[k] += frame[k]; // the twin's
+        }
+    }
+    for (size_t k = 0; k < n; k++)
+    {
+        need[k] = !guarded || !guard[k] ? 0 : (need[k] > STACK_NEED_MAX ? STACK_NEED_MAX : need[k]) + 65536;
+    }
+    free(first);
+    free(edges);
+    free(order);
+    free(group);
+    free(guard);
+    free(frame);
+    out->need = need;
+    return guarded != 0;
+}
+
+static void write_check(const Emit *e, const char *text, size_t n, uint64_t need)
+{
+    fprintf(e->out, "    M_STACK(%llu, \"", (unsigned long long)(need > STACK_NEAR ? need - STACK_NEAR : 0));
+    for (size_t i = 0; i < n; i++)
+    {
+        if (text[i] == '\n')
+        {
+            fputs("\\n", e->out);
+            continue;
+        }
+        if (text[i] == '"' || text[i] == '\\')
+        {
+            fputc('\\', e->out);
+        }
+        fputc(text[i], e->out);
+    }
+    fputs("\");\n", e->out);
+}
+
+// Text of a piece, whose calls to itself are to `name` instead (NULL: they stay).
+static void write_text(const Emit *e, const Piece *p, const char *text, size_t n, const char *name)
+{
+    const char *own = piece_names + p->name;
+    size_t len = strlen(own), from = 0;
+    char quote = 0;
+    for (size_t i = 0; name && i < n; i++)
+    {
+        char ch = text[i];
+        if (quote || ch == '"' || ch == '\'')
+        {
+            i += quote && ch == '\\';
+            quote = !quote ? ch : ch == quote ? 0 : quote;
+            continue;
+        }
+        if (!is_name_byte(ch))
+        {
+            continue;
+        }
+        size_t end = i;
+        while (end < n && is_name_byte(text[end]))
+        {
+            end++;
+        }
+        if (end - i == len && memcmp(text + i, own, len) == 0 && end < n && text[end] == '(')
+        {
+            fwrite(text + from, 1, i - from, e->out);
+            fputs(name, e->out);
+            from = end;
+        }
+        i = end - 1;
+    }
+    fwrite(text + from, 1, n - from, e->out);
+}
+
+// A function of a recursion: its checks where its calls need them, or one after the opening brace.
+static void write_guarded(const Emit *e, size_t piece, const Guarded *g)
+{
+    const Piece *p = &pieces[piece];
+    const char *body = e->mem + p->from, *own = piece_names + p->name;
+    size_t len = p->to - p->from, head = 0, at = 0;
+    uint64_t need = g->need[piece];
+    while (head + 3 < len && memcmp(body + head, "\n{\n", 3) != 0)
+    {
+        head++;
+    }
+    head += 3;
+    char text[700], twin[112];
+    size_t n = stack_panic_text(p->fn, text, sizeof(text));
+    snprintf(twin, sizeof(twin), "m2_%s", own); // (every other name is m_...)
+    if (g->joined[piece])
+    {
+        fputs("static inline ", e->out);
+        at = 7;
+    }
+    if (g->twin[piece])
+    {
+        const char *name = body + at;
+        while (memcmp(name, own, strlen(own)) != 0 || name[strlen(own)] != '(' || is_name_byte(name[-1]))
+        {
+            name++;
+        }
+        size_t type = (size_t)(name - body) - at, rest = (size_t)(name - body) + strlen(own);
+        fwrite(body + at, 1, type, e->out);
+        fputs(twin, e->out);
+        fwrite(body + rest, 1, head - 3 - rest, e->out);
+        fputs(";\nstatic inline ", e->out);
+        fwrite(body + at, 1, type, e->out);
+        fputs(twin, e->out);
+        fwrite(body + rest, 1, len - rest, e->out);
+        fputs("static inline ", e->out);
+    }
+    fwrite(body + at, 1, head - at, e->out);
+    at = head;
+    if (need && !p->nchecks)
+    {
+        write_check(e, text, n, need);
+    }
+    for (uint32_t k = 0; need && k < p->nchecks; k++)
+    {
+        size_t next = stack_checks[p->checks + k].at;
+        write_text(e, p, body + at, next - at, g->twin[piece] ? twin : NULL);
+        write_check(e, text, n, need);
+        at = next;
+    }
+    write_text(e, p, body + at, len - at, g->twin[piece] ? twin : NULL);
+}
+
+// Is byte `at` of the piece past one of its checks?
+static int past_check(const Piece *p, size_t at)
+{
+    for (uint32_t k = 0; k < p->nchecks; k++)
+    {
+        const StackCheck *c = &stack_checks[p->checks + k];
+        if (at >= c->at && at < c->until)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void keep_reached(Emit *e)
 {
     // pieces are in output order and do not overlap; names go into a small open hash
@@ -554,16 +1308,20 @@ static void keep_reached(Emit *e)
     }
     gaps[ngaps++] = at;
     gaps[ngaps++] = e->mem_len;
-    // a worklist of ranges: the gaps first, then each piece as it is kept
-    size_t *work = malloc(((npieces + 1) * 2 + ngaps) * sizeof(size_t));
+    // a worklist of ranges, each with its piece: the gaps first, then each piece as it is kept
+    size_t *work = malloc(((npieces + 1) * 3 + ngaps / 2 * 3) * sizeof(size_t));
     size_t nwork = 0;
-    for (size_t k = 0; k < ngaps; k++)
+    TextCall *calls = NULL; // the functions each one names: the program's calls (stack_guards)
+    size_t ncalls = 0, calls_cap = 0;
+    for (size_t k = 0; k < ngaps; k += 2)
     {
+        work[nwork++] = npieces;
         work[nwork++] = gaps[k];
+        work[nwork++] = gaps[k + 1];
     }
     while (nwork)
     {
-        size_t to = work[--nwork], from = work[--nwork];
+        size_t to = work[--nwork], from = work[--nwork], owner = work[--nwork];
         for (size_t i = from; i < to;)
         {
             if (!is_name_byte(e->mem[i]) || (i > from && is_name_byte(e->mem[i - 1])))
@@ -576,7 +1334,8 @@ static void keep_reached(Emit *e)
             {
                 j++;
             }
-            if (e->mem[i] == 'm' && j - i > 2 && e->mem[i + 1] == '_') // every piece is named m_...
+            // every piece is named m... (the runtime's) or p... (the program's: out_program_name)
+            if ((e->mem[i] == 'm' || e->mem[i] == 'p') && j - i > 2)
             {
                 size_t h = NAME_HASH(e->mem + i, j - i);
                 while (table[h] >= 0)
@@ -586,9 +1345,30 @@ static void keep_reached(Emit *e)
                     {
                         for (int32_t k = table[h]; k >= 0; k = next[k])
                         {
+                            if (pieces[k].fn && (owner == npieces || pieces[owner].fn) &&
+                                !((size_t)k == owner && in_signature(e->mem, from, i)))
+                            {
+                                if (ncalls == calls_cap)
+                                {
+                                    calls_cap = calls_cap ? calls_cap * 2 : 1024;
+                                    calls = realloc(calls, calls_cap * sizeof(TextCall));
+                                    if (!calls)
+                                    {
+                                        fprintf(stderr, "fatal: out of memory\n");
+                                        exit(2);
+                                    }
+                                }
+                                int tail = i >= from + 7 && memcmp(e->mem + i - 7, "M_TAIL ", 7) == 0;
+                                calls[ncalls++] = (TextCall){(uint32_t)owner, {(uint32_t)k, (uint8_t)tail}};
+                                if (owner != npieces && !past_check(&pieces[owner], i - from))
+                                {
+                                    pieces[owner].nchecks = 0; // a call before them: the check is at the entry
+                                }
+                            }
                             if (!pieces[k].kept)
                             {
                                 pieces[k].kept = 1;
+                                work[nwork++] = (size_t)k;
                                 work[nwork++] = pieces[k].from;
                                 work[nwork++] = pieces[k].to;
                             }
@@ -602,17 +1382,31 @@ static void keep_reached(Emit *e)
         }
     }
 #undef NAME_HASH
+    Guarded g;
+    int guarded = stack_guards(e, calls, ncalls, &g);
+    if (guarded)
+    {
+        fputs(stack_support, e->out);
+    }
     at = 0;
     for (size_t k = 0; k < npieces; k++)
     {
         fwrite(e->mem + at, 1, pieces[k].from - at, e->out);
-        if (pieces[k].kept)
+        if (pieces[k].kept && guarded && (g.need[k] || g.joined[k]))
+        {
+            write_guarded(e, k, &g);
+        }
+        else if (pieces[k].kept)
         {
             fwrite(e->mem + pieces[k].from, 1, pieces[k].to - pieces[k].from, e->out);
         }
         at = pieces[k].to;
     }
     fwrite(e->mem + at, 1, e->mem_len - at, e->out);
+    free(g.need);
+    free(g.joined);
+    free(g.twin);
+    free(calls);
     free(table);
     free(next);
     free(gaps);
@@ -622,18 +1416,14 @@ static void keep_reached(Emit *e)
     e->mem_len = e->mem_cap = 0;
     npieces = 0;
     piece_names_len = 0;
+    nstack_checks = 0;
+    e->piece_checks = 0;
 }
 
-// A struct's C name: m_<name>, or m_u<file>_<name> for one declared in another file.
+// A struct's C name: p_<name>, or p<file>_<name> for one declared in another file.
 static void out_struct_name(Emit *e, SymId st)
 {
-    PUT(e, "m_");
-    if (SYM(st)->unit != 0)
-    {
-        char prefix[16];
-        snprintf(prefix, sizeof(prefix), "u%u_", (unsigned)SYM(st)->unit);
-        put(e, prefix);
-    }
+    out_program_name(e, SYM(st)->unit, 0, -1, 0);
     out_sym_name(e, st);
 }
 
@@ -668,6 +1458,10 @@ static void out_type(Emit *e, TypeId t, uint32_t at)
     else if (k == T_STRUCT)
     {
         out_struct_name(e, type_ref(t));
+    }
+    else if (k == T_DYN || k == T_DYN_MUT)
+    {
+        PUT(e, "m_dyn");
     }
     else if (k == T_PTR && type_kind(type_ref(t)) == T_ARRAY) // *[N]T: a pointer to its first element
     {
@@ -870,6 +1664,31 @@ static void emit_descriptors(Emit *e)
     PUT(e, "\n");
 }
 
+static int fields_ordered(const Unit *u, const AstNode *n);
+
+// A struct whose address is taken: a literal written field by field is a value (a statement
+// expression), so it goes in an array of one, which lives as long as the literal would.
+static void emit_held(Emit *e, NodeId id)
+{
+    const AstNode *n = NODE(e->u, id);
+    while (n->kind == AST_PAREN_GROUP)
+    {
+        id = n->a;
+        n = NODE(e->u, id);
+    }
+    if (n->kind != AST_STRUCT_LIT || n->aux == 3 || !n->a || !NEXT(e->u, n->a) ||
+        !(n->aux || (e->fn && fields_ordered(e->u, n))))
+    {
+        emit_expr(e, id);
+        return;
+    }
+    PUT(e, "(*(");
+    out_type(e, e->u->types[id], n->tok);
+    PUT(e, "[1]){");
+    emit_expr(e, id);
+    PUT(e, "})");
+}
+
 static void emit_as(Emit *e, NodeId id, TypeId want)
 {
     TypeId have = e->u->types[id];
@@ -890,6 +1709,16 @@ static void emit_as(Emit *e, NodeId id, TypeId want)
         out_desc_address(e, type_ref(have));
         PUT(e, " })");
         (void)tid;
+        return;
+    }
+    if (type_is_slice(want) && !type_is_slice(have)) // an array (or a reference to one): its address and length
+    {
+        TypeId a = type_kind(have) == T_PTR ? type_ref(have) : have;
+        char len[40];
+        snprintf(len, sizeof(len), "), %lluull})", (unsigned long long)type_len(a));
+        PUT(e, "((m_dyn){(const void *)(");
+        emit_expr(e, id);
+        put(e, len);
         return;
     }
     if (type_kind(want) == T_PTR && type_kind(have) == T_STRUCT)
@@ -914,7 +1743,7 @@ static void emit_as(Emit *e, NodeId id, TypeId want)
             return;
         }
         PUT(e, "(&");
-        emit_expr(e, id);
+        emit_held(e, id);
         PUT(e, ")");
         return;
     }
@@ -1127,6 +1956,27 @@ static void put_c_bytes(Emit *e, const uint8_t *b, size_t n)
     put_c(e, '"');
 }
 
+// A string literal as C writes it. A Modal string may span lines; a C one may not.
+static void put_literal(Emit *e, const Token *t)
+{
+    for (uint32_t i = 0; i < t->len; i++)
+    {
+        char ch = TSTART(t)[i];
+        if (ch == '\n')
+        {
+            PUT(e, "\\n");
+        }
+        else if (ch == '\r')
+        {
+            PUT(e, "\\r");
+        }
+        else
+        {
+            put_c(e, ch);
+        }
+    }
+}
+
 // An unsized constant (docs/comptime.md §3.1) where it is used: the literal of its value, so C
 // gives it the type it gives that literal.
 static int emit_unsized(Emit *e, NodeId id)
@@ -1150,6 +2000,121 @@ static int emit_unsized(Emit *e, NodeId id)
     return 1;
 }
 
+// A divisor the compiler knows, above zero: the division is C's own, with nothing to check.
+static int known_divisor(const Emit *e, NodeId id)
+{
+    uint64_t k;
+    return sema_known(e->fn, id, &k) && k - 1 < (uint64_t)INT64_MAX;
+}
+
+// Does the function being written take the address of one of its number locals (`&k`)?
+static int box_visit(Unit *u, NodeId id, uint32_t depth, void *ctx)
+{
+    (void)depth;
+    (void)ctx;
+    const AstNode *n = NODE(u, id);
+    order_boxes |= n->kind == AST_UNARY_OP && TOK(u, n->tok)->kind == TOK_AMP && NODE(u, n->a)->kind == AST_IDENT &&
+               type_kind(u->types[n->a]) != T_STRUCT && type_kind(u->types[n->a]) != T_ARRAY;
+    return order_boxes ? VISIT_ABORT : VISIT_CONTINUE;
+}
+
+static int c_may_call(const Unit *u, NodeId id)
+{
+    return order_effects(u, id) & ORDER_CALLS;
+}
+
+// Must the operands of a number's operator be computed one before the other? When the order shows.
+// (Two calls alone are left to the C compiler, GCC and Clang take the left one first; a recursion
+// written `f(n - 1) + f(n - 2)` stays as it reads.)
+static int operands_ordered(const Unit *u, const AstNode *n)
+{
+    TypeId a = u->types[n->a], b = u->types[n->b];
+    if ((a != T_BOOL && (a < T_U8 || a > T_INT)) || (b != T_BOOL && (b < T_U8 || b > T_INT)))
+    {
+        return 0;
+    }
+    int l = order_effects(u, n->a), r = order_effects(u, n->b);
+    return order_shows(l, r) && !(l == (ORDER_CALLS | ORDER_STOPS) && r == l);
+}
+
+// Must the fields of a literal be computed one by one, as written? (C leaves the order of a
+// compound literal's to its compiler: GCC and Clang take the struct's.)
+static int fields_ordered(const Unit *u, const AstNode *n)
+{
+    int before = 0;
+    for (NodeId f = n->a; f; f = NEXT(u, f))
+    {
+        int does = order_effects(u, f);
+        if (order_shows(before, does))
+        {
+            return 1;
+        }
+        before |= does;
+    }
+    return 0;
+}
+
+static int c_signed(TypeId t)
+{
+    return t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64 || t == T_INT;
+}
+
+// Two integers of different types compared by value (study, «Iteração»): both in 64 bits, signed
+// unless both are unsigned; a u64 against a signed value tests the sign first, since no C type
+// holds both (each side computed once, in order).
+static void emit_mixed_compare(Emit *e, NodeId id)
+{
+    Unit *u = e->u;
+    const AstNode *n = NODE(u, id);
+    const Token *t = TOK(u, n->tok);
+    TypeId ta = u->types[n->a], tb = u->types[n->b];
+    int sa = c_signed(ta), sb = c_signed(tb);
+    if (sa == sb || (sa ? tb : ta) != T_U64)
+    {
+        const char *ct = !sa && !sb ? "(uint64_t)(" : "(int64_t)(";
+        PUT(e, "(");
+        put(e, ct);
+        emit_expr(e, n->a);
+        PUT(e, ") ");
+        put_n(e, TSTART(t), t->len);
+        put_c(e, ' ');
+        put(e, ct);
+        emit_expr(e, n->b);
+        PUT(e, "))");
+        return;
+    }
+    // A negative signed side is below every u64: what the operator says of it.
+    int lt = t->kind == TOK_LT || t->kind == TOK_LE, gt = t->kind == TOK_GT || t->kind == TOK_GE;
+    int ne = t->kind == TOK_NEQ;
+    int when_negative = ne || (sa ? lt : gt);
+    char names[64];
+    snprintf(names, sizeof(names), "m_l%u", (unsigned)id);
+    PUT(e, "({ int64_t ");
+    put(e, names);
+    PUT(e, "_a = (int64_t)(");
+    emit_expr(e, n->a);
+    PUT(e, "); uint64_t ");
+    put(e, names);
+    PUT(e, "_b = (uint64_t)(");
+    emit_expr(e, n->b);
+    PUT(e, "); ");
+    if (!sa) // the signed side is the right one: it was read as a uint64_t
+    {
+        PUT(e, "(int64_t)");
+    }
+    put(e, names);
+    put(e, sa ? "_a" : "_b");
+    PUT(e, " < 0 ? ");
+    put(e, when_negative ? "1" : "0");
+    PUT(e, " : (uint64_t)");
+    put(e, names);
+    PUT(e, "_a ");
+    put_n(e, TSTART(t), t->len);
+    PUT(e, " ");
+    put(e, names);
+    PUT(e, "_b; })");
+}
+
 static void emit_call(Emit *e, NodeId id)
 {
     Unit *u = e->u;
@@ -1158,6 +2123,8 @@ static void emit_call(Emit *e, NodeId id)
     SymId fn = u->refs[id];
     const char *dest = e->dest; // (taken here: the arguments' own calls have none)
     e->dest = NULL;
+    int musttail = e->musttail;
+    e->musttail = 0;
     char tmp_arr[32];
     int into = returns_array(fn) && (sema_primitive(u, id) == PRIM_NONE || sema_primitive(u, id) == PRIM_BOUND);
     if (into && !dest) // a value: a temporary the call writes, then its struct
@@ -1240,16 +2207,35 @@ static void emit_call(Emit *e, NodeId id)
     if (sema_primitive(u, id) == PRIM_TRAP)
     {
         PUT(e, "(");
-        for (NodeId a = n->b; a; a = NEXT(u, a))
+        // Literal text is joined, and what is left of it ends the trap, as in the native code
+        // (mir/lower.c): a fork that keeps only the first part and the last says the same.
+        for (NodeId a = n->b, from = a;; a = NEXT(u, a))
         {
+            if (a && NODE(u, a)->kind == AST_STRING_LIT)
+            {
+                continue;
+            }
+            if (from != a || !a)
+            {
+                char end[40];
+                snprintf(end, sizeof(end), "m_trap_str(%d, M_STR(\"\"", raised_in(e->fn));
+                put(e, a ? "m_trap_part(M_STR(\"\"" : end);
+                for (; from != a; from = NEXT(u, from))
+                {
+                    PUT(e, " ");
+                    put_literal(e, TOK(u, NODE(u, from)->tok));
+                }
+                put(e, a ? ")), " : ")))");
+            }
+            if (!a)
+            {
+                break;
+            }
             PUT(e, "m_trap_part(");
-            emit_expr(e, a);
+            emit_site(e, a, n->tok, e->fn);
             PUT(e, "), ");
+            from = NEXT(u, a);
         }
-        int al = 0;
-        const char *an = e->fn ? symbol_name(e->fn, &al) : "";
-        int assert_kind = al == 6 && memcmp(an, "assert", 6) == 0 && strstr(cx.units[SYM(e->fn)->unit].path, "std/");
-        put(e, assert_kind ? "m_trap_k(3, \"\"))" : "m_trap_k(6, \"\"))");
         return;
     }
     uint64_t size;
@@ -1277,6 +2263,33 @@ static void emit_call(Emit *e, NodeId id)
         PUT(e, "m_write_byte(");
         emit_expr(e, n->b);
         PUT(e, ")");
+        return;
+    }
+    if (callee->kind == AST_IDENT && sema_std_member(u, u->refs[n->a]) == STD_SYS_CALL)
+    {
+        // `call(n, a, ...)`: each value into a word of its own, left to right (C's arguments have
+        // no order), then the output so far, then the call (m_sys, in the prelude). A []u8 gives
+        // the address of its bytes.
+        char tmp[48];
+        int j = 0;
+        PUT(e, "({ ");
+        for (NodeId a = n->b; a && j < 7; a = NEXT(u, a), j++)
+        {
+            TypeId t = u->types[a];
+            snprintf(tmp, sizeof(tmp), "uint64_t m_sys%u_%d = ", (unsigned)id, j);
+            put(e, tmp);
+            int sig = t == T_I8 || t == T_I16 || t == T_I32 || t == T_I64 || t == T_INT || t == T_INT_LIT;
+            put(e, t == T_STR || type_kind(t) == T_PTR ? "(uint64_t)(uintptr_t)(" : sig ? "(uint64_t)(int64_t)(" : "(uint64_t)(");
+            emit_expr(e, a);
+            put(e, t == T_STR ? ").ptr; " : "); ");
+        }
+        PUT(e, "if (mrt_len) mrt_flush(); m_sys("); // (the output so far first: the program's order)
+        for (int k = 0; k < 7; k++)
+        {
+            snprintf(tmp, sizeof(tmp), k < j ? "%sm_sys%u_%d" : "%s0", k ? ", " : "", (unsigned)id, k);
+            put(e, tmp);
+        }
+        PUT(e, "); })");
         return;
     }
     if (!fn)
@@ -1323,7 +2336,69 @@ static void emit_call(Emit *e, NodeId id)
         return;
     }
 
+    // C leaves the order of a call's arguments to its compiler (C11 §6.5.2.2: GCC goes right
+    // to left). A Modal call evaluates its receiver, then its arguments, left to right (study
+    // §1.3): when two or more are computed and one of them may call something, or two may stop the
+    // program (the message says which did), each goes to a temporary first, in the source's order, and the call takes the temporaries.
+    Unit *home = &cx.units[SYM(fn)->unit];
+    int receiver = SYM(fn)->owner && callee->kind == AST_SELECTOR &&
+                   type_kind(u->types[callee->a]) != T_TYPE;
+    int values = receiver, calls = 0, stops = 0;
+    int does = receiver ? order_effects(u, callee->a) : 0;
+    calls |= does & ORDER_CALLS;
+    stops += (does & ORDER_STOPS) != 0;
+    {
+        NodeId param = sema_fn_params(home, fn);
+        for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
+        {
+            if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
+                sema_bound_type(fn, token_name(TOK(home, NODE(home, param)->tok))) != T_NONE)
+            {
+                continue;
+            }
+            values++;
+            does = order_effects(u, a);
+            calls |= does & ORDER_CALLS;
+            stops += (does & ORDER_STOPS) != 0;
+        }
+    }
+    int ordered = e->fn && values > 1 && (calls || stops > 1); // a statement expression needs a function body
+    char argname[48];
+    if (ordered)
+    {
+        put(e, musttail ? "{ " : "({ "); // a tail call: the temporaries are statements before it
+        if (receiver)
+        {
+            snprintf(argname, sizeof(argname), "__auto_type m_o%u_r = ", (unsigned)id);
+            put(e, argname);
+            emit_as(e, callee->a, type_make(T_PTR, type_make(T_STRUCT, SYM(fn)->owner)));
+            PUT(e, "; ");
+        }
+        int k = 0;
+        NodeId param = sema_fn_params(home, fn);
+        for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
+        {
+            if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
+                sema_bound_type(fn, token_name(TOK(home, NODE(home, param)->tok))) != T_NONE)
+            {
+                continue;
+            }
+            snprintf(argname, sizeof(argname), "__auto_type m_o%u_%d = ", (unsigned)id, k++);
+            put(e, argname);
+            emit_argument(e, a, home, fn, param, n->tok);
+            PUT(e, "; ");
+        }
+    }
+
+    if (musttail)
+    {
+        PUT(e, "M_TAIL ");
+    }
     int wrap = sema_fn_fails(fn) && e->handled != id; // `n := f()`: its error goes up
+    if (e->fork && !sema_raises_nothing(fn))
+    {
+        e->fork->used = 1;
+    }
     char tmp[32];
     snprintf(tmp, sizeof(tmp), "m_t%u", (unsigned)id);
     if (wrap)
@@ -1346,7 +2421,12 @@ static void emit_call(Emit *e, NodeId id)
     if (SYM(fn)->owner) // a method: the receiver is the first C argument
     {
         put(e, first ? "" : ", ");
-        if (callee->kind == AST_SELECTOR)
+        if (ordered && receiver)
+        {
+            snprintf(argname, sizeof(argname), "m_o%u_r", (unsigned)id);
+            put(e, argname);
+        }
+        else if (callee->kind == AST_SELECTOR)
         {
             TypeId base = u->types[callee->a];
             if (type_kind(base) == T_TYPE) // T.m(...): a fresh zero value
@@ -1367,8 +2447,8 @@ static void emit_call(Emit *e, NodeId id)
         first = 0;
     }
 
-    Unit *home = &cx.units[SYM(fn)->unit];
     NodeId param = sema_fn_params(home, fn);
+    int k = 0;
     for (NodeId a = n->b; a && param; a = NEXT(u, a), param = NEXT(home, param))
     {
         if (type_kind(sema_param_type(home, fn, param)) == T_FUNC ||
@@ -1377,39 +2457,42 @@ static void emit_call(Emit *e, NodeId id)
             continue; // the function given, or the type a specialization is for: it names them itself
         }
         put(e, first ? "" : ", ");
-        emit_as(e, a, sema_param_type(home, fn, param));
+        if (ordered)
+        {
+            snprintf(argname, sizeof(argname), "m_o%u_%d", (unsigned)id, k++);
+            put(e, argname);
+        }
+        else
+        {
+            emit_argument(e, a, home, fn, param, n->tok);
+        }
         first = 0;
     }
     {
         // a literal's captures: the caller's locals of those names (in a specialization made for
         // that literal, its own copies); then those of the literals a specialization is for
-        Capture caps[64];
-        SymId mine[16];
-        uint32_t nm_ = e->fn ? sema_spec_functions(e->fn, mine, 16) : 0;
-        SymId lits[17];
-        uint32_t nl = 0;
-        lits[nl++] = fn;
-        SymId given[16];
-        uint32_t ng = sema_spec_functions(fn, given, 16);
-        for (uint32_t g = 0; g < ng && nl < 17; g++)
+        const SymId *mine = NULL;
+        uint32_t nm_ = e->fn ? sema_spec_functions(e->fn, &mine) : 0;
+        const SymId *given; // fn itself, then the literals it was made for
+        uint32_t ng = sema_spec_functions(fn, &given);
+        for (uint32_t l = 0; l <= ng; l++)
         {
-            lits[nl++] = given[g];
-        }
-        for (uint32_t l = 0; l < nl; l++)
-        {
+            SymId lit = l ? given[l - 1] : fn;
             int kept = 0;
             for (uint32_t m = 0; m < nm_ && !kept; m++)
             {
-                kept = mine[m] == lits[l];
+                kept = mine[m] == lit;
             }
-            uint32_t nc = sema_captures(lits[l], caps, 64);
+            uint32_t nc;
+            Capture *caps = sema_captures_all(lit, &nc);
             for (uint32_t i = 0; i < nc; i++)
             {
-                const Name *nm = name_at(kept ? sema_capture_name(lits[l], caps[i].name) : caps[i].name);
+                const Name *nm = name_at(kept ? sema_capture_name(lit, caps[i].name) : caps[i].name);
                 put(e, first ? "v_" : ", v_");
                 put_n(e, nm->start, nm->len);
                 first = 0;
             }
+            free(caps);
         }
     }
     PUT(e, ")");
@@ -1428,6 +2511,10 @@ static void emit_call(Emit *e, NodeId id)
         {
             PUT(e, "(void)0; })");
         }
+    }
+    if (ordered)
+    {
+        put(e, musttail ? "; }" : "; })");
     }
 }
 
@@ -1449,6 +2536,69 @@ static void out_subject(Emit *e, Subject s)
     {
         out_param_name(e, s.param, s.index);
     }
+}
+
+static int c_signed(TypeId t);
+
+// `subject == name`, a value known when the program runs. An integer of another type compares by
+// value (study, «Iteração»): in 64 bits; a u64 against a signed value tests the sign first.
+static void emit_name_equal(Emit *e, Subject s, TypeId st, NodeId name)
+{
+    TypeId nt = e->u->types[name];
+    if (st == T_STR) // a []u8: its length and bytes
+    {
+        PUT(e, "m_dyn_eq(");
+        out_subject(e, s);
+        PUT(e, ", ");
+        emit_as(e, name, st);
+        PUT(e, ", 1u)");
+        return;
+    }
+    if (nt == st || st < T_U8 || st > T_INT || nt < T_U8 || nt > T_INT)
+    {
+        out_subject(e, s);
+        PUT(e, " == (");
+        emit_as(e, name, st);
+        PUT(e, ")");
+        return;
+    }
+    int ss = c_signed(st), sn = c_signed(nt);
+    if (ss == sn || (ss ? nt : st) != T_U64)
+    {
+        const char *ct = !ss && !sn ? "(uint64_t)(" : "(int64_t)(";
+        PUT(e, "(");
+        put(e, ct);
+        out_subject(e, s);
+        PUT(e, ") == ");
+        put(e, ct);
+        emit_expr(e, name);
+        PUT(e, "))");
+        return;
+    }
+    if (ss) // the subject is signed (read twice: it is a name)
+    {
+        PUT(e, "(");
+        out_subject(e, s);
+        PUT(e, " >= 0 && (uint64_t)(");
+        out_subject(e, s);
+        PUT(e, ") == (uint64_t)(");
+        emit_expr(e, name);
+        PUT(e, "))");
+        return;
+    }
+    char v[40];
+    snprintf(v, sizeof(v), "m_n%u", (unsigned)name);
+    PUT(e, "({ int64_t ");
+    put(e, v);
+    PUT(e, " = (int64_t)(");
+    emit_expr(e, name);
+    PUT(e, "); ");
+    put(e, v);
+    PUT(e, " >= 0 && (uint64_t)");
+    put(e, v);
+    PUT(e, " == (uint64_t)(");
+    out_subject(e, s);
+    PUT(e, "); })");
 }
 
 // `subject` is a value the pattern takes, as a C condition. A string: its length, then each
@@ -1534,13 +2684,14 @@ static void emit_bound_args(Emit *e, NodeId define)
         out_tok(e, n->tok);
         snprintf(num, sizeof(num), "__b%d = ", i);
         put(e, num);
-        emit_as(e, a, pt);
+        emit_argument(e, a, home, fn, param, call->tok);
         PUT(e, ";\n");
     }
 }
 
 static void emit_stmt(Emit *e, NodeId id, TypeId ret);
 static int tail_call(Emit *e, NodeId id);
+static int scalar_type(TypeId t);
 static void emit_array_return(Emit *e, NodeId v, TypeId ret);
 static NameId result_local(Unit *u, SymId fn, NodeId body);
 static void emit_tail(Emit *e, NodeId call);
@@ -1548,12 +2699,112 @@ static void emit_tail(Emit *e, NodeId call);
 static int c_statement(const Unit *u, NodeId r)
 {
     int k = NODE(u, r)->kind;
-    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF;
+    return k == AST_BLOCK || k == AST_RETURN || k == AST_ASSIGN || k == AST_FIELD_DECL || k == AST_IF ||
+           k == AST_FOR;
+}
+
+// Can the match of values `id`, the function's result, be written with a `return` in each arm
+// (emit_match_as returned)? (An error stage keeps its own form; a struct, an array or a result
+// with its error returns otherwise.)
+static int returned_match(Emit *e, NodeId id, TypeId ret)
+{
+    const AstNode *m = NODE(e->u, id);
+    return m->kind == AST_MATCH && m->a && !(m->aux & MATCH_ERRORS) && ret != T_VOID &&
+           type_kind(ret) != T_STRUCT && !is_array_type(ret) && !(e->fn && sema_fn_two(e->fn));
+}
+
+// Can the error stage `id`, the function's result, be written with a `return` in each arm
+// (emit_error_returned)? A scalar result and value, not bound with `n, e :=`.
+static int returned_error(Emit *e, NodeId id, TypeId ret)
+{
+    const AstNode *m = NODE(e->u, id);
+    if (m->kind != AST_MATCH || !(m->aux & MATCH_ERRORS) || (m->aux & MATCH_STATEMENT) || e->handled == id ||
+        !e->fn || ret == T_VOID || !scalar_type(ret) || !scalar_type(e->u->types[id]) || sema_fn_two(e->fn))
+    {
+        return 0;
+    }
+    for (NodeId arm = m->b; arm; arm = NEXT(e->u, arm))
+    {
+        if (c_statement(e->u, NODE(e->u, arm)->b))
+        {
+            return 0; // (an arm that is a block gives a value; it is not returned)
+        }
+    }
+    return 1;
+}
+
+static int returned_any(Emit *e, NodeId id, TypeId ret)
+{
+    return returned_match(e, id, ret) || returned_error(e, id, ret);
+}
+
+// Is an arm's value of the match `id` (or of a match in an arm, returned too) a tail call? Then
+// the match, the function's result, is written returned: the call is its last act, not a value.
+static int arms_tail(Emit *e, NodeId id, TypeId ret, int depth)
+{
+    Unit *u = e->u;
+    NodeId only = e->fn ? sema_taken_arm(e->fn, id) : 0;
+    for (NodeId arm = NODE(u, id)->b; arm && depth < 64; arm = NEXT(u, arm))
+    {
+        NodeId r = NODE(u, arm)->b;
+        if ((!only || arm == only) &&
+            (tail_call(e, r) || (returned_any(e, r, ret) && arms_tail(e, r, ret, depth + 1))))
+        {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void emit_match(Emit *e, NodeId id)
 {
     emit_match_as(e, id, 0);
+}
+
+// The test of an arm of an error stage, `if (...)`: on the error (se) or the value (sv).
+static void emit_error_arm_test(Emit *e, NodeId arm, TypeId vt, int gives_nil, const char *se, const char *sv)
+{
+    Unit *u = e->u;
+    const AstNode *a = NODE(u, arm);
+    uint64_t eid;
+    int cls = sema_error_arm(u, a->a, vt, &eid);
+    if (gives_nil && cls == EARM_NAME)
+    {
+        cls = EARM_ERROR; // `nil:`: the other side
+    }
+    char cond[64];
+    PUT(e, "if (");
+    if (cls == EARM_ANY)
+    {
+        PUT(e, "1");
+    }
+    else if (cls == EARM_ERROR)
+    {
+        put(e, se);
+    }
+    else if (cls == EARM_NAME)
+    {
+        snprintf(cond, sizeof(cond), "%s == %lluull", se, (unsigned long long)eid);
+        put(e, cond);
+    }
+    else
+    {
+        PUT(e, "!");
+        put(e, se);
+        Pattern pt;
+        NodeId name;
+        if (cls == EARM_VALUE && sema_arm_pattern(u, a->a, vt, &pt))
+        {
+            PUT(e, " && ");
+            emit_pattern_cond(e, &pt, vt, (Subject){0, 0, sv});
+        }
+        else if (cls == EARM_VALUE && (name = sema_arm_name(u, a->a, vt)))
+        {
+            PUT(e, " && ");
+            emit_name_equal(e, (Subject){0, 0, sv}, vt, name);
+        }
+    }
+    PUT(e, ")");
 }
 
 // returned: `return if n { ... }`, written as a statement whose arms return (a call there is a
@@ -1570,6 +2821,9 @@ static void emit_error_match(Emit *e, NodeId id)
     SymId fn = u->refs[subject];
     TypeId vt = u->types[subject], type = u->types[id];
     int handled = e->handled == id;
+    int gives_nil = (m->aux & MATCH_NIL) != 0;
+    // a scalar value is converted to the stage's type; a string or a struct is assigned as it is
+    int scalar = type_kind(type) != T_STRUCT && type != T_STR && type_kind(type) != T_ARRAY;
     int value = !(m->aux & MATCH_STATEMENT) && type != T_VOID && type != T_NONE;
     char s[32], r[32], sv[40], se[40];
     snprintf(s, sizeof(s), "m_s%u", (unsigned)id);
@@ -1591,49 +2845,13 @@ static void emit_error_match(Emit *e, NodeId id)
         out_type(e, type, m->tok);
         put(e, " ");
         put(e, r);
-        PUT(e, " = 0; ");
+        PUT(e, " = {0}; "); // (a string or a struct too)
     }
     for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
     {
         const AstNode *a = NODE(u, arm);
-        uint64_t eid;
-        int cls = sema_error_arm(u, a->a, vt, &eid);
-        char cond[64];
-        PUT(e, "if (");
-        if (cls == EARM_ANY)
-        {
-            PUT(e, "1");
-        }
-        else if (cls == EARM_ERROR)
-        {
-            put(e, se);
-        }
-        else if (cls == EARM_NAME)
-        {
-            snprintf(cond, sizeof(cond), "%s == %lluull", se, (unsigned long long)eid);
-            put(e, cond);
-        }
-        else
-        {
-            PUT(e, "!");
-            put(e, se);
-            Pattern pt;
-            NodeId name;
-            if (cls == EARM_VALUE && sema_arm_pattern(u, a->a, vt, &pt))
-            {
-                PUT(e, " && ");
-                emit_pattern_cond(e, &pt, vt, (Subject){0, 0, sv});
-            }
-            else if (cls == EARM_VALUE && (name = sema_arm_name(u, a->a, vt)))
-            {
-                PUT(e, " && ");
-                put(e, sv);
-                PUT(e, " == (");
-                emit_as(e, name, vt);
-                PUT(e, ")");
-            }
-        }
-        PUT(e, ") { ");
+        emit_error_arm_test(e, arm, vt, gives_nil, se, sv);
+        PUT(e, " { ");
         NodeId res = a->b;
         SymId given = NODE(u, res)->kind == AST_IDENT && u->refs[res] && SYM(u->refs[res])->kind == SYM_METHOD
                           ? u->refs[res]
@@ -1642,8 +2860,11 @@ static void emit_error_match(Emit *e, NodeId id)
         {
             put(e, r);
             PUT(e, " = (");
-            out_type(e, type, m->tok);
-            PUT(e, ")(");
+            if (scalar)
+            {
+                out_type(e, type, m->tok);
+                PUT(e, ")(");
+            }
         }
         if (given)
         {
@@ -1667,16 +2888,29 @@ static void emit_error_match(Emit *e, NodeId id)
         put(e, value ? "); } else " : "; } else ");
     }
     PUT(e, "{ ");
-    if (!handled)
+    // an `error:` arm takes every error: none goes up, and nothing is written for one (a function
+    // without `, error` returning a struct has no place for it)
+    // (nor does a value go on past an arm that takes every value: it may not even fit the result)
+    int every_error = 0;
+    for (NodeId arm = m->b; arm && !gives_nil; arm = NEXT(u, arm))
+    {
+        uint64_t eid;
+        int cls = sema_error_arm(u, NODE(u, arm)->a, vt, &eid);
+        every_error |= cls == EARM_ERROR || cls == EARM_ANY;
+    }
+    if (!handled && !gives_nil && !every_error)
     {
         emit_error_up(e, se);
     }
-    if (value)
+    if (value && (m->aux & MATCH_PASS))
     {
         put(e, r);
         PUT(e, " = (");
-        out_type(e, type, m->tok);
-        PUT(e, ")(");
+        if (scalar)
+        {
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+        }
         put(e, sv);
         PUT(e, "); ");
     }
@@ -1707,12 +2941,223 @@ static void emit_error_match(Emit *e, NodeId id)
     }
 }
 
+// An error stage as the function's scalar result (returned_error), written as a statement whose
+// arms return: a call there is a tail call. What no arm takes: an error up, the value returned.
+static void emit_error_returned(Emit *e, NodeId id)
+{
+    Unit *u = e->u;
+    const AstNode *m = NODE(u, id);
+    NodeId subject = m->a;
+    SymId fn = u->refs[subject];
+    TypeId vt = u->types[subject], type = u->types[id];
+    TypeId ret = sema_fn_ret(&cx.units[SYM(e->fn)->unit], e->fn);
+    int gives_nil = (m->aux & MATCH_NIL) != 0;
+    char s[32], sv[40], se[40];
+    snprintf(s, sizeof(s), "m_s%u", (unsigned)id);
+    snprintf(sv, sizeof(sv), "%s.v", s);
+    snprintf(se, sizeof(se), "%s.e", s);
+    PUT(e, "{\n");
+    int saved_indent = e->indent;
+    e->indent++;
+    out_indent(e);
+    out_res_name(e, sema_fn_ret(&cx.units[SYM(fn)->unit], fn));
+    put(e, " ");
+    put(e, s);
+    PUT(e, " = ");
+    NodeId saved = e->handled;
+    e->handled = subject;
+    emit_expr(e, subject);
+    e->handled = saved;
+    PUT(e, ";\n");
+    int every_error = 0;
+    for (NodeId arm = m->b; arm; arm = NEXT(u, arm))
+    {
+        uint64_t eid;
+        int cls = sema_error_arm(u, NODE(u, arm)->a, vt, &eid);
+        every_error |= !gives_nil && (cls == EARM_ERROR || cls == EARM_ANY);
+        NodeId r = NODE(u, arm)->b;
+        SymId given = NODE(u, r)->kind == AST_IDENT && u->refs[r] && SYM(u->refs[r])->kind == SYM_METHOD
+                          ? u->refs[r]
+                          : 0;
+        out_indent(e);
+        emit_error_arm_test(e, arm, vt, gives_nil, se, sv);
+        PUT(e, "\n");
+        out_indent(e);
+        PUT(e, "{\n");
+        e->indent++;
+        if (given)
+        {
+            out_indent(e);
+            PUT(e, "return (");
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+            out_fn_name(e, given);
+            PUT(e, "(");
+            put(e, sv);
+            PUT(e, "));\n");
+        }
+        else if (tail_call(e, r))
+        {
+            emit_tail(e, r);
+        }
+        else if (returned_any(e, r, ret) && arms_tail(e, r, ret, 0))
+        {
+            out_indent(e);
+            emit_match_as(e, r, 1);
+            PUT(e, "\n");
+        }
+        else
+        {
+            out_indent(e);
+            PUT(e, "return (");
+            out_type(e, type, m->tok);
+            PUT(e, ")(");
+            emit_as(e, r, type);
+            PUT(e, ");\n");
+        }
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+    }
+    out_indent(e);
+    if (!gives_nil && !every_error)
+    {
+        emit_error_up(e, se);
+    }
+    PUT(e, "return (");
+    out_type(e, type, m->tok);
+    PUT(e, ")(");
+    put(e, m->aux & MATCH_PASS ? sv : "0"); // (every value taken above: nothing comes here)
+    PUT(e, ");\n");
+    e->indent = saved_indent;
+    out_indent(e);
+    PUT(e, "}");
+}
+
 #define FLAT_ARMS 64
+// Does what `id` is (a statement, a value, arms) run without calling a function of the program?
+static int calls_nothing(const Unit *u, NodeId id)
+{
+    const AstNode *n = NODE(u, id);
+    switch (n->kind)
+    {
+    case AST_BLOCK:
+        for (NodeId s = n->a; s; s = NEXT(u, s))
+        {
+            if (!calls_nothing(u, s))
+            {
+                return 0;
+            }
+        }
+        return 1;
+    case AST_RETURN:
+    case AST_DEFINE:
+        return !n->a || calls_nothing(u, n->a);
+    case AST_ASSIGN:
+        return calls_nothing(u, n->a) && calls_nothing(u, n->b);
+    case AST_FIELD_DECL:
+        return !(n->aux & FIELD_RUNTIME) && (!n->b || calls_nothing(u, n->b));
+    case AST_IF:
+    {
+        const AstNode *way = NODE(u, n->b);
+        return calls_nothing(u, n->a) && calls_nothing(u, way->a) && (!way->b || calls_nothing(u, way->b));
+    }
+    case AST_MATCH:
+        if (!arms_call_nothing_first(u, id))
+        {
+            return 0;
+        }
+        for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+        {
+            if (!calls_nothing(u, NODE(u, arm)->b))
+            {
+                return 0;
+            }
+        }
+        return 1;
+    default:
+        return !c_may_call(u, id);
+    }
+}
+
+// The same of what arms run before one is taken: the values they match and their patterns.
+static int arms_call_nothing_first(const Unit *u, NodeId id)
+{
+    const AstNode *n = NODE(u, id);
+    if (n->aux & MATCH_ERRORS)
+    {
+        return 0;
+    }
+    for (NodeId v = n->a; v; v = NEXT(u, v))
+    {
+        if (!calls_nothing(u, v))
+        {
+            return 0;
+        }
+    }
+    for (NodeId arm = n->b; arm; arm = NEXT(u, arm))
+    {
+        for (NodeId p = NODE(u, arm)->a; p; p = NEXT(u, p))
+        {
+            const AstNode *pn = NODE(u, p);
+            if ((pn->a && c_may_call(u, pn->a)) || (pn->b && c_may_call(u, pn->b)))
+            {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+// The stack check of e->fn can go here, before `id`, the first thing on its path that calls; or,
+// when `id` is arms and the last thing the function does, in each arm that calls. (Whether the
+// function has one is known at the end, keep_reached.) The text it covers goes on until
+// stack_check_close, or the function's end.
+static void stack_check_open(Emit *e, NodeId id, int last)
+{
+    if (last && NODE(e->u, id)->kind == AST_MATCH && arms_call_nothing_first(e->u, id))
+    {
+        e->check_arms = id;
+        return;
+    }
+    flush(e);
+    if (nstack_checks == stack_checks_cap)
+    {
+        stack_checks_cap = stack_checks_cap ? stack_checks_cap * 2 : 256;
+        stack_checks = realloc(stack_checks, stack_checks_cap * sizeof(StackCheck));
+        if (!stack_checks)
+        {
+            fprintf(stderr, "fatal: out of memory\n");
+            exit(2);
+        }
+    }
+    stack_checks[nstack_checks++] = (StackCheck){e->mem_len - e->piece_at, SIZE_MAX};
+}
+
+static void stack_check_close(Emit *e, size_t first)
+{
+    flush(e);
+    for (size_t k = first; k < nstack_checks; k++)
+    {
+        size_t end = e->mem_len - e->piece_at;
+        stack_checks[k].until = stack_checks[k].until < end ? stack_checks[k].until : end;
+    }
+}
+
 static void emit_match_as(Emit *e, NodeId id, int returned)
 {
+    int checks = e->check_arms == id; // each arm that calls checks the stack (stack_check_open)
+    e->check_arms = 0;
     if (NODE(e->u, id)->aux & MATCH_ERRORS)
     {
-        emit_error_match(e, id);
+        if (returned)
+        {
+            emit_error_returned(e, id);
+        }
+        else
+        {
+            emit_error_match(e, id);
+        }
         return;
     }
     Unit *u = e->u;
@@ -1732,6 +3177,16 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             types[ns] = u->types[v] == T_INT_LIT ? T_I64 : u->types[v]; // (as the checker matched it)
             snprintf(temps[ns], sizeof(temps[ns]), "m_s%u_%d", id, ns);
             subj[ns] = (Subject){0, 0, temps[ns]};
+            if (NODE(u, v)->kind == AST_HELD) // its name, for the value and the arms
+            {
+                NodeId held = NODE(u, v)->a;
+                out_type(e, u->types[held], m->tok);
+                PUT(e, " v_");
+                out_tok(e, NODE(u, v)->tok);
+                PUT(e, " = ");
+                emit_as(e, held, u->types[held]);
+                PUT(e, "; ");
+            }
             out_type(e, types[ns], m->tok);
             put(e, " ");
             put(e, temps[ns]);
@@ -1808,10 +3263,7 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             else if ((name = sema_arm_name(u, pat, types[k]))) // a value known when the program runs
             {
                 put(e, tests ? " && " : flat ? open_flat : "if (");
-                out_subject(e, subj[k]);
-                PUT(e, " == (");
-                emit_as(e, name, types[k]);
-                PUT(e, ")");
+                emit_name_equal(e, subj[k], types[k], name);
                 tests++;
             }
             else if ((name = sema_arm_cond(u, pat))) // a condition: the arm when it is true
@@ -1840,13 +3292,24 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
         NodeId r = a->b;
         int saved = e->indent;
         e->indent = 2;
+        size_t first_check = nstack_checks;
+        if (checks && !calls_nothing(u, r))
+        {
+            stack_check_open(e, r, 1);
+        }
         if ((!m->a || returned) && !c_statement(u, r) && ret != T_VOID) // on the parameters: the return
         {
             if (tail_call(e, r))
             {
                 emit_tail(e, r);
             }
-            else if (e->fn && sema_fn_fails(e->fn))
+            else if (returned_any(e, r, ret) && arms_tail(e, r, ret, 0))
+            {
+                out_indent(e); // arms in an arm: theirs return too (a call there is a tail call)
+                emit_match_as(e, r, 1);
+                PUT(e, "\n");
+            }
+            else if (e->fn && sema_fn_two(e->fn))
             {
                 out_indent(e);
                 emit_fail_return(e, r, ret);
@@ -1892,6 +3355,10 @@ static void emit_match_as(Emit *e, NodeId id, int returned)
             }
         }
         e->indent = saved;
+        if (checks)
+        {
+            stack_check_close(e, first_check);
+        }
         if (last && tests && (m->aux & MATCH_PASS) && m->a && !returned && type != T_VOID && type != T_NONE)
         {
             char line[64]; // a stage: the values no arm takes go on as its value (std.md §14)
@@ -1979,6 +3446,56 @@ static void emit_index(Emit *e, NodeId id)
     Unit *u = e->u;
     const AstNode *n = NODE(u, id);
     TypeId at = u->types[n->a];
+    if (n->aux & (INDEX_FROM | INDEX_TO)) // `xs[a..]`, `xs[..n]`: a slice over the same elements
+    {
+        char tmp[32], k[32];
+        snprintf(tmp, sizeof(tmp), "m_i%u", id);
+        snprintf(k, sizeof(k), "m_k%u", id);
+        PUT(e, "({ m_dyn ");
+        put(e, tmp);
+        PUT(e, " = ");
+        emit_as(e, n->a, u->types[id]);
+        PUT(e, "; uint64_t ");
+        put(e, k);
+        PUT(e, " = m_index((uint64_t)(");
+        emit_expr(e, n->b);
+        PUT(e, "), ");
+        put(e, tmp);
+        if (n->aux & INDEX_FROM) // a start may be the length; an end is an element's index
+        {
+            PUT(e, ".len + 1, ");
+        }
+        else
+        {
+            PUT(e, ".len, ");
+        }
+        out_place(e, n->tok, (n->aux & INDEX_FROM) ? "slice out of range (its start is past the end)"
+                                                   : "slice out of range (its end is past the end)");
+        PUT(e, "); ");
+        if (n->aux & INDEX_FROM)
+        {
+            PUT(e, "(m_dyn){(const uint8_t *)");
+            put(e, tmp);
+            PUT(e, ".ptr + ");
+            put(e, k);
+            PUT(e, " * sizeof(");
+            out_type(e, type_ref(u->types[id]), n->tok);
+            PUT(e, "), ");
+            put(e, tmp);
+            PUT(e, ".len - ");
+            put(e, k);
+            PUT(e, "}; })");
+        }
+        else
+        {
+            PUT(e, "(m_dyn){");
+            put(e, tmp);
+            PUT(e, ".ptr, ");
+            put(e, k);
+            PUT(e, " + 1}; })");
+        }
+        return;
+    }
     if (at == T_STR)
     {
         char tmp[32];
@@ -1996,6 +3513,27 @@ static void emit_index(Emit *e, NodeId id)
         PUT(e, ".len, ");
         out_place(e, n->tok, "index out of range (past the string's end)");
         PUT(e, ")]; })");
+        return;
+    }
+    if (type_is_slice(at)) // `xs[i]` of a `[..]T`: in its length, which the run knows
+    {
+        char tmp[32];
+        snprintf(tmp, sizeof(tmp), "m_i%u", id);
+        PUT(e, "(*({ m_dyn "); // (an lvalue: a slice that writes assigns through it)
+        put(e, tmp);
+        PUT(e, " = ");
+        emit_expr(e, n->a);
+        PUT(e, "; &((");
+        out_type(e, type_ref(at), n->tok);
+        PUT(e, " *)");
+        put(e, tmp);
+        PUT(e, ".ptr)[m_index((uint64_t)(");
+        emit_expr(e, n->b);
+        PUT(e, "), ");
+        put(e, tmp);
+        PUT(e, ".len, ");
+        out_place(e, n->tok, "index out of range (past the array's length)");
+        PUT(e, ")]; }))");
         return;
     }
     emit_expr(e, n->a);
@@ -2027,12 +3565,219 @@ static void emit_index(Emit *e, NodeId id)
     PUT(e, ")]");
 }
 
+
+// `q = q && ...` for each field of the structs st at the C places l and r, as statements: a
+// struct in it field by field, an array of numbers or bools by its bytes, one of structs in a loop
+// (its index named by depth). A field with no bytes is the same constant in both.
+static void emit_struct_equal(Emit *e, SymId st, const char *l, const char *r, const char *q, int depth)
+{
+    Unit *home = &cx.units[SYM(st)->unit];
+    for (NodeId m = NODE(home, SYM(st)->decl)->a; m; m = NEXT(home, m))
+    {
+        if (NODE(home, m)->kind != AST_FIELD_DECL || layout_member_gone(st, m))
+        {
+            continue;
+        }
+        const Token *f = TOK(home, NODE(home, m)->tok);
+        TypeId ft = sema_type_of(home, NODE(home, m)->a, st);
+        char fl[200], fr[200];
+        snprintf(fl, sizeof(fl), "%s.%.*s", l, (int)f->len, TSTART(f));
+        snprintf(fr, sizeof(fr), "%s.%.*s", r, (int)f->len, TSTART(f));
+        if (type_kind(ft) == T_STRUCT)
+        {
+            emit_struct_equal(e, type_ref(ft), fl, fr, q, depth);
+            continue;
+        }
+        char line[600];
+        if (type_kind(ft) != T_ARRAY)
+        {
+            snprintf(line, sizeof(line), "%s = %s && %s == %s; ", q, q, fl, fr);
+            put(e, line);
+            continue;
+        }
+        TypeId et = ft;
+        uint64_t count = 1;
+        while (type_kind(et) == T_ARRAY)
+        {
+            count *= type_len(et);
+            et = type_ref(et);
+        }
+        if (type_kind(et) != T_STRUCT) // numbers or bools: their bytes are their values
+        {
+            snprintf(line, sizeof(line),
+                     "%s = %s && m_dyn_eq((m_dyn){ (const uint8_t *)&%s, %lluu }, (m_dyn){ (const uint8_t *)&%s, "
+                     "%lluu }, %uu); ",
+                     q, q, fl, (unsigned long long)count, fr, (unsigned long long)count, type_layout(et).size);
+            put(e, line);
+            continue;
+        }
+        // structs: the elements in a loop (an array of arrays of them, as one run of elements)
+        char il[240], ir[240];
+        snprintf(line, sizeof(line), "for (uint64_t m_i%d = 0; %s && m_i%d < %lluu; m_i%d++) { ", depth, q, depth,
+                 (unsigned long long)count, depth);
+        put(e, line);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(il, sizeof(il), " *m_pl%d = (", depth);
+        put(e, il);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(il, sizeof(il), " *)&%s + m_i%d; ", fl, depth);
+        put(e, il);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(ir, sizeof(ir), " *m_pr%d = (", depth);
+        put(e, ir);
+        out_type(e, et, NODE(home, m)->tok);
+        snprintf(ir, sizeof(ir), " *)&%s + m_i%d; ", fr, depth);
+        put(e, ir);
+        snprintf(il, sizeof(il), "(*m_pl%d)", depth);
+        snprintf(ir, sizeof(ir), "(*m_pr%d)", depth);
+        emit_struct_equal(e, type_ref(et), il, ir, q, depth + 1);
+        PUT(e, "} ");
+    }
+}
+
+// `xs.len = n`, `xs.at = a` (R50): a word of the slice a field holds.
+static int slice_word(const Unit *u, NodeId place)
+{
+    return NODE(u, place)->kind == AST_SELECTOR && type_is_slice(u->types[NODE(u, place)->a]);
+}
+
+static void emit_slice_word(Emit *e, NodeId place)
+{
+    const AstNode *n = NODE(e->u, place);
+    PUT(e, "(");
+    emit_expr(e, n->a);
+    put(e, TOK(e->u, n->tok)->len == 2 ? ").ptr = (const void *)(uintptr_t)(" : ").len = (");
+}
+
+// `place = value` when it shows which runs first (study §1.3, R89): C leaves that open. The
+// place's address, with its limits checked, then the value, then the store. When the value can
+// move what the place is in (order_held), the place is found again before the store, from the
+// same indexes and the same reference, which wait in m_h<node>.
+static void emit_assign_in_order(Emit *e, NodeId id)
+{
+    Unit *u = e->u;
+    const AstNode *n = NODE(u, id);
+    TypeId to = u->types[n->a];
+    NodeId parts[ORDER_HELD];
+    uint32_t count = order_held(u, n->a, n->b, parts);
+    int word = slice_word(u, n->a);
+    const NodeId *held = e->held;
+    uint32_t nheld = e->nheld;
+    int known = e->held_known;
+    char name[32];
+    if (count > ORDER_HELD)
+    {
+        unsupported(e, NODE(u, n->a)->tok, "assigning to a place with this many indexes, from a call");
+        return;
+    }
+    PUT(e, "({ ");
+    for (uint32_t k = 0; k < count; k++)
+    {
+        TypeId t = u->types[parts[k]];
+        snprintf(name, sizeof(name), " m_h%u; ", (unsigned)parts[k]);
+        if (type_kind(t) == T_INT_LIT)
+        {
+            PUT(e, "uint64_t");
+        }
+        else
+        {
+            out_type(e, t, NODE(u, parts[k])->tok);
+        }
+        put(e, name);
+    }
+    e->held = parts;
+    e->nheld = count;
+    e->held_known = 0;
+    snprintf(name, sizeof(name), "m_a%u", (unsigned)id);
+    if (count)
+    {
+        PUT(e, "(void)&(");
+    }
+    else
+    {
+        PUT(e, "__auto_type ");
+        put(e, name);
+        PUT(e, " = &(");
+    }
+    emit_expr(e, word ? NODE(u, n->a)->a : n->a); // (a word of a slice: the slice)
+    PUT(e, "); ");
+    e->nheld = 0;
+    if (count)
+    {
+        out_type(e, to, n->tok);
+        put_c(e, ' ');
+        put(e, name);
+        PUT(e, " = ");
+        emit_as(e, n->b, to);
+        PUT(e, "; ");
+        e->nheld = count;
+        e->held_known = 1;
+        if (word)
+        {
+            emit_slice_word(e, n->a);
+            put(e, name);
+            PUT(e, ")");
+        }
+        else
+        {
+            emit_expr(e, n->a);
+            PUT(e, " = ");
+            put(e, name);
+        }
+    }
+    else
+    {
+        PUT(e, "(*");
+        put(e, name);
+        if (word)
+        {
+            put(e, TOK(u, NODE(u, n->a)->tok)->len == 2 ? ").ptr = (const void *)(uintptr_t)(" : ").len = (");
+        }
+        else
+        {
+            PUT(e, ") = (");
+        }
+        emit_as(e, n->b, to);
+        PUT(e, ")");
+    }
+    PUT(e, "; })");
+    e->held = held;
+    e->nheld = nheld;
+    e->held_known = known;
+}
+
 static void emit_expr(Emit *e, NodeId id)
 {
     Unit *u = e->u;
     const AstNode *n = NODE(u, id);
     const Token *t = TOK(u, n->tok);
     TypeId type = u->types[id];
+    if (id && (id == e->given[0] || id == e->given[1])) // computed before, in its order
+    {
+        char text[32];
+        snprintf(text, sizeof(text), "m_%c%u", id == e->given[0] ? 'l' : 'r', e->given_of);
+        put(e, text);
+        return;
+    }
+    for (uint32_t k = 0; k < e->nheld; k++)
+    {
+        if (id != e->held[k])
+        {
+            continue;
+        }
+        char text[32];
+        snprintf(text, sizeof(text), e->held_known ? "m_h%u" : "(m_h%u = ", (unsigned)id);
+        put(e, text);
+        if (!e->held_known)
+        {
+            uint32_t n_held = e->nheld;
+            e->nheld = 0;
+            emit_expr(e, id);
+            e->nheld = n_held;
+            PUT(e, ")");
+        }
+        return;
+    }
 
     switch (n->kind)
     {
@@ -2060,6 +3805,16 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, "u"); // C's own type for it, said out loud (no warning)
         }
         break;
+    case AST_HELD: // (its name was declared with the match: emit_match_as)
+        emit_expr(e, n->b);
+        break;
+    case AST_SIDE: // a union's side, as its word holds it
+    {
+        char num[24];
+        snprintf(num, sizeof(num), "%uull", (unsigned)n->aux);
+        put(e, num);
+        break;
+    }
     case AST_SITE:
     {
         char text[600];
@@ -2073,22 +3828,7 @@ static void emit_expr(Emit *e, NodeId id)
     }
     case AST_STRING_LIT:
         PUT(e, "M_STR(");
-        for (uint32_t i = 0; i < t->len; i++) // a Modal string may span lines; a C one may not
-        {
-            char ch = TSTART(t)[i];
-            if (ch == '\n')
-            {
-                PUT(e, "\\n");
-            }
-            else if (ch == '\r')
-            {
-                PUT(e, "\\r");
-            }
-            else
-            {
-                put_c(e, ch);
-            }
-        }
+        put_literal(e, t);
         PUT(e, ")");
         break;
     case AST_IDENT:
@@ -2106,6 +3846,15 @@ static void emit_expr(Emit *e, NodeId id)
         }
         else if (s && SYM(s)->kind == SYM_CONST && emit_unsized(e, id))
         {
+        }
+        else if (s && SYM(s)->kind == SYM_CONST && SYM(s)->unit != 0 && type == T_ERROR &&
+                 sema_comptime_value(s, &bound_v))
+        {
+            // an error of an imported file (`missing`, in std/file): its number, as the loop over
+            // imported files declares no global for it (unit 0, the program's, has g_<name>)
+            char num[32];
+            snprintf(num, sizeof(num), "%lluull", (unsigned long long)bound_v);
+            put(e, num);
         }
         else if (s && SYM(s)->kind == SYM_CONST)
         {
@@ -2138,8 +3887,10 @@ static void emit_expr(Emit *e, NodeId id)
         }
         else
         {
-            PUT(e, "v_");
+            int site = !build_fork_message() && site_word(e, id) == 2 && type == T_STR;
+            put(e, site ? "m_site_text(v_" : "v_");
             out_tok(e, n->tok);
+            put(e, site ? ")" : "");
         }
         break;
     }
@@ -2153,6 +3904,28 @@ static void emit_expr(Emit *e, NodeId id)
         // A field with no bytes (nothing reads it, or a constant) is not in the C struct, but a
         // value of it that does something (a call) still runs: inside the first initializer
         // there is, so the literal stays one (`&(T){ ... }` takes its address).
+        if (n->aux == 3 && !type_is_slice(u->types[id]) && type_kind(u->types[id]) != T_STRUCT)
+        {
+            PUT(e, "0"); // `{}` given to a number or a bool
+            break;
+        }
+        if (n->aux == 3) // `{}`: every field 0, or an empty slice
+        {
+            PUT(e, "((");
+            out_type(e, u->types[id], n->tok);
+            PUT(e, "){0})");
+            break;
+        }
+        if (n->aux && n->a && NEXT(u, n->a)) // a fork of two branches or more
+        {
+            emit_fields(e, id, 0);
+            break;
+        }
+        if (e->fn && fields_ordered(u, n))
+        {
+            emit_fields(e, id, 1);
+            break;
+        }
         PUT(e, "((");
         out_type(e, u->types[id], n->tok);
         PUT(e, "){");
@@ -2168,13 +3941,14 @@ static void emit_expr(Emit *e, NodeId id)
             any = 1;
             if (f)
             {
-                out_tok(e, NODE(u, f)->tok);
+                out_field(e, field); // (`bag{ &a[..2], cap: 4 }`: the nameless field's value too)
             }
             else
             {
                 PUT(e, "m_empty"); // every field is gone: C's one byte
             }
             PUT(e, " = ");
+            int gone_before = 0;
             if (pending)
             {
                 pending = 0;
@@ -2186,13 +3960,19 @@ static void emit_expr(Emit *e, NodeId id)
                         v->kind != AST_STRING_LIT && v->kind != AST_IDENT &&
                         !(v->kind == AST_UNARY_OP && NODE(u, v->a)->kind == AST_NUMBER_LIT))
                     {
+                        put(e, gone_before ? "" : "("); // (a comma of its own would end the initializer)
+                        gone_before = 1;
                         PUT(e, "(void)(");
                         emit_as(e, NODE(u, g)->a, sema_value_type(&cx.units[SYM(gone)->unit], gone));
                         PUT(e, "), ");
                     }
                 }
             }
-            if (f)
+            if (f && is_array_type(sema_value_type(&cx.units[SYM(field)->unit], field)))
+            {
+                emit_arr_value(e, NODE(u, f)->a, sema_value_type(&cx.units[SYM(field)->unit], field));
+            }
+            else if (f)
             {
                 emit_as(e, NODE(u, f)->a, sema_value_type(&cx.units[SYM(field)->unit], field));
             }
@@ -2200,6 +3980,7 @@ static void emit_expr(Emit *e, NodeId id)
             {
                 PUT(e, "0");
             }
+            put(e, gone_before ? ")" : "");
             if (!f)
             {
                 break;
@@ -2212,6 +3993,11 @@ static void emit_expr(Emit *e, NodeId id)
         if (t->kind == TOK_AMP && is_self_ident(u, n->a))
         {
             PUT(e, "self"); // &self: the reference itself
+            break;
+        }
+        if (t->kind == TOK_AMP && type_is_slice(u->types[n->a])) // `&x[1..]`: the same address and length
+        {
+            emit_expr(e, n->a);
             break;
         }
         if (t->kind == TOK_AMP && type_kind(u->types[n->a]) == T_ARRAY) // &a: its first element's address
@@ -2233,13 +4019,109 @@ static void emit_expr(Emit *e, NodeId id)
             break;
         }
         put_c(e, '(');
-        put_c(e, *TSTART(t));
-        emit_expr(e, n->a);
+        put_c(e, t->kind == TOK_AMP ? '&' : *TSTART(t)); // (a `&` the checker made has no text: amp_tok)
+        if (t->kind == TOK_AMP)
+        {
+            emit_held(e, n->a);
+        }
+        else
+        {
+            emit_expr(e, n->a);
+        }
         PUT(e, ")");
         break;
     case AST_BIN_OP:
+        // C leaves the order of two operands to its compiler, and when each can stop the program
+        // the message says which did first: the left one, as the source reads (EVAL-01).
+        if (e->fn && t->kind != TOK_AND && t->kind != TOK_OR && operands_ordered(u, n) && id != e->given_of)
+        {
+            char text[48];
+            NodeId saved[2] = {e->given[0], e->given[1]};
+            unsigned saved_of = e->given_of;
+            PUT(e, "({ ");
+            for (int k = 0; k < 2; k++)
+            {
+                snprintf(text, sizeof(text), "__auto_type m_%c%u = ", "lr"[k], (unsigned)id);
+                put(e, text);
+                emit_expr(e, k ? n->b : n->a);
+                PUT(e, "; ");
+            }
+            e->given[0] = n->a;
+            e->given[1] = n->b;
+            e->given_of = id;
+            emit_expr(e, id);
+            e->given[0] = saved[0];
+            e->given[1] = saved[1];
+            e->given_of = saved_of;
+            PUT(e, "; })");
+            break;
+        }
     {
         const char *op = t->kind == TOK_AND ? "&&" : t->kind == TOK_OR ? "||" : NULL;
+        TypeId va = type_kind(u->types[n->a]) == T_PTR ? type_ref(u->types[n->a]) : u->types[n->a];
+        TypeId vb = type_kind(u->types[n->b]) == T_PTR ? type_ref(u->types[n->b]) : u->types[n->b];
+        if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) &&
+            (type_is_slice(u->types[n->a]) || type_is_slice(u->types[n->b]) ||
+             (type_kind(va) == T_ARRAY && type_kind(vb) == T_ARRAY &&
+              !(type_kind(u->types[n->a]) == T_PTR && type_kind(u->types[n->b]) == T_PTR))))
+        {
+            // two views: equal lengths and bytes (the checker took only elements that are their bytes)
+            TypeId dyn = type_make(T_DYN, type_ref(type_is_slice(va) || type_kind(va) == T_ARRAY ? va : vb));
+            char size[40];
+            snprintf(size, sizeof(size), ", %uu))", type_layout(type_ref(dyn)).size);
+            if (e->fn && order_shows(order_effects(u, n->a), order_effects(u, n->b)))
+            {
+                char one[64];
+                put(e, t->kind == TOK_NEQ ? "(!({ " : "(({ ");
+                for (int j = 0; j < 2; j++)
+                {
+                    snprintf(one, sizeof(one), "m_dyn m_%c%u = ", "lr"[j], (unsigned)id);
+                    put(e, one);
+                    emit_as(e, j ? n->b : n->a, dyn);
+                    PUT(e, "; ");
+                }
+                snprintf(one, sizeof(one), "m_dyn_eq(m_l%u, m_r%u", (unsigned)id, (unsigned)id);
+                put(e, one);
+                size[strlen(size) - 1] = 0;
+                put(e, size);
+                PUT(e, "; }))");
+                break;
+            }
+            put(e, t->kind == TOK_NEQ ? "(!m_dyn_eq(" : "(m_dyn_eq(");
+            emit_as(e, n->a, dyn);
+            PUT(e, ", ");
+            emit_as(e, n->b, dyn);
+            put(e, size);
+            break;
+        }
+        if ((t->kind == TOK_CMP || t->kind == TOK_NEQ) && type_kind(u->types[n->a]) == T_STRUCT &&
+            type_kind(u->types[n->b]) == T_STRUCT)
+        {
+            // two structs, field by field (the checker took only numbers, bools, structs and arrays)
+            char l[48], r[48], q[48];
+            snprintf(l, sizeof(l), "m_el%u", (unsigned)id);
+            snprintf(r, sizeof(r), "m_er%u", (unsigned)id);
+            snprintf(q, sizeof(q), "m_eq%u", (unsigned)id);
+            put(e, t->kind == TOK_NEQ ? "(!({ " : "(({ ");
+            out_type(e, u->types[n->a], n->tok);
+            put_c(e, ' ');
+            put(e, l);
+            PUT(e, " = ");
+            emit_as(e, n->a, u->types[n->a]);
+            PUT(e, "; ");
+            out_type(e, u->types[n->a], n->tok);
+            put_c(e, ' ');
+            put(e, r);
+            PUT(e, " = ");
+            emit_as(e, n->b, u->types[n->a]);
+            PUT(e, "; bool ");
+            put(e, q);
+            PUT(e, " = 1; ");
+            emit_struct_equal(e, type_ref(u->types[n->a]), l, r, q, 0);
+            put(e, q);
+            PUT(e, "; }))");
+            break;
+        }
         if (u->types[n->a] == T_STR || u->types[n->b] == T_STR)
         {
             unsupported(e, n->tok, "an operator on strings");
@@ -2259,6 +4141,29 @@ static void emit_expr(Emit *e, NodeId id)
             PUT(e, ") ");
             put_n(e, TSTART(t), t->len);
             PUT(e, " (uint64_t)(");
+            emit_expr(e, n->b);
+            PUT(e, ")))");
+            break;
+        }
+        TypeId ta = u->types[n->a], tb = u->types[n->b];
+        int cmp = t->kind == TOK_CMP || t->kind == TOK_NEQ || t->kind == TOK_LT || t->kind == TOK_GT ||
+                  t->kind == TOK_LE || t->kind == TOK_GE;
+        if (cmp && ta != tb && ta >= T_U8 && ta <= T_INT && tb >= T_U8 && tb <= T_INT)
+        {
+            emit_mixed_compare(e, id);
+            break;
+        }
+        if (t->kind == TOK_SLASH && type >= T_U8 && type <= T_INT && known_divisor(e, n->b))
+        {
+            PUT(e, "((");
+            out_type(e, type, n->tok);
+            PUT(e, ")((");
+            out_type(e, type, n->tok);
+            PUT(e, ")(");
+            emit_expr(e, n->a);
+            PUT(e, ") / (");
+            out_type(e, type, n->tok);
+            PUT(e, ")(");
             emit_expr(e, n->b);
             PUT(e, ")))");
             break;
@@ -2317,11 +4222,19 @@ static void emit_expr(Emit *e, NodeId id)
     case AST_SELECTOR:
     {
         SymId member = u->refs[id];
-        if (u->types[n->a] == T_STR && TOK(u, n->tok)->len == 3 && memcmp(TSTART(TOK(u, n->tok)), "len", 3) == 0)
+        if ((u->types[n->a] == T_STR || type_is_slice(u->types[n->a])) && TOK(u, n->tok)->len == 3 &&
+            memcmp(TSTART(TOK(u, n->tok)), "len", 3) == 0)
         {
             PUT(e, "((uint64_t)("); // `s.len`
             emit_expr(e, n->a);
             PUT(e, ").len)");
+            break;
+        }
+        if (type_is_slice(u->types[n->a]) && TOK(u, n->tok)->len == 2 && !memcmp(TSTART(TOK(u, n->tok)), "at", 2))
+        {
+            PUT(e, "((uint64_t)(uintptr_t)("); // `xs.at`: the address
+            emit_expr(e, n->a);
+            PUT(e, ").ptr)");
             break;
         }
         if (member && SYM(member)->kind == SYM_CONST && emit_unsized(e, id))
@@ -2376,7 +4289,11 @@ static void emit_expr(Emit *e, NodeId id)
             emit_expr(e, n->a);
             put(e, type_kind(u->types[n->a]) == T_PTR ? ")->" : ").");
         }
-        out_tok(e, n->tok);
+        out_field(e, member);
+        if (is_array_type(u->types[id]))
+        {
+            PUT(e, ".a"); // an array field: the array in its struct (emit_struct)
+        }
         break;
     }
     case AST_CALL:
@@ -2392,14 +4309,36 @@ static void emit_expr(Emit *e, NodeId id)
         }
         break;
     case AST_ASSIGN:
+    {
+        int shows = e->fn && type_kind(u->types[n->a]) != T_ARRAY &&
+                    order_shows(order_place_effects(u, n->a), order_effects(u, n->b));
         if (NODE(u, n->a)->kind == AST_SELECTOR && u->refs[n->a] && SYM(u->refs[n->a])->kind == SYM_FIELD &&
             layout_field_use(u->refs[n->a], NULL) != FIELD_KEPT)
         {
-            PUT(e, "(void)("); // a field with no bytes: the value is computed, and goes nowhere
+            // a field with no bytes: what it is in is found and the value computed, and it goes nowhere
+            PUT(e, "((void)(");
+            if (order_place_effects(u, n->a) & (ORDER_CALLS | ORDER_STOPS))
+            {
+                emit_expr(e, NODE(u, n->a)->a);
+                PUT(e, "), (void)(");
+            }
             emit_as(e, n->b, u->types[n->a]);
+            PUT(e, "))");
+            break;
+        }
+        if (shows)
+        {
+            emit_assign_in_order(e, id);
+            break;
+        }
+        if (slice_word(u, n->a))
+        {
+            emit_slice_word(e, n->a);
+            emit_as(e, n->b, T_U64);
             PUT(e, ")");
             break;
         }
+    }
         emit_expr(e, n->a);
         PUT(e, " = ");
         emit_as(e, n->b, u->types[n->a]);
@@ -2474,14 +4413,15 @@ static int tail_call(Emit *e, NodeId id)
     Unit *u = e->u;
     const AstNode *n = NODE(u, id);
     SymId caller = e->fn;
-    if (n->kind != AST_CALL || !caller || (n->flags & AST_F_SINK) || sema_primitive(u, id))
+    if (n->kind != AST_CALL || !caller || (n->flags & AST_F_SINK) || sema_primitive(u, id) ||
+        (SYM(caller)->flags & SYM_F_LOCAL_HEAP)) // (a `[n]T` local's memory outlives the callee)
     {
         return 0;
     }
     const AstNode *callee_node = NODE(u, n->a);
     SymId fn = u->refs[id];
     uint64_t size;
-    if (sema_fn_fails(fn) || sema_fn_fails(caller))
+    if (sema_fn_two(fn) || sema_fn_two(caller))
     {
         return 0; // a result with its error: a struct, not the scalar musttail takes here
     }
@@ -2490,10 +4430,10 @@ static int tail_call(Emit *e, NodeId id)
     {
         return 0; // a literal's captures are parameters the other does not have
     }
-    SymId given[16];
     for (int side = 0; side < 2; side++)
     {
-        uint32_t ng = sema_spec_functions(side ? caller : fn, given, 16);
+        const SymId *given;
+        uint32_t ng = sema_spec_functions(side ? caller : fn, &given);
         for (uint32_t g = 0; g < ng; g++)
         {
             if (sema_captures(given[g], caps, 1))
@@ -2552,7 +4492,7 @@ static int tail_call(Emit *e, NodeId id)
 static void emit_tail(Emit *e, NodeId call)
 {
     out_indent(e);
-    PUT(e, "M_TAIL ");
+    e->musttail = 1;
     e->dest = returns_array(e->fn) ? "m_ret" : NULL; // an array: m_ret passed on
     emit_call(e, call);
     PUT(e, ";\n");
@@ -2575,7 +4515,7 @@ static void emit_array_return(Emit *e, NodeId v, TypeId ret)
     {
         if (tail_call(e, v))
         {
-            PUT(e, "M_TAIL ");
+            e->musttail = 1;
             e->dest = "m_ret";
             emit_call(e, v);
             PUT(e, ";\n");
@@ -2673,6 +4613,96 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
 
     switch (n->kind)
     {
+    case AST_FOR: // (study, I1; sema's check_for says what it means)
+    {
+        const AstNode *h = NODE(u, n->a);
+        const AstNode *w = NODE(u, h->a);
+        TypeId t = u->types[n->a];
+        char hi[32], lo[32];
+        snprintf(hi, sizeof(hi), "m_hi%u", (unsigned)id);
+        snprintf(lo, sizeof(lo), "m_lo%u", (unsigned)id);
+        uint32_t index_tok = !h->b || n->aux == 2 ? n->tok + 1 : n->tok; // `for`: a name no program writes
+        out_indent(e);
+        PUT(e, "{\n");
+        e->indent++;
+        out_indent(e);
+        if (!h->b) // lo..hi, both included: out after hi, before the index could wrap
+        {
+            out_type(e, t, n->tok);
+            put(e, " ");
+            put(e, lo);
+            PUT(e, " = ");
+            emit_as(e, w->a, t);
+            PUT(e, ", ");
+            put(e, hi);
+            PUT(e, " = ");
+            emit_as(e, w->b, t);
+            PUT(e, ";\n");
+            out_indent(e);
+            PUT(e, "if (");
+            put(e, lo);
+            PUT(e, " <= ");
+            put(e, hi);
+            PUT(e, ") for (");
+            out_type(e, t, n->tok);
+            PUT(e, " v_");
+            out_tok(e, index_tok);
+            PUT(e, " = ");
+            put(e, lo);
+            PUT(e, ";; v_");
+            out_tok(e, index_tok);
+            PUT(e, "++) {\n");
+            e->indent++;
+            emit_stmt(e, n->b, ret);
+            out_indent(e);
+            PUT(e, "if (v_");
+            out_tok(e, index_tok);
+            PUT(e, " == ");
+            put(e, hi);
+            PUT(e, ") break;\n");
+        }
+        else
+        {
+            TypeId at = u->types[h->a];
+            at = type_kind(at) == T_PTR ? type_ref(at) : at;
+            PUT(e, "uint64_t ");
+            put(e, hi);
+            PUT(e, " = ");
+            if (at == T_STR || type_is_slice(at))
+            {
+                PUT(e, "(");
+                emit_expr(e, h->a);
+                PUT(e, ").len");
+            }
+            else
+            {
+                char k[32];
+                snprintf(k, sizeof(k), "%lluull", (unsigned long long)type_len(at));
+                put(e, k);
+            }
+            PUT(e, ";\n");
+            out_indent(e);
+            PUT(e, "for (uint64_t v_");
+            out_tok(e, index_tok);
+            PUT(e, " = 0; v_");
+            out_tok(e, index_tok);
+            PUT(e, " < ");
+            put(e, hi);
+            PUT(e, "; v_");
+            out_tok(e, index_tok);
+            PUT(e, "++) {\n");
+            e->indent++;
+            emit_stmt(e, h->b, ret); // `x := xs[i]`
+            emit_stmt(e, n->b, ret);
+        }
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+        e->indent--;
+        out_indent(e);
+        PUT(e, "}\n");
+        return;
+    }
     case AST_BLOCK:
         out_indent(e);
         PUT(e, "{\n");
@@ -2859,6 +4889,41 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
         PUT(e, ";\n");
         return;
     case AST_FIELD_DECL: // a local with its type: its value converted to it, or zero
+        if (n->aux & FIELD_RUNTIME)
+        {
+            // `[n]u8 buf` (R58): local_take's zeroed bytes, given back by m__heap_give when the
+            // block is left by any path (C's cleanup, after a return's value is computed)
+            uint32_t size = type_layout(type_ref(u->types[id])).size;
+            heap_used = 1;
+            out_indent(e);
+            PUT(e, "void m__heap_give(uint64_t (*)[2]);\n");
+            out_indent(e);
+            PUT(e, "uint64_t m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[2] __attribute__((cleanup(m__heap_give))) = {0, (uint64_t)(");
+            emit_as(e, NODE(u, n->a)->b, T_U64);
+            char num[48];
+            snprintf(num, sizeof(num), ") * %uull};\n", size);
+            put(e, num);
+            out_indent(e);
+            PUT(e, "m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[0] = ");
+            out_fn_name(e, sema_local_heap(0));
+            PUT(e, "(m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[1]);\n");
+            out_indent(e);
+            PUT(e, "m_dyn v_");
+            out_tok(e, n->tok);
+            PUT(e, " = {(const void *)(uintptr_t)m_heap_");
+            out_tok(e, n->tok);
+            PUT(e, "[0], m_heap_");
+            out_tok(e, n->tok);
+            snprintf(num, sizeof(num), "[1] / %uull};\n", size);
+            put(e, num);
+            return;
+        }
         if (type_kind(u->types[id]) == T_ARRAY) // its elements start at zero, or are init's
         {
             emit_array_local(e, id, u->types[id], n->b);
@@ -2880,7 +4945,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
         PUT(e, ";\n");
         return;
     case AST_RETURN:
-        if (e->fn && sema_fn_fails(e->fn))
+        if (e->fn && sema_fn_two(e->fn))
         {
             out_indent(e);
             emit_fail_return(e, n->a, ret);
@@ -2907,8 +4972,7 @@ static void emit_stmt(Emit *e, NodeId id, TypeId ret)
             emit_tail(e, n->a);
             return;
         }
-        if (n->a && NODE(u, n->a)->kind == AST_MATCH && NODE(u, n->a)->a && ret != T_VOID &&
-            type_kind(ret) != T_STRUCT)
+        if (n->a && (returned_match(e, n->a, ret) || (returned_error(e, n->a, ret) && arms_tail(e, n->a, ret, 0))))
         {
             out_indent(e);
             emit_match_as(e, n->a, 1);
@@ -2972,9 +5036,9 @@ static void emit_signature(Emit *e, SymId fn)
     int first = 1;
 
     PUT(e, "static ");
-    if (sema_fn_fails(fn))
+    if (sema_fn_two(fn))
     {
-        out_res_name(e, sema_fn_ret(u, fn)); // the value and its error
+        out_res_name(e, sema_fn_ret(u, fn)); // the value and its error (or its side)
     }
     else if (is_array_type(sema_fn_ret(u, fn)))
     {
@@ -3027,8 +5091,8 @@ static void emit_signature(Emit *e, SymId fn)
         out_param_name(e, p, index);
         first = 0;
     }
-    Capture caps[64]; // a literal's captures: parameters after its own, named as the locals they are
-    uint32_t nc = sema_captures(fn, caps, 64);
+    uint32_t nc; // a literal's captures: parameters after its own, named as the locals they are
+    Capture *caps = sema_captures_all(fn, &nc);
     for (uint32_t i = 0; i < nc; i++)
     {
         put(e, first ? "" : ", ");
@@ -3038,20 +5102,23 @@ static void emit_signature(Emit *e, SymId fn)
         put_n(e, nm->start, nm->len);
         first = 0;
     }
-    SymId given[16]; // a specialization made for literals that read their callers' locals: those too
-    uint32_t ng = sema_spec_functions(fn, given, 16);
+    free(caps);
+    const SymId *given; // a specialization made for literals that read their callers' locals: those too
+    uint32_t ng = sema_spec_functions(fn, &given);
     for (uint32_t g = 0; g < ng; g++)
     {
-        uint32_t gc = sema_captures(given[g], caps, 64);
+        uint32_t gc;
+        Capture *gcaps = sema_captures_all(given[g], &gc);
         for (uint32_t i = 0; i < gc; i++)
         {
             put(e, first ? "" : ", ");
-            out_type(e, caps[i].type, 0);
-            const Name *nm = name_at(sema_capture_name(given[g], caps[i].name));
+            out_type(e, gcaps[i].type, 0);
+            const Name *nm = name_at(sema_capture_name(given[g], gcaps[i].name));
             PUT(e, " v_");
             put_n(e, nm->start, nm->len);
             first = 0;
         }
+        free(gcaps);
     }
     put(e, first ? "void)" : ")");
 }
@@ -3091,12 +5158,16 @@ static void emit_clause_test(Emit *e, SymId fn, TypeId ret)
         PUT(e, "return;\n    }\n");
         return;
     }
-    int tail = scalar_type(ret) && !SYM(fn)->owner; // the same prototype: a tail call
+    int into = returns_array(fn); // an array result: the next clause writes it in m_ret too
+    // The same prototype: a tail call. An immutable array or reference is passed on as it came
+    // (it points below this frame); a mutable array is this frame's copy.
+    int tail = (scalar_type(ret) || into) && !SYM(fn)->owner;
     for (NodeId p = sema_fn_params(u, fn); p && tail; p = NEXT(u, p))
     {
-        tail = scalar_type(sema_param_type(u, fn, p));
+        TypeId pt = sema_param_type(u, fn, p);
+        tail = scalar_type(pt) || ((type_kind(pt) == T_ARRAY || type_kind(pt) == T_PTR) &&
+                                   !(NODE(u, p)->flags & AST_F_MUT));
     }
-    int into = returns_array(fn); // an array result: the next clause writes it in m_ret too
     put(e, tail ? "M_TAIL " : ret == T_VOID || into ? "" : "return ");
     out_fn_name(e, next);
     PUT(e, "(");
@@ -3132,6 +5203,8 @@ static void emit_function(Emit *e, SymId fn)
     PUT(e, "\n{\n");
     e->indent = 1;
     e->fn = fn;
+    order_boxes = 0;
+    walk_ast_iterative(u, fn_body(u, (NodeId)(n - u->nodes.data)), box_visit, NULL);
     if (SYM(fn)->owner)
     {
         PUT(e, "    (void)self;\n");
@@ -3157,16 +5230,33 @@ static void emit_function(Emit *e, SymId fn)
         PUT(e, "__in[m_k];\n");
     }
     emit_clause_test(e, fn, ret);
+    e->check_arms = 0;
     if (n->flags & AST_F_ONELINE)
     {
         NodeId body = fn_body(u, (NodeId)(n - u->nodes.data));
-        if (is_array_type(ret) && !sema_fn_fails(fn))
+        if (!calls_nothing(u, body))
+        {
+            stack_check_open(e, body, 1);
+        }
+        if (is_array_type(ret) && !sema_fn_two(fn))
         {
             emit_array_return(e, body, ret);
         }
         else if (tail_call(e, body))
         {
             emit_tail(e, body);
+        }
+        else if (returned_any(e, body, ret) && arms_tail(e, body, ret, 0))
+        {
+            out_indent(e); // `: if k { 0: acc, _: f(k - 1, ...) }`: each arm returns, a call a tail call
+            emit_match_as(e, body, 1);
+            PUT(e, "\n");
+        }
+        else if (ret == T_VOID && NODE(u, body)->kind == AST_MATCH)
+        {
+            e->tail = 1; // arms of a void function: each arm's last act is the function's
+            emit_stmt(e, body, ret);
+            e->tail = 0;
         }
         else
         {
@@ -3179,8 +5269,14 @@ static void emit_function(Emit *e, SymId fn)
     else
     {
         e->result = result_local(u, fn, fn_body(u, (NodeId)(n - u->nodes.data)));
+        int checked = 0;
         for (NodeId s = NODE(u, fn_body(u, (NodeId)(n - u->nodes.data)))->a; s; s = NEXT(u, s))
         {
+            if (!checked && !calls_nothing(u, s))
+            {
+                checked = 1;
+                stack_check_open(e, s, !NEXT(u, s));
+            }
             // A void function's last statement, a call of the same prototype: a tail call too.
             if (!NEXT(u, s) && ret == T_VOID && tail_call(e, s))
             {
@@ -3309,6 +5405,18 @@ static int emittable(Emit *e, SymId fn, int report)
     return 1;
 }
 
+// The field symbol a field declaration of struct st declares (an accessor may share its name).
+static SymId field_of_decl(const Unit *u, SymId st, NodeId m)
+{
+    const Token *field = TOK(u, NODE(u, m)->tok);
+    SymId s = scope_find(scope_at(SYM(st)->scope_ref), TSTART(field), field->len);
+    while (s && SYM(s)->kind != SYM_FIELD)
+    {
+        s = SYM(s)->next;
+    }
+    return s;
+}
+
 static void emit_struct(Emit *e, NodeId decl)
 {
     Unit *u = e->u;
@@ -3319,6 +5427,19 @@ static void emit_struct(Emit *e, NodeId decl)
     int block = self && sema_is_register_block(self);
     uint32_t pos = 0;
 
+    for (NodeId m = n->a; m && self; m = NEXT(u, m)) // an array field is a struct `m_arr_t` (C has no
+    {                                                // array values): declared first
+        if (NODE(u, m)->kind != AST_FIELD_DECL || layout_member_gone(self, m))
+        {
+            continue;
+        }
+        SymId f = field_of_decl(u, self, m);
+        TypeId ft = f ? sema_value_type(u, f) : T_NONE;
+        if (is_array_type(ft))
+        {
+            emit_arr_type(e, ft);
+        }
+    }
     PUT(e, "struct ");
     out_struct_name(e, self);
     PUT(e, "\n{\n");
@@ -3376,9 +5497,23 @@ static void emit_struct(Emit *e, NodeId decl)
             pos = at + type_layout(sema_value_type(u, s)).size;
         }
         put(e, block ? "    volatile " : "    ");
-        out_type(e, s ? sema_value_type(u, s) : T_NONE, member->tok);
+        if (s && is_array_type(sema_value_type(u, s)))
+        {
+            out_arr_name(e, sema_value_type(u, s));
+        }
+        else
+        {
+            out_type(e, s ? sema_value_type(u, s) : T_NONE, member->tok);
+        }
         put_c(e, ' ');
-        put_n(e, TSTART(field), field->len);
+        if (s)
+        {
+            out_field(e, s);
+        }
+        else
+        {
+            put_n(e, TSTART(field), field->len);
+        }
         PUT(e, ";\n");
         fields++;
         has_str |= s && (sema_value_type(u, s) == T_STR || type_kind(sema_value_type(u, s)) == T_STRUCT);
@@ -3408,23 +5543,19 @@ static void emit_struct(Emit *e, NodeId decl)
             continue;
         }
         char check[96];
-        PUT(e, "typedef char ");
-        out_struct_name(e, self);
-        PUT(e, "_layout_");
-        put_n(e, TSTART(field), field->len);
-        PUT(e, "[offsetof(struct ");
+        snprintf(check, sizeof(check), "typedef char m_layout_%u_%u[offsetof(struct ", (unsigned)self, (unsigned)s);
+        put(e, check);
         out_struct_name(e, self);
         PUT(e, ", ");
-        put_n(e, TSTART(field), field->len);
+        out_field(e, s);
         snprintf(check, sizeof(check), ") == %u ? 1 : -1];\n", field_offset_of(s));
         put(e, check);
     }
     if (self && !has_str)
     {
         char check[64];
-        PUT(e, "typedef char ");
-        out_struct_name(e, self);
-        PUT(e, "_size[sizeof(struct ");
+        snprintf(check, sizeof(check), "typedef char m_size_%u[sizeof(struct ", (unsigned)self);
+        put(e, check);
         out_struct_name(e, self);
         snprintf(check, sizeof(check), ") == %u ? 1 : -1];\n", type_layout(type_make(T_STRUCT, self)).size);
         put(e, check);
@@ -3467,6 +5598,10 @@ static void emit_struct_after_fields(Emit *e, SymId st, uint8_t *defined)
             f = SYM(f)->next;
         }
         TypeId t = f ? sema_value_type(home, f) : T_NONE;
+        while (type_kind(t) == T_ARRAY)
+        {
+            t = type_ref(t); // `[4]point ps`: point first
+        }
         if (f && type_kind(t) == T_STRUCT)
         {
             emit_struct_after_fields(e, type_ref(t), defined);
@@ -3485,13 +5620,41 @@ static const char *const prelude =
     "#include <unistd.h>\n" // write: the only system interface the program uses (docs/std.md §1)
     "#include <setjmp.h>\n" // a boundary (`n, e := f()`, guards.md §5): a panic below comes back to it
     "\n"
-    "typedef struct\n"
+    "typedef struct\n" // `[..]T`: a length only the run knows; a []u8 is one, [..]u8
     "{\n"
     "    const uint8_t *ptr;\n"
-    "    size_t len;\n"
-    "} m_str;\n"
+    "    uint64_t len;\n"
+    "} m_dyn;\n"
+    "typedef m_dyn m_str;\n"
     "\n"
     "#define M_STR(s) ((m_str){(const uint8_t *)(s), sizeof(s) - 1})\n"
+    "#if defined(__GNUC__) || defined(__clang__)\n"
+    "#define M_UNUSED __attribute__((unused))\n"
+    "#else\n"
+    "#define M_UNUSED\n"
+    "#endif\n"
+    "#define M_RT static inline M_UNUSED\n"
+    // std.sys.call: a Linux system call, made here (no C library function is called for it).
+    "#if defined(__linux__) && defined(__x86_64__)\n"
+    "M_RT int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)\n"
+    "{\n"
+    "    register uint64_t r10 __asm__(\"r10\") = d, r8 __asm__(\"r8\") = e, r9 __asm__(\"r9\") = f;\n"
+    "    uint64_t r;\n"
+    "    __asm__ volatile(\"syscall\" : \"=a\"(r) : \"a\"(n), \"D\"(a), \"S\"(b), \"d\"(c), \"r\"(r10), \"r\"(r8), \"r\"(r9)\n"
+    "                     : \"rcx\", \"r11\", \"memory\");\n"
+    "    return (int64_t)r;\n"
+    "}\n"
+    "#elif defined(__linux__) && defined(__aarch64__)\n"
+    "M_RT int64_t m_sys(uint64_t n, uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)\n"
+    "{\n"
+    "    register uint64_t x8 __asm__(\"x8\") = n, x0 __asm__(\"x0\") = a, x1 __asm__(\"x1\") = b, x2 __asm__(\"x2\") = c;\n"
+    "    register uint64_t x3 __asm__(\"x3\") = d, x4 __asm__(\"x4\") = e, x5 __asm__(\"x5\") = f;\n"
+    "    __asm__ volatile(\"svc #0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2), \"r\"(x3), \"r\"(x4), \"r\"(x5) : \"memory\");\n"
+    "    return (int64_t)x0;\n"
+    "}\n"
+    "#else\n"
+    "#define m_sys(...) m_sys_is_a_linux_system_call_and_this_is_not_linux\n"
+    "#endif\n"
     // A tail call (`return f(...)` of the same prototype): Modal's loops are recursion.
     "#if defined(__has_attribute)\n"
     "#if __has_attribute(musttail)\n"
@@ -3501,12 +5664,6 @@ static const char *const prelude =
     "#ifndef M_TAIL\n"
     "#define M_TAIL return\n"
     "#endif\n"
-    "#if defined(__GNUC__) || defined(__clang__)\n"
-    "#define M_RT static inline __attribute__((unused))\n"
-    "#else\n"
-    "#define M_RT static inline\n"
-    "#endif\n"
-    "\n"
     // The program's output: a buffer written with write(2) when full and at the end, as the
     // native runtime does. No stdio: the C backend's programs use only write and exit. (mrt_:
     // no Modal name becomes it, so a program's own `out` or `put` cannot clash.)
@@ -3522,24 +5679,117 @@ static const char *const prelude =
     "    mrt_len += n;\n"
     "}\n"
     "M_RT void m_write_str(m_str s) { mrt_put(s.ptr, s.len); }\n"
+    // `a == b` of two views: equal lengths, then equal bytes (size: an element's)
+    "M_RT bool m_dyn_eq(m_dyn a, m_dyn b, uint64_t size) {\n"
+    "    uint64_t i = 0, n = a.len * size;\n"
+    "    if (a.len != b.len) return false;\n"
+    "#if defined(__GNUC__) || defined(__clang__)\n" // 8 bytes at a time (a load, not a call)
+    "    for (uint64_t x, y; i + 8 <= n; i += 8) {\n"
+    "        __builtin_memcpy(&x, a.ptr + i, 8); __builtin_memcpy(&y, b.ptr + i, 8);\n"
+    "        if (x != y) return false;\n"
+    "    }\n"
+    "#endif\n"
+    "    for (; i < n; i++) if (a.ptr[i] != b.ptr[i]) return false;\n"
+    "    return true;\n"
+    "}\n"
     // A trap: the output so far, then the place, then status 1 (as the native backends do).
     // A panic (k: its number) goes back to the boundary there is; else the program stops.
-    "static jmp_buf *m_jb; static uint64_t m_panic;\n"
+    "static jmp_buf *m_jb; static uint64_t m_panic M_UNUSED;\n"
+    // A fork whose branches can fail (emit_fork). state: 0, no branch failed; 1, a panic (k, and its
+    // message); 2, a declared error. A panic that comes back to its jb is kept, the first only. No
+    // panic skips a fork, so m_fk is the one whose jb waits, whenever a fork's does.
+    "typedef struct m_fork {\n"
+    "    jmp_buf jb; jmp_buf *above; struct m_fork *outer; volatile int at; int state;\n"
+    "    uint64_t err, k;\n"
+    "#if M_FORK_TEXT > 0\n" // build.modal's `fork_message`: this many bytes of the message,
+    "    size_t len; uint8_t text[M_FORK_TEXT];\n"
+    "#elif M_FORK_TEXT == 0\n" // none: its first part and its last, where the program has them,
+    "    m_str first, last;\n"
+    "#else\n" // "all": in memory of its own, asked for when a branch fails
+    "    size_t len, cap; uint8_t *text;\n"
+    "#endif\n"
+    "} m_fork;\n"
+    "#if M_FORK_TEXT == 0\n" // a site's text made while the program runs: it and what stands for it, in at
+    "M_RT m_str m_site_made(m_str s, m_str whole, m_str *at) {\n"
+    "    at[0] = s; at[1] = whole; return (m_str){(const uint8_t *)at, (uint64_t)255 << 56};\n"
+    "}\n"
+    "M_RT m_str m_site_text(m_str s) { return s.len >> 56 == 255 ? *(const m_str *)(const void *)s.ptr : s; }\n"
+    "#else\n"
+    "#define m_site_text(s) (s)\n"
+    "#endif\n"
+    "static m_fork *m_fk;\n"
+    "M_RT void m_fork_keep(m_str s, uint64_t k) {\n" // (k: 0, a part of a message)
+    "    if (!m_fk || m_jb != &m_fk->jb || m_fk->state) return;\n"
+    "#if M_FORK_TEXT == 0\n"
+    "    if (k) { if (!m_fk->last.ptr) m_fk->last = s; }\n"
+    "    else if (m_fk->first.ptr || m_fk->last.ptr) { }\n"
+    "    else if (s.len >> 56 == 255) m_fk->last = ((const m_str *)(const void *)s.ptr)[1];\n"
+    "    else m_fk->first = s;\n"
+    "#else\n"
+    "#if M_FORK_TEXT > 0\n"
+    "    size_t cap = sizeof(m_fk->text);\n"
+    "#else\n"
+    "    if (s.len > m_fk->cap - m_fk->len) {\n"
+    "        uint8_t *more = (uint8_t *)realloc(m_fk->text, 2 * (m_fk->len + s.len));\n"
+    "        if (more) { m_fk->text = more; m_fk->cap = 2 * (m_fk->len + s.len); }\n"
+    "    }\n"
+    "    size_t cap = m_fk->cap;\n" // (the system has no memory: what there is room for)
+    "#endif\n"
+    "    for (size_t i = 0; i < s.len && m_fk->len < cap; i++) m_fk->text[m_fk->len++] = s.ptr[i];\n"
+    "#endif\n"
+    "    if (k) { m_fk->state = 1; m_fk->k = k; }\n"
+    "}\n"
+    "M_RT void m_fork_open(m_fork *f) {\n"
+    "    f->above = m_jb; f->outer = m_fk; f->at = 0; f->state = 0; m_jb = &f->jb; m_fk = f;\n"
+    "#if M_FORK_TEXT == 0\n"
+    "    f->first.ptr = 0; f->last.ptr = 0;\n"
+    "#else\n"
+    "    f->len = 0;\n"
+    "#endif\n"
+    "#if M_FORK_TEXT < 0\n"
+    "    f->cap = 0; f->text = 0;\n"
+    "#endif\n"
+    "}\n"
+    "M_RT void m_fork_close(m_fork *f) { m_jb = f->above; m_fk = f->outer; }\n"
+    "M_RT void m_fork_error(m_fork *f, uint64_t err) {\n"
+    "    if (!f->state) { f->state = 2; f->err = err; }\n"
+    "    longjmp(f->jb, 1);\n"
+    "}\n"
+    "M_RT void m_trap_text(uint64_t k, const uint8_t *m, size_t n) {\n"
+    "    if (m_jb) { m_fork_keep((m_str){m, n}, k); m_panic = k; longjmp(*m_jb, 1); }\n"
+    "    mrt_flush(); mrt_out(2, m, n); exit(1);\n"
+    "}\n"
     "M_RT void m_trap_k(uint64_t k, const char *m) {\n"
-    "    if (m_jb) { m_panic = k; longjmp(*m_jb, 1); }\n"
     "    size_t n = 0; while (m[n]) n++;\n"
-    "    mrt_flush(); mrt_out(2, (const uint8_t *)m, n); exit(1);\n"
+    "    m_trap_text(k, (const uint8_t *)m, n);\n"
     "}\n"
     // a part of trap(a, b, ...) (docs/std.md): written after the output so far, then the next
     // (nothing while a boundary waits: the panic comes back to it)
-    "M_RT void m_trap_part(m_str s) { if (m_jb) return; mrt_flush(); mrt_out(2, s.ptr, s.len); }\n"
+    "M_RT void m_trap_part(m_str s) {\n"
+    "    if (m_jb) { m_fork_keep(s, 0); return; }\n"
+    "    s = m_site_text(s); mrt_flush(); mrt_out(2, s.ptr, s.len);\n"
+    "}\n"
+    "M_RT void m_trap_str(uint64_t k, m_str s) { m_trap_text(k, s.ptr, s.len); }\n"
+    // after a fork's branches: the failure it kept goes on from here
+    "M_RT void m_fork_fail(m_fork *f) {\n"
+    "#if M_FORK_TEXT == 0\n"
+    "    if (f->first.ptr) m_trap_part(f->first);\n"
+    "    m_trap_str(f->k, f->last);\n"
+    "#else\n"
+    "#if M_FORK_TEXT < 0\n"
+    "    if (m_jb) { m_fork_keep((m_str){f->text, f->len}, f->k); free(f->text); f->len = 0; }\n"
+    "#endif\n"
+    "    m_trap_text(f->k, f->text, f->len);\n"
+    "#endif\n"
+    "}\n"
     // std's any (std/any.modal): T(a) gives a's address when a holds a T, and traps otherwise.
     "M_RT void *m_unany(const uint64_t *a, uint64_t id, const char *m) {\n"
-    "    if (((const uint64_t *)(uintptr_t)a[1])[0] != id) m_trap_k(4, m); return (void *)(uintptr_t)a[0];\n"
+    "    if (((const uint64_t *)(uintptr_t)a[1])[0] != id) { m_trap_k(4, m); }\n"
+    "    return (void *)(uintptr_t)a[0];\n"
     "}\n"
     // Division: a zero divisor traps; the smallest signed value by -1 wraps (as `0 - x` does).
     "#define M_DIV(T) M_RT T m_div_##T(T a, T b, const char *m) { if (!b) m_trap_k(1, m); \\\n"
-    "    if ((T)-1 < 0 && b == (T)-1) return (T)(0 - (uint64_t)a); return (T)(a / b); }\n"
+    "    if ((T)-1 < 0 && b == (T)-1) { return (T)(0 - (uint64_t)a); } return (T)(a / b); }\n"
     "M_DIV(uint8_t) M_DIV(uint16_t) M_DIV(uint32_t) M_DIV(uint64_t)\n"
     "M_DIV(int8_t) M_DIV(int16_t) M_DIV(int32_t) M_DIV(int64_t)\n"
     // An index: past the length, the program stops with its place (as in the native code).
@@ -3606,10 +5856,9 @@ static void emit_computed(Emit *e, const ComptimeAggregate *c, TypeId t, uint32_
             {
                 continue;
             }
-            const Token *field = TOK(home, NODE(home, m)->tok);
             put(e, first ? "." : ", .");
             first = 0;
-            put_n(e, TSTART(field), field->len);
+            out_field(e, field_of_decl(home, st, m));
             PUT(e, " = ");
             emit_computed(e, c, sema_type_of(home, NODE(home, m)->a, st), off + layout_member_offset(st, m));
         }
@@ -3639,6 +5888,25 @@ static void emit_computed(Emit *e, const ComptimeAggregate *c, TypeId t, uint32_
 static void backend_c_begin(const BackendJob *job)
 {
     Unit *u = job->entry;
+    // A program compiled again (main.c: a field `==` reads) starts from nothing written: what
+    // the last begin left, which end gives back otherwise, is dropped.
+    free(emit_state.mem);
+    npieces = 0;
+    nstack_checks = 0;
+    piece_names_len = 0;
+    heap_used = 0;
+    if (res_emitted)
+    {
+        memset(res_emitted, 0, res_cap);
+    }
+    if (arr_emitted)
+    {
+        memset(arr_emitted, 0, arr_cap);
+    }
+    if (c_desc)
+    {
+        memset(c_desc, 0, c_desc_cap);
+    }
     emit_state = (Emit){.u = u, .out = job->out};
     Emit *e = &emit_state;
     if (clause_places)
@@ -3650,10 +5918,10 @@ static void backend_c_begin(const BackendJob *job)
     // Other files (std, imported modules) give their functions to the program: each is emitted
     // in its own file's context, named m_u<file>_... Their types and module-level values are
     // the next step, and are reported where they are declared.
-    for (uint16_t i = 1; i < cx.nunits; i++)
+    for (uint32_t i = 1; i < cx.nunits; i++)
     {
         Unit *m = &cx.units[i];
-        if (m->is_manifest || m->broken || m->provided) // (target's values are compile time only)
+        if (m->is_manifest || m->broken || m->provided || m->is_build) // (compile time only)
         {
             continue;
         }
@@ -3673,6 +5941,10 @@ static void backend_c_begin(const BackendJob *job)
             {
                 continue; // `division: error`: a number, written where it is used
             }
+            if (value && vs && sema_value_type(m, vs) == T_INT_LIT)
+            {
+                continue; // `limit := 5`: an unsized constant, written where it is used (emit_unsized)
+            }
             if (value)
             {
                 unsupported(e, n->tok, "a module-level value in an imported file");
@@ -3680,17 +5952,6 @@ static void backend_c_begin(const BackendJob *job)
         }
         e->u = u;
     }
-
-    put(e, prelude);
-    // print(e)'s names: made once, at the end, and called (inlined at every print it would be a
-    // copy of the table per print)
-    PUT(e, "#if defined(__GNUC__) || defined(__clang__)\n"
-           "static __attribute__((unused, noinline, cold)) int m__error_text(uint64_t e, m_str *s);\n"
-           "static __attribute__((unused, noinline, cold)) void m__write_error(uint64_t e);\n"
-           "#else\n"
-           "static int m__error_text(uint64_t e, m_str *s);\n"
-           "static void m__write_error(uint64_t e);\n"
-           "#endif\n");
 
     // 1. Types, of every file the program reaches: each struct is declared before any is
     //    defined, so they can refer to each other through pointers in any order, and each is
@@ -3713,6 +5974,9 @@ static void backend_c_begin(const BackendJob *job)
         emit_struct_after_fields(e, st, defined);
     }
     free(defined);
+    flush(e);
+    types_end = e->mem_len; // a struct made later (`vec(u8)` in a body) goes here (late_structs)
+    types_syms = (SymId)cx.syms.size;
     e->u = u;
 
     // 2. Module-level values.
@@ -3804,7 +6068,7 @@ static void backend_c_begin(const BackendJob *job)
         }
         if (emittable(e, fn, 1))
         {
-            if (sema_fn_fails(fn))
+            if (sema_fn_two(fn))
             {
                 emit_res_type(e, sema_fn_ret(home, fn));
             }
@@ -3843,7 +6107,9 @@ static void backend_c_begin(const BackendJob *job)
         out_sink_name(e, fn);
         PUT(e, "(void *o, uint8_t b) { ");
         out_fn_name(e, fn);
-        PUT(e, "((m_out *)o, b); }\n");
+        PUT(e, "((");
+        out_struct_name(e, owner);
+        PUT(e, " *)o, b); }\n");
     }
     PUT(e, "\n");
 }
@@ -3858,7 +6124,7 @@ static void backend_c_declare(const BackendJob *job, SymId fn)
     e->u = &cx.units[SYM(fn)->unit];
     if (emittable(e, fn, 0))
     {
-        if (sema_fn_fails(fn))
+        if (sema_fn_two(fn))
         {
             emit_res_type(e, sema_fn_ret(e->u, fn));
         }
@@ -3883,7 +6149,14 @@ static void backend_c_function(const BackendJob *job, SymId fn)
     if (emittable(&emit_state, fn, 0))
     {
         piece_begin_fn(&emit_state, fn);
+        emit_state.fork_frame = 0;
         emit_function(&emit_state, fn);
+        flush(&emit_state);
+        const AstNode *n = fn_node(emit_state.u, fn);
+        uint64_t text = emit_state.mem_len - emit_state.piece_at; // (a temporary takes text to write)
+        emit_state.piece_fn = fn;
+        emit_state.piece_frame =
+            512 + 2 * text + emit_state.fork_frame + 2 * frame_blocks(emit_state.u, fn_body(emit_state.u, (NodeId)(n - emit_state.u->nodes.data)), 0);
         piece_end(&emit_state);
     }
     emit_state.u = caller;
@@ -3915,8 +6188,20 @@ static int backend_c_end(const BackendJob *job)
         PUT(e, "();\n    mrt_flush();\n    return status;\n}\n");
     }
 
+    // Only now do we know which static error helpers will have definitions.
+    // Write their prototypes with the prelude, before the buffered program.
+    uint64_t keep = build_fork_message();
+    fprintf(e->out, "#define M_FORK_TEXT %lld\n", keep == FORK_MESSAGE_ALL ? -1ll : (long long)keep);
+    fputs(prelude, e->out);
     if (error_text_used)
     {
+        fputs("#if defined(__GNUC__) || defined(__clang__)\n"
+              "static __attribute__((unused, noinline, cold)) int m__error_text(uint64_t e, m_str *s);\n"
+              "static __attribute__((unused, noinline, cold)) void m__write_error(uint64_t e);\n"
+              "#else\n"
+              "static int m__error_text(uint64_t e, m_str *s);\n"
+              "static void m__write_error(uint64_t e);\n"
+              "#endif\n", e->out);
         // The names of print(e): one switch for the program (the compiler makes it a table or a
         // search), with every error the program declares, known only now.
         uint32_t ne;
@@ -3937,7 +6222,14 @@ static int backend_c_end(const BackendJob *job)
                "    m_write_uint(e);\n}\n");
     }
 
+    if (heap_used) // the `[n]T` locals' cleanup (R58)
+    {
+        PUT(e, "void m__heap_give(uint64_t (*p)[2])\n{\n    ");
+        out_fn_name(e, sema_local_heap(1));
+        PUT(e, "((*p)[0], (*p)[1]);\n}\n");
+    }
     flush(e);
+    late_structs(e);
     keep_reached(e);
     return e->errors;
 }

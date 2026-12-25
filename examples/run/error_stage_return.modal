@@ -1,0 +1,43 @@
+-- An error stage as the result of a function without `, error` (R59): in a one-line body, after
+-- `return`, and as an arm's result. Every error is taken, so none goes up; the stage's value is
+-- what the function returns, in every backend.
+print := import("std").io.print
+bad: error
+big: error
+parse([]u8 s): u64, error {
+    if s {
+        "": return bad
+        "big": return big
+        _: return 42
+    }
+}
+u64 double(u64 n) { return n * 2 }
+u64 tail([]u8 s): parse(s).(error: 1)
+u64 ret([]u8 s) {
+    return parse(s).(error: 1)
+}
+u64 named([]u8 s) {
+    return parse(s).(bad: 2, error: 3, u64: double)
+}
+u64 armed(u64 k, []u8 s) {
+    if k {
+        0: return 5
+        _: return parse(s).(bad: 7, error: 8)
+    }
+}
+u64 first([]u8 s): parse(s).(42: 6, error: 9)
+point: struct { u64 x, u64 y }
+point at([]u8 s) {
+    n := parse(s).(error: 0)
+    return point{ x: n, y: n + 1 }
+}
+main(): u8 {
+    print(tail(""), tail("x"))
+    print(ret(""), ret("x"))
+    print(named(""), named("big"), named("x"))
+    print(armed(0, "x"), armed(1, ""), armed(1, "big"), armed(1, "x"))
+    print(first("x"), first(""))
+    p := at("x")
+    print(p.x, p.y)
+    return 0
+}

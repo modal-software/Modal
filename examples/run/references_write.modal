@@ -1,0 +1,23 @@
+-- `*p = v` writes what p refers to; `*p` reads it.
+print := import("std").io.print
+pt: struct { u32 x, y: u32 }
+set(*pt p, v: pt) { *p = v }
+bump(*u32 p) { *p = *p + 1 }
+swap(*pt a, *pt b) {
+    t := *a
+    *a = *b
+    *b = t
+}
+main(): u8 {
+    pt a = pt{ x: 1, y: 2 }
+    pt b = pt{ x: 3, y: 4 }
+    set(&a, b)
+    print(a.x, a.y)
+    u32 k = 5
+    bump(&k)
+    print(k)
+    set(&b, pt{ x: 9, y: 8 })
+    swap(&a, &b)
+    print(a.x, a.y, b.x, b.y)
+    return 0
+}

@@ -3,13 +3,24 @@ CC = gcc
 TARGET = jma
 LIBS = -lm -lpthread -ldl
 
-SRCS = ./src/v2/main.c ./src/v2/compiler/cx.c ./src/v2/compiler/syntax/scanner.c ./src/v2/compiler/syntax/parser/parser.c ./src/v2/compiler/syntax/parser/parse_decl.c ./src/v2/compiler/syntax/parser/parse_expr.c ./src/v2/compiler/syntax/parser/parse_stmt.c ./src/v2/compiler/ast/ast.c ./src/v2/compiler/ast/symbol.c ./src/v2/compiler/sema/resolve.c ./src/v2/compiler/sema/module.c ./src/v2/compiler/sema/check.c ./src/v2/compiler/sema/types.c ./src/v2/compiler/sema/layout.c ./src/v2/compiler/sema/cache.c ./src/v2/compiler/sema/comptime.c ./src/v2/compiler/sema/audit.c ./src/v2/compiler/backend/registry.c ./src/v2/compiler/backend/c/emit.c ./src/v2/compiler/backend/native/emit.c ./src/v2/compiler/backend/native/macho.c ./src/v2/compiler/backend/native/elf.c ./src/v2/compiler/backend/native/run.c ./src/v2/compiler/backend/native/regalloc.c ./src/v2/compiler/backend/native/arch_arm64.c ./src/v2/compiler/backend/native/arch_x86_64.c ./src/v2/compiler/mir/lower.c ./src/v2/compiler/mir/opt.c
+SRCS = ./src/v2/main.c ./src/v2/compiler/cx.c ./src/v2/compiler/syntax/scanner.c ./src/v2/compiler/syntax/parser/parser.c ./src/v2/compiler/syntax/parser/parse_decl.c ./src/v2/compiler/syntax/parser/parse_expr.c ./src/v2/compiler/syntax/parser/parse_stmt.c ./src/v2/compiler/ast/ast.c ./src/v2/compiler/ast/symbol.c ./src/v2/compiler/sema/resolve.c ./src/v2/compiler/sema/module.c ./src/v2/compiler/sema/check.c ./src/v2/compiler/sema/types.c ./src/v2/compiler/sema/layout.c ./src/v2/compiler/sema/cache.c ./src/v2/compiler/sema/comptime.c ./src/v2/compiler/sema/audit.c ./src/v2/compiler/sema/order.c ./src/v2/compiler/backend/registry.c ./src/v2/compiler/backend/stack_plan.c ./src/v2/compiler/backend/c/emit.c ./src/v2/compiler/backend/native/emit.c ./src/v2/compiler/backend/native/macho.c ./src/v2/compiler/backend/native/elf.c ./src/v2/compiler/backend/native/run.c ./src/v2/compiler/backend/native/regalloc.c ./src/v2/compiler/backend/native/vector.c ./src/v2/compiler/backend/native/arch_arm64.c ./src/v2/compiler/backend/native/arch_x86_64.c ./src/v2/compiler/mir/lower.c ./src/v2/compiler/mir/opt.c ./src/v2/compiler/sema/pack.c
 NATIVE = ./src/v2/compiler/backend/native
 HDRS = $(wildcard ./src/v2/compiler/*.h ./src/v2/compiler/*/*.h ./src/v2/compiler/*/*/*.h)
 # -flto: the sources are optimized as one program (about 7% faster: hot helpers inline
 # across files, as in TCC's one-source build).
-CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src
+# _GNU_SOURCE: on glibc, -std=c17 hides the POSIX names the driver uses (realpath, PATH_MAX,
+# sigaltstack, memmem, strdup); macOS shows them without it.
+CFLAGS = -Wall -Wextra -O2 -flto -g -std=c17 -I src -D_GNU_SOURCE
 OBJS = $(SRCS:.c=.o)
+# Linux: linked static, when the C library has a static archive. No dynamic loader runs: a
+# process starts with no libc.so to find, map and relocate (`--help` 0.71 -> 0.51 ms, a small
+# compile 0.82 -> 0.72 ms, median). Not PIE: no relocations of its own either. macOS has no
+# static libc, and a system without libc.a gets the dynamic link.
+ifeq ($(shell uname -s),Linux)
+ifneq ($(shell $(CC) -print-file-name=libc.a),libc.a)
+LDFLAGS += -static
+endif
+endif
 
 OUT_DIR := ./out
 	
@@ -20,8 +31,12 @@ BINDIR = ${PREFIX}/bin
 # %.o: %.c
 # 	$(CC) $(CFLAGS) -c $< -o $@
 
+# The linker writes the file in pieces of 4 KB, and a process started from it maps it in as many:
+# written again in one go, the same bytes start 6% to 14% faster (study R92 and R98).
 modal: $(SRCS) $(HDRS) $(NATIVE)/stencils_arm64.h $(NATIVE)/stencils_x86_64.h
-	$(CC) $(CFLAGS) $(SRCS) -o ./modal
+	$(CC) $(CFLAGS) $(SRCS) $(LDFLAGS) -o ./modal.new
+	dd if=./modal.new of=./modal.new2 bs=33554432 2>/dev/null && chmod +x ./modal.new2
+	rm -f ./modal.new && mv -f ./modal.new2 ./modal
 
 # Native backend: the stencils (machine-code templates) are compiled by clang for the target CPU
 # and turned into a header by stencilgen. The header is kept in the tree, so building Modal
@@ -62,6 +77,11 @@ bench: modal
 fuzz: modal
 	python3 -I ./src/v2/tools/fuzz.py $(or $(N),100) $(or $(SEED),1)
 
+# The claims of docs/study.md about this compiler, each checked by a program
+# (src/v2/tests/study/proofs.py). P=id runs one proof; MD=file also writes the report.
+study: modal
+	python3 -I ./src/v2/tests/study/proofs.py $(P) $(if $(MD),--md $(MD))
+
 # One program on every backend: each line must show the same status and output hash.
 backends: modal
 	sh ./src/v2/tools/backends.sh $(F)
@@ -69,7 +89,7 @@ backends: modal
 # The compiler with AddressSanitizer and UndefinedBehaviorSanitizer, as ./modal-asan. Run the
 # suite with it: BIN=./modal-asan make test (and the fuzzer the same way).
 asan: $(SRCS) $(HDRS) $(NATIVE)/stencils_arm64.h $(NATIVE)/stencils_x86_64.h
-	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src $(SRCS) -o ./modal-asan
+	clang -g -O0 -fsanitize=address,undefined -fno-sanitize-recover=undefined -std=c17 -I src -D_GNU_SOURCE $(SRCS) -o ./modal-asan
 
 test_parser3: src/v2/tests/ll1_parsing_3.c
 	$(CC) -Wall -Wextra -O2 -std=c17 -pthread src/v2/tests/ll1_parsing_3.c -o src/v2/tests/test_parser3

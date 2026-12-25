@@ -1,6 +1,6 @@
 // audit.c (v2): `--audit`, what a program depends on and where it can stop (std.md §12).
 //
-// Nothing here runs in a normal compile: every hook returns at once unless cx.audit is set, and
+// Nothing here runs in a normal compile: every hook returns at once unless opt.audit is set, and
 // the report is made only of what the compiler knows anyway.
 //   - dependencies: each use of a member of another domain (check.c note_use, module.c may_see)
 //   - reach: the calls in each function's final MIR, followed from main
@@ -18,7 +18,7 @@
 typedef struct
 {
     SymId member;
-    uint16_t domain; // the domain that uses it
+    uint32_t domain; // the domain that uses it
 } Use;
 
 typedef struct
@@ -64,9 +64,23 @@ static struct
         (arr)[(n)++] = (value);                                                                    \
     } while (0)
 
-void audit_use(SymId member, uint16_t domain)
+// A program compiled again (main.c): what the last compilation recorded is of its symbols.
+void audit_reset(void)
 {
-    if (!cx.audit)
+    for (size_t i = 0; i < A.nstops; i++)
+    {
+        free(A.stops[i].text);
+    }
+    for (size_t i = 0; i < A.nbounds; i++)
+    {
+        free(A.bounds[i]);
+    }
+    A.nuses = A.nedges = A.nstops = A.nself = A.nwriters = A.nlowered = A.nran = A.nbounds = 0;
+}
+
+void audit_use(SymId member, uint32_t domain)
+{
+    if (!opt.audit)
     {
         return;
     }
@@ -82,7 +96,7 @@ void audit_use(SymId member, uint16_t domain)
 
 void audit_call(SymId from, SymId to)
 {
-    if (!cx.audit || !from)
+    if (!opt.audit || !from)
     {
         return;
     }
@@ -98,7 +112,7 @@ void audit_call(SymId from, SymId to)
 
 void audit_boundary(Unit *u, uint32_t tok, const char *text)
 {
-    if (!cx.audit)
+    if (!opt.audit)
     {
         return;
     }
@@ -112,7 +126,7 @@ void audit_boundary(Unit *u, uint32_t tok, const char *text)
 
 void audit_comptime(SymId fn)
 {
-    if (!cx.audit)
+    if (!opt.audit)
     {
         return;
     }
@@ -154,7 +168,7 @@ static int same_function(SymId a, SymId b)
 
 void audit_function(const MirFunc *f)
 {
-    if (!cx.audit || !f->sym)
+    if (!opt.audit || !f->sym)
     {
         return;
     }
@@ -166,7 +180,7 @@ void audit_function(const MirFunc *f)
     for (size_t i = 0; i < f->n; i++)
     {
         const MirInst *in = &f->code[i];
-        if (in->op == MIR_CALL)
+        if (in->op == MIR_CALL && in->sub != MIR_CALL_SYS)
         {
             SymId to = (SymId)in->imm;
             audit_call(f->sym, to);
@@ -252,13 +266,13 @@ static int ran_by_compiler(SymId s)
 
 static int is_std(const Unit *u)
 {
-    return cx.std_dir && strcmp(cx.domains[u->domain], cx.std_dir) == 0;
+    return opt.std_dir && strcmp(cx.domains[u->domain], opt.std_dir) == 0;
 }
 
 static int by_domain_then_member(const void *a, const void *b)
 {
     const Use *x = a, *y = b;
-    uint16_t dx = cx.units[SYM(x->member)->unit].domain, dy = cx.units[SYM(y->member)->unit].domain;
+    uint32_t dx = cx.units[SYM(x->member)->unit].domain, dy = cx.units[SYM(y->member)->unit].domain;
     if (x->domain != y->domain)
     {
         return x->domain < y->domain ? -1 : 1;
@@ -277,12 +291,15 @@ void audit_print(void)
 
     // 1. Dependencies: domain -> domain, with what is used.
     printf("dependencies (what each domain uses of another; std.md §10: public by this use)\n");
-    qsort(A.uses, A.nuses, sizeof(*A.uses), by_domain_then_member);
+    if (A.nuses) // (none: no array, and qsort is not given NULL)
+    {
+        qsort(A.uses, A.nuses, sizeof(*A.uses), by_domain_then_member);
+    }
     size_t shown = 0;
     for (size_t i = 0; i < A.nuses; i++)
     {
         const Use *x = &A.uses[i];
-        uint16_t to = cx.units[SYM(x->member)->unit].domain;
+        uint32_t to = cx.units[SYM(x->member)->unit].domain;
         if (i && x->member == A.uses[i - 1].member && x->domain == A.uses[i - 1].domain)
         {
             continue;
@@ -298,6 +315,72 @@ void audit_print(void)
         shown++;
     }
     printf(shown ? "\n" : "  none\n");
+
+    // 1b. Effects across domains (study C3): what the functions a domain is called through do.
+    // A limit in build.modal refuses more; without one, this is where a new effect shows.
+    printf("effects each domain brings in (its functions called from outside it; build.modal can limit them)\n");
+    {
+        static const char *const names[] = {"prints", "device", "global", "error", "stops", "allocates", "system"};
+        static const int bits[] = {EFFECT_PRINTS, EFFECT_DEVICE, EFFECT_GLOBAL, EFFECT_ERROR, EFFECT_STOPS,
+                                   EFFECT_ALLOCATES, EFFECT_SYSTEM};
+        size_t listed = 0;
+        for (uint32_t d = 0; d < cx.ndomains; d++)
+        {
+            size_t at = 0;
+            SymId caller, callee;
+            int fx = 0, calls = 0;
+            while (sema_call_into(d, &at, &caller, &callee))
+            {
+                int e = cx.units[SYM(caller)->unit].is_build ? -1 : sema_effects(callee);
+                if (e >= 0)
+                {
+                    fx |= e;
+                    calls = 1;
+                }
+            }
+            if (!calls)
+            {
+                continue;
+            }
+            printf("  %s:", domain_name(d));
+            const char *sep = " ";
+            for (int k = 0; k < 7; k++)
+            {
+                if (fx & bits[k])
+                {
+                    printf("%s%s", sep, names[k]);
+                    sep = ", ";
+                }
+            }
+            if (!fx)
+            {
+                printf(" none");
+            }
+            int limit = module_domain_limit(d);
+            if (limit < 0)
+            {
+                printf("  (no limit)\n");
+                listed++;
+                continue;
+            }
+            printf("  (limit:");
+            sep = " ";
+            for (int k = 0; k < 7; k++)
+            {
+                if (limit & bits[k])
+                {
+                    printf("%s%s", sep, names[k]);
+                    sep = ", ";
+                }
+            }
+            printf("%s)\n", limit ? "" : " none");
+            listed++;
+        }
+        if (!listed)
+        {
+            printf("  none\n");
+        }
+    }
 
     // 2. Reach: from main through the calls. What is not reached is not in the program.
     SymId root = 0;

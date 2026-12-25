@@ -1,0 +1,36 @@
+-- A whole local array given where a mutable slice is taken (R108): the slice views the array, as
+-- `a[0..]` would. Only a parameter that is an array of its own (`[4]u8 xs`) takes a copy.
+[]u8 kept = ""
+box: struct { []u8 s }
+stash([]u8 s) { kept = s }
+[]u8 same([]u8 s) { return s }
+put(b: *box, []u8 s) { b.s = s }
+u64 stashed() {
+    [4]u8 a = {}
+    stash(a)
+    return 0
+}
+[]u8 returned() {
+    [4]u8 a = {}
+    return same(a)
+}
+u64 lent(b: *box) {
+    [4]u8 a = {}
+    put(b, a)
+    return 0
+}
+-- legal: read there, kept where it ends with the array, or a copy
+size([]u8 s): u64 { return s.len }
+first([2]u64 xs): u64 {
+    xs[0] = xs[0] + 1
+    return xs[0]
+}
+u64 fine() {
+    [4]u8 a = {}
+    [2]u64 n = {}
+    v := same(a)
+    return size(a) + v.len + first(n) + n[0]
+}
+main(): u8 {
+    return 0
+}

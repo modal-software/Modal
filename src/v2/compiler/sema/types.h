@@ -27,7 +27,7 @@ typedef enum
     T_I32,
     T_I64,
     T_INT,
-    T_STR,    // []u8
+    T_STR,    // []u8: the slice [..]u8 (kind T_DYN, ref T_U8), at a fixed id
     T_EXTERN, // comes from outside the checked program (std): anything is allowed on it
     T_MODULE, // `self` of a module-level function
     T_ERROR,  // an error (guards.md §5): one word, its number; nil (0) is ok
@@ -39,6 +39,8 @@ typedef enum
     T_FUNC,                   // ref = function symbol (first of its overload set)
     T_TYPE,                   // ref = struct symbol: the type itself used as a value, `T.new()`
     T_ARRAY,                  // ref = element type, len = its count: `[24]u8`
+    T_DYN,                    // ref = element type: `[..]T`, a length only the run knows (an address and a length)
+    T_DYN_MUT,                // ref = element type: `*[..]T`, a slice that writes the elements it views (`&x[1..]`)
 } TypeKind;
 
 typedef struct
@@ -57,9 +59,18 @@ typedef struct
 
 void types_init(void);
 TypeId type_make(TypeKind kind, uint32_t ref);
+// The types a body asks for, in order, each once (check.c, cards): a type's number is the order it was
+// first asked for in, and a program can read it (`typeof(p).id`), so a body put back asks for them too.
+size_t types_touched_begin(void);          // where its own start
+TypeId types_touched(size_t i);            // T_NONE: past the last
 TypeId type_array(TypeId elem, uint32_t len); // [len]elem
 uint32_t type_len(TypeId t);                    // a T_ARRAY's count
 TypeKind type_kind(TypeId t);
+// `[..]T` or `*[..]T`: a slice, the two words of an address and a length
+static inline int type_is_slice(TypeId t)
+{
+    return type_kind(t) == T_DYN || type_kind(t) == T_DYN_MUT;
+}
 uint32_t type_ref(TypeId t);
 int type_is_int(TypeId t); // a sized integer or an integer literal
 // Source-like spelling of a type, for diagnostics; returns buf.

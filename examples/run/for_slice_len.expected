@@ -1,0 +1,9 @@
+sum 10 9 0
+pairs 100
+swapped 97102103104
+longer 4
+inner 97102103104
+shorter turn 0 97
+turn 1 98
+turn 2 99
+./examples/run/for_slice_len.modal:59:5: index out of range (past the string's end)

@@ -16,7 +16,7 @@ Companions: `docs/comptime.md` (compile-time guards are the same functions, by p
 - **Capabilities:** a program that needs what its target lacks (system output on a board) is
   an error at that line.
 - **Memory budgets:** the value stack is sized from the call graph, and `max_code` /
-  `max_ram` come from `mod.modal`. A program that does not fit the chip does not compile.
+  `max_ram` come from `build.modal`. A program that does not fit the chip does not compile.
 - **Devices and register blocks:** offsets, widths, alignment, overlap, address space.
 - **Every body with a return type must reach a `return`.**
 
@@ -107,8 +107,12 @@ and a failure is a compile error. In a body it is a run-time check that traps wi
 
 1. **Done:** wrapping defined in C; division by zero and `INT_MIN / -1` the same everywhere;
    a literal zero divisor is a compile error.
-2. **Stack overflow:** a check of the value stack's top at each call into a recursive cycle,
-   trapping with kind `stack`. Analysed 2026-11-12 (context.md §27); not built yet:
+2. **Done (context.md §74, study R78, R81): stack overflow.** `panic.stack`, raised by a check in
+   the functions a growing recursion goes through (native: at their entry; C: before their calls). What was built differs from the
+   analysis below in one point, decided by the owner on 2026-12-14: the check compares **the
+   stack**, not a count of calls, so the same program can go deeper on one backend than on
+   another (C has the system's stack, native has `stack`). The message, the place and the recovery
+   are the same. The analysis of 2026-11-12 (context.md §27), as it was written:
    - **When the cycles are known:** the native backend generates each function as soon as it is
      checked, and learns whether the program recurses only at the end (`stack_need`). A guard
      that costs nothing in programs that do not recurse must therefore be patched out after the
@@ -181,7 +185,7 @@ main(): u8 {
   its result (`f(...): T, error`, or `f(...): error` with no value), always type last. Which
   errors is inferred (Zig's inferred sets); `--sig` lists them.
 - **Panics** are bugs: `panic("why")` (was `trap`), and the std's `panic.division`,
-  `panic.index`, `panic.assert`, `panic.anytype`, `panic.unhandled`, `panic.raised`, later
+  `panic.index`, `panic.assert`, `panic.anytype`, `panic.unhandled`, `panic.raised`,
   `panic.stack`. They need no declaration. A call's set holds a panic only when the compiler
   could not prove it away (what `--audit` lists as "can stop at run time").
 - **The caller:**

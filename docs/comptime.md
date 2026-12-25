@@ -195,6 +195,13 @@ tables()                       -- a call at module level runs for the asserts in
 
 ## 4. The engine
 
+**Output and reuse (CACHE-01).** The VM commits only the final attempt of an evaluation.
+A check with `--cache` replays those bytes when the corresponding phase of a file is skipped.
+With the native backend, reusable values carry their output. Evaluations that need new symbols
+still run. A failed evaluation publishes its partial output once and is never a successful hit.
+The C backend still evaluates module calls on each build. Run
+`make study P="cache-output cache-comptime cache-late-errors vm-retry-output"` to check these cases.
+
 - **An interpreter over the MIR**, the instructions the backends already turn into machine
   code and C. That gives the same wrapping, comparisons and struct copies by construction.
   Layout questions are answered from the *target* description, so cross-compiling is exact.
@@ -205,7 +212,7 @@ tables()                       -- a call at module level runs for the asserts in
 - **On-demand MIR:** a compile-time call may name a function further down the file. Its body
   (already a deferred token range) is parsed, checked and lowered out of order, and its MIR is
   kept while compile time can call it. A cycle is an error that shows the cycle.
-- **Budgets** in `mod.modal`: `comptime_steps` (MIR instructions executed) and
+- **Budgets** in `build.modal` (the build's, study C2): `comptime_steps` (MIR instructions executed) and
   `comptime_depth` (calls). Meeting one is an error naming the call; it never stops silently
   (zenc skips silently; revo has no limit).
 - **Errors that a running program would hit are compile errors**, with the chain of calls:

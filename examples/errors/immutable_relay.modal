@@ -1,0 +1,38 @@
+holder: struct { u8 k }
+bump(*holder h): u8 { h.k = 9
+ return h.k }
+show(h: *holder): u8 { return h.k }
+pick(u8 i, h: *holder): *holder { return h }
+*holder get(h: *holder): h
+relayed(): u8 {
+    w := holder{ k: 1 }
+    return bump(pick(0, &w))
+}
+kept(): u8 {
+    w := holder{ k: 1 }
+    p := pick(0, &w)
+    return p.k
+}
+one_line(): u8 {
+    w := holder{ k: 1 }
+    return bump(get(&w))
+}
+in_arms(u8 n): u8 {
+    w := holder{ k: 1 }
+    *holder p = if n { 0: &w, _: &w }
+    return bump(p)
+}
+arms_given(u8 n): u8 {
+    w := holder{ k: 1 }
+    return bump(if n { 0: &w, _: &w })
+}
+reader(): u8 {
+    w := holder{ k: 1 }
+    pick(0, &w).k = 9
+    return show(&w) + show(pick(0, &w))
+}
+typed_first(): u8 {
+    holder w = holder{ k: 1 }
+    return bump(pick(0, &w))
+}
+main(): u8 { return reader() + typed_first() }

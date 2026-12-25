@@ -12,6 +12,7 @@ static const Keyword keywords[] = {
     {"as", 2, TOK_AS},
     {"if", 2, TOK_IF},
     {"or", 2, TOK_OR},
+    {"for", 3, TOK_FOR},
     {"fun", 3, TOK_FUNCTION},
     {"use", 3, TOK_USE},
     {"asm", 3, TOK_ASM},
@@ -117,9 +118,9 @@ static void scan_error(const char *filename, const char *src, const char *at, co
     }
     source_pos(src, at, &line, &col);
     va_start(ap, fmt);
-    fprintf(stderr, "\nerror [%s:%d:%d]: ", filename, line, col);
-    vfprintf(stderr, fmt, ap);
-    fputc('\n', stderr);
+    fprintf(COMPILE_ERR, "\nerror [%s:%d:%d]: ", filename, line, col);
+    vfprintf(COMPILE_ERR, fmt, ap);
+    fputc('\n', COMPILE_ERR);
     va_end(ap);
 }
 
@@ -277,6 +278,10 @@ static int literal_brace(const Token *toks, size_t first, uint32_t count, const 
         return 0;
     }
     const Token *name = &toks[count - 1];
+    if ((name->kind == TOK_EQ || name->kind == TOK_DEFINE) && brace[1] == '}')
+    {
+        return 1; // `count: u64 = {}`: the zero value (the owner, after R42), not a body
+    }
     if (name->kind != TOK_IDENTIFIER || token_base + name->off + name->len != brace)
     {
         return 0;
@@ -675,9 +680,9 @@ int scan_all(const char *filename, const char *src, size_t len, int eager, Token
         exit(2);
     }
     // Every token but the EOF takes at least one byte of source, so len + 2 slots can never
-    // overflow: the scanning loop needs no growth path. They are the free end of the token
+    // overflow: the scanning loop needs no growth path. (And one more: module.c adds two tokens.) They are the free end of the token
     // region, which costs address space only; the caller claims what was written.
-    out->cap = len + 2;
+    out->cap = len + 3;
     out->size = 0;
     out->data = (Token *)region_room(REGION_TOKENS, out->cap * sizeof(Token));
     *max_body = 0;

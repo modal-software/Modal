@@ -1,0 +1,22 @@
+-- study §2.4: a producer that stops when its callback says so. Prints 4, 9, then 2 (the count).
+
+print := import("std").io.print
+
+u8 visitar(a: [3]u8, passo: function(u8): bool) {
+    if passo(a[0]) { return 1 }
+    if passo(a[1]) { return 2 }
+    if passo(a[2]) { return 3 }
+    return 3
+}
+
+main(): u8 {
+    [3]u8 bytes
+    bytes[0] = 4
+    bytes[1] = 9
+    bytes[2] = 2
+    u8 limite = 9
+    parar := (b: u8): bool { print(b); return b >= limite }
+    n := visitar(bytes, parar)
+    print(n)
+    return 0
+}

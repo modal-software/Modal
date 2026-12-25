@@ -8,4 +8,4 @@ pipe nil
 0 7
 panic.division
 999
-./examples/run/panics.modal:10:30: division by zero
+./examples/run/panics.modal:10:22: division by zero

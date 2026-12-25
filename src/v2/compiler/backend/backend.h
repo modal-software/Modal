@@ -53,6 +53,17 @@ typedef struct Backend
     // Returns the number of errors reported with diag_at for constructs it cannot translate.
     int (*end)(const BackendJob *job);
 
+    // Optional, for the cache's products (study §5.3, F2): what the last function_mir emitted,
+    // as bytes that name each callee by ref(callee), an index the cache writes as the callee's
+    // declaration (*out: malloc'd; 0: nothing to keep); and such bytes put back where emitting
+    // fn would have put them, each callee given back by sym(index) (0: they do not fit).
+    size_t (*fragment_take)(const BackendJob *job, uint8_t **out, uint32_t (*ref)(SymId));
+    int (*fragment_put)(const BackendJob *job, SymId fn, const uint8_t *bytes, size_t len,
+                        SymId (*sym)(uint32_t));
+    // Such bytes with each callee's index replaced by its symbol, sym(index), into *out
+    // (malloc'd; 0: not such bytes): two of them compare by what they call (MODAL_CACHE_VERIFY).
+    size_t (*fragment_named)(const uint8_t *bytes, size_t len, SymId (*sym)(uint32_t), uint8_t **out);
+
     // Optional, for `--run`: the program can be run in the compiler's own process, with no file
     // written. If can_run() says so for the selected target, the job is given no output
     // (out == NULL, path == NULL), end() keeps the program in memory, and run() runs it and
@@ -66,6 +77,8 @@ typedef struct Backend
 const Backend *backend_find(const char *name); // NULL if no backend has that name
 const Backend *backend_default(void);
 void backend_list(FILE *out);
+// The message of a panic.stack in fn, as every backend writes it. Returns its length.
+size_t stack_panic_text(SymId fn, char *out, size_t cap);
 
 // One Init per backend, each in its own directory.
 void backend_c_init(Backend *b);      // backend/c/emit.c

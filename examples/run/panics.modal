@@ -48,7 +48,6 @@ nil report(error e) {
     }
 }
 main(): u8 {
-    -{
     a, e1 := half(0)
     report(e1)
     b, e2 := at(9)
@@ -62,17 +61,13 @@ main(): u8 {
     g, e6 := half(5)
     report(e6)
     e6.(panic.division: print("no"), nil: print("pipe nil"))
-    }-
     u64 keep = 7                -- a value the caller holds across a boundary comes back intact
     h, e7 := deep(50)           -- a panic 50 calls down comes back to this call
     print(h, keep)
     report(e7)
     print(safe)                 -- computed by the compiler, a panic caught there too
-    -{
-    j := u64(0)
-    x, e8 := half(j)
-    report(e8)
-    }-
+    u64 j = 0
+    print(half(j))              -- no boundary: the guard stops the program
     print("not reached")
     return 0
 }
