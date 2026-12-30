@@ -1,0 +1,13 @@
+print := import("std").io.print
+
+-- a million calls, one inside the other: more than the 8 MB of stack a process is given
+down(n: u64): u64 {
+    if n == 0 { return 0 }
+    return down(n - 1) + 1
+}
+
+main(): u8 {
+    print("start")
+    print(down(1000000))
+    return 0
+}

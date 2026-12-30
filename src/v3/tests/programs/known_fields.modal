@@ -1,0 +1,80 @@
+-- structs and small arrays whose fields the gate knows (mir/gate.c, zeroed and copied), and those it must not
+print := import("std").io.print
+pair: struct { u64 a, u64 b }
+small: struct { u8 a, i8 b, u16 c, i32 d, u64 e }
+deep: struct { pair p, small s, u64 z }
+u64 seed = 7
+pair kept
+
+area(p: pair, n: u64): u64 {
+    if p.b == 4 { return p.a * n }
+    return p.a * p.b + n
+}
+changed(p: pair): u64 {
+    p.a = p.a + 1
+    return p.a * 10 + p.b
+}
+nil writes(p: *pair, n: u64) { p.b = p.b + n }
+turned(p: pair): pair { return pair{ a: p.b, b: p.a } }
+i64 sums(s: small) { return i64(s.a) + i64(s.b) * 3 + i64(s.c) * 5 + i64(s.d) * 7 + i64(s.e) }
+main() {
+    pair p = pair{ a: seed, b: 4 }
+    print(area(p, seed))
+    -- the copy is another place: each is written after it, and the other does not change
+    pair q = p
+    q.a = 100
+    p.b = 50
+    print(p.a, p.b, q.a, q.b)
+    print(changed(q), q.a, changed(p), p.a)
+    -- its address is given away before the copy, and after it
+    writes(&q, 5)
+    pair r = q
+    writes(&q, 5)
+    print(q.b, r.b)
+    writes(&r, 1)
+    print(q.b, r.b)
+    -- the two change places
+    pair t = turned(turned(turned(r)))
+    print(t.a, t.b)
+    -- fields of each size, that begin as zero
+    small s = small{ a: 0, b: -3, c: 0, d: -70000, e: 0 }
+    print(s.a, s.b, s.c, s.d, s.e, sums(s))
+    s.a = 255
+    s.c = 65535
+    small o = s
+    s.b = 5
+    print(o.a, o.b, o.c, o.d, o.e, sums(o), sums(s))
+    deep d = deep{ p: p, s: o, z: 0 }
+    deep c = d
+    c.p.a = 1
+    c.s.d = 2
+    print(d.p.a, d.s.d, d.z, c.p.a, c.p.b, c.s.d, c.s.b, c.z)
+    -- in a loop, what is copied is of the turn before
+    pair x = pair{ a: 1, b: 2 }
+    pair y
+    for i: 1..5 {
+        pair before = x
+        x.a = y.b + i
+        y = before
+        y.b = y.b + x.a
+    }
+    print(x.a, x.b, y.a, y.b)
+    if seed > 6 { x = p } else { y = p }
+    print(x.a, x.b, y.a, y.b)
+    -- written in one way only, then copied
+    if seed > 7 { x.a = 1000 }
+    pair w = x
+    if seed > 7 { x = pair{ a: 1, b: 1 } }
+    pair v = x
+    print(w.a, w.b, v.a, v.b)
+    kept = x
+    x.a = 9
+    print(kept.a, kept.b, x.a)
+    [4]u64 a
+    a[2] = seed
+    [4]u64 b = a
+    b[2] = 1
+    a[seed - 4] = 12
+    [4]u64 e = a
+    print(a[2], b[2], a[3], a[0], e[seed - 5], e[3], e[1])
+}

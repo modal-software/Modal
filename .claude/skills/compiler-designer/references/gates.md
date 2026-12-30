@@ -1,31 +1,26 @@
-# Gates antes do merge
+# Os três gates antes de juntar
 
-Toda branch de agente passa pelos três, nesta ordem. Cada gate também julga desempenho (com
-medição), legibilidade e complexidade da mudança. O veredito de cada um vai para a linha do item
-em `docs/study.md`.
+Nesta ordem. O veredito de cada um vai para o registro da rodada.
 
-## 1. Revisão (orquestrador)
+## 1. Revisão (quem comanda)
 
-- Correção: a mudança faz o que o item pede e só isso; segue o desenho do estudo.
-- Legibilidade: nomes, comentários que explicam o porquê, nada de truque sem nota.
-- Complexidade: o ganho paga o código? Uma otimização de 0,5% com 300 linhas volta.
-- Desempenho: números do `perf-memory-debugger`, melhor-de-N, mesmo host; regressão em
-  velocidade reprova, regressão em tamanho só com troca escrita.
+- Faz o que o item pede, só isso, e como o estudo desenha.
+- O ganho paga o código? 0,5% com 300 linhas volta. Mudança que tira estrutura tem preferência.
+- Os números vieram do medidor, e não do autor. Menos de 8% no tempo do compilador pode ser só arrumação do gcc.
+- Desligada, a mudança dá a mesma saída.
 
 ## 2. Política
 
-- `AGENTS.md`, `docs/development.md` §2 e §6, `docs/contribuindo.md` §7 e §26–30.
-- Sem palavra-chave nem sigilo novo; posição decide; inferido, nunca declarado.
-- `makefile` mantido à mão (lista SRCS); AVX2 só com dispatch em tempo de execução.
-- Estilo `.clang-format` (LLVM, 4 espaços, Allman, 100 colunas).
-- Commits um por passo, sem `Co-Authored-By`.
+- As nove regras da skill `tear` §3, uma a uma. As que mais escapam: memória sem linha que a solta, comentário em
+  português, linha de autoria de IA no commit, compilador dentro do entregue.
+- `src/v2` só mudou se o item pedia uma correção.
+- `makefile` à mão; AVX2 só com escolha ao rodar; estilo de `.clang-format`.
 
 ## 3. Segurança (`conformance-verifier`)
 
-- `make test` sem FAIL novo; `make study` sem prova nova falhando.
-- `make asan` e `BIN=./modal-asan make test`; fuzz `make fuzz N=500` (e com `BIN=./modal-asan`).
-- `make backends F=<programas tocados>`: mesma saída e status em todo backend.
-- Código C emitido compila em C99 estrito com GCC e Clang quando o backend C foi tocado.
-- Mudança em cache: edição, invalidação, relocação e comparação com build limpo.
-
-Reprovou em qualquer gate → SendMessage ao agente dono com os achados. Merge só com os três.
+- Os testes da linha certa da tabela em `tear` §4, com teto de memória, e a lista do que ficou de fora.
+- `jobs_diff.sh REF`: os mesmos bytes com 1 operário, com 4 e em ordem sorteada.
+- Mexeu em memória, ordem ou estado: ASan e UBSan. Mexeu no motor ou em obras: TSan.
+- Mexeu em edição ou no que se guarda: `edit_diff.py` e a memória depois de muitas edições.
+- Programas novos dirigidos à mudança, e uma falha plantada que eles enxergam.
+- Mexeu na v2: `make test`, `make study`, `make fuzz`, `make backends`.

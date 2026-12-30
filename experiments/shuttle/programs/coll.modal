@@ -1,0 +1,18 @@
+print := import("std").io.print
+u64 seed = 300000
+
+steps(n: u64, k: u64): u64 {
+    if n == 1 { return k }
+    if n / 2 * 2 == n { return steps(n / 2, k + 1) }
+    return steps(n * 3 + 1, k + 1)
+}
+
+main(): u8 {
+    u64 best = 0
+    for i: 1..seed {
+        s := steps(i, 0)
+        if s > best { best = s }
+    }
+    print(best)
+    return 0
+}

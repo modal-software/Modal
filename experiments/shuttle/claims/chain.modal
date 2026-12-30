@@ -1,0 +1,23 @@
+-- map, map, fold as std gives them; plain.modal is the same count in one loop
+print := import("std").io.print
+map := import("std").map
+fold := import("std").fold
+u64 seed = 20000
+
+work(n: u64): u64 {
+    [1000]u32 xs
+    for i: 0..999 { xs[i] = 7 }
+    u64 t = 0
+    for r: 1..n {
+        ys := map(xs, x: x * 3 + 1)
+        zs := map(ys, y: y - 5)
+        t = t + fold(zs, u64(0), (s, z): s + u64(z))
+        xs[r / 1000000] = 9
+    }
+    return t
+}
+
+main(): u8 {
+    print(work(seed))
+    return 0
+}

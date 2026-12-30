@@ -35,6 +35,7 @@ struct CtStore
     int unsure;           // (ct_unsure)
     int placed, typed;    // (ct_placed, ct_numbers_types)
     VEC(uint8_t) held; // what the programs wrote while the compiler ran them: the build's output
+    uint32_t said;     // how much of it ct_release wrote (nothing is held after it)
 };
 
 static uint32_t slot_of(const Sym *s, uint32_t cap)
@@ -116,8 +117,15 @@ void ct_release(Ck *c)
     {
         fwrite(st->held.data, 1, st->held.len, stdout);
         fflush(stdout);
+        st->said = st->held.len;
         st->held.len = c->open ? st->held.len : 0; // (said at each answer)
     }
+}
+
+const uint8_t *ct_said(const Ck *c, size_t *n)
+{
+    *n = c->ct ? c->ct->said : 0;
+    return c->ct ? c->ct->held.data : NULL;
 }
 
 static void ct_put(Ck *c, const Sym *s, const TypedConst *k)
@@ -221,6 +229,21 @@ static uint64_t build_int(Ck *c, const char *key, uint64_t fallback)
         }
     }
     return fallback;
+}
+
+uint64_t ct_steps(Ck *c)
+{
+    return build_int(c, "comptime_steps", 1000000);
+}
+
+uint64_t ct_depth(Ck *c)
+{
+    return build_int(c, "comptime_depth", 1000);
+}
+
+uint64_t ct_stack(Ck *c)
+{
+    return build_int(c, "stack", MIR_STACK);
 }
 
 uint64_t ct_fork_message(Ck *c)
@@ -559,8 +582,7 @@ static int written_out(Ck *c, Mod *m, Node *init)
 void ct_unit(Ck *c, Mod *m)
 {
     begin_unit(c, m);
-    CtRun r = {c, typed_open(c), m, build_int(c, "comptime_steps", 1000000),
-               (uint32_t)build_int(c, "comptime_depth", 1000)};
+    CtRun r = {c, typed_open(c), m, ct_steps(c), (uint32_t)ct_depth(c)};
     for (Node *d = m->unit.root->Module.decls; d; d = d->next)
     {
         if (d->kind == AST_Call) // a statement: run for what it does (its output, its asserts)

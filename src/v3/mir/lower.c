@@ -17,7 +17,8 @@
 // for what it calls, and lowers it. Nothing else is lowered, and so nothing is emitted for it. The
 // jobs run in any order; the numbers are given when all are done (lower_all).
 #include "v3/mir/lower.h"
-#include <stdlib.h>
+#include "v3/mir/gate.h"
+#include "v3/mir/known.h"
 
 #include "v3/base/blocks.h"
 #include "v3/base/diag.h"
@@ -96,8 +97,6 @@ typedef struct
 
 typedef struct
 {
-    int64_t val; // what the register holds, when known
-    uint8_t known;
     uint8_t var;      // written more than once: a variable, read through the blocks
     uint32_t ndefs;   // how many times it has been written (a variable: the first write is itself)
     uint32_t defblk1; // the block of its first write, plus 1
@@ -218,11 +217,6 @@ typedef struct
     boxed; // tokens of names whose address is taken (`&n`): a number there lives in memory
 } Fn;
 
-typedef struct
-{
-    uint32_t off, len; // len 0: the slot is free
-} DataSlot;
-
 // A function is lowered by one worker, with nothing written that another one reads: what it adds to
 // the program (texts, variables, messages) goes to a log of its own, and its code names them by
 // their place in the log, as it does the functions it calls. The union (lower_all) walks the logs
@@ -282,6 +276,8 @@ struct Reached
     Own *own;     // (NULL: it was lowered with the whole program, and is in its memory)
     uint8_t asked; // it is to be lowered again
     uint8_t lined; // it is among those with the number of a line (Lowered.lines)
+    uint32_t nread; // those whose tape the gate looked at, for this one (of a program kept open)
+    uint32_t *read;
 };
 
 typedef struct Lw Lw;
@@ -320,7 +316,8 @@ struct Lw
     VEC(Global) globals;
     uint32_t bss_len;
     VEC(uint8_t) data;
-    DataSlot *data_tab; // the texts in `data`, by hash (open addressing, a power of two)
+    MirText
+        *data_tab; // the texts in `data`, by hash (open addressing, a power of two; len 0: free)
     uint32_t data_cap, data_used;
     VEC(MirMsg) msgs;
     VEC(uint8_t) kinds; // of each stop in msgs
@@ -589,31 +586,6 @@ static uint32_t phi_trivial(Lw *w, Phi *p)
     }
     if (!trivial)
     {
-        if (w->fold & 1)
-        {
-            int all = 1, first = 1;
-            int64_t v = 0;
-            for (uint32_t i = 0; i < p->ops.len && all; i++)
-            {
-                uint32_t o = resolve(w, p->ops.data[i]);
-                if (o == p->reg)
-                {
-                    continue;
-                }
-                const RegInfo *ri = &w->f.regs.data[o];
-                if (!ri->known || (!first && ri->val != v))
-                {
-                    all = 0;
-                }
-                v = ri->val;
-                first = 0;
-            }
-            if (all && !first)
-            {
-                w->f.regs.data[p->reg].known = 1;
-                w->f.regs.data[p->reg].val = v;
-            }
-        }
         return p->reg;
     }
     if (same == UINT32_MAX)
@@ -778,33 +750,6 @@ static uint32_t use(Lw *w, uint32_t r)
     return resolve(w, r);
 }
 
-static int known(Lw *w, uint32_t r)
-{
-    if (!(w->fold & 1) || w->f.dead)
-    {
-        return 0;
-    }
-    uint32_t u = use(w, r); // (use may make registers: the table moves)
-    return w->f.regs.data[u].known;
-}
-
-static int64_t value_of(Lw *w, uint32_t r)
-{
-    uint32_t u = use(w, r);
-    return w->f.regs.data[u].val;
-}
-
-// What is known of a register from here on: a value (the register a variable holds now).
-static void fact(Lw *w, uint32_t r, int is_known, int64_t v)
-{
-    if (is_known && !w->f.dead)
-    {
-        uint32_t u = use(w, r);
-        w->f.regs.data[u].known = 1;
-        w->f.regs.data[u].val = v;
-    }
-}
-
 static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t k)
 {
     if (w->f.dead)
@@ -820,25 +765,10 @@ static int64_t emit(Lw *w, MirOp op, uint32_t d, uint32_t a, uint32_t b, int64_t
     {
         b = use(w, b);
     }
-    int known_a = mi->role[1] == MIR_ROLE_R && (w->fold & 1) && w->f.regs.data[a].known;
     if (mi->role[0] == MIR_ROLE_W)
     {
         d = def(w, d);
         w->f.regs.data[d].defop = (uint16_t)op;
-        if (d == 0)
-        {
-            // (nothing is known of r0)
-        }
-        else if (op == MIR_const)
-        {
-            w->f.regs.data[d].known = 1;
-            w->f.regs.data[d].val = k;
-        }
-        else if (op == MIR_move && known_a)
-        {
-            w->f.regs.data[d].known = 1;
-            w->f.regs.data[d].val = w->f.regs.data[a].val;
-        }
     }
     VEC_PUSH(LOWER, &w->f.code, ((MirInst){(uint16_t)op, (int32_t)d, (int32_t)a, (int32_t)b, k}));
     return (int64_t)w->f.code.len - 1;
@@ -848,24 +778,12 @@ static uint32_t konst(Lw *w, int64_t v)
 {
     uint32_t d = reg_new(w);
     emit(w, MIR_const, d, 0, 0, v);
-    fact(w, d, 1, v);
     return d;
 }
 
-// A value computed by `op` from registers: a constant when all it reads is known (fold).
+// A value computed by `op` from registers.
 static uint32_t op_val(Lw *w, MirOp op, uint32_t a, uint32_t b, int64_t k)
 {
-    const MirInfo *mi = &mir_info[op];
-    if ((w->fold & 1) && mi->fold && mi->kind == MIR_KIND_VAL &&
-        (mi->role[1] != MIR_ROLE_R || known(w, a)) && (mi->role[2] != MIR_ROLE_R || known(w, b)))
-    {
-        int64_t v;
-        if (mir_fold_value(op, mi->role[1] == MIR_ROLE_R ? value_of(w, a) : 0,
-                           mi->role[2] == MIR_ROLE_R ? value_of(w, b) : 0, k, &v))
-        {
-            return konst(w, v);
-        }
-    }
     uint32_t d = reg_new(w);
     emit(w, op, d, a, b, k);
     return d;
@@ -880,14 +798,7 @@ static void assign(Lw *w, uint32_t dst, uint32_t src)
     }
     if (dst == 0) // the result: a write at the return
     {
-        if (known(w, src))
-        {
-            emit(w, MIR_const, 0, 0, 0, value_of(w, src));
-        }
-        else
-        {
-            emit(w, MIR_move, 0, src, 0, 0);
-        }
+        emit(w, MIR_move, 0, src, 0, 0);
         return;
     }
     uint32_t s = use(w, src);
@@ -946,24 +857,9 @@ static void jump(Lw *w, Label *l)
     w->f.dead = 1;
 }
 
-// A branch on registers, to `l`: with all it reads known, either never or always (fold).
+// A branch on registers, to `l`.
 static void branch(Lw *w, MirOp op, uint32_t a, uint32_t b, Label *l)
 {
-    const MirInfo *mi = &mir_info[op];
-    if ((w->fold & 1) && mi->fold && (mi->role[1] != MIR_ROLE_R || known(w, a)) &&
-        (mi->role[2] != MIR_ROLE_R || known(w, b)))
-    {
-        int taken;
-        if (mir_fold_taken(op, mi->role[1] == MIR_ROLE_R ? value_of(w, a) : 0,
-                           mi->role[2] == MIR_ROLE_R ? value_of(w, b) : 0, 0, &taken))
-        {
-            if (taken)
-            {
-                jump(w, l);
-            }
-            return;
-        }
-    }
     int64_t at = emit(w, op, 0, a, b, 0);
     if (at < 0)
     {
@@ -1130,11 +1026,11 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
     if (w->data_used * 2 >= w->data_cap) // grow, and place the texts again
     {
         uint32_t cap = w->data_cap ? w->data_cap * 2 : 64;
-        DataSlot *tab = REGION_NEW(prog_of(w), DataSlot, cap);
-        memset(tab, 0, sizeof(DataSlot) * cap);
+        MirText *tab = REGION_NEW(prog_of(w), MirText, cap);
+        memset(tab, 0, sizeof(MirText) * cap);
         for (uint32_t i = 0; i < w->data_cap; i++)
         {
-            DataSlot s = w->data_tab[i];
+            MirText s = w->data_tab[i];
             if (s.len)
             {
                 uint32_t k = data_hash(w->data.data + s.off, s.len) & (cap - 1);
@@ -1154,7 +1050,7 @@ static uint32_t data_intern(Lw *w, const uint8_t *bytes, uint32_t len)
         return w->data_tab[k].off;
     }
     uint32_t at = data_add(w, bytes, len);
-    w->data_tab[k] = (DataSlot){at, len};
+    w->data_tab[k] = (MirText){at, len};
     w->data_used++;
     return at;
 }
@@ -1346,7 +1242,15 @@ static Var *var_push(Lw *w, uint32_t tok, TypeId type, uint32_t reg, int mem, in
 {
     VEC_PUSH(LOWER, &w->f.vars,
              ((Var){.tok = tok, .type = type, .reg = reg, .mem = (uint8_t)mem, .mut = (uint8_t)mut, .own = (uint8_t)mem}));
-    if (mut)
+    // A parameter that is written: who copied it keeps what it was, so its name is not the register
+    // it came in.
+    if (mut && !mem && reg && reg <= w->f.nargs)
+    {
+        const uint32_t var = reg_new(w);
+        assign(w, var, reg);
+        w->f.vars.data[w->f.vars.len - 1].reg = var;
+    }
+    else if (mut)
     {
         reg_mut(w, reg);
     }
@@ -2833,7 +2737,6 @@ static Val bool_value(Lw *w, const Node *n)
     label_init(&end);
     lower_jump(w, n, 0, &no);
     emit(w, MIR_const, r, 0, 0, 1);
-    fact(w, r, 0, 0);
     jump(w, &end);
     place(w, &no);
     emit(w, MIR_const, r, 0, 0, 0);
@@ -2919,7 +2822,6 @@ static Val lower_struct_equal(Lw *w, TokenKind op, const Node *ln, const Node *r
     label_init(&end);
     equal_fields(w, l.reg, r.reg, 0, t, &differ);
     emit(w, MIR_const, res, 0, 0, op == TOK_CMP);
-    fact(w, res, 0, 0);
     jump(w, &end);
     place(w, &differ);
     emit(w, MIR_const, res, 0, 0, op != TOK_CMP);
@@ -4428,7 +4330,6 @@ static void lower_result(Lw *w, const Node *expr)
                 lower_call_fn(w, x, c, T_NONE);
                 f->result_into = 0;
                 emit(w, MIR_move, 0, f->last_d, 0, 0); // (what a tail call is made of)
-                fact(w, 0, 0, 0);
                 return;
             }
         }
@@ -5547,7 +5448,6 @@ static void lower_for(Lw *w, const Node *n)
         reg_mut(w, idx);
         assign(w, len, e.len);
         emit(w, MIR_const, idx, 0, 0, 0);
-        fact(w, idx, 1, 0);
         place_as(w, &head, 1);
         uint32_t c = op_val(w, MIR_ltu, idx, len, 0);
         branch(w, MIR_br_ifz, c, 0, &exit);
@@ -5685,8 +5585,8 @@ static void begin(Lw *w, const Mod *m, Sym *sym, uint32_t nargs)
 }
 
 // The function as MIR with its phis (the SSA form, docs/v3-resultados.md 4j): the code of the
-// blocks, each block's phis at its start. A phi whose operands all hold one constant is that
-// constant. A register that stands for another (a removed phi) is replaced.
+// blocks, each block's phis at its start. A register that stands
+// for another (a removed phi) is replaced.
 static MirFunc materialize(Lw *w)
 {
     Fn *f = &w->f;
@@ -5711,8 +5611,10 @@ static MirFunc materialize(Lw *w)
             }
         }
     }
-    MirInst *code = REGION_NEW(LOWER, MirInst, len + nphi + 2);
-    int32_t *ops = REGION_NEW(LOWER, int32_t, nops + 1);
+    // (a tape that is kept as it is goes to where it stays)
+    Region *to = w->local && w->fold & LOWER_GATE ? PROG : LOWER;
+    MirInst *code = REGION_NEW(to, MirInst, len + nphi + (f->undef != 0));
+    int32_t *ops = nops ? REGION_NEW(to, int32_t, nops) : NULL;
     uint32_t *at = REGION_NEW(LOWER, uint32_t, len + 1), *idx = REGION_NEW(LOWER, uint32_t, len + 1);
     uint32_t n = 0, nop = 0, bi = 0;
 #define MAP(r) resolve(w, (r))
@@ -5726,10 +5628,10 @@ static MirFunc materialize(Lw *w)
         for (; bi < f->blks.len && f->blks.data[bi].start == pc; bi++)
         {
             const Blk *B = &f->blks.data[bi];
-            for (uint32_t i = 0; i < B->phis.len; i++) // the phis first, then the constants
+            for (uint32_t i = 0; i < B->phis.len; i++) // the phis first
             {
                 const Phi *p = B->phis.data[i];
-                if (p->removed || f->regs.data[p->reg].known)
+                if (p->removed)
                 {
                     continue;
                 }
@@ -5744,15 +5646,6 @@ static MirFunc materialize(Lw *w)
                     }
                     ops[nop++] = (int32_t)e->pc; // (the instruction's index in the new code, below)
                     ops[nop++] = (int32_t)MAP(p->ops.data[j]);
-                }
-            }
-            for (uint32_t i = 0; i < B->phis.len; i++)
-            {
-                const Phi *p = B->phis.data[i];
-                if (!p->removed && f->regs.data[p->reg].known)
-                {
-                    code[n++] = (MirInst){MIR_const, (int32_t)MAP(p->reg), 0, 0,
-                                          f->regs.data[p->reg].val};
                 }
             }
         }
@@ -5812,6 +5705,11 @@ static void *prog_alloc(void *ctx, size_t n)
     return region_alloc(PROG, n, _Alignof(MirInst));
 }
 
+static void *tight(const void *data, size_t n)
+{
+    return n ? memcpy(region_alloc(PROG, n, _Alignof(MirInst)), data, n) : NULL;
+}
+
 // The end of the body: the stops it made, then the label every return jumps to.
 static MirFunc finish(Lw *w)
 {
@@ -5831,16 +5729,22 @@ static MirFunc finish(Lw *w)
     }
     place(w, &f->end);
     MirFunc mf = materialize(w);
-    if (w->fold & 2) // over the SSA form: what is known holds everywhere, and nothing is cleared at a join
+    if (w->fold & LOWER_GATE)
     {
-        mir_fold(&mf);
-        mir_dce(&mf);
+        if (w->local) // (one of the program goes by the gate when the others are there: gate_job)
+        {
+            mir_gate_note(&mf);
+            mir_known_note(&mf);
+        }
+        else
+        {
+            mf = mir_gate(&mf, NULL);
+            mf.code = tight(mf.code, mf.len * sizeof(MirInst));
+        }
+        w->insts += mf.len;
+        return mf;
     }
     mir_ssa_exit(&mf, prog_alloc, NULL);
-    if (w->fold & 2)
-    {
-        mir_dce(&mf); // (the copies leave the defs they copy from unread, when they were consts)
-    }
     mir_regs_compact(&mf);
     w->insts += mf.len;
     return mf;
@@ -6072,7 +5976,6 @@ static MirFunc lower_function_in(Lw *w, Sym *sym)
             if (ret != T_VOID)
             {
                 emit(w, MIR_move, 0, d, 0, 0);
-                fact(w, 0, 0, 0);
             }
         }
     }
@@ -6489,6 +6392,120 @@ static uint32_t calls_number(LowerJobs *j, Reached *f, uint32_t n)
     ((j)->kept ? (T *)region_alloc(&(j)->kept->name, (size_t)(n) * sizeof(T), _Alignof(T))         \
                : REGION_NEW(PROG, T, n))
 
+// The third round: the function goes by the gate, which reads others in the place of their calls. A
+// tape that others may read stays as it is; that of one that is too long for it is not needed after
+// this, and what it becomes takes its place.
+static const MirFunc *gate_tape(void *ctx, uint32_t fn)
+{
+    const LowerJobs *j = ctx;
+    return &j->order[fn]->mf;
+}
+
+typedef struct
+{
+    LowerJobs *jobs;
+    VEC(uint32_t) read;
+} Reading;
+
+// (One that is asked for twice in a row is noted once; twice in the list is only longer.)
+static const MirFunc *noted_tape(void *ctx, uint32_t fn)
+{
+    Reading *r = ctx;
+    const uint32_t n = r->read.len;
+    if (r->jobs->kept && !(n && r->read.data[n - 1] == fn))
+    {
+        VEC_PUSH(LOWER, &r->read, fn);
+    }
+    return gate_tape(r->jobs, fn);
+}
+
+static void gate_job(void *ctx, uint32_t i, uint32_t worker)
+{
+    (void)worker;
+    LowerJobs *j = ctx;
+    Reached *f = j->order[i];
+    const RegionMark top = region_mark(LOWER);
+    Reading r = {.jobs = j};
+    const GateFrom from = {j->w->fold & LOWER_COPY ? noted_tape : NULL, &r};
+    MirFunc mf = mir_gate(&f->mf, &from);
+    const size_t n = mf.len * sizeof(MirInst);
+    if (!j->kept && !j->facts && !f->mf.brief && !f->mf.alone && mf.len <= f->mf.len)
+    {
+        mf.code = memcpy(f->mf.code, mf.code, n);
+    }
+    else
+    {
+        mf.code = tight(mf.code, n);
+    }
+    if (j->kept)
+    {
+        f->read = tight(r.read.data, r.read.len * sizeof(uint32_t));
+        f->nread = r.read.len;
+    }
+    j->funcs[i] = mf;
+    region_release(LOWER, top);
+}
+
+// The code of each function after the gate, in a file beside that of the facts: who was read in the
+// place of a call, or was run, is in it. (Not the places of the texts: two functions that write the
+// same one have it once in a program compiled from nothing, and one each in one kept open, where
+// one of them may change. So a line for it, and with it the numbers of the registers, may be there
+// twice.)
+static void gated_write(const Lw *w, const LowerJobs *jobs, uint32_t n)
+{
+    char name[4096];
+    snprintf(name, sizeof(name), "%s.gated", jobs->facts);
+    FILE *out = fopen(name, "w");
+    uint8_t *seen = led_to(jobs, n);
+    for (uint32_t i = 0; out && i < n; i++)
+    {
+        if (!seen[i])
+        {
+            continue;
+        }
+        const Sym *sym = jobs->order[i]->sym;
+        const MirFunc *f = &jobs->funcs[i];
+        uint64_t h = mix(1, f->nframe);
+        for (uint32_t pc = 0; pc < f->len; pc++)
+        {
+            const MirInst *x = &f->code[pc];
+            if (x->op == MIR_data)
+            {
+                continue;
+            }
+            h = mix(h, x->op);
+            if (x->op == MIR_call)
+            {
+                h = mix_sym(w, h, jobs->syms[x->k]);
+            }
+            else if (x->op == MIR_trap)
+            {
+                h = mix_bytes(h, w->msgs.data[x->k].what, strlen(w->msgs.data[x->k].what));
+            }
+            else if (mir_info[x->op].kind == MIR_KIND_CTL)
+            {
+                uint32_t to = (uint32_t)x->k; // (how far, without the lines that do not count)
+                for (uint32_t line = 0; line < (uint32_t)x->k && line < f->len; line++)
+                {
+                    to -= f->code[line].op == MIR_data;
+                }
+                h = mix(h, to);
+            }
+            else if (!names[x->op] && x->op != MIR_stack)
+            {
+                h = mix(h, (uint64_t)x->k);
+            }
+        }
+        fprintf(out, "%016llx %s %.*s\n", (unsigned long long)h,
+                typed_mod(w->t, sym->unit)->unit.path, (int)sym->len, sym->name);
+    }
+    free(seen);
+    if (out)
+    {
+        fclose(out);
+    }
+}
+
 // The functions `first` leads to, each lowered by a job, then the union of what they add to the
 // program. Their numbers are those one worker would give, walking from the first and numbering what
 // each one calls in the order it is met. Returns how many they are.
@@ -6558,6 +6575,15 @@ static uint32_t lower_all(Lw *w, Sym *first, LowerJobs *jobs, Tear *tear)
     }
     w->jobs = jobs;
     ptime_mark("lower: places");
+    if (w->fold & LOWER_GATE)
+    {
+        tear_run(tear, n, 64, gate_job, jobs);
+        ptime_mark("lower: gate");
+        if (jobs->facts)
+        {
+            gated_write(w, jobs, n);
+        }
+    }
     if (getenv("MODAL3_JOBS_STATS"))
     {
         fprintf(stderr, "lower: %u functions on %u workers, half of a list taken %llu times\n", all,
@@ -6711,7 +6737,7 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
     w->t = t;
     w->ts = typed_types(t);
     w->ms = typed_set(t);
-    w->fold = 3;
+    w->fold = LOWER_GATE;
     w->fork_text = typed_fork_message(w->t);
     w->ct = 1;
     w->ct_home = home;
@@ -6765,13 +6791,15 @@ int lower_comptime(const Typed *t, const Mod *home, const Node *expr, TypeId typ
         VEC_PUSH(PROG, &w->fns, NULL);
         init = n++;
     }
-    out->prog = (MirProgram){funcs,        n,
-                             init,         0,
-                             w->data.data, w->data.len,
-                             w->data.len,  w->bss_len,
-                             w->msgs.data, w->kinds.data,
-                             w->msgs.len,  diag_where,
-                             NULL,         0};
+    out->prog = (MirProgram){funcs,          n,
+                             init,           0,
+                             w->data.data,   w->data.len,
+                             w->data.len,    w->bss_len,
+                             w->msgs.data,   w->kinds.data,
+                             w->msgs.len,    diag_where,
+                             NULL,           0,
+                             typed_stack(t), w->data_tab,
+                             w->data_cap};
     errors_named(w, &out->prog);
     out->syms = w->fns.data;
     out->result_off = result_off;
@@ -6816,13 +6844,15 @@ static int lower_into(Lw *w, LowerJobs *jobs, const Typed *t, int fold, Tear *te
         jobs->syms[n] = NULL;
         init = n++;
     }
-    *out = (MirProgram){jobs->funcs,  n,
-                        init,         0,
-                        w->data.data, w->data.len,
-                        w->data.len,  w->bss_len,
-                        w->msgs.data, w->kinds.data,
-                        w->msgs.len,  diag_where,
-                        NULL,         0};
+    *out = (MirProgram){jobs->funcs,    n,
+                        init,           0,
+                        w->data.data,   w->data.len,
+                        w->data.len,    w->bss_len,
+                        w->msgs.data,   w->kinds.data,
+                        w->msgs.len,    diag_where,
+                        NULL,           0,
+                        typed_stack(t), w->data_tab,
+                        w->data_cap};
     w->names_errors |= jobs->kept != NULL; // (what is lowered later may ask for one)
     errors_named(w, out);
     if (stats)
@@ -6938,6 +6968,72 @@ static void ask_callers(Lowered *l, const LowerEdit *e)
     region_end(&scratch);
 }
 
+// Is there something to read in f, for who calls it?
+static int offered(const Reached *f)
+{
+    return f->mf.brief || f->mf.alone;
+}
+
+// Who read the tape of one of these, in the place of a call or to see whether it could, may be
+// another now, and has its messages where they were.
+static void ask_readers(Lowered *l)
+{
+    for (uint32_t from = 0, to; to = l->list.len, from < to; from = to)
+    {
+        int any = 0;
+        for (uint32_t i = from; i < to; i++)
+        {
+            any |= offered(l->jobs.order[l->list.data[i]]);
+        }
+        for (uint32_t i = 0; any && i < l->prog.nfuncs; i++)
+        {
+            Reached *f = i == l->prog.init ? NULL : l->jobs.order[i];
+            for (uint32_t k = 0; f && !f->asked && k < f->nread; k++)
+            {
+                const Reached *of = l->jobs.order[f->read[k]];
+                if (of->asked && offered(of))
+                {
+                    ask_again(l, f);
+                }
+            }
+        }
+    }
+}
+
+// Those of the list from `from` on are lowered again. Returns what they were.
+static Reached *lower_listed(Lowered *l, Tear *tear, Region *scratch, uint32_t from)
+{
+    LowerJobs *j = &l->jobs;
+    const uint32_t n = l->list.len - from;
+    Reached *was = REGION_NEW(scratch, Reached, n + 1);
+    if (!n)
+    {
+        return was;
+    }
+    j->more = REGION_NEW(scratch, Reached *, n);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        Reached *f = j->order[l->list.data[from + i]];
+        was[i] = *f;
+        *f = (Reached){.sym = f->sym, .next = f->next, .id = f->id, .lined = f->lined, .asked = 1};
+        j->more[i] = f;
+    }
+    for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
+    {
+        if (j->own[i])
+        {
+            j->own[i]->done = 0;
+        }
+    }
+    j->again = 1;
+    j->nmore = n - 1;
+    void *first = j->more++[0];
+    typed_freeze(2);
+    tear_grow(tear, first, BATCH, BATCH, functions_job, j, NULL);
+    typed_freeze(0);
+    return was;
+}
+
 // The places of what f names, in the program: those that `old`, what it was, had are given back
 // first.
 static void join_again(Lowered *l, Reached *f, const Reached *old)
@@ -6968,7 +7064,7 @@ static void join_again(Lowered *l, Reached *f, const Reached *old)
     for (uint32_t k = 0; k < log->ntexts; k++)
     {
         const Text *x = &log->texts[k];
-        const DataSlot *s = w->data_cap ? &w->data_tab[data_slot(w, x->bytes, x->len)] : NULL;
+        const MirText *s = w->data_cap ? &w->data_tab[data_slot(w, x->bytes, x->len)] : NULL;
         log->texts[k].off = s && s->len ? s->off : NOBODY;
         bytes += s && s->len ? 0 : x->len;
     }
@@ -7050,33 +7146,14 @@ LowerAgain lower_again(Lowered *l, Tear *tear, const LowerEdit *e)
         Reached *f = j->order[l->lines.data[i]];
         ask_again(l, f->log.reads_line && f->sym->unit == 0 ? f : NULL);
     }
-    const uint32_t asked = l->list.len;
+    ask_readers(l);
     Region scratch = region_own();
-    Reached *was = REGION_NEW(&scratch, Reached, asked + 1);
-    j->more = REGION_NEW(&scratch, Reached *, asked + 1);
-    for (uint32_t i = 0; i < asked; i++)
-    {
-        Reached *f = j->order[l->list.data[i]];
-        was[i] = *f;
-        *f = (Reached){.sym = f->sym, .next = f->next, .id = f->id, .lined = f->lined};
-        j->more[i] = f;
-    }
-    if (asked)
-    {
-        for (uint32_t i = 0; i < TEAR_MAX_WORKERS; i++)
-        {
-            if (j->own[i])
-            {
-                j->own[i]->done = 0;
-            }
-        }
-        j->again = 1;
-        j->nmore = asked - 1;
-        void *first = j->more++[0];
-        typed_freeze(2);
-        tear_grow(tear, first, BATCH, BATCH, functions_job, j, NULL);
-        typed_freeze(0);
-    }
+    const uint32_t before = l->list.len;
+    const Reached *was = lower_listed(l, tear, &scratch, 0);
+    ask_readers(l); // (one that had nothing to read may have now)
+    const uint32_t asked = l->list.len;
+    const Reached *more = lower_listed(l, tear, &scratch, before);
+#define WAS(i) ((i) < before ? &was[i] : &more[(i) - before])
     for (uint32_t i = 0; i < l->list.len; i++)
     {
         Reached *f = j->order[l->list.data[i]];
@@ -7084,7 +7161,7 @@ LowerAgain lower_again(Lowered *l, Tear *tear, const LowerEdit *e)
         {
             unsupported(w, f->log.why);
         }
-        join_again(l, f, i < asked ? &was[i] : NULL);
+        join_again(l, f, i < asked ? WAS(i) : NULL);
     }
     w->msgs.len = w->msgs.cap = w->kinds.len = w->kinds.cap =
         (uint32_t)(l->msgs.used / sizeof(MirMsg));
@@ -7092,18 +7169,29 @@ LowerAgain lower_again(Lowered *l, Tear *tear, const LowerEdit *e)
     {
         place_job(j, l->list.data[i], 0);
     }
+    for (uint32_t i = 0; w->fold & LOWER_GATE && i < l->list.len; i++)
+    {
+        Reached *f = j->order[l->list.data[i]];
+        Region mine = *PROG;
+        *PROG = f->own->mem;
+        gate_job(j, l->list.data[i], 0);
+        f->own->mem = *PROG;
+        *PROG = mine;
+    }
     if (w->globals.len != l->nglobals || (e->lines_moved && w->reads_line))
     {
         init_again(l);
     }
     for (uint32_t i = 0; i < asked; i++)
     {
-        if (was[i].own)
+        j->order[l->list.data[i]]->asked = 0;
+        if (WAS(i)->own)
         {
-            Region mem = was[i].own->mem;
+            Region mem = WAS(i)->own->mem;
             region_end(&mem);
         }
     }
+#undef WAS
     region_end(&scratch);
     l->prog.data_len = l->prog.data_init = (uint32_t)l->data.used;
     l->prog.bss_len = w->bss_len;
@@ -7116,5 +7204,6 @@ void lowered_facts(const Lowered *l)
     if (l->jobs.facts)
     {
         facts_write(&l->w, &l->jobs, l->prog.nfuncs, l->jobs.facts);
+        gated_write(&l->w, &l->jobs, l->prog.nfuncs);
     }
 }

@@ -1,0 +1,72 @@
+== reached
+54001 functions, 7.9 lines each
+  the way forward, from the text          644 ns a function   81.57 ns a line
+  the way back, with registers and code      218 ns a function   27.57 ns a line
+    pass blocks                              16 ns a function    2.04 ns a line
+    pass fold                                12 ns a function    1.54 ns a line
+    pass share                               11 ns a function    1.43 ns a line
+    pass dead                                45 ns a function    5.72 ns a line
+    pass live                                82 ns a function   10.34 ns a line
+    pass spans                               72 ns a function    9.09 ns a line
+    pass registers                           19 ns a function    2.40 ns a line
+  the seven passes, writing nothing       257 ns a function   32.57 ns a line  (0)
+== k32
+4001 functions, 103.8 lines each
+  the way forward, from the text        12043 ns a function  115.97 ns a line
+  the way back, with registers and code     2814 ns a function   27.10 ns a line
+    pass blocks                             152 ns a function    1.47 ns a line
+    pass fold                               117 ns a function    1.13 ns a line
+    pass share                              407 ns a function    3.92 ns a line
+    pass dead                               785 ns a function    7.56 ns a line
+    pass live                              1103 ns a function   10.62 ns a line
+    pass spans                             1023 ns a function    9.85 ns a line
+    pass registers                          345 ns a function    3.32 ns a line
+  the seven passes, writing nothing      3932 ns a function   37.87 ns a line  (0)
+== nest
+3 functions, 25.7 lines each
+  the way forward, from the text         1533 ns a function   59.74 ns a line
+  the way back, with registers and code      887 ns a function   34.55 ns a line
+    pass blocks                              69 ns a function    2.69 ns a line
+    pass fold                                32 ns a function    1.25 ns a line
+    pass share                               29 ns a function    1.14 ns a line
+    pass dead                               172 ns a function    6.70 ns a line
+    pass live                               332 ns a function   12.94 ns a line
+    pass spans                              343 ns a function   13.36 ns a line
+    pass registers                           88 ns a function    3.41 ns a line
+  the seven passes, writing nothing      1065 ns a function   41.49 ns a line  (0)
+== calls
+3 functions, 22.7 lines each
+  the way forward, from the text         1470 ns a function   64.85 ns a line
+  the way back, with registers and code      780 ns a function   34.41 ns a line
+    pass blocks                              60 ns a function    2.63 ns a line
+    pass fold                                31 ns a function    1.36 ns a line
+    pass share                               25 ns a function    1.10 ns a line
+    pass dead                               148 ns a function    6.53 ns a line
+    pass live                               284 ns a function   12.54 ns a line
+    pass spans                              284 ns a function   12.54 ns a line
+    pass registers                           85 ns a function    3.77 ns a line
+  the seven passes, writing nothing       917 ns a function   40.46 ns a line  (0)
+== lift
+2 functions, 34.0 lines each
+  the way forward, from the text         2390 ns a function   70.31 ns a line
+  the way back, with registers and code     1214 ns a function   35.72 ns a line
+    pass blocks                              89 ns a function    2.63 ns a line
+    pass fold                                35 ns a function    1.03 ns a line
+    pass share                               28 ns a function    0.83 ns a line
+    pass dead                               198 ns a function    5.81 ns a line
+    pass live                               438 ns a function   12.89 ns a line
+    pass spans                              431 ns a function   12.67 ns a line
+    pass registers                          114 ns a function    3.36 ns a line
+  the seven passes, writing nothing      1333 ns a function   39.21 ns a line  (0)
+== coll
+2 functions, 23.5 lines each
+  the way forward, from the text         1525 ns a function   64.89 ns a line
+  the way back, with registers and code      560 ns a function   23.83 ns a line
+    pass blocks                              65 ns a function    2.77 ns a line
+    pass fold                                26 ns a function    1.12 ns a line
+    pass share                               22 ns a function    0.96 ns a line
+    pass dead                               139 ns a function    5.93 ns a line
+    pass live                               284 ns a function   12.10 ns a line
+    pass spans                              267 ns a function   11.36 ns a line
+    pass registers                           42 ns a function    1.78 ns a line
+  the seven passes, writing nothing       846 ns a function   36.01 ns a line  (0)

@@ -1,0 +1,12 @@
+print := import("std").io.print
+[4]u64 m
+u64 g = 0
+f(): u64 { return m[0] }
+main(): u8 {
+    u64 i = g
+    u64 a = f()
+    m[i] = 5
+    u64 b = f()
+    print(a, b)
+    return 0
+}

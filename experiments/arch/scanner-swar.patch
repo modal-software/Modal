@@ -1,0 +1,88 @@
+diff --color -ru a/src/v3/syntax/scanner.c b/src/v3/syntax/scanner.c
+--- a/src/v3/syntax/scanner.c	2026-12-24 18:56:05.804080359 -0300
++++ b/src/v3/syntax/scanner.c	2026-12-24 18:56:05.805215200 -0300
+@@ -194,6 +194,47 @@
+     return TOK_UNKNOWN;
+ }
+ 
++#include <string.h>
++#define ONES 0x0101010101010101u
++#define HIGH 0x8080808080808080u
++static inline uint64_t load8(const char *c) { uint64_t x; memcpy(&x, c, 8); return x; }
++// the high bit of each byte of x that is in [lo, hi] (bytes below 128, else 0)
++static inline uint64_t within(uint64_t x, uint8_t lo, uint8_t hi)
++{
++    uint64_t low = x & ~HIGH;
++    return (low + (ONES * (128u - lo))) & ~(low + (ONES * (127u - hi))) & ~x & HIGH;
++}
++static inline const char *ident_end(const char *c)
++{
++    for (;;)
++    {
++        uint64_t x = load8(c);
++        uint64_t is = within(x | ONES * 0x20, 'a', 'z') | within(x, '0', '9') | within(x, '_', '_');
++        // (| 0x20 also takes '@'.. no: 0x40|0x20 = 0x60 is below 'a'; '[' .. 0x7b is above 'z')
++        if (is != HIGH) return c + (__builtin_ctzll(~is & HIGH) >> 3);
++        c += 8;
++    }
++}
++static inline const char *blanks_end(const char *c)
++{
++    for (;;)
++    {
++        uint64_t x = load8(c) ^ ONES * ' ';
++        if (x) return c + (__builtin_ctzll(x) >> 3);
++        c += 8;
++    }
++}
++static inline const char *line_end(const char *c)
++{
++    for (;;)
++    {
++        uint64_t x = load8(c), n = x ^ ONES * '\n';
++        uint64_t hit = ((x - ONES) & ~x & HIGH) | ((n - ONES) & ~n & HIGH);
++        if (hit) return c + (__builtin_ctzll(hit) >> 3);
++        c += 8;
++    }
++}
++
+ // The tokens that begin in [c, end), a part of the source that begins a line. Returns where the
+ // last one ends, with the blanks after it: at `end` or past it, or at a NUL, which ends a source.
+ static const char *scan_range(Scan *s, const char *c, const char *end, Token *toks)
+@@ -208,7 +249,11 @@
+         // Whitespace and comments: `-- line` and `-{ block }-`.
+         for (;;)
+         {
+-            if (*c == ' ' || *c == '\t' || *c == '\r')
++            if (*c == ' ')
++            {
++                c = c[1] == ' ' ? blanks_end(c + 1) : c + 1;
++            }
++            else if (*c == '\t' || *c == '\r')
+             {
+                 c++;
+             }
+@@ -219,10 +264,7 @@
+             }
+             else if (c[0] == '-' && c[1] == '-')
+             {
+-                while (*c && *c != '\n')
+-                {
+-                    c++;
+-                }
++                c = line_end(c);
+             }
+             else if (c[0] == '-' && c[1] == '{')
+             {
+@@ -259,10 +301,7 @@
+ 
+         if (is_ident_start(*c))
+         {
+-            do
+-            {
+-                c++;
+-            } while (is_ident(*c));
++            c = ident_end(c);
+             kind = word_kind(start, (size_t)(c - start));
+         }
+         else if (is_digit(*c))

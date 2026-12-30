@@ -1393,3 +1393,197 @@ tipo: a checagem da v3 aceitava em silêncio um programa errado, numa forma que 
 | `n := import("./c").N + 1` no topo era recusado | corrigido |
 | `g[0] = s.(text: f)`, com `f` mudando `g` de lugar: a gravação ia para a memória antiga | corrigido |
 | `u64 f(T 0): 1`, padrão num parâmetro de tipo aberto, é recusado | aberto (`v3.md` §12) |
+
+### 5e: V0 e V1, a passada backward (2026-12-28, Claude, à espera de revisão)
+
+O dono pediu os passos V0 e V1 de [nova-arquitetura.md](nova-arquitetura.md) §8. Nada foi commitado.
+
+**V0, uma conta errada.** `old: u64 = x`, com o parâmetro `x` mudado depois, seguia o parâmetro: `old` saía com o valor
+novo. O registrador do parâmetro servia de nome da variável e de nome do primeiro valor dela. Agora um parâmetro que é
+escrito ganha outro registrador ao entrar (`var_push`, em `mir/lower.c`). O C de todos os programas do repositório ficou
+igual, menos o do teste novo, `param_copied.modal`.
+
+**V1, o que mudou:**
+
+- `mir/backward.c` lê a MIR uma vez para a frente (quem é escrito mais de uma vez, onde os laços fecham, quantas chamadas
+  vêm antes de cada linha), e responde, na passada para trás, onde está cada valor. A primeira vez que um valor aparece
+  é o último uso dele.
+- `mir/x64.c` escreve o código da última instrução para a primeira. Um salto para baixo já sabe a distância. O que
+  não se sabe ainda é um hole: o salto para cima, a chamada e a saída da função.
+- O gerador antigo ficou ao lado (com a backward em `x64_back.c`) até as respostas serem as mesmas. O dono mandou apagá-lo
+  no mesmo dia: `regs.c`, `regs.h` e o `x64.c` antigo saíram, e a backward ficou com o nome `x64.c`.
+
+**O que mudou no combinado entre funções:**
+
+| | Antes | Agora |
+|---|---|---|
+| Os cinco primeiros argumentos | na memória | em registradores (rsi, r8 a r11) |
+| Seis registradores (rbx, rbp, r12 a r15) | ninguém devolvia | quem é chamado devolve como estavam |
+| `rdi` | o começo do quadro, somado a cada chamada | o fim do quadro; função sem quadro não mexe nele |
+| Uma parada que pula funções | nada estava em registrador | a função com a fronteira devolve os seis, e nela o que atravessa a chamada também está na memória |
+| A conferência da pilha cheia | em toda função | só em quem chama alguém que volta |
+
+A chamada de si mesma no fim continua um laço: volta ao começo da função, com os valores já nos registradores.
+São duas passadas; o fim só preenche os holes. A condição de parar, precisar de uma terceira, não aconteceu.
+
+**As medidas** estão em [v3.md](v3.md) §8. Contra as metas: `calls` 250 ms (até 270), `coll` igual (83,7), gerar 4% e 6% mais
+lento (até 10%), nenhum programa diferente. A memória de compilar não mudou.
+
+| Teste | Resultado |
+|---|---|
+| `cut_run_diff.sh`, contra o C, em três partes | 263 iguais, 0 diferentes, 172 recusados pela checagem, 1 longo demais |
+| os mesmos programas com lixo nos registradores, e sem nenhum valor em registrador | iguais, menos os de `experiments/shuttle/defects` abaixo |
+| `regs_diff.py`, sementes 31, 77 e 123 (e 32 sem registradores) | cerca de 2.100 programas que rodam, 0 diferentes |
+| `known.py`, `fuzz.py` e `promise.py`, contra o protótipo e a v2 | 1.000, 30 (com 180 edições) e 100 programas; 0 diferentes |
+| `edit_diff.py -m run` | 70 programas, 1.217 edições no lugar, 0 diferentes |
+| `make v3-x1`, `readme.sh`, `sig_diff.sh --audit` nos exemplos | sem diferença |
+| ASan e UBSan no gerador, nos dois modos | 0 falhas, depois de um conserto |
+| falhas plantadas no gerador | 13; 8 vistas. Das outras 5, 4 só deixam o código mais lento ou igual, pela leitura do código, e uma (a conferência de que uma parte de um endereço não mudou) nenhum programa alcançou |
+
+O gerador ainda mudou entre uma prova e outra. Na versão final rodaram de novo `cut_run_diff.sh` (204 programas), os dois modos
+de conferência em todos os programas, `regs_diff.py` 123, `known.py` com 200, `promise.py` com 40, `edit_diff.py` com 30 e o ASan.
+
+**Achados no caminho:**
+
+| Defeito | Estado |
+|---|---|
+| `keep_bytes`, em `cut.c`, lia até 15 bytes depois do fim do código. Só o ASan viu | corrigido |
+| `view_in_loop` e `view_in_literal` imprimem outra letra: leem o quadro de uma função que já acabou, e o quadro mudou de forma. A checagem é que deveria recusá-los | aberto, já estava na lista |
+| `run_diff.sh` acusa `type_function_literal`: o `./modal` desta pasta é de 17/12, e a v2 do código de hoje dá a resposta da v3 | não é defeito; `make` resolve |
+
+**O preço:** os arquivos novos somam 2.965 linhas, contra 2.316 dos antigos. O código não encolheu, como a arquitetura esperava.
+
+**Depois de apagar o antigo**, o código de `reached`, `k32` e `many_values` ficou do mesmo tamanho, ao byte, e as provas
+rodaram de novo: `cut_run_diff.sh` 235 iguais e 0 diferentes; `regs_diff.py` 201 e, sem registradores, 202, 0 diferentes;
+`edit_diff.py` 249 edições no lugar, 0 diferentes; `make v3-x1` sem diferença.
+
+**Falta:** arm64, que precisa da sua backward (V6). Os casos com mais valores
+que registradores estão em `tests/programs/many_values.modal`.
+
+### 5f: V2, o gate (2026-12-28, Claude, à espera de revisão)
+
+O dono pediu o passo V2 de [nova-arquitetura.md](nova-arquitetura.md) §8. Nada foi commitado.
+
+**O que mudou:**
+
+- `mir/gate.c` lê a MIR em SSA uma vez, para a frente, e escreve outra. Cada linha passa pelas mesmas regras: o que é conhecido
+  vira número, o que já foi feito não se refaz, a guarda provada some, o que não muda no laço vai para antes dele, e uma
+  função curta é lida no lugar da chamada. O que vem depois só é perguntado num caso: o que um laço escreve.
+- `mir/known.c` roda na compilação a chamada em que tudo é conhecido, se a função só mexe no que recebe e na memória dela.
+  Rodam também os laços e as chamadas de dentro. Se parar, passar do limite de linhas ou tocar em algo de fora, a chamada fica.
+- Um divisor sem sinal que não muda no laço ganha o inverso antes dele. São três instruções novas em `mir.def`:
+  `inv`, `mulh` e `shru`.
+- Um array pequeno lido por índices conhecidos, e uma struct zerada ou copiada, somem se só os valores deles forem usados.
+- O rebaixamento não faz mais contas ao construir, e os passes de `fold.c` saíram. Ficou nele a conta de cada instrução.
+- O gate é uma terceira rodada de obras, depois que todas as funções têm número. Cada função decide sozinha, lendo só a MIR que
+  o rebaixamento deixou das outras. Por isso o código é o mesmo com qualquer número de operários.
+
+**As medidas** estão em [v3.md](v3.md) §8. Contra as metas:
+
+| Meta | Resultado |
+|---|---|
+| `tiny` até 400 ms | **206** |
+| `known_argument` até 60 ms | **52** |
+| compilar no máximo 2% mais lento | não ficou mais lento (de −0,6% a −2,0%) |
+| os passes de `fold.c` saem | saíram |
+| gerador próprio para a cópia | `copy_diff.py` |
+
+**As provas**, na versão final:
+
+| Teste | Resultado |
+|---|---|
+| `run_diff.sh`, contra a v2 | 152 exemplos e 63 programas próprios iguais, 0 diferentes, 2 sem código |
+| `cut_run_diff.sh`, contra o C | 239 iguais, 0 diferentes, 1 longo demais |
+| `jobs_diff.sh`, com 1 e 4 operários | 409 iguais, 0 diferentes, 1 longo demais |
+| todos os programas contra a v3 de antes do gate, com lixo nos registradores | 277 iguais, 172 recusados pelos dois, 0 diferentes |
+| `copy_diff.py`, sementes 60, 71 a 73, e 61 também pelo C | 763 programas que rodam, 0 diferentes |
+| `regs_diff.py`, semente 62 | 224 que rodam, 0 diferentes |
+| `edit_diff.py -m run` | 391 programas do repositório e 120 sorteados, 1.495 edições no lugar, 0 diferentes |
+| `calls_diff.py`, `facts_diff.py`, `readme.sh`, `make v3-x1`, `make tear` | sem diferença |
+| `sig_diff.sh --audit`, contra a v2 | 0 diferenças de análise |
+| ASan e UBSan | 400 programas e 60 sorteados compilados, 0 falhas |
+
+**Falhas plantadas.** No gate, 20 mudanças erradas: 16 vistas. Das quatro restantes, pela leitura do código, nenhuma muda uma resposta
+nos programas que o rebaixamento sabe escrever. Em `known.c`, 11: 6 vistas. Das outras, quatro só fazem o compilador desistir de mais
+chamadas, com a mesma resposta, e uma (devolver um endereço da memória da função) nenhum programa alcançou. No que uma edição refaz, 3 de 3 vistas.
+
+**Achados no caminho, todos deste passo e corrigidos:**
+
+| Defeito | Como apareceu |
+|---|---|
+| Uma edição que deixava uma função curta não refazia quem a chama: a resposta era certa, mas o código não era o do zero | lendo o código. **Nenhum teste via**: o `edit_diff.py` comparava a MIR de antes do gate. Agora compara a de depois |
+| A lista de quem foi lido ficava na memória que `known.c` devolvia, e o processo aberto parava de responder | o gerador do `edit_diff.py`, depois de aprender a escrever funções que rodam na compilação |
+| O acumulador de um laço ia para o registrador do resultado e voltava a cada volta (`lift`) | a medida do tempo |
+
+**O preço:** `gate.c` e `known.c` somam 2.433 linhas, e de `fold.c` saíram 356. `lower.c` ficou do mesmo tamanho. A v3 cresceu. Compilar `reached` pede 4,2% mais memória, e `coll` ficou 3% mais lento; não procurei a causa.
+
+**O que não foi feito:**
+
+- divisor com sinal; e o maior valor de um parâmetro `u32`, que o gate não sabe, dá a forma mais comprida do divisor preparado;
+- a fatia de tamanho fixo dentro da cópia;
+- a chamada com fronteira (`n, e := f()`) nunca é copiada nem feita na compilação;
+- os limites do `build.modal` (`comptime_steps`, `comptime_depth`) não valem para `known.c`, que tem os seus;
+- arm64: `inv`, `mulh` e `shru` existem no C, no interpretador e no x86-64.
+
+### 5g: V3, o finish (2026-12-30, Claude, à espera de revisão)
+
+A v3 grava um programa que roda sozinho, e guarda um programa para rodar de novo sem compilar.
+
+```
+modal3 --out ARQUIVO prog.modal           um executável ELF, sem cc, ligador ou libc
+modal3 --run --keep ARQUIVO prog.modal    guarda em ARQUIVO e roda; da próxima vez, só roda
+```
+
+Com `--stats`, os dois dizem de que é feito o arquivo.
+
+**O que mudou no código.**
+
+- `mir/x64.c`: nenhuma chamada tem mais endereço. Função e peça da casa são buracos preenchidos com uma distância. O mesmo código
+  serve na memória e no arquivo.
+- `mir/pieces.c` (novo): faz o código de cada função, para os dois. Saiu de `cut.c`.
+- `mir/deliver.c` (novo): o arquivo. Entra só a função a que `main` chega, só a mensagem e o texto que elas citam, e só a peça da casa que
+  usam. Zeros não vão para o arquivo.
+- `mir/house.c` (novo): 43 peças pequenas escritas à mão (escrever, parar, sair, chamar o sistema).
+- `keep.c` (novo): a nota no fim do arquivo guardado, e a pergunta «ainda serve?».
+- **`stack` do `build.modal` vale** no código de máquina. Sem ele, são 64 MB para a recursão, na memória e no arquivo.
+
+**O que o guardado confere:** o compilador, a pasta, o caminho pedido, a `std`, `--no-fold` e `--no-copy`, cada arquivo lido e **cada caminho
+procurado que não existia**. O que o programa escreveu durante a compilação vai junto e é dito de novo. Um ARQUIVO que não foi escrito
+por `--keep` não é gravado por cima, e `--out` recusa um arquivo do próprio programa.
+
+**Contra as metas** (Ryzen 3 3200G, 30/12/2026):
+
+| Meta | Deu |
+|---|---|
+| `reached` guardado em até 2 ms | **1,75 ms** no melhor de 60, com o processo inteiro. A mediana foi de 1,8 a 3,0 ms em quatro rodadas; o programa sozinho, sem a conferência, leva 1,5 no melhor e de 1,6 a 3,4 na mediana. Compilar e rodar: 125 |
+| a soma menor que a da v2 | **147.594 bytes contra 632.146**, em 241 programas (77% menos). Nos 34 do protótipo: 14.247, contra 33.008 da v2 e 27.430 do protótipo. Sem as contas feitas na compilação, 29.382 |
+| nenhum maior que o da v2 | **nenhum, com um empate**: `closures`, 1.138 nos dois. O caminho do fonte vai no arquivo: compilado por um caminho 6 letras maior, `closures` fica com 1.144. A v2 não põe caminho nem linha no arquivo, só `trap N` |
+| mesmos bytes com 1 a 8 operários | sim, nos 265 programas que têm executável, com 1, 3 e 8 |
+
+**As contas na compilação.** Com `--out`, um programa que não chama o sistema e acaba em até `comptime_steps` passos (um milhão) roda durante a
+compilação, e o arquivo só escreve o que ele escreveu, inclusive a mensagem de uma parada. É de onde vem quase metade do ganho.
+Um programa com `stack` escolhido não passa por aí.
+
+**As provas.** `deliver_diff.py` (novo): 265 programas iguais ao `--run` em saída, erro e status, no executável e no guardado; 0 diferentes.
+`run_diff` 152 de 154 e 66 de 66, `cut_run_diff` 0 diferentes, `edit_diff` 0 em 394 programas, `copy_diff`, `regs_diff`, `facts_diff`, `calls_diff`,
+`names_diff`, `cut_diff`, `check_diff`, `sig_diff --audit`, `make readme`, `make tear`, `make v3-x1`: sem diferença. ASan e UBSan em 435 programas, com `--out` e
+`--keep`: nada.
+
+**Falhas plantadas:** 36; o teste vê 30. Duas só passaram a ser vistas com programas novos (`long_text.modal` e a pilha pequena). Das seis que
+ele não vê, duas não mudam o que o programa faz (a conta dos 4 MB de quadros e o alinhamento da pilha), uma só muda o tamanho, e três são
+proteções que nenhum programa alcançou: o texto lido do meio, a recursão que a MIR não vê e, neste Linux, o relógio de arquivos.
+
+**Defeitos meus que os testes acharam no caminho:** a função que pergunta pela pilha era a errada em recursões com chamada de cauda
+(morria em vez de parar; `stack_turns.modal`), e no processo aberto `stack` valia mais do que o pedido.
+
+**O que ficou pior:** `fib.modal` na memória foi de 166 para 188 ms (13%). Parece ser o lugar da função no texto, e não a pergunta nova sobre
+a pilha: com outra função antes dela, em oito tamanhos, `fib` deu o mesmo tempo antes e depois (127 ms com 37), e num laço em
+assembly a pergunta nova custa o mesmo que a antiga e o lugar muda o tempo em até 25%. Não provei a causa no próprio `fib.modal`. Os outros oito programas ficaram iguais ou
+mais rápidos (`tail`, de 79 para 53), menos `array`, que varia demais para dizer. Compilar `reached` não mudou (122 e 125 ms; 162 e 160 MB). A primeira vez com
+`--keep` custa 16 ms a mais que `--run`.
+
+**Limites, por escrito.** Só Linux x86-64. Até 1,5 GB de memória fixa. Quem não tem recursão confia nos 8 MB de pilha do processo. Uma falha de
+memória acaba o arquivo por sinal (139); no `--run`, é status 1. O programa é inteiro refeito a cada mudança.
+
+**Decidido por Claude, à espera do dono:** uma opção só, `--keep`, para guardar e para rodar o guardado (o protótipo tinha duas); o endereço fixo do
+arquivo (sem sorteio de endereço pelo sistema); e rodar na compilação o programa que não pede nada ao sistema.

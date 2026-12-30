@@ -1,0 +1,13 @@
+print := import("std").io.print
+u64 seed = 100000000
+pick(u64 kind, u64 x): u64 {
+    if kind == 0 { return x + 1 }
+    if kind == 1 { return x * 3 }
+    return x / kind
+}
+main(): u8 {
+    u64 t = 0
+    for r: 1..seed { t = t + pick(1, r) }
+    print(t)
+    return 0
+}

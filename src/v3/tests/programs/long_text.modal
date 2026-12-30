@@ -1,0 +1,19 @@
+-- Texts longer than what is held before it is written, one after the other and with short ones in
+-- between, and numbers at the edge of it.
+print := import("std").io.print
+u64 n = 4090
+
+fill(to: *[9000]u8, c: u8) {
+    for i: 0..8999 { to[i] = c }
+}
+
+main(): u8 {
+    [9000]u8 room
+    fill(&room, 97)
+    print(room[0..n], 1234567)
+    print(room[0..n + 6])
+    print(room[0..n + 7], "x")
+    print(room[0..8999])
+    print("end", room[0..n], true, room[0..2 * n])
+    return 0
+}

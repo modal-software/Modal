@@ -1,0 +1,11 @@
+
+300 million calls through a table that always gives the same function, ms on the wall
+
+|  | ms |
+|---|---|
+| gcc -O2 | 388.6 |
+| clang -O2 | 464.7 |
+| gcc -O2, told by a run before | 208.3 |
+| LuaJIT | 1417.0 |
+| V8, JS | 252.2 |
+| JSC, JS | 269.3 |

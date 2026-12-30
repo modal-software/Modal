@@ -1,0 +1,21 @@
+print := import("std").io.print
+u64 seed = 30000000
+
+step(x: u64, m: u64): u64 {
+    if x > m { return x / 2 + 1 }
+    return x * 3 + m
+}
+
+row(n: u64, a: u64, b: u64, c: u64, d: u64): u64 {
+    u64 s = a
+    for i: 1..n {
+        s = s + step(i + a, b) * c + d
+        s = s + step(s, c) + i * b
+    }
+    return s
+}
+
+main(): u8 {
+    print(row(seed, 3, 5, 7, 11))
+    return 0
+}

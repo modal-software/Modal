@@ -43,6 +43,11 @@ def facts(path):
     return collections.Counter(' '.join([x[0]] + x[3:5]) for x in (l.split(' ') for l in lines))
 
 
+# ... and of its code as it runs, after the gate.
+def gated(path):
+    return collections.Counter(open(path + '.gated', errors='replace').read().split('\n')) if os.path.exists(path + '.gated') else None
+
+
 class Kept:
     def __init__(self, path, mode, facts):
         self.p = subprocess.Popen([v3, '--open', mode, path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -150,6 +155,7 @@ KINDS = {  # its parameters, what of them is a number, and what it gives
     's': ('(pair q, a: u64): u64', ['a', 'q.a', 'q.b'], 0),
     'm': ('(arena: arena, a: u64): u64, error', ['a'], 1),
     'u': ('(a: u64): u64', ['a'], 0),
+    'n': ('(a: u64): u64', ['a'], 0),  # a loop: with a number given it runs while compiling, and is not copied
     'k': ('(a: u64): u64', ['a'], 0),  # it runs two of the `u` before it, each a branch of a fork
 }
 
@@ -157,7 +163,7 @@ KINDS = {  # its parameters, what of them is a number, and what it gives
 class Made:
     def __init__(self, rng):
         self.rng = rng
-        self.kinds = [rng.choice('pppffrrssmmuukk') for _ in range(rng.randrange(4, 14))]
+        self.kinds = [rng.choice('pppffrrssmmuukknnn') for _ in range(rng.randrange(4, 14))]
         self.bodies = [self.body(i) for i in range(len(self.kinds))]
         self.before, self.asks, self.wrong = None, rng.random() < 0.8, None
         self.last = [f'    {l}\n' for i in range(len(self.kinds)) for l in self.call(i, str(i % 5), f'v{i}')]
@@ -188,7 +194,7 @@ class Made:
         elif turn < 0.6:
             i = self.rng.randrange(len(self.kinds))
             line = self.rng.choice(['print("more", a)', 'assert(a < 1000)', 'where(a)', f'n{len(self.bodies[i])} := 7 / (a + 1)', ''] +
-                                   ([] if self.kinds[i] == 'u' else ['g2 = a + g1']))
+                                   ([] if self.kinds[i] in 'un' else ['g2 = a + g1']))
             body = f'    {line}\n' + self.bodies[i]
         else:
             i = self.rng.randrange(len(self.kinds))
@@ -202,6 +208,8 @@ class Made:
         k = self.kinds[i]
         if k in 'uk':
             return [f'{to}x, {to}e := {k}{i}({given})', f'{to} := {to}e.(nil: {to}x, _: 55)']
+        if k == 'n':
+            return [f'{to} := n{i}({given})']
         if k == 'p':
             return self.rng.choice([[f'{to} := p{i}({given}, 2)'], [f'{to}x, {to}e := p{i}({given}, 1)', f'{to} := {to}e.(nil: {to}x, _: 77)']])
         if k == 'r':
@@ -215,6 +223,10 @@ class Made:
         rng, k = self.rng, self.kinds[i]
         _, names, fails = KINDS[k]
         names, lines = list(names), []
+        if k == 'n':
+            more = [j for j in range(i) if self.kinds[j] == 'n']
+            term = f'n{rng.choice(more)}(i)' if more and rng.random() < 0.5 else rng.choice(['a', 'i', '7'])
+            return f'    u64 t = {rng.randrange(9)}\n    for i: 1..{rng.randrange(1, 9)} {{ t = t * 3 + {term} }}\n    return t {rng.choice("+*")} 100 / {rng.choice(["a", "3", "5"])}\n'
         number = lambda: rng.choice(names + ['1', '2', str(rng.randrange(300))])
         for n in range(rng.randrange(0, 5)):
             what = rng.randrange(16)
@@ -282,8 +294,9 @@ def one(job):
     try:
         before, had, since = None, None, 0  # since: edits that were not lowered yet (there was an error)
         for i in range(args.n + 1):
-            if os.path.exists(wants):
-                os.unlink(wants)
+            for f in (wants, wants + '.gated'):
+                if os.path.exists(f):
+                    os.unlink(f)
             try:
                 r = subprocess.run([v3, mode, new], capture_output=True, stdin=subprocess.DEVNULL,
                                    env=dict(env, MODAL3_FACTS=wants), timeout=LONG)
@@ -301,6 +314,8 @@ def one(job):
                 what = f'more was made again than it may: {got[1]}'
             elif wanted and facts(has) != wanted:
                 what = f'other functions: {(facts(has) - wanted) + (wanted - facts(has))}'
+            elif wanted and gated(has) != gated(wants):
+                what = f'other code: {(gated(has) - gated(wants)) + (gated(wants) - gated(has))}'
             elif got[1]['made'] == 'edited' and wanted and had:
                 lowered, asked, other = int(got[1]['lowered']), int(got[1]['asked']), sum((wanted - had).values())
                 work.update(lowered=lowered, asked=asked, other=other, patched=int(got[1]['patched']), ran=1)
@@ -325,7 +340,7 @@ def one(job):
             pathlib.Path(new).write_text(text)
     finally:
         kept.end()
-        for f in (new, has, wants):
+        for f in (new, has, wants, has + '.gated', wants + '.gated'):
             if os.path.exists(f):
                 os.unlink(f)
         if maker:

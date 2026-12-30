@@ -1,0 +1,6 @@
+print := import("std").io.print
+
+main(): u8 {
+    print("hello")
+    return 0
+}

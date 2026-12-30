@@ -313,6 +313,26 @@ int typed_fn_nil(Sym *fn)
     return fn_nil(fn);
 }
 
+uint64_t typed_comptime_steps(const Typed *t)
+{
+    return ct_steps(t->c);
+}
+
+uint64_t typed_comptime_depth(const Typed *t)
+{
+    return ct_depth(t->c);
+}
+
+const uint8_t *typed_said(const Typed *t, size_t *n)
+{
+    return ct_said(t->c, n);
+}
+
+uint64_t typed_stack(const Typed *t)
+{
+    return ct_stack(t->c);
+}
+
 uint64_t typed_fork_message(const Typed *t)
 {
     return told(t, ct_fork_message(t->c));

@@ -365,8 +365,8 @@ que a ordem é fixa e o depurador anda em linha reta.
 `modal3 --run ARQUIVO` (`src/v3/mir/cut.c`). Sem compilador C, montador, ligador nem arquivo. `--backend c --run`
 compila pelo C, para um programa que roda por muito tempo. Onde o corte não cobre (arm64), `--run` vai pelo C sozinho.
 
-1. Uma obra por função: um plano diz onde fica cada valor (`regs.c`), e o código é escrito a partir dele
-   (`x64.c`). As chamadas ficam anotadas.
+1. Uma obra por função: o código é escrito da última instrução para a primeira (`x64.c`), e o lugar de cada valor é
+   decidido no caminho (`backward.c`; até 28/12 era um plano à parte, `regs.c`). As chamadas ficam anotadas.
 2. Um núcleo soma os tamanhos: 0,15 ms.
 3. Uma obra por função copia o código para o lugar e preenche as chamadas.
 

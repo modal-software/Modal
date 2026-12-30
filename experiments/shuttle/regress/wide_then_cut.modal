@@ -1,0 +1,21 @@
+print := import("std").io.print
+map := import("std").map
+fold := import("std").fold
+
+-- u64(a + b) of two u8 is a whole number of 8 bits, whoever reads it next: a cut, an element of 64 bits, a copied function
+twice(a: u8): u64 { return u64(a + a) }
+
+main(): u8 {
+    u8 a = 200
+    u8 b = 100
+    i32 c = 0 - 5
+    [8]u8 xs
+    [2]u64 ys
+    for i: 0..7 { xs[i] = a }
+    ys[1] = u64(c + c)
+    ys[0] = u64(a + a)
+    zs := map(xs, x: u64(x + x))
+    print(u32(u64(a + b)), u32(twice(a)), u16(twice(a)) / 1)
+    print(ys[0], ys[1], fold(zs, u32(0), (s, z): s + u32(z)))
+    return 0
+}

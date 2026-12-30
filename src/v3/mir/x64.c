@@ -1,15 +1,24 @@
-// x64.c (v3): the machine code of one function, for x86-64 (x64.h).
+// x64.c (v3): the machine code of one function, for x86-64, written from its last instruction
+// to its first. Where the values are is decided on the way (backward.h).
 //
-// The frame of a function, from rdi up: the values that need a place there, 8 bytes each (first
-// those it is given, 1 to nargs, which who calls wrote), then its own memory. The frame of who it
-// calls starts where its own ends. The result comes back in rax. The return addresses are on the
-// hardware's stack, apart.
+// The bytes of an instruction are written forward, apart, and then go in front of what there is:
+// the code grows down from the end of its memory, and every place in it is told by how far it is
+// from the end. So a jump down knows how far it goes when it is written. What is not known yet is a
+// hole: a jump up, a call, and where the function returns, since only at its start is it known how
+// big the frame is and which registers are to be given back.
 //
-// rax, rcx and rdx are for the work of one instruction; every other register but rdi and rsp is
-// for the values (regs.h). A function of the program leaves none of them as it was, so a stop may
-// jump over any number of functions: at the boundary it comes back to, nothing is in a register.
+// The frame, from who calls down: rdi is where it ENDS, and where that of whoever is called starts.
+// Going down from rdi: the function's own memory, then the homes of its values. The first words of
+// the frame are the values it is given that have no register to come in. The first five come in
+// registers (`machine`), the result goes back in rax. A function moves rdi itself, and one that
+// needs no frame does not.
+//
+// rax, rcx and rdx are for the work of one instruction. rbx, rbp and r12 to r15 are given back as
+// they were, by the functions of the program and by those of C. A stop jumps over any number of
+// functions, which give nothing back: so a function with a boundary gives back all of them, and
+// after it takes none for good.
 #include "v3/mir/x64.h"
-#include "v3/mir/stencil.h"
+#include "v3/mir/backward.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -35,22 +44,13 @@ enum
     NO_REG = -1,
 };
 
-// The last six are the ones a C function gives back.
-static const RegMachine machine = {
-    .order = {RSI, R8, R9, R10, R11, RBX, RBP, R12, R13, R14, R15},
-    .turn = {[RSI] = 0,
-             [R8] = 1,
-             [R9] = 2,
-             [R10] = 3,
-             [R11] = 4,
-             [RBX] = 5,
-             [RBP] = 6,
-             [R12] = 7,
-             [R13] = 8,
-             [R14] = 9,
-             [R15] = 10},
-    .n = 11,
-    .saved = 6,
+static const BackMachine machine = {
+    .free = {RSI, R8, R9, R10, R11},
+    .saved = {RBX, RBP, R12, R13, R14, R15},
+    .args = {RSI, R8, R9, R10, R11}, // (cut.c, cut_put, gives the same ones)
+    .nfree = 5,
+    .nsaved = 6,
+    .nargs = 5,
 };
 
 enum // the conditions of a jump, as the encodings number them (^ 1: the opposite)
@@ -69,6 +69,74 @@ enum // the conditions of a jump, as the encodings number them (^ 1: the opposit
 };
 
 // ---- bytes --------------------------------------------------------------------------------------
+
+enum
+{
+    INST_MAX = 384,  // no instruction becomes more bytes than this, with what is loaded after it
+    CHUNK_MAX = 768, // ... and no piece of one is written that is longer
+    BEFORE = 16,     // put() reads so much in front of a piece
+};
+
+typedef struct
+{
+    uint32_t at, to; // how far from the end the byte after the field is; the instruction
+} Jump;
+
+typedef struct
+{
+    uint32_t at, bytes; // where it starts, and the room that was left
+    uint32_t to;        // whom it goes on in (NOWHERE: it returns; this function: from its start)
+} Leaves;
+
+// What is loaded on the way of a jump that is seldom taken: it goes where nobody passes by.
+typedef struct
+{
+    uint32_t at, to; // as in Jump
+    uint32_t pc, n;
+    BackLoad load[REG_MOST];
+} Aside;
+
+struct X64
+{
+    uint8_t before[BEFORE], code[CHUNK_MAX]; // the piece being written, and
+    size_t len;                              // how long it is
+    uint8_t *all;
+    size_t cap;
+    uint32_t done; // bytes from the end of `all` that are written
+    uint32_t *pos; // of each instruction somebody jumps to: how far from the end
+    X64Call *calls;
+    Jump *jumps;
+    Leaves *leaves;
+    Aside *aside;
+    uint32_t naside, asides; // waiting; what there is room for
+    int narrow;              // operations are of 32 bits, whatever they ask
+    uint32_t ncalls, njumps, nleaves, insts;
+    // of each end of the function, in the order they are met: the bytes it took the last time.
+    // exact: it is made again, and that is the room each gets. tore: one took more than it got.
+    uint32_t *need;
+    int exact, tore;
+    const MirFunc *f;
+    const X64Program *p;
+    uint32_t fn;
+    int64_t memory; // of the function's own, rounded up
+    uint32_t given; // values already given to the call below, when they go through memory
+    BackMachine machine;
+    Back b;
+};
+
+// A piece goes in front of what there is. (By sixteens from its end: what goes too far is written
+// over.)
+static void put(X64 *m)
+{
+    uint8_t *to = m->all + m->cap - m->done;
+    const uint8_t *from = m->code + m->len;
+    for (size_t n = 0; n < m->len; n += 16)
+    {
+        memcpy(to - n - 16, from - n - 16, 16);
+    }
+    m->done += (uint32_t)m->len;
+    m->len = 0;
+}
 
 static _Noreturn void no_memory(void)
 {
@@ -141,8 +209,8 @@ static void ins(X64 *m, int shape, int op, int reg, Place p)
         *c++ = 0x66;
     }
     const int low = p.direct >= 0 ? p.direct : p.base >= 0 ? p.base : 0;
-    const int rex =
-        (shape & WIDE ? 8 : 0) | (reg & 8 ? 4 : 0) | (p.index >= 8 ? 2 : 0) | (low >= 8 ? 1 : 0);
+    const int rex = (shape & WIDE && !m->narrow ? 8 : 0) | (reg & 8 ? 4 : 0) |
+                    (p.index >= 8 ? 2 : 0) | (low >= 8 ? 1 : 0);
     if (rex || (shape & BYTES && (reg >= RSP || p.direct >= RSP)))
     {
         *c++ = (uint8_t)(0x40 | rex);
@@ -186,6 +254,7 @@ enum
 {
     OP_ADD = 0x03,
     OP_SUB = 0x2b,
+    OP_AND = 0x23,
     OP_XOR = 0x33,
     OP_CMP = 0x3b,
     OP_CMP_TO = 0x39, // (the place first, then the register)
@@ -205,6 +274,7 @@ enum
     MUL = 4,
     IMUL = 5,
     DIV = 6,
+    IDIV = 7,
 };
 
 static void move(X64 *m, int to, int from)
@@ -246,7 +316,7 @@ static void number(X64 *m, int r, uint64_t v) // (it may change the flags)
         byte(m, 0xb8 | (r & 7));
         put32(m, (uint32_t)v);
     }
-    else if (regs_fits((int64_t)v))
+    else if (back_fits((int64_t)v))
     {
         ins(m, WIDE, 0xc7, 0, in_reg(r));
         put32(m, (uint32_t)v);
@@ -279,39 +349,50 @@ static void pop(X64 *m, int r)
 
 // ---- values -------------------------------------------------------------------------------------
 
-static Place slot(uint32_t n)
+static Place home(const X64 *m, uint32_t slot)
 {
-    return at_reg(RDI, (int64_t)n * 8);
+    return at_reg(RDI, -m->memory - 8 * (int64_t)slot - 8);
 }
 
-static const RegVal *val(const X64 *m, int32_t v)
+static const BackVal *val(X64 *m, int32_t v)
 {
-    return &m->regs.val[v];
+    BackVal *x = &m->b.val[v];
+    if (x->kind == VAL_ASK)
+    {
+        back_kind(&m->b, (uint32_t)v);
+    }
+    return x;
 }
 
-static int is_var(const X64 *m, int32_t v)
+static int is_var(X64 *m, int32_t v)
 {
     return val(m, v)->kind == VAL_VAR;
+}
+
+static uint8_t reg_of(const X64 *m, int32_t v)
+{
+    return m->b.val[v].reg;
 }
 
 // Where the variable v is now.
 static Place place(const X64 *m, int32_t v)
 {
-    return m->in[v] != REG_NONE ? in_reg(m->in[v]) : slot(val(m, v)->slot);
+    const BackVal *x = &m->b.val[v];
+    return x->reg != REG_NONE ? in_reg(x->reg) : home(m, x->slot);
 }
 
 static void value_to(X64 *m, int r, int32_t v)
 {
-    const RegVal *x = val(m, v);
+    const BackVal *x = val(m, v);
     if (x->kind == VAL_NUMBER)
     {
         number(m, r, (uint64_t)x->k);
     }
     else if (x->kind == VAL_FRAME)
     {
-        ins(m, WIDE, OP_LEA, r, at_reg(RDI, m->memory + x->k));
+        ins(m, WIDE, OP_LEA, r, at_reg(RDI, x->k - m->memory));
     }
-    else if (m->in[v] != r)
+    else if (x->reg != r)
     {
         ins(m, WIDE, OP_MOV, r, place(m, v));
     }
@@ -320,9 +401,9 @@ static void value_to(X64 *m, int r, int32_t v)
 // The register v is in; not in one, it goes to `scratch`.
 static int value_in(X64 *m, int scratch, int32_t v)
 {
-    if (is_var(m, v) && m->in[v] != REG_NONE)
+    if (is_var(m, v) && reg_of(m, v) != REG_NONE)
     {
-        return m->in[v];
+        return reg_of(m, v);
     }
     value_to(m, scratch, v);
     return scratch;
@@ -339,96 +420,253 @@ static Place value_at(X64 *m, int scratch, int32_t v)
     return in_reg(scratch);
 }
 
-static int number_of(const X64 *m, int32_t v, int64_t *k)
+static int number_of(X64 *m, int32_t v, int64_t *k)
 {
     *k = val(m, v)->k;
     return val(m, v)->kind == VAL_NUMBER;
 }
 
-// Where the instruction that writes v leaves it: written() does the rest.
-static int target(const X64 *m, int32_t v)
+// Instruction pc reads v: from here up it has a register, if there is one for it.
+static void need(X64 *m, int32_t v, uint32_t pc, int hint)
 {
-    const int result = (v == 0 && m->regs.result) || val(m, v)->kind == VAL_RESULT;
-    return result || m->in[v] == REG_NONE ? RAX : m->in[v];
-}
-
-static void written(X64 *m, int32_t v, int r)
-{
-    const RegVal *x = val(m, v);
-    const int to = target(m, v);
-    move(m, to, r);
-    if ((v == 0 && m->regs.result) || x->kind == VAL_RESULT || x->slot == NOWHERE)
+    if (is_var(m, v))
     {
-        return;
-    }
-    if (x->kept || m->in[v] == REG_NONE)
-    {
-        ins(m, WIDE, OP_MOV_TO, to, slot(x->slot));
+        back_need(&m->b, (uint32_t)v, pc, hint == RAX ? REG_NONE : (uint8_t)hint);
     }
 }
 
-// The memory at the address v + k. It may take rax and rcx.
-static Place memory(X64 *m, int32_t v, int64_t k)
+// Where instruction pc leaves v, and whether anybody reads it. Above pc, if it is the first to
+// write it, its register is free.
+static int target(X64 *m, uint32_t pc, int32_t v, int *read)
 {
-    int32_t base = v, index = NO_REG;
-    uint32_t power = 0;
-    while (val(m, base)->kind == VAL_PART)
+    Back *b = &m->b;
+    BackVal *x = &b->val[v];
+    *read = 1;
+    if (v == 0)
     {
-        const MirInst *i = &m->f->code[val(m, base)->def];
-        int64_t n;
-        uint32_t of;
-        if (i->op == MIR_mul) // (the address is that and a number)
+        if (!b->result)
         {
-            regs_scaled(&m->regs, m->f, (uint32_t)base, &of, &power);
-            index = (int32_t)of, base = NO_REG;
+            back_keep(b, 0);
+        }
+        return RAX;
+    }
+    const uint8_t r = x->reg;
+    if (b->plain && x->reads) // (who reads it may be above)
+    {
+        back_keep(b, (uint32_t)v);
+    }
+    if (r == REG_NONE)
+    {
+        *read = x->kept;
+        return RAX;
+    }
+    if (x->first == pc + 1)
+    {
+        back_free(b, (uint32_t)v);
+    }
+    else
+    {
+        b->locked |= 1u << r;
+    }
+    return r;
+}
+
+static void to_home(X64 *m, int32_t v, int r)
+{
+    const BackVal *x = &m->b.val[v];
+    if (x->kept)
+    {
+        ins(m, WIDE, OP_MOV_TO, r, home(m, x->slot));
+    }
+}
+
+// ---- addresses ----------------------------------------------------------------------------------
+
+// base + (index << power) + k. A part that is not there is NO_PART; the function's own memory, as a
+// base, is OWN.
+typedef struct
+{
+    int32_t base, index;
+    uint32_t power;
+    int64_t k;
+} Sum;
+enum
+{
+    NO_PART = -1,
+    OWN = -2,
+    LOOK = 24, // instructions looked at to know that a part is still what it was
+};
+
+static int still(const X64 *m, int32_t part, uint32_t from, uint32_t pc)
+{
+    if (!m->b.val[part].many)
+    {
+        return 1;
+    }
+    if (pc - from > LOOK)
+    {
+        return 0;
+    }
+    for (uint32_t n = from; n < pc; n++)
+    {
+        const MirInst *i = &m->f->code[n];
+        if (i->d == part && mir_info[i->op].role[0] == MIR_ROLE_W)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// The instruction that makes v, when whoever reads v at pc can do its work itself: v is in no
+// register from here down, and what it is made of is as it was. (NULL: it cannot.)
+static const MirInst *inside(X64 *m, int32_t v, uint32_t pc)
+{
+    const Back *b = &m->b;
+    const BackVal *x = &b->val[v];
+    if (x->kind != VAL_VAR || x->many || x->kept || x->reg != REG_NONE || x->def == NOWHERE ||
+        b->plain || x->calls != b->at[pc].calls ||
+        (b->in_loop != NOWHERE && x->def < b->loop[b->in_loop].top))
+    {
+        return NULL;
+    }
+    const MirInst *i = &m->f->code[x->def];
+    if (i->op != MIR_add && i->op != MIR_addi && i->op != MIR_mul)
+    {
+        return NULL;
+    }
+    return still(m, i->a, x->def, pc) && (i->op == MIR_addi || still(m, i->b, x->def, pc)) ? i
+                                                                                           : NULL;
+}
+
+// Is v a value times 2, 4 or 8?
+static int scaled(X64 *m, int32_t v, uint32_t pc, Sum *s)
+{
+    const MirInst *i = is_var(m, v) ? inside(m, v, pc) : NULL;
+    int64_t k;
+    if (!i || i->op != MIR_mul)
+    {
+        return 0;
+    }
+    const int right = number_of(m, i->b, &k);
+    if ((!right && !number_of(m, i->a, &k)) || (k != 2 && k != 4 && k != 8))
+    {
+        return 0;
+    }
+    s->index = right ? i->a : i->b, s->power = (uint32_t)__builtin_ctzll((uint64_t)k);
+    return is_var(m, s->index);
+}
+
+static Sum sum_of(X64 *m, const MirInst *i, uint32_t pc, int32_t v, int64_t k, int index)
+{
+    Sum s = {.base = v, .index = NO_PART, .k = k};
+    for (;; i = NULL)
+    {
+        int64_t n;
+        if (!i)
+        {
+            const BackVal *x = val(m, s.base);
+            if (x->kind != VAL_VAR)
+            {
+                s.k = (int64_t)((uint64_t)s.k + (uint64_t)x->k);
+                s.base = x->kind == VAL_FRAME ? OWN : NO_PART;
+                break;
+            }
+            i = inside(m, s.base, pc);
+        }
+        if (!i || (i->op == MIR_mul && (!index || s.index != NO_PART)))
+        {
+            break;
+        }
+        if (i->op == MIR_mul)
+        {
+            Sum of = s;
+            if (scaled(m, s.base, pc, &of))
+            {
+                s = of, s.base = NO_PART;
+            }
             break;
         }
         if (i->op == MIR_addi)
         {
-            k += i->k, base = i->a;
+            s.k = (int64_t)((uint64_t)s.k + (uint64_t)i->k), s.base = i->a;
         }
         else if (number_of(m, i->b, &n))
         {
-            k += n, base = i->a;
+            s.k = (int64_t)((uint64_t)s.k + (uint64_t)n), s.base = i->a;
         }
         else if (number_of(m, i->a, &n))
         {
-            k += n, base = i->b;
+            s.k = (int64_t)((uint64_t)s.k + (uint64_t)n), s.base = i->b;
+        }
+        else if (!index || s.index != NO_PART)
+        {
+            break;
+        }
+        else if (scaled(m, i->b, pc, &s))
+        {
+            s.base = i->a;
+        }
+        else if (scaled(m, i->a, pc, &s))
+        {
+            s.base = i->b;
         }
         else
         {
-            const int32_t two[2] = {i->a, i->b};
-            int which = val(m, i->b)->kind == VAL_PART &&
-                        regs_scaled(&m->regs, m->f, (uint32_t)i->b, &of, &power);
-            if (!which && !(val(m, i->a)->kind == VAL_PART &&
-                            regs_scaled(&m->regs, m->f, (uint32_t)i->a, &of, &power)))
-            {
-                power = 0;
-                which = val(m, i->b)->kind != VAL_FRAME && val(m, i->b)->kind != VAL_PART;
-                of = (uint32_t)two[which];
-            }
-            index = (int32_t)of, base = two[!which];
+            const int other = is_var(m, i->b); // (one of them is a variable: the sum is one)
+            s.index = other ? i->b : i->a, s.base = other ? i->a : i->b;
         }
     }
-    Place p = {.direct = NO_REG, .index = NO_REG, .power = (uint8_t)power};
-    static const RegVal none = {.kind = VAL_NUMBER};
-    const RegVal *b = base == NO_REG ? &none : val(m, base);
-    k += b->kind == VAL_FRAME ? m->memory + b->k : b->kind == VAL_NUMBER ? b->k : 0;
-    if (index != NO_REG)
+    while (s.index != NO_PART)
     {
-        p.index = (int8_t)value_in(m, RCX, index);
+        const MirInst *of = inside(m, s.index, pc);
+        if (!of || of->op != MIR_addi)
+        {
+            break;
+        }
+        s.k = (int64_t)((uint64_t)s.k + ((uint64_t)of->k << s.power)), s.index = of->a;
     }
-    if (regs_fits(k) && b->kind != VAL_NUMBER)
+    return s;
+}
+
+static void need_sum(X64 *m, const Sum *s, uint32_t pc)
+{
+    if (s->base >= 0)
     {
-        p.base = (int8_t)(b->kind == VAL_FRAME ? RDI : value_in(m, RAX, base));
+        need(m, s->base, pc, REG_NONE);
+    }
+    if (s->index >= 0)
+    {
+        need(m, s->index, pc, REG_NONE);
+    }
+}
+
+// The memory there. It may take rcx and `scratch`.
+static Place memory(X64 *m, const Sum *s, int scratch)
+{
+    Place p = {.direct = NO_REG, .base = NO_REG, .index = NO_REG, .power = (uint8_t)s->power};
+    const int64_t k = s->base == OWN ? s->k - m->memory : s->k;
+    if (s->index >= 0)
+    {
+        p.index = (int8_t)value_in(m, RCX, s->index);
+        scratch = p.index == RAX ? RCX : scratch; // (see left_in_rax)
+    }
+    if (back_fits(k) && s->base == NO_PART)
+    {
         p.disp = (int32_t)k;
         return p;
     }
-    number(m, RAX, (uint64_t)k);
-    p.base = RAX;
-    if (b->kind != VAL_NUMBER)
+    if (back_fits(k) && s->base != NO_PART)
     {
-        ins(m, WIDE, OP_ADD, RAX, b->kind == VAL_FRAME ? in_reg(RDI) : place(m, base));
+        p.base = (int8_t)(s->base == OWN ? RDI : value_in(m, scratch, s->base));
+        p.disp = (int32_t)k;
+        return p;
+    }
+    number(m, scratch, (uint64_t)k);
+    p.base = (int8_t)scratch;
+    if (s->base != NO_PART)
+    {
+        ins(m, WIDE, OP_ADD, scratch, s->base == OWN ? in_reg(RDI) : place(m, s->base));
     }
     return p;
 }
@@ -437,13 +675,13 @@ static Place memory(X64 *m, int32_t v, int64_t k)
 
 static void add_number(X64 *m, int d, int32_t v, int64_t k)
 {
-    if (is_var(m, v) && m->in[v] != REG_NONE && m->in[v] != d && regs_fits(k) && k)
+    if (is_var(m, v) && reg_of(m, v) != REG_NONE && reg_of(m, v) != d && back_fits(k) && k)
     {
-        ins(m, WIDE, OP_LEA, d, at_reg(m->in[v], k));
+        ins(m, WIDE, OP_LEA, d, at_reg(reg_of(m, v), k));
         return;
     }
     value_to(m, d, v);
-    if (regs_fits(k))
+    if (back_fits(k))
     {
         if (k)
         {
@@ -458,67 +696,44 @@ static void add_number(X64 *m, int d, int32_t v, int64_t k)
 // d = a op b, when a op b is b op a.
 static void either_way(X64 *m, int op, int d, int32_t a, int32_t b)
 {
-    if (!is_var(m, a) || (is_var(m, b) && m->in[a] == REG_NONE)) // (what is in a register first)
+    if (!is_var(m, a) ||
+        (is_var(m, b) && reg_of(m, a) == REG_NONE)) // (what is in a register first)
     {
         const int32_t t = a;
         a = b, b = t;
     }
-    if (is_var(m, b) && m->in[b] == d)
+    if (is_var(m, b) && reg_of(m, b) == d)
     {
         ins(m, WIDE, op, d, value_at(m, RCX, a));
         return;
     }
     const Place y = value_at(m, RCX, b);
-    if (op == OP_ADD && y.direct >= 0 && is_var(m, a) && m->in[a] != REG_NONE && m->in[a] != d)
+    if (op == OP_ADD && y.direct >= 0 && is_var(m, a) && reg_of(m, a) != REG_NONE &&
+        reg_of(m, a) != d)
     {
         ins(m, WIDE, OP_LEA, d,
-            (Place){.direct = NO_REG, .base = (int8_t)m->in[a], .index = y.direct});
+            (Place){.direct = NO_REG, .base = (int8_t)reg_of(m, a), .index = y.direct});
         return;
     }
     value_to(m, d, a);
     ins(m, WIDE, op, d, y);
 }
 
-static void sum(X64 *m, const MirInst *i, int d)
+// d = the sum: as an address when it has more parts than an addition.
+static void sum(X64 *m, const Sum *s, int d)
 {
-    int64_t k;
-    uint32_t of, power;
-    const int in_parts = val(m, i->a)->kind == VAL_PART   ? 1
-                         : val(m, i->b)->kind == VAL_PART ? 2
-                                                          : 0;
-    if (in_parts &&
-        regs_scaled(&m->regs, m->f, (uint32_t)(in_parts == 1 ? i->a : i->b), &of, &power))
+    if (s->index < 0 && s->base >= 0)
     {
-        const int32_t other = in_parts == 1 ? i->b : i->a;
-        Place p = {.direct = NO_REG,
-                   .index = (int8_t)value_in(m, RCX, (int32_t)of),
-                   .power = (uint8_t)power};
-        if (number_of(m, other, &k))
-        {
-            p.base = NO_REG, p.disp = (int32_t)k;
-        }
-        else if (val(m, other)->kind == VAL_FRAME)
-        {
-            p.base = RDI, p.disp = (int32_t)(m->memory + val(m, other)->k);
-        }
-        else
-        {
-            p.base = (int8_t)value_in(m, RAX, other);
-        }
-        ins(m, WIDE, OP_LEA, d, p);
-        return;
+        add_number(m, d, s->base, s->k);
     }
-    if (number_of(m, i->b, &k))
+    else if (s->index >= 0 && s->base >= 0 && !s->power && !s->k)
     {
-        add_number(m, d, i->a, k);
-        return;
+        either_way(m, OP_ADD, d, s->base, s->index);
     }
-    if (number_of(m, i->a, &k))
+    else
     {
-        add_number(m, d, i->b, k);
-        return;
+        ins(m, WIDE, OP_LEA, d, memory(m, s, RAX));
     }
-    either_way(m, OP_ADD, d, i->a, i->b);
 }
 
 static void difference(X64 *m, const MirInst *i, int d)
@@ -529,10 +744,10 @@ static void difference(X64 *m, const MirInst *i, int d)
         add_number(m, d, i->a, (int64_t)(0 - (uint64_t)k));
         return;
     }
-    if (is_var(m, i->b) && m->in[i->b] == d) // (d is where b is)
+    if (is_var(m, i->b) && reg_of(m, i->b) == d) // (d is where b is)
     {
         ins(m, WIDE, 0xf7, NEG, in_reg(d));
-        if (number_of(m, i->a, &k) && regs_fits(k))
+        if (number_of(m, i->a, &k) && back_fits(k))
         {
             with_number(m, ADD_K, in_reg(d), (int32_t)k);
             return;
@@ -582,7 +797,7 @@ static void product(X64 *m, const MirInst *i, int d)
                                        : k == 5 ? 2
                                                 : 3)});
     }
-    else if (regs_fits(k))
+    else if (back_fits(k))
     {
         const int small = k >= -128 && k < 128;
         ins(m, WIDE, small ? 0x6b : 0x69, d, value_at(m, RAX, v));
@@ -665,6 +880,48 @@ static void quotient(X64 *m, const MirInst *i, int d)
     move(m, d, RAX);
 }
 
+// What a divisor becomes before the loop that divides by it (mir.def).
+static void prepared(X64 *m, const MirInst *i, int d)
+{
+    value_to(m, RCX, i->a);
+    with_number(m, CMP_K, in_reg(RCX), 1);
+    ins(m, WIDE, 0x83, 2, in_reg(RCX)), byte(m, 0); // adc rcx, 0: zero is as one
+    if (i->k == 2)
+    {
+        number(m, RDX, 0);
+        ins(m, WIDE, 0xc7, 0, in_reg(RAX)), put32(m, UINT32_MAX);
+        ins(m, WIDE, 0xf7, DIV, in_reg(RCX));
+        move(m, d, RAX);
+        return;
+    }
+    ins(m, WIDE, OP_LEA, RDX, at_reg(RCX, -1));
+    number(m, RAX, i->k == 0);
+    ins(m, WIDE, OP_TEST, RDX, in_reg(RDX));
+    byte(m, 0x70 | IF_EQUAL); // (by one: that is it)
+    const size_t over = m->len;
+    byte(m, 0);
+    if (i->k == 1)
+    {
+        ins(m, WIDE, 0x0fbd, RAX, in_reg(RDX)); // bsr
+        shift(m, SHL, RAX, 8);
+        ins(m, WIDE, 0x83, 1, in_reg(RAX)), byte(m, 1); // or rax, 1
+    }
+    else
+    {
+        move(m, RAX, RCX);
+        ins(m, WIDE, 0x0fbd, RCX, in_reg(RDX));
+        number(m, RDX, 2);
+        ins(m, WIDE, 0xd3, SHL, in_reg(RDX));
+        ins(m, WIDE, OP_SUB, RDX, in_reg(RAX));
+        move(m, RCX, RAX);
+        number(m, RAX, 0);
+        ins(m, WIDE, 0xf7, DIV, in_reg(RCX));
+        with_number(m, ADD_K, in_reg(RAX), 1);
+    }
+    m->code[over] = (uint8_t)(m->len - over - 1);
+    move(m, d, RAX);
+}
+
 // Of values with a sign, by a number. 0: not made here.
 static int signed_quotient(X64 *m, const MirInst *i, int d)
 {
@@ -715,6 +972,29 @@ static int signed_quotient(X64 *m, const MirInst *i, int d)
     return 1;
 }
 
+// Of values with a sign, by one that is not a number: by zero it gives zero, and by -1 the opposite
+// (the processor stops at the least of all by -1).
+static void signed_by(X64 *m, const MirInst *i, int d)
+{
+    value_to(m, RCX, i->b);
+    value_to(m, RAX, i->a);
+    ins(m, WIDE, OP_LEA, RDX, at_reg(RCX, 1));
+    with_number(m, CMP_K, in_reg(RDX), 1);
+    byte(m, 0x70 | IF_ABOVE);
+    const size_t other = m->len;
+    byte(m, 0);
+    ins(m, WIDE, 0xf7, NEG, in_reg(RAX));
+    ins(m, WIDE, OP_AND, RAX, in_reg(RCX));
+    byte(m, 0xeb);
+    const size_t over = m->len;
+    byte(m, 0);
+    m->code[other] = (uint8_t)(m->len - other - 1);
+    byte(m, 0x48), byte(m, 0x99); // cqo
+    ins(m, WIDE, 0xf7, IDIV, in_reg(RCX));
+    m->code[over] = (uint8_t)(m->len - over - 1);
+    move(m, d, RAX);
+}
+
 static void widened(X64 *m, const MirInst *i, int d)
 {
     const int sign = i->op == MIR_sext, bits = (int)i->k;
@@ -752,7 +1032,7 @@ static int compared(X64 *m, const MirInst *i)
                      : condition < IF_LESS                              ? IF_BELOW ^ IF_ABOVE
                                                                         : IF_LESS ^ IF_GREATER;
     }
-    if (one || (number_of(m, b, &k) && regs_fits(k)))
+    if (one || (number_of(m, b, &k) && back_fits(k)))
     {
         const Place x = value_at(m, RAX, a);
         k = one ? 0 : k;
@@ -766,9 +1046,9 @@ static int compared(X64 *m, const MirInst *i)
         }
         return condition;
     }
-    if (is_var(m, a) && is_var(m, b) && m->in[a] != REG_NONE)
+    if (is_var(m, a) && is_var(m, b) && reg_of(m, a) != REG_NONE)
     {
-        ins(m, WIDE, OP_CMP, m->in[a], place(m, b));
+        ins(m, WIDE, OP_CMP, reg_of(m, a), place(m, b));
         return condition;
     }
     const int y = value_in(m, RCX, b);
@@ -778,18 +1058,13 @@ static int compared(X64 *m, const MirInst *i)
 
 // ---- jumps --------------------------------------------------------------------------------------
 
-static uint32_t where(const X64 *m, uint32_t to, uint32_t from)
+// The last thing of the piece being written: to instruction `to`, from pc.
+static void jump(X64 *m, int condition, uint32_t to, uint32_t pc)
 {
-    const X64Label *l = &m->label[to];
-    return from >= l->from && from <= l->to ? l->loaded : l->start;
-}
-
-static void jump(X64 *m, int condition, uint32_t to, uint32_t from)
-{
-    if (to <= from)
+    if (to > pc)
     {
-        const int64_t by = (int64_t)where(m, to, from) - (int64_t)(m->len + 2);
-        if (by >= -128)
+        const int64_t by = (int64_t)m->done - m->pos[to];
+        if (by < 128)
         {
             byte(m, condition == ALWAYS ? 0xeb : 0x70 | condition);
             byte(m, (int)by);
@@ -804,25 +1079,110 @@ static void jump(X64 *m, int condition, uint32_t to, uint32_t from)
     {
         byte(m, 0x0f), byte(m, 0x80 | condition);
     }
-    m->jumps[m->njumps++] = (X64Jump){(uint32_t)m->len, to, from};
+    if (to > pc)
+    {
+        put32(m, m->done - m->pos[to]);
+        return;
+    }
+    m->jumps[m->njumps++] = (Jump){m->done, to};
     put32(m, 0);
 }
 
-static void ret(X64 *m)
+static void load(X64 *m, const BackLoad *l)
 {
-    byte(m, 0xc3);
+    ins(m, WIDE, OP_MOV, l->reg, home(m, m->b.val[l->val].slot));
 }
 
-// Does the instruction before pc, or the one it stands for, leave the function's result in rax?
+// Nobody goes on to the place being written: those that wait go here.
+static void put_asides(X64 *m)
+{
+    for (uint32_t k = 0; k < m->naside; k++)
+    {
+        const Aside *x = &m->aside[k];
+        for (uint32_t n = 0; n < x->n; n++)
+        {
+            load(m, &x->load[n]);
+        }
+        jump(m, ALWAYS, x->to, x->pc);
+        put(m);
+        const uint32_t by = x->at - m->done;
+        memcpy(m->all + m->cap - x->at - 4, &by, 4);
+    }
+    m->naside = 0;
+}
+
+// The same as jump(), and what must be in a register there is loaded on the way.
+static void go(X64 *m, int condition, uint32_t to, uint32_t pc)
+{
+    BackLoad on_way[REG_MOST];
+    const uint32_t n = back_edge(&m->b, pc, to, on_way);
+    if (n && condition != ALWAYS && to > pc && pc > m->b.jump_at)
+    {
+        if (m->naside == m->asides)
+        {
+            m->asides = 2 * m->asides + 8;
+            m->aside = realloc(m->aside, m->asides * sizeof(Aside));
+            if (!m->aside)
+            {
+                no_memory();
+            }
+        }
+        byte(m, 0x0f), byte(m, 0x80 | condition);
+        put32(m, 0);
+        Aside *x = &m->aside[m->naside++];
+        *x = (Aside){.at = m->done, .to = to, .pc = pc, .n = n};
+        memcpy(x->load, on_way, n * sizeof(BackLoad));
+        return;
+    }
+    size_t over = 0;
+    if (n && condition != ALWAYS)
+    {
+        byte(m, 0x70 | (condition ^ 1));
+        over = m->len;
+        byte(m, 0);
+    }
+    for (uint32_t k = 0; k < n; k++)
+    {
+        load(m, &on_way[k]);
+    }
+    jump(m, n ? ALWAYS : condition, to, pc);
+    if (over)
+    {
+        m->code[over] = (uint8_t)(m->len - over - 1);
+    }
+}
+
+static void loads(X64 *m)
+{
+    for (uint32_t k = 0; k < m->b.nload; k++)
+    {
+        load(m, &m->b.load[k]);
+    }
+    m->b.nload = 0;
+    put(m);
+}
+
+// Does the instruction before pc leave the function's result in rax?
 static int result_before(const X64 *m, uint32_t pc)
 {
     const MirInst *i = pc ? &m->f->code[pc - 1] : NULL;
     return i && mir_info[i->op].role[0] == MIR_ROLE_W && i->d == 0;
 }
 
+// Room for the end of the function, or for its going on in function `to` (filled by left()).
+static void leave(X64 *m, uint32_t to)
+{
+    const uint32_t past =
+        to != NOWHERE && m->f->nargs > machine.nargs ? m->f->nargs - machine.nargs : 0;
+    const uint32_t bytes =
+        m->exact ? m->need[m->nleaves] : 7 + 2 * m->b.budget + 14 * past + (to == NOWHERE ? 1 : 5);
+    m->done += bytes;
+    m->leaves[m->nleaves++] = (Leaves){m->done, bytes, to};
+}
+
 // ---- memory -------------------------------------------------------------------------------------
 
-static void loaded(X64 *m, const MirInst *i, int d)
+static void loaded(X64 *m, const MirInst *i, const Sum *from, int d)
 {
     static const struct
     {
@@ -833,16 +1193,16 @@ static void loaded(X64 *m, const MirInst *i, int d)
         [MIR_ld16u] = {0, 0x0fb7},   [MIR_ld16s] = {WIDE, 0x0fbf}, [MIR_ld32u] = {0, OP_MOV},
         [MIR_ld32s] = {WIDE, 0x63},
     };
-    ins(m, how[i->op].shape, how[i->op].op, d, memory(m, i->a, i->k));
+    ins(m, how[i->op].shape, how[i->op].op, d, memory(m, from, RAX));
 }
 
-static void stored(X64 *m, const MirInst *i)
+static void stored(X64 *m, const MirInst *i, const Sum *at)
 {
     const int bytes = i->op == MIR_st8 ? 1 : i->op == MIR_st16 ? 2 : i->op == MIR_st32 ? 4 : 8;
     const int shape = bytes == 1 ? BYTES : bytes == 2 ? SHORT : bytes == 8 ? WIDE : 0;
-    const Place to = memory(m, i->a, i->k);
+    const Place to = memory(m, at, RAX);
     int64_t k;
-    if (number_of(m, i->b, &k) && (bytes < 8 || regs_fits(k)))
+    if (number_of(m, i->b, &k) && (bytes < 8 || back_fits(k)))
     {
         ins(m, shape & ~BYTES, bytes == 1 ? 0xc6 : 0xc7, 0, to);
         for (int n = 0; n < (bytes == 8 ? 4 : bytes); n++)
@@ -855,17 +1215,15 @@ static void stored(X64 *m, const MirInst *i)
 }
 
 // A copy, or zeros, of up to COPY_SMALL bytes, 8 at a time.
-static void copied(X64 *m, const MirInst *i)
+static void copied(X64 *m, const MirInst *i, const Sum *a, const Sum *b)
 {
     const int zero = i->op == MIR_zero;
-    Place to = memory(m, i->a, 0), from = to;
+    Place to = memory(m, a, RAX), from = to;
     if (!zero)
     {
-        const RegVal *b = val(m, i->b);
-        from = b->kind == VAL_FRAME ? at_reg(RDI, m->memory + b->k)
-                                    : at_reg(value_in(m, RCX, i->b), 0);
+        from = memory(m, b, RCX);
     }
-    else if (i->k > 8)
+    else
     {
         number(m, RDX, 0);
     }
@@ -878,26 +1236,79 @@ static void copied(X64 *m, const MirInst *i)
         {
             ins(m, w == 8 ? WIDE : 0, w >= 4 ? OP_MOV : w == 2 ? 0x0fb7 : 0x0fb6, RDX, from);
         }
-        else if (at == 0 && n <= 8)
-        {
-            number(m, RDX, 0);
-        }
         ins(m, shape, w == 1 ? 0x88 : OP_MOV_TO, RDX, to);
     }
 }
 
 // ---- what is outside the function ---------------------------------------------------------------
 
-static void poison(X64 *m)
+static void poison(X64 *m, int all)
 {
-    for (uint32_t r = 0; m->p->poison && r < machine.n; r++)
+    if (!m->p->poison)
     {
-        number(m, machine.order[r], 0x5a5a5a5a5a5a5a5aull + r);
+        return;
+    }
+    for (uint32_t r = 0; r < machine.nfree; r++)
+    {
+        number(m, machine.free[r], 0x5a5a5a5a5a5a5a5aull + r);
+    }
+    for (uint32_t r = 0; all && r < machine.nsaved; r++)
+    {
+        number(m, machine.saved[r], 0x6b6b6b6b6b6b6b6bull + r);
     }
 }
 
-// help(run, a, b, k, where the frame ends), and what it gives in d when the instruction has one.
-// pairs: in the place of b, when it is not negative.
+// Who is called at pc, and gives back the registers `saved` or (all) none: what is alive after it
+// and was in one of the others is loaded after it. `but`: what the call itself writes (0: nothing).
+static void clobbered(X64 *m, uint32_t pc, int all, uint32_t but)
+{
+    Back *b = &m->b;
+    for (uint32_t n = 0; n < machine.nfree + (all ? machine.nsaved : 0); n++)
+    {
+        const uint32_t r = n < machine.nfree ? machine.free[n] : machine.saved[n - machine.nfree];
+        const uint32_t v = b->has[r];
+        if (v != NOWHERE && (!but || v != but))
+        {
+            b->lost |= !b->val[v].kept && b->val[v].last_def > pc;
+            back_leave(b, r);
+        }
+    }
+}
+
+// A field of the piece being written that is filled when everything has its place. Until the piece
+// is whole (holes_known), `at` is where the field is in it.
+static void hole(X64 *m, uint32_t whom)
+{
+    m->calls[m->ncalls++] = (X64Call){(uint32_t)m->len, whom};
+    put32(m, 0);
+}
+
+static void holes_known(X64 *m, uint32_t from)
+{
+    for (uint32_t k = from; k < m->ncalls; k++)
+    {
+        m->calls[k].at = m->done + (uint32_t)m->len - m->calls[k].at;
+    }
+}
+
+static void help_call(X64 *m, int op)
+{
+    byte(m, 0xe8);
+    hole(m, X64_HELP | (uint32_t)op);
+}
+
+// What a function does when the stack is full.
+static void stack_full(X64 *m, uint32_t k)
+{
+    const uint32_t from = m->ncalls;
+    byte(m, 0xb8 | RCX);
+    put32(m, k);
+    help_call(m, MIR_stack);
+    holes_known(m, from);
+}
+
+// What the function does not do itself: a in rsi, b in rdx, k in rcx, and rdi as it is, where the
+// frame ends; what it gives is in rax. pairs: in the place of b, when it is not negative.
 static void help(X64 *m, const MirInst *i, int64_t pairs)
 {
     const MirInfo *info = &mir_info[i->op];
@@ -913,79 +1324,149 @@ static void help(X64 *m, const MirInst *i, int64_t pairs)
     {
         value_to(m, RSI, i->a);
     }
-    if (info->role[3] != MIR_ROLE_N)
+    if (mir_is_sink(i->op)) // (k is a function: where it is)
+    {
+        byte(m, 0x48), byte(m, OP_LEA), byte(m, RCX << 3 | 5); // lea rcx, [rip + it]
+        hole(m, (uint32_t)i->k);
+    }
+    else if (info->role[3] != MIR_ROLE_N)
     {
         number(m, RCX, (uint64_t)i->k);
     }
-    ins(m, WIDE, OP_LEA, R8, at_reg(RDI, m->size));
-    move(m, RAX, RSP);
-    with_number(m, AND_K, in_reg(RSP), -16);
-    push(m, RAX);
-    push(m, RDI);
-    number(m, RDI, (uint64_t)(uintptr_t)m->p->run);
-    number(m, RAX, m->p->help[i->op]);
-    byte(m, 0xff), byte(m, 0xd0); // call rax
-    pop(m, RDI);
-    pop(m, RSP);
-    if (info->role[0] == MIR_ROLE_W)
-    {
-        written(m, i->d, RAX);
-    }
+    help_call(m, i->op);
 }
 
-// An instruction by its stencil (defs/mir.def): its values go to the frame, past what is there.
-static int by_stencil(X64 *m, const MirInst *i, uint32_t nargs)
+static void open_call(X64 *m, size_t *at)
 {
-    const MirInfo *info = &mir_info[i->op];
-    const int32_t past = (int32_t)(m->size / 8) + 1 + (int32_t)nargs;
-    if (info->fx & MIR_FX_RT || info->kind == MIR_KIND_CTL || regs_after(i) != LEAVES_SAVED)
-    {
-        return 0;
-    }
-    if (info->role[1] == MIR_ROLE_R)
-    {
-        ins(m, WIDE, OP_MOV_TO, value_in(m, RAX, i->a), slot((uint32_t)past));
-    }
-    if (info->role[2] == MIR_ROLE_R)
-    {
-        ins(m, WIDE, OP_MOV_TO, value_in(m, RAX, i->b), slot((uint32_t)past + 1));
-    }
-    MirStencilJump jumps[MIR_STENCIL_JUMPS];
-    uint32_t njumps = 0;
-    const size_t n = mir_stencil_put(&(MirInst){i->op, past, past, past + 1, i->k},
-                                     m->code + m->len, jumps, &njumps);
-    if (n == SIZE_MAX || njumps)
-    {
-        return 0;
-    }
-    m->len += n;
-    if (info->role[0] == MIR_ROLE_W)
-    {
-        ins(m, WIDE, OP_MOV, RAX, slot((uint32_t)past));
-        written(m, i->d, RAX);
-    }
-    return 1;
-}
-
-static void open_call(X64 *m, int op, uint32_t fn)
-{
-    byte(m, op); // (rel32: filled when every function has its place)
-    m->calls[m->ncalls++] = (X64Call){(uint32_t)m->len, fn};
+    byte(m, 0xe8); // (rel32: filled when every function has its place)
+    *at = m->len;
     put32(m, 0);
 }
 
-static void call(X64 *m, const MirInst *i)
+typedef struct
 {
-    with_number(m, ADD_K, in_reg(RDI), (int32_t)m->size);
-    open_call(m, 0xe8, (uint32_t)i->k);
-    with_number(m, SUB_K, in_reg(RDI), (int32_t)m->size);
-    poison(m);
-    written(m, i->d, RAX);
+    uint8_t to, from;
+} Move;
+
+// All at once: `from` is read before anybody writes it. (It may take rax.)
+static void moves(X64 *m, Move *of, uint32_t n)
+{
+    uint32_t some = 0;
+    for (uint32_t k = 0; k < n; k++) // (most are where they are to be)
+    {
+        of[some] = of[k], some += of[k].from != of[k].to;
+    }
+    uint32_t wanted = 0;
+    for (uint32_t k = n = some; k-- > 0;)
+    {
+        wanted |= 1u << of[k].from;
+    }
+    while (n > 1 && n < REG_MOST && !(wanted >> of[n - 1].to & 1))
+    {
+        n--;
+        move(m, of[n].to, of[n].from);
+    }
+    while (n)
+    {
+        uint32_t k = 0, reads = 0;
+        for (; k < n; k++)
+        {
+            reads = 0;
+            for (uint32_t o = 0; o < n; o++)
+            {
+                reads |= o != k && of[o].from == of[k].to;
+            }
+            if (!reads)
+            {
+                break;
+            }
+        }
+        if (k == n) // (each waits for another: they are circles)
+        {
+            const uint8_t out = of[0].from;
+            move(m, RAX, out);
+            for (uint32_t o = 0; o < n; o++)
+            {
+                of[o].from = of[o].from == out ? RAX : of[o].from;
+            }
+            continue;
+        }
+        move(m, of[k].to, of[k].from);
+        of[k] = of[--n];
+    }
+}
+
+// The values given to the call at pc: those that come right before it are taken here (how many
+// instructions they are); the others go through memory.
+typedef struct
+{
+    int32_t val[REG_MOST];
+    uint32_t n, taken, back; // n: all of them; taken: those that are here
+} Given;
+
+static void given(X64 *m, uint32_t pc, Given *g)
+{
+    const Back *b = &m->b;
+    g->n = b->at[pc].args, g->taken = g->back = 0;
+    for (uint32_t at = pc; at > 0 && g->taken < g->n && !back_label(b, at); at--)
+    {
+        const MirInst *i = &m->f->code[at - 1];
+        if (i->op != MIR_arg)
+        {
+            if (mir_info[i->op].role[0] != MIR_ROLE_W || i->d == 0 || is_var(m, i->d))
+            {
+                break;
+            }
+            continue; // (nothing is written for it)
+        }
+        const uint32_t k = g->n - g->taken++;
+        if (k <= machine.nargs)
+        {
+            g->val[k - 1] = i->a;
+        }
+        g->back = pc - at + 1;
+    }
+}
+
+static void need_given(X64 *m, const Given *g, uint32_t pc)
+{
+    for (uint32_t k = g->n - g->taken; k < g->n && k < machine.nargs; k++)
+    {
+        need(m, g->val[k], pc, machine.args[k]);
+    }
+}
+
+static void give(X64 *m, const Given *g)
+{
+    Move of[REG_MOST];
+    uint32_t n = 0;
+    const uint32_t most = g->n < machine.nargs ? g->n : machine.nargs;
+    for (uint32_t k = g->n - g->taken; k < most; k++)
+    {
+        const uint8_t r = is_var(m, g->val[k]) ? reg_of(m, g->val[k]) : REG_NONE;
+        if (r != REG_NONE)
+        {
+            of[n++] = (Move){machine.args[k], r};
+        }
+    }
+    moves(m, of, n);
+    for (uint32_t k = 0; k < most; k++)
+    {
+        if (k < g->n - g->taken)
+        {
+            ins(m, WIDE, OP_MOV, machine.args[k], at_reg(RDI, 8 * (int64_t)k + 8));
+        }
+        else if (!is_var(m, g->val[k]) || reg_of(m, g->val[k]) == REG_NONE)
+        {
+            value_to(m, machine.args[k], g->val[k]);
+        }
+    }
 }
 
 // The boundary of `n, e := f()`: what must come back is pushed, and `resume` is where a stop comes
-// back to (cut.c, cut_resume), with its kind in rdx.
-static void guarded_call(X64 *m, const MirInst *i)
+// back to, with its kind in rdx (cut.c, cut_resume; house.c). (rdx has the address of the kind when
+// it starts.)
+static void guarded_call(X64 *m, const MirInst *i, const Given *g, size_t *at)
 {
     const Place boundary = at_reg(RAX, m->p->boundary), keep = at_reg(RAX, m->p->keep);
     value_to(m, RDX, i->a);
@@ -1008,8 +1489,8 @@ static void guarded_call(X64 *m, const MirInst *i)
     }
     ins(m, WIDE, OP_MOV_TO, RCX, keep);
     ins(m, WIDE, OP_MOV_TO, RSP, boundary);
-    with_number(m, ADD_K, in_reg(RDI), (int32_t)m->size);
-    open_call(m, 0xe8, (uint32_t)i->k);
+    give(m, g);
+    open_call(m, at);
     with_number(m, ADD_K, in_reg(RSP), 8);
     byte(m, 0xeb);
     const size_t over = m->len;
@@ -1025,461 +1506,724 @@ static void guarded_call(X64 *m, const MirInst *i)
     ins(m, 0, 0x8f, 0, at_reg(RDX, m->p->keep));     // pop
     pop(m, RCX);
     pop(m, RDI);
-    poison(m);
-    written(m, i->d, RAX);
 }
 
-// ---- a function that ends by calling itself -----------------------------------------------------
-
-static int is_tail(const X64 *m, const MirFunc *f, uint32_t pc, uint32_t *end)
+static void given_in_memory(X64 *m, const MirInst *i, uint32_t k)
 {
-    return mir_tail_at(f, pc, end) && !m->is_target[pc + 1] && !m->is_target[*end];
+    const Place to = at_reg(RDI, 8 * (int64_t)k);
+    int64_t n;
+    if (number_of(m, i->a, &n) && back_fits(n))
+    {
+        ins(m, WIDE, 0xc7, 0, to);
+        put32(m, (uint32_t)n);
+        return;
+    }
+    ins(m, WIDE, OP_MOV_TO, value_in(m, RAX, i->a), to);
 }
 
-// It is a loop: the values given take the place of the ones it was given, all at once, and it
-// starts again. (Where that call is already in a loop, it stays the jump of a tail call.)
-static MirFunc turned(X64 *m, const MirFunc *f, uint32_t fn)
+// The call at pc, and the values it is given. What it writes is `d`'s.
+static uint32_t called(X64 *m, uint32_t pc)
 {
-    uint32_t sites = 0, args = 0;
-    for (uint32_t pc = 0; pc < f->len; pc++)
+    Back *b = &m->b;
+    const MirInst *i = &m->f->code[pc];
+    Given g;
+    given(m, pc, &g);
+    int read = 0;
+    size_t field = 0;
+    if (b->at[pc].tail)
     {
-        args += f->code[pc].op == MIR_arg;
-        sites += f->code[pc].op == MIR_call && f->code[pc].k == fn;
+        need_given(m, &g, pc);
+        b->nload = 0; // (it never comes back)
+        put_asides(m);
+        leave(m, (uint32_t)i->k);
+        give(m, &g);
+        put(m);
     }
-    if (!sites)
+    else
     {
-        return *f;
-    }
-    memset(m->is_target, 0, f->len + 1);
-    for (uint32_t pc = 0; pc < f->len; pc++)
-    {
-        if (mir_info[f->code[pc].op].role[3] == MIR_ROLE_T && f->code[pc].k < f->len)
+        const int d = target(m, pc, i->d, &read), guard = i->op != MIR_call;
+        clobbered(m, pc, guard, (uint32_t)i->d);
+        if (guard)
         {
-            m->is_target[f->code[pc].k] = 1;
-        }
-    }
-    uint32_t end, found = 0;
-    for (uint32_t pc = f->len, low = f->len; pc-- > 0;)
-    {
-        const MirInst *i = &f->code[pc];
-        if (mir_info[i->op].role[3] == MIR_ROLE_T && (uint32_t)i->k <= pc && (uint32_t)i->k < low)
-        {
-            low = (uint32_t)i->k; // (from here down to it, in a loop)
-        }
-        if (i->op == MIR_call && (uint32_t)i->k == fn && low > pc && is_tail(m, f, pc, &end))
-        {
-            int inside = 0; // (somebody jumps between its values)
-            for (uint32_t n = 0; n < f->nargs; n++)
+            need(m, i->a, pc, REG_NONE);
+            if (i->op == MIR_callf)
             {
-                inside |= m->is_target[pc - n];
-            }
-            m->is_target[pc] |= inside ? 0 : 2;
-            found += !inside;
-        }
-    }
-    if (!found)
-    {
-        return *f;
-    }
-    if (m->turns < f->len + args + 2)
-    {
-        m->turns = 2 * (f->len + args + 2);
-        m->turned = renew(m->turned, m->turns * sizeof(MirInst));
-        m->moved = renew(m->moved, m->turns * sizeof(uint32_t));
-    }
-    MirFunc g = *f;
-    g.code = m->turned, g.len = 0;
-    for (uint32_t pc = 0; pc < f->len; pc++)
-    {
-        uint32_t site = pc; // the call whose values start here
-        while (f->code[site].op == MIR_arg && site + 1 < f->len)
-        {
-            site++;
-        }
-        m->moved[pc] = g.len;
-        if (!(m->is_target[site] & 2) || site - pc != f->nargs)
-        {
-            g.code[g.len++] = f->code[pc];
-            continue;
-        }
-        const MirInst *given = &f->code[pc];
-        const uint32_t saves = g.len;
-        for (uint32_t q = 1; q <= f->nargs; q++)
-        {
-            const uint32_t of = (uint32_t)given[q - 1].a;
-            if (of && of < q &&
-                (uint32_t)given[of - 1].a != of) // (it is changed before it is read)
-            {
-                g.code[g.len++] = (MirInst){MIR_move, (int32_t)(g.nregs + q), (int32_t)of, 0, 0};
+                need(m, i->b, pc, REG_NONE);
             }
         }
-        const uint32_t first = g.nregs, saved = g.len;
-        g.nregs += saved > saves ? f->nargs + 1 : 0;
-        for (uint32_t q = 1, n = saves; q <= f->nargs; q++)
+        need_given(m, &g, pc);
+        loads(m);
+        if (guard)
         {
-            int32_t of = given[q - 1].a;
-            if (n < saved && g.code[n].d == (int32_t)(first + q))
-            {
-                of = g.code[n++].d;
-            }
-            if (of != (int32_t)q)
-            {
-                g.code[g.len++] = (MirInst){MIR_move, (int32_t)q, of, 0, 0};
-            }
+            guarded_call(m, i, &g, &field);
         }
-        g.code[g.len++] = (MirInst){MIR_jump, 0, 0, 0, -1};
-        for (uint32_t n = pc; n <= site; n++)
+        else
         {
-            m->moved[n] = saves;
+            give(m, &g);
+            open_call(m, &field);
         }
-        is_tail(m, f, site, &end);
-        end += end < f->len; // (with the jump to the function's end)
-        for (pc = site + 1; pc < end; pc++)
+        poison(m, guard);
+        if (read)
         {
-            m->moved[pc] = g.len;
+            move(m, d, RAX);
+            to_home(m, i->d, d);
         }
-        pc--;
+        m->calls[m->ncalls++] = (X64Call){m->done + (uint32_t)(m->len - field), (uint32_t)i->k};
+        put(m);
     }
-    m->moved[f->len] = g.len;
-    for (uint32_t pc = 0; pc < g.len; pc++)
+    for (uint32_t k = g.n, at = pc; k > g.n - g.taken;
+         at--) // (those past the registers, each by itself)
     {
-        MirInst *i = &g.code[pc];
-        if (mir_info[i->op].role[3] == MIR_ROLE_T)
+        const MirInst *of = &m->f->code[at - 1];
+        if (of->op == MIR_arg && k-- > machine.nargs)
         {
-            i->k = i->k < 0 ? g.code[0].op == MIR_stack : m->moved[i->k];
+            b->locked = 0;
+            need(m, of->a, pc, REG_NONE);
+            loads(m);
+            given_in_memory(m, of, k + 1);
+            put(m);
         }
     }
-    return g;
+    m->given = g.n - g.taken;
+    return g.back;
+}
+
+// ---- one instruction ----------------------------------------------------------------------------
+
+// Does nothing come of it but its value?
+static int needless(const MirInst *i)
+{
+    return i->op == MIR_data || i->op == MIR_bss || i->op == MIR_inv ||
+           !(mir_info[i->op].fx & ~MIR_FX_MEMR);
+}
+
+// The comparison right before pc, when the branch at pc is all that reads it.
+static const MirInst *fused(X64 *m, uint32_t pc)
+{
+    const MirInst *i = &m->f->code[pc];
+    const BackVal *x = &m->b.val[i->a];
+    const int can = pc > 0 && x->reads == 1 && !x->many && x->def == pc - 1 &&
+                    !back_label(&m->b, pc) && x->reg == REG_NONE && !x->kept &&
+                    back_compares(i[-1].op) && !m->b.plain;
+    return can ? i - 1 : NULL;
+}
+
+static void need_compared(X64 *m, const MirInst *i, uint32_t pc)
+{
+    need(m, i->a, pc, REG_NONE);
+    if (mir_info[i->op].role[2] == MIR_ROLE_R)
+    {
+        need(m, i->b, pc, REG_NONE);
+    }
+}
+
+// The instruction right before pc, when what pc does is cut its value to 32 bits, and nobody else
+// reads that: done with 32 bits, it is cut already.
+static const MirInst *cut_short(X64 *m, uint32_t pc)
+{
+    const MirInst *i = &m->f->code[pc];
+    const BackVal *x = &m->b.val[i->a];
+    if (i->op != MIR_zext || i->k != 32 || pc == 0 || m->b.plain || x->reads != 1 || x->many ||
+        x->def != pc - 1 || x->reg != REG_NONE || x->kept || back_label(&m->b, pc) ||
+        !is_var(m, i->a))
+    {
+        return NULL;
+    }
+    int64_t k;
+    i--;
+    if (i->op == MIR_mul)
+    {
+        return (number_of(m, i->b, &k) || number_of(m, i->a, &k)) && (k <= 0 || k > INT32_MAX)
+                   ? NULL
+                   : i;
+    }
+    return i->op == MIR_add || i->op == MIR_addi || i->op == MIR_sub ? i : NULL;
+}
+
+// An instruction that leaves a value in d, and does nothing else. 0: not covered.
+static int computed(X64 *m, const MirInst *i, uint32_t pc, int d, int narrow)
+{
+    Sum s = {0};
+    switch ((MirOp)i->op)
+    {
+    case MIR_add:
+    case MIR_addi:
+        s = i->op == MIR_add ? sum_of(m, i, pc, i->d, 0, 1) : sum_of(m, NULL, pc, i->a, i->k, 1);
+        if (s.base >= 0)
+        {
+            need(m, s.base, pc, d);
+        }
+        if (s.index >= 0)
+        {
+            need(m, s.index, pc, s.base >= 0 && reg_of(m, s.base) == d ? REG_NONE : d);
+        }
+        break;
+    case MIR_load:
+    case MIR_ld8u:
+    case MIR_ld8s:
+    case MIR_ld16u:
+    case MIR_ld16s:
+    case MIR_ld32u:
+    case MIR_ld32s:
+        s = sum_of(m, NULL, pc, i->a, i->k, 1);
+        need_sum(m, &s, pc);
+        break;
+    default:
+        if (mir_info[i->op].role[1] == MIR_ROLE_R)
+        {
+            need(m, i->a, pc, d);
+        }
+        if (mir_info[i->op].role[2] == MIR_ROLE_R)
+        {
+            need(m, i->b, pc,
+                 i->op == MIR_mul && is_var(m, i->a) && reg_of(m, i->a) != d ? d : REG_NONE);
+        }
+        break;
+    }
+    loads(m);
+    m->narrow = narrow;
+    switch ((MirOp)i->op)
+    {
+    case MIR_const:
+        number(m, d, (uint64_t)i->k);
+        break;
+    case MIR_data:
+    case MIR_bss:
+        number(m, d, (i->op == MIR_data ? m->p->data : m->p->bss) + (uint64_t)i->k);
+        break;
+    case MIR_move:
+        value_to(m, d, i->a);
+        break;
+    case MIR_add:
+    case MIR_addi:
+        sum(m, &s, d);
+        break;
+    case MIR_sub:
+        difference(m, i, d);
+        break;
+    case MIR_mul:
+        product(m, i, d);
+        break;
+    case MIR_divu:
+        quotient(m, i, d);
+        break;
+    case MIR_divs:
+        if (!signed_quotient(m, i, d))
+        {
+            signed_by(m, i, d);
+        }
+        break;
+    case MIR_inv:
+        prepared(m, i, d);
+        break;
+    case MIR_mulh:
+        value_to(m, RAX, i->a);
+        ins(m, WIDE, 0xf7, MUL, value_at(m, RCX, i->b));
+        move(m, d, RDX);
+        break;
+    case MIR_shru:
+        value_to(m, RCX, i->b);
+        if (i->k)
+        {
+            shift(m, SHR, RCX, (int)i->k);
+        }
+        value_to(m, d, i->a);
+        ins(m, WIDE, 0xd3, SHR, in_reg(d));
+        break;
+    case MIR_sext:
+    case MIR_zext:
+        widened(m, i, d);
+        break;
+    case MIR_not:
+    case MIR_eq:
+    case MIR_ne:
+    case MIR_lts:
+    case MIR_ltu:
+    case MIR_les:
+    case MIR_leu:
+    {
+        const int condition = compared(m, i);
+        ins(m, BYTES, 0x0f90 | condition, 0, in_reg(RAX));
+        ins(m, BYTES, 0x0fb6, d, in_reg(RAX));
+        break;
+    }
+    case MIR_load:
+    case MIR_ld8u:
+    case MIR_ld8s:
+    case MIR_ld16u:
+    case MIR_ld16s:
+    case MIR_ld32u:
+    case MIR_ld32s:
+        loaded(m, i, &s, d);
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+// Writes instruction pc. How many instructions before it went with it, or -1: not covered.
+static int one(X64 *m, uint32_t pc)
+{
+    Back *b = &m->b;
+    const MirFunc *f = m->f;
+    const MirInst *i = &f->code[pc];
+    const MirInfo *info = &mir_info[i->op];
+    switch ((MirOp)i->op)
+    {
+    case MIR_jump:
+        b->nload = 0; // (nobody goes on from here)
+        put_asides(m);
+        if ((uint32_t)i->k == f->len && b->result)
+        {
+            leave(m, NOWHERE);
+            if (!result_before(m, pc))
+            {
+                number(m, RAX, 0);
+            }
+        }
+        else
+        {
+            go(m, ALWAYS, (uint32_t)i->k, pc);
+        }
+        put(m);
+        return 0;
+    case MIR_br_if:
+    case MIR_br_ifz:
+    case MIR_br_geu:
+    {
+        const MirInst *of = i->op == MIR_br_geu ? NULL : fused(m, pc);
+        need_compared(m, of ? of : i, pc);
+        loads(m);
+        const int condition = compared(m, of ? of : i);
+        go(m, of && i->op == MIR_br_ifz ? condition ^ 1 : condition, (uint32_t)i->k, pc);
+        put(m);
+        return of != NULL;
+    }
+    case MIR_store:
+    case MIR_st8:
+    case MIR_st16:
+    case MIR_st32:
+    {
+        const Sum at = sum_of(m, NULL, pc, i->a, i->k, 1);
+        need_sum(m, &at, pc);
+        need(m, i->b, pc, REG_NONE);
+        loads(m);
+        stored(m, i, &at);
+        put(m);
+        return 0;
+    }
+    case MIR_copy:
+    case MIR_zero:
+        if (!back_is_call(i))
+        {
+            const Sum to = sum_of(m, NULL, pc, i->a, 0, 0);
+            const Sum from = i->op == MIR_copy ? sum_of(m, NULL, pc, i->b, 0, 0)
+                                               : (Sum){.base = NO_PART, .index = NO_PART};
+            need_sum(m, &to, pc), need_sum(m, &from, pc);
+            loads(m);
+            copied(m, i, &to, &from);
+            put(m);
+            return 0;
+        }
+        break;
+    case MIR_arg:
+        need(m, i->a, pc, REG_NONE);
+        loads(m);
+        given_in_memory(m, i, m->given--);
+        put(m);
+        return 0;
+    case MIR_stack:
+        if (b->stack_at == NOWHERE)
+        {
+            return 0;
+        }
+        loads(m);
+        // The frames grow up and the hardware's stack down, in one memory: is there less than
+        // `margin` between them?
+        ins(m, WIDE, OP_LEA, RAX, at_reg(RDI, m->p->margin));
+        ins(m, WIDE, OP_CMP, RAX, in_reg(RSP));
+        byte(m, 0x0f), byte(m, 0x80 | IF_ABOVE);
+        put32(m, m->done - m->pos[f->len + 1]);
+        put(m);
+        return 0;
+    case MIR_call:
+    case MIR_callg:
+    case MIR_callf:
+        return (int)called(m, pc);
+    default:
+        break;
+    }
+    int read = 0;
+    const int d = info->role[0] == MIR_ROLE_W ? target(m, pc, i->d, &read) : NO_REG;
+    if (needless(i))
+    {
+        if (!read || (i->d && !is_var(m, i->d)))
+        {
+            return 0; // (what loads there are wait for the one before)
+        }
+        const MirInst *of = cut_short(m, pc);
+        if (!computed(m, of ? of : i, pc, d, of != NULL))
+        {
+            return -1;
+        }
+        if (of && !m->len) // (there was nothing to do but to cut)
+        {
+            ins(m, WIDE, OP_MOV, d, in_reg(d));
+        }
+        m->narrow = 0;
+        to_home(m, i->d, d);
+        put(m);
+        return of != NULL;
+    }
+    if (!m->p->help[i->op])
+    {
+        fprintf(stderr, "modal3: unsupported: %s in machine code\n", info->name);
+        return -1;
+    }
+    if (back_is_call(i))
+    {
+        clobbered(m, pc, 0, d == NO_REG ? 0 : (uint32_t)i->d);
+    }
+    if (info->role[2] == MIR_ROLE_R)
+    {
+        need(m, i->b, pc, REG_NONE);
+    }
+    if (info->role[1] == MIR_ROLE_R)
+    {
+        need(m, i->a, pc, REG_NONE);
+    }
+    loads(m);
+    const int pairs = i->op == MIR_trap_str || i->op == MIR_hold_str;
+    if (pairs || i->op == MIR_sys)
+    {
+        m->given = b->at[pc].args;
+    }
+    const uint32_t from = m->ncalls;
+    help(m, i, pairs ? (int64_t)b->at[pc].args / 2 : -1);
+    if (d != NO_REG && read)
+    {
+        move(m, d, RAX);
+        to_home(m, i->d, d);
+    }
+    holes_known(m, from);
+    put(m);
+    return 0;
+}
+
+// The value that only pc reads, made right before it, may be left in rax: when pc is the function's
+// result, or can work on what comes in rax anyway.
+static void left_in_rax(X64 *m, uint32_t pc)
+{
+    const MirInst *i = &m->f->code[pc];
+    const int result = i->op == MIR_move && i->d == 0 && m->b.result;
+    if ((!result && i->op != MIR_zext && i->op != MIR_sext && i->op != MIR_add) || m->b.plain ||
+        pc == 0 || back_label(&m->b, pc) || m->b.at[pc - 1].skip)
+    {
+        return;
+    }
+    const int made = i[-1].op;
+    if (!result && made != MIR_call && made != MIR_divu && made != MIR_divs)
+    {
+        return;
+    }
+    const int32_t v = i->op == MIR_add && i->b == i[-1].d ? i->b : i->a;
+    BackVal *x = &m->b.val[v];
+    if (x->reads == 1 && !x->many && x->def == pc - 1 && x->reg == REG_NONE && !x->kept &&
+        is_var(m, v))
+    {
+        x->reg = RAX, m->b.has[RAX] = (uint32_t)v;
+    }
 }
 
 // ---- the function -------------------------------------------------------------------------------
 
-// What starts to be in a register at pc, and what those who come from elsewhere must find there.
-static void arrive(X64 *m, uint32_t pc)
+// Its start: the registers it gives back, the frame, and the values it is given where they are to
+// be.
+static void entered(X64 *m, int64_t size, uint32_t *again)
 {
-    const Regs *r = &m->regs;
-    const RegAt *at = &r->at[pc];
-    if (at->spans == NOWHERE && at->jump_from == NOWHERE)
+    Back *b = &m->b;
+    const uint32_t nargs = m->f->nargs;
+    if (!b->result) // the result, if none is given
     {
-        return; // (nobody asks where it is)
+        back_keep(b, 0);
+        ins(m, WIDE, 0xc7, 0, home(m, b->val[0].slot));
+        put32(m, 0);
+        put(m);
     }
-    X64Label *l = &m->label[pc];
-    *l = (X64Label){(uint32_t)m->len, 0, 0, NOWHERE};
-    // (first what was in a register already: what is written here may take the same one)
-    for (uint32_t e = 0; at->jump_from != NOWHERE && e < machine.n; e++)
+    for (uint32_t v = machine.nargs + 1; v <= nargs; v++)
     {
-        const uint32_t n = m->active[machine.order[e]];
-        const RegSpan *s = n == NOWHERE ? NULL : &r->span[n];
-        if (!s || s->from >= pc || s->to < pc || r->val[s->val].slot == NOWHERE ||
-            (at->jump_from >= s->from && at->jump_to <= s->to))
+        const BackVal *x = &b->val[v];
+        if (x->reg == REG_NONE && !x->kept)
         {
             continue;
         }
-        ins(m, WIDE, OP_MOV, s->reg, slot(r->val[s->val].slot));
-        l->from = s->from > l->from ? s->from : l->from;
-        l->to = s->to < l->to ? s->to : l->to;
+        const int r = x->reg == REG_NONE ? RAX : x->reg;
+        ins(m, WIDE, OP_MOV, r, at_reg(RDI, 8 * (int64_t)v - size));
+        to_home(m, (int32_t)v, r);
+        put(m);
     }
-    for (int load = 1; load >= 0; load--)
+    Move of[REG_MOST];
+    uint32_t n = 0;
+    for (uint32_t v = 1; v <= nargs && v <= machine.nargs; v++)
     {
-        for (uint32_t n = at->spans; n != NOWHERE; n = r->span[n].next)
+        to_home(m, (int32_t)v, machine.args[v - 1]);
+        if (b->val[v].reg != REG_NONE)
         {
-            const RegSpan *s = &r->span[n];
-            if (s->load != load)
-            {
-                continue;
-            }
-            m->in[s->val] = s->reg;
-            if (s->reg == REG_NONE)
-            {
-                continue;
-            }
-            m->active[s->reg] = n;
-            if (load)
-            {
-                ins(m, WIDE, OP_MOV, s->reg, slot(r->val[s->val].slot));
-                l->from = s->from > l->from ? s->from : l->from;
-                l->to = s->to < l->to ? s->to : l->to;
-            }
+            of[n++] = (Move){b->val[v].reg, machine.args[v - 1]};
         }
     }
-    l->loaded = (uint32_t)m->len;
+    moves(m, of, n);
+    put(m);
+    *again = m->done;
+    for (uint32_t r = 0; r < b->used; r++)
+    {
+        push(m, machine.saved[r]);
+    }
+    if (size)
+    {
+        with_number(m, ADD_K, in_reg(RDI), (int32_t)size);
+    }
+    put(m);
 }
 
-enum
+// Fills one of the ends of the function.
+static void left(X64 *m, uint32_t n, int64_t size, uint32_t again)
 {
-    INST_MAX = 384, // no instruction becomes more bytes than this, with what is loaded for it
-};
+    const Leaves *l = &m->leaves[n];
+    const int turns = l->to == m->fn; // (it calls itself: from its start, with the frame it has)
+    uint8_t *to = m->all + m->cap - l->at;
+    uint32_t rest = l->bytes;
+    for (uint32_t v = machine.nargs + 1; l->to != NOWHERE && v <= m->f->nargs; v++)
+    {
+        ins(m, WIDE, OP_MOV, RAX, at_reg(RDI, 8 * (int64_t)v));
+        ins(m, WIDE, OP_MOV_TO, RAX, at_reg(RDI, 8 * (int64_t)v - size));
+        if (m->len > rest)
+        {
+            m->tore = 1, m->len = 0;
+            return;
+        }
+        memcpy(to, m->code, m->len);
+        to += m->len, rest -= (uint32_t)m->len, m->len = 0;
+    }
+    if (size && !turns)
+    {
+        with_number(m, SUB_K, in_reg(RDI), (int32_t)size);
+    }
+    for (uint32_t r = m->b.used; r-- > 0 && !turns;)
+    {
+        pop(m, machine.saved[r]);
+    }
+    byte(m, l->to == NOWHERE ? 0xc3 : 0xe9);
+    if (l->to != NOWHERE)
+    {
+        const uint32_t end = l->at - (l->bytes - rest) - (uint32_t)m->len - 4;
+        if (!turns)
+        {
+            m->calls[m->ncalls++] = (X64Call){end + 4, l->to};
+        }
+        put32(m, turns ? end - again : 0);
+    }
+    if (m->len > rest)
+    {
+        m->tore = 1, m->len = 0;
+        return;
+    }
+    m->need[n] = l->bytes - rest + (uint32_t)m->len;
+    memset(m->code + m->len, 0xcc, rest - m->len);
+    memcpy(to, m->code, rest);
+    m->len = 0;
+}
+
+static void *renewed(void *p, uint32_t n, size_t size)
+{
+    return renew(p, (size_t)n * size);
+}
 
 static void make_room(X64 *m, const MirFunc *f)
 {
-    const size_t need = ((size_t)f->len + 2) * INST_MAX;
+    const size_t need = ((size_t)f->len + f->nargs + 4) * INST_MAX;
     if (m->cap < need)
     {
         m->cap = 2 * need;
-        m->code = renew(m->code, m->cap);
+        m->all = renew(m->all, m->cap);
     }
-    if (m->insts < f->len + 1)
+    if (m->insts < f->len + 2)
     {
-        m->insts = 2 * (f->len + 1);
-        m->calls = renew(m->calls, m->insts * sizeof(X64Call));
-        m->jumps = renew(m->jumps, m->insts * sizeof(X64Jump));
-        m->label = renew(m->label, m->insts * sizeof(X64Label));
-        m->is_target = renew(m->is_target, m->insts);
+        m->insts = 2 * (f->len + 2);
+        m->pos = renewed(m->pos, m->insts, sizeof(uint32_t));
+        m->calls = renewed(m->calls, 2 * m->insts, sizeof(X64Call)); // (a sink has two)
+        m->jumps = renewed(m->jumps, m->insts, sizeof(Jump));
+        m->leaves = renewed(m->leaves, m->insts, sizeof(Leaves));
+        m->need = renewed(m->need, m->insts, sizeof(uint32_t));
     }
-    if (m->vals < f->nregs + 1)
+}
+
+// 0: not covered. 1: done. 2: again, plain.
+static int make(X64 *m, const MirFunc *f, int plain)
+{
+    Back *b = &m->b;
+    m->done = m->ncalls = m->njumps = m->nleaves = m->given = m->naside = 0, m->len = 0;
+    back_read(b, &m->machine, f, plain, 1);
+    if (b->lost)
     {
-        m->vals = 2 * (f->nregs + 1);
-        m->in = renew(m->in, m->vals);
+        return plain ? 0 : 2;
     }
+    if (b->stack_at != NOWHERE)
+    {
+        stack_full(m, (uint32_t)f->code[b->stack_at].k);
+        put(m);
+    }
+    m->pos[f->len + 1] = m->done;
+    const int comes = result_before(m, f->len);
+    if (!b->result)
+    {
+        back_keep(b, 0);
+        leave(m, NOWHERE);
+        ins(m, WIDE, OP_MOV, RAX, home(m, b->val[0].slot));
+        put(m);
+    }
+    else if (b->to_end || !(comes || (f->len && f->code[f->len - 1].op == MIR_jump)))
+    {
+        leave(m, NOWHERE);
+        number(m, RAX, 0);
+        put(m);
+    }
+    m->pos[f->len] = m->done;
+    if (b->result && comes)
+    {
+        leave(m, NOWHERE);
+    }
+    uint32_t with = 0; // instructions that went with one after them
+    for (uint32_t pc = f->len; pc-- > 0;)
+    {
+        b->locked = 0;
+        if (with)
+        {
+            with--;
+        }
+        else if (!b->at[pc].skip)
+        {
+            back_enter_loop(b, pc);
+            left_in_rax(m, pc);
+            const int n = one(m, pc);
+            if (n < 0)
+            {
+                return 0;
+            }
+            with = (uint32_t)n;
+        }
+        if (!back_label(b, pc))
+        {
+            continue;
+        }
+        b->locked = 0;
+        if (b->at[pc].top)
+        {
+            loads(m);
+            back_loop_top(b, pc);
+        }
+        loads(m);
+        m->pos[pc] = m->done;
+        if (b->at[pc].from != NOWHERE && !back_state(b, pc))
+        {
+            return plain ? 0 : 2;
+        }
+        if (b->lost)
+        {
+            return plain ? 0 : 2;
+        }
+    }
+    loads(m);
+    return b->lost ? plain ? 0 : 2 : 1;
 }
 
 size_t x64_frame_most(const MirFunc *f)
 {
-    return ((size_t)f->nregs + f->len + 2) * 8 + f->nframe + 32;
+    return ((size_t)f->nregs + f->nargs + f->len + 2) * 8 + f->nframe + 64;
+}
+
+static int made_once(X64 *m, X64Made *out);
+
+int x64_make(X64 **at, const X64Program *p, const MirFunc *f, uint32_t fn, X64Made *out)
+{
+    X64 *m = *at;
+    if (!m)
+    {
+        m = *at = calloc(1, sizeof(X64));
+        if (!m)
+        {
+            no_memory();
+        }
+        m->machine = machine;
+    }
+    m->machine.data = p->data, m->machine.bss = p->bss;
+    m->f = f, m->p = p, m->fn = fn;
+    m->memory = ((int64_t)f->nframe + 15) & ~(int64_t)15;
+    if (m->memory + 16 * (int64_t)f->nregs > INT32_MAX / 2)
+    {
+        return 0;
+    }
+    make_room(m, f);
+    m->exact = m->tore = 0;
+    int done = made_once(m, out);
+    if (done && p->exact)
+    {
+        m->exact = 1;
+        done = made_once(m, out);
+        if (m->tore) // (its ends are not those of the first time: never seen)
+        {
+            m->exact = 0;
+            done = made_once(m, out);
+        }
+    }
+    return done;
+}
+
+static int made_once(X64 *m, X64Made *out)
+{
+    const MirFunc *f = m->f;
+    int how = make(m, f, m->p->plain);
+    how = how == 2 ? make(m, f, 1) : how;
+    if (!how)
+    {
+        return 0;
+    }
+    Back *b = &m->b;
+    if (!b->result)
+    {
+        back_keep(b, 0);
+    }
+    const int64_t given = f->nargs > machine.nargs ? 8 * (int64_t)f->nargs + 8 : 0;
+    int64_t size = (m->memory + 8 * (int64_t)b->nslots + given + 15) & ~(int64_t)15;
+    uint32_t again = 0;
+    entered(m, size, &again);
+    uint8_t *end = m->all + m->cap;
+    for (uint32_t k = 0; k < m->nleaves; k++)
+    {
+        left(m, k, size, again);
+    }
+    for (uint32_t k = 0; k < m->njumps; k++)
+    {
+        const Jump *x = &m->jumps[k];
+        const uint32_t by = x->at - m->pos[x->to];
+        memcpy(end - x->at - 4, &by, 4);
+    }
+    for (uint32_t k = 0; k < m->ncalls; k++)
+    {
+        m->calls[k].at = m->done - m->calls[k].at;
+    }
+    *out = (X64Made){end - m->done, m->done, m->calls, m->ncalls, size + 8 * (b->used + 1)};
+    return 1;
 }
 
 void x64_end(X64 *m)
 {
-    free(m->code), free(m->calls), free(m->jumps), free(m->label), free(m->turned), free(m->moved);
-    free(m->in), free(m->is_target);
-    regs_end(&m->regs);
-    *m = (X64){0};
-}
-
-int x64_make(X64 *m, const X64Program *p, const MirFunc *given, uint32_t fn)
-{
-    make_room(m, given);
-    const MirFunc g = turned(m, given, fn), *f = &g;
-    make_room(m, f);
-    Regs *r = &m->regs;
-    RegMachine here = machine;
-    here.data = p->data, here.bss = p->bss;
-    regs_plan(r, &here, f);
-    m->f = f, m->p = p;
-    m->memory = ((int64_t)r->nslots * 8 + 15) & ~(int64_t)15;
-    m->size = m->memory + (((int64_t)f->nframe + 15) & ~(int64_t)15);
-    m->len = m->ncalls = m->njumps = m->cold_at = 0;
-    if (m->size > INT32_MAX / 2)
+    if (m)
     {
-        return 0;
+        back_end(&m->b);
+        free(m->all), free(m->pos), free(m->calls), free(m->jumps), free(m->leaves), free(m->aside);
+        free(m->need);
+        free(m);
     }
-    memset(m->in, REG_NONE, f->nregs);
-    memset(m->active, 0xff, sizeof(m->active));
-    poison(m);
-    if (!r->result) // the result, if none is given
-    {
-        ins(m, WIDE, 0xc7, 0, slot(0));
-        put32(m, 0);
-    }
-    uint32_t nargs = 0, to_end = 0; // the `arg`s since the last call; who jumps to the end
-    const MirInst *cold = NULL;
-    for (uint32_t pc = 0; pc < f->len; pc++)
-    {
-        const MirInst *i = &f->code[pc];
-        arrive(m, pc);
-        if (r->at[pc].skip)
-        {
-            continue;
-        }
-        const int d = mir_info[i->op].role[0] == MIR_ROLE_W ? target(m, i->d) : NO_REG;
-        switch ((MirOp)i->op)
-        {
-        case MIR_const:
-            number(m, d, (uint64_t)i->k);
-            break;
-        case MIR_data:
-        case MIR_bss:
-            number(m, d, (i->op == MIR_data ? p->data : p->bss) + (uint64_t)i->k);
-            break;
-        case MIR_move:
-            value_to(m, d, i->a);
-            break;
-        case MIR_add:
-            sum(m, i, d);
-            break;
-        case MIR_addi:
-            add_number(m, d, i->a, i->k);
-            break;
-        case MIR_sub:
-            difference(m, i, d);
-            break;
-        case MIR_mul:
-            product(m, i, d);
-            break;
-        case MIR_divu:
-            quotient(m, i, d);
-            break;
-        case MIR_divs:
-            if (!signed_quotient(m, i, d))
-            {
-                if (!by_stencil(m, i, nargs))
-                {
-                    return 0;
-                }
-                continue;
-            }
-            break;
-        case MIR_sext:
-        case MIR_zext:
-            widened(m, i, d);
-            break;
-        case MIR_not:
-        case MIR_eq:
-        case MIR_ne:
-        case MIR_lts:
-        case MIR_ltu:
-        case MIR_les:
-        case MIR_leu:
-        {
-            const int condition = compared(m, i);
-            if (r->at[pc].fused) // (the jump after it is this one)
-            {
-                to_end += i[1].k == f->len;
-                jump(m, i[1].op == MIR_br_if ? condition : condition ^ 1, (uint32_t)i[1].k, pc + 1);
-                continue;
-            }
-            ins(m, BYTES, 0x0f90 | condition, 0, in_reg(RAX));
-            ins(m, BYTES, 0x0fb6, d, in_reg(RAX));
-            break;
-        }
-        case MIR_br_if:
-        case MIR_br_ifz:
-        case MIR_br_geu:
-            to_end += i->k == f->len;
-            jump(m, compared(m, i), (uint32_t)i->k, pc);
-            continue;
-        case MIR_jump:
-            if (i->k == f->len && r->result)
-            {
-                if (!result_before(m, pc))
-                {
-                    number(m, RAX, 0);
-                }
-                ret(m);
-                continue;
-            }
-            to_end += i->k == f->len;
-            jump(m, ALWAYS, (uint32_t)i->k, pc);
-            continue;
-        case MIR_load:
-        case MIR_ld8u:
-        case MIR_ld8s:
-        case MIR_ld16u:
-        case MIR_ld16s:
-        case MIR_ld32u:
-        case MIR_ld32s:
-            loaded(m, i, d);
-            break;
-        case MIR_store:
-        case MIR_st8:
-        case MIR_st16:
-        case MIR_st32:
-            stored(m, i);
-            continue;
-        case MIR_arg:
-        {
-            const Place to = at_reg(RDI, m->size + 8 * (int64_t)++nargs);
-            int64_t k;
-            if (number_of(m, i->a, &k) && regs_fits(k))
-            {
-                ins(m, WIDE, 0xc7, 0, to);
-                put32(m, (uint32_t)k);
-                continue;
-            }
-            ins(m, WIDE, OP_MOV_TO, value_in(m, RAX, i->a), to);
-            continue; // (the others are given them)
-        }
-        case MIR_stack: // (no call was made yet: the arguments of this one are not touched)
-            if (cold)
-            {
-                return 0;
-            }
-            number(m, RAX, p->limit - (uint64_t)m->size);
-            ins(m, WIDE, OP_CMP, RDI, in_reg(RAX));
-            byte(m, 0x0f), byte(m, 0x80 | IF_ABOVE);
-            m->cold_at = (uint32_t)m->len, cold = i;
-            put32(m, 0);
-            continue;
-        case MIR_call:
-        {
-            uint32_t end;
-            if (i->b == 1 && mir_tail_at(f, pc, &end) && r->at[pc + 1].jump_from == NOWHERE &&
-                (end == f->len || r->at[end].jump_from == NOWHERE))
-            {
-                for (uint32_t q = 1; q <= nargs; q++) // (this frame becomes the callee's)
-                {
-                    ins(m, WIDE, OP_MOV, RAX, at_reg(RDI, m->size + 8 * (int64_t)q));
-                    ins(m, WIDE, OP_MOV_TO, RAX, slot(q));
-                }
-                open_call(m, 0xe9, (uint32_t)i->k);
-                pc = end - (end == f->len); // (its result is not brought here)
-            }
-            else
-            {
-                call(m, i);
-            }
-            nargs = 0;
-            continue;
-        }
-        case MIR_callg:
-        case MIR_callf:
-            guarded_call(m, i);
-            nargs = 0;
-            continue;
-        case MIR_copy:
-        case MIR_zero:
-            regs_after(i) == LEAVES_ALL ? copied(m, i) : help(m, i, -1);
-            continue;
-        case MIR_trap:
-        case MIR_hold:
-            help(m, i, 0);
-            continue;
-        case MIR_trap_str:
-        case MIR_hold_str:
-            help(m, i, nargs / 2);
-            nargs = 0;
-            continue;
-        default:
-            if (!p->help[i->op])
-            {
-                fprintf(stderr, "modal3: unsupported: %s in machine code\n", mir_info[i->op].name);
-                return 0;
-            }
-            help(m, i, -1);
-            nargs = i->op == MIR_sys ? 0 : nargs;
-            continue;
-        }
-        written(m, i->d, d);
-    }
-    if (r->result && result_before(m, f->len))
-    {
-        ret(m);
-    }
-    m->label[f->len] = (X64Label){(uint32_t)m->len, (uint32_t)m->len, 0, NOWHERE};
-    if (r->result)
-    {
-        if (to_end || !(result_before(m, f->len) || (f->len && f->code[f->len - 1].op == MIR_jump)))
-        {
-            number(m, RAX, 0);
-            ret(m);
-        }
-    }
-    else
-    {
-        ins(m, WIDE, OP_MOV, RAX, slot(0));
-        ret(m);
-    }
-    if (cold)
-    {
-        const uint32_t by = (uint32_t)(m->len - m->cold_at - 4);
-        memcpy(m->code + m->cold_at, &by, 4);
-        help(m, cold, 0);
-    }
-    for (uint32_t j = 0; j < m->njumps; j++)
-    {
-        const X64Jump *x = &m->jumps[j];
-        const uint32_t by = where(m, x->to, x->from) - (x->at + 4);
-        memcpy(m->code + x->at, &by, 4);
-    }
-    return 1;
 }

@@ -1,0 +1,53 @@
+-- a divisor that a loop does not change: what it becomes before the loop gives the same quotients, for
+-- divisors at both ends and at each side of a power of two; by zero it still stops where it divides
+print := import("std").io.print
+panic := import("std").panic
+u64 mix = 11400714819323198485
+edge(i: u64): u64 {
+    return if i {
+        0: 0, 1: 1, 2: 2, 3: 3, 4: 6, 5: 7, 6: 9, 7: 641, 8: 4294967295, 9: 4294967296, 10: 4294967297,
+        11: 9223372036854775807, 12: 9223372036854775808, _: 18446744073709551615
+    }
+}
+
+wide(d: u64): u64 {
+    u64 t = 0
+    u64 n = 1
+    for i: 0..99 {
+        n = n * mix + i
+        t = t * 31 + n / d
+    }
+    return t
+}
+ends(d: u64): u64 {
+    u64 t = 0
+    for i: 0..13 { t = t * 31 + edge(i) / d + (edge(i) - 1) / d }
+    return t
+}
+short(d: u32): u64 {
+    u64 t = 0
+    for i: 0..13 { t = t * 31 + u64(u32(edge(i) / 4294967297) / d) + u64(u32(i * 300000000) / d) }
+    return t
+}
+later(d: u64, from: u64): u64 {
+    u64 t = 5
+    for i: 0..9 { if i >= from { t = t + i * 100 / d } }
+    return t
+}
+main() {
+    for i: 1..13 { print(edge(i), wide(edge(i)), ends(edge(i)), wide(edge(i) - 1 + 2 * (1 / edge(i))), wide(edge(i) / 3 + 1)) }
+    u64 power = 1
+    for i: 0..63 {
+        print(i, wide(power), ends(power), wide(power + 1), ends(power + 1), ends(power + power - 1))
+        power = power * 2
+    }
+    u32 small = 1
+    for i: 0..31 {
+        print(short(small), short(small + 1), short(small + (small - 1)))
+        small = small * 2
+    }
+    print(later(3, 4), later(0, 10))
+    v, e := later(0, 7)
+    print(e.(nil: "fine", panic.division: "division", _: "another"))
+    print(later(0, 9))
+}

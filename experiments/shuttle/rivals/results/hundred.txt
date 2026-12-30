@@ -1,0 +1,100 @@
+== floor: a program that understands nothing, one core
+open 0.11 ms  look at every byte 0.41  and list the 650178 words 1.20  write 1081344 bytes of code 0.29
+open 0.13 ms  look at every byte 0.50  and list the 688057 words 1.77  write 1363968 bytes of code 0.37
+
+== many edits in a program that stays open; and one edit, reading the file again and looking for the change
+reached
+1 edits: lists 2.46 ms; us each: mean 10.66  half 10.66  99 of 100 10.66  worst 10.66; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 2.74 ms; us each: mean 11.08  half 11.08  99 of 100 11.08  worst 11.08; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 2.76 ms; us each: mean 11.17  half 11.17  99 of 100 11.17  worst 11.17; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 2.61 ms; us each: mean 10.97  half 10.97  99 of 100 10.97  worst 10.97; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 2.61 ms; us each: mean 12.30  half 12.30  99 of 100 12.30  worst 12.30; 1.00 functions and 1.00 calls each, at most 1 functions
+20000 edits: lists 2.25 ms; us each: mean 1.64  half 1.58  99 of 100 3.52  worst 180.00; 1.01 functions and 1.00 calls each, at most 2 functions
+20000 edits: lists 2.36 ms; us each: mean 1.67  half 1.61  99 of 100 3.53  worst 180.69; 1.01 functions and 1.00 calls each, at most 2 functions
+20000 edits: lists 2.25 ms; us each: mean 1.62  half 1.55  99 of 100 3.44  worst 173.43; 1.01 functions and 1.00 calls each, at most 2 functions
+200000 edits: lists 1.96 ms; us each: mean 1.54  half 1.48  99 of 100 3.38  worst 758.10; 1.01 functions and 1.00 calls each, at most 2 functions
+edit: read 1.334  found 0.841  made 0.021 (1 functions)  answered 0.053 (1 calls)  all 2.248 ms
+edit: read 1.313  found 0.932  made 0.022 (1 functions)  answered 0.065 (1 calls)  all 2.332 ms
+edit: read 1.275  found 0.810  made 0.024 (1 functions)  answered 0.068 (1 calls)  all 2.178 ms
+edit: read 1.236  found 0.920  made 0.018 (1 functions)  answered 0.051 (1 calls)  all 2.225 ms
+edit: read 1.328  found 0.885  made 0.025 (1 functions)  answered 0.068 (1 calls)  all 2.306 ms
+k32
+1 edits: lists 1.36 ms; us each: mean 40.24  half 40.24  99 of 100 40.24  worst 40.24; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 0.96 ms; us each: mean 31.97  half 31.97  99 of 100 31.97  worst 31.97; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 0.98 ms; us each: mean 34.17  half 34.17  99 of 100 34.17  worst 34.17; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 1.06 ms; us each: mean 36.24  half 36.24  99 of 100 36.24  worst 36.24; 1.00 functions and 1.00 calls each, at most 1 functions
+1 edits: lists 0.95 ms; us each: mean 32.61  half 32.61  99 of 100 32.61  worst 32.61; 1.00 functions and 1.00 calls each, at most 1 functions
+20000 edits: lists 0.89 ms; us each: mean 15.95  half 15.74  99 of 100 18.76  worst 62.28; 1.00 functions and 1.00 calls each, at most 1 functions
+20000 edits: lists 0.86 ms; us each: mean 15.81  half 15.61  99 of 100 18.39  worst 116.00; 1.00 functions and 1.00 calls each, at most 1 functions
+20000 edits: lists 0.91 ms; us each: mean 16.13  half 15.91  99 of 100 19.25  worst 194.27; 1.00 functions and 1.00 calls each, at most 1 functions
+200000 edits: lists 1.07 ms; us each: mean 16.20  half 15.90  99 of 100 20.35  worst 308.00; 1.00 functions and 1.00 calls each, at most 1 functions
+edit: read 1.445  found 0.532  made 0.045 (1 functions)  answered 0.004 (1 calls)  all 2.026 ms
+edit: read 1.261  found 0.495  made 0.040 (1 functions)  answered 0.004 (1 calls)  all 1.800 ms
+edit: read 1.309  found 0.530  made 0.041 (1 functions)  answered 0.004 (1 calls)  all 1.884 ms
+edit: read 1.176  found 0.514  made 0.040 (1 functions)  answered 0.004 (1 calls)  all 1.733 ms
+edit: read 1.470  found 0.665  made 0.043 (1 functions)  answered 0.004 (1 calls)  all 2.182 ms
+
+== lanes, three times
+what fits the caches: ms               one   gcc -O3     lanes  lanes, 4   | times faster than `one`: gcc -O3, lanes, lanes on 4 cores
+count the bytes over a limit         17.60      7.62      0.72      0.63   |     2.3    24.5    28.0   
+add the u32 over a limit             17.44      9.69      3.83      2.54   |     1.8     4.6     6.9   
+y = a x + y, floats                  14.02      3.89      3.64      1.87   |     3.6     3.9     7.5   
+mandelbrot, floats                   84.82     83.13     12.18      5.66   |     1.0     7.0    15.0   
+what is read from memory: ms
+count the bytes over a limit         35.93     15.59      3.69      2.12   |     2.3     9.7    17.0   
+add the u32 over a limit             37.62     22.13     16.27      8.39   |     1.7     2.3     4.5   
+y = a x + y, floats                  45.16     34.83     34.76     28.25   |     1.3     1.3     1.6   
+what fits the caches: ms               one   gcc -O3     lanes  lanes, 4   | times faster than `one`: gcc -O3, lanes, lanes on 4 cores
+count the bytes over a limit         17.47      7.54      0.72      0.55   |     2.3    24.3    31.9   
+add the u32 over a limit             17.51      9.76      3.87      1.83   |     1.8     4.5     9.6   
+y = a x + y, floats                  14.00      3.88      3.62      1.65   |     3.6     3.9     8.5   
+mandelbrot, floats                   84.69     83.34     12.24      6.84   |     1.0     6.9    12.4   
+what is read from memory: ms
+count the bytes over a limit         35.63     15.55      3.67      2.14   |     2.3     9.7    16.7   
+add the u32 over a limit             37.40     22.22     16.30      8.36   |     1.7     2.3     4.5   
+y = a x + y, floats                  44.81     34.64     34.59     28.78   |     1.3     1.3     1.6   
+what fits the caches: ms               one   gcc -O3     lanes  lanes, 4   | times faster than `one`: gcc -O3, lanes, lanes on 4 cores
+count the bytes over a limit         17.46      7.56      0.72      0.46   |     2.3    24.1    37.9   
+add the u32 over a limit             17.49      9.72      4.04      2.65   |     1.8     4.3     6.6   
+y = a x + y, floats                  13.98      3.86      3.61      2.20   |     3.6     3.9     6.4   
+mandelbrot, floats                   84.66     83.29     12.21      4.69   |     1.0     6.9    18.1   
+what is read from memory: ms
+count the bytes over a limit         36.00     15.72      3.79      2.77   |     2.3     9.5    13.0   
+add the u32 over a limit             37.54     22.10     16.17      8.21   |     1.7     2.3     4.6   
+y = a x + y, floats                  45.06     34.90     34.74     27.82   |     1.3     1.3     1.6   
+
+== tune
+         as it comes one for all one for each   which
+array            8.5        12.5          8.3   --again
+calls          184.1       183.0        182.0   --again --select --no-lift
+coll            94.9        43.1         42.9   --again --select --no-inline
+fib            175.6       175.1        174.3   --no-lift --no-inline
+lift            50.2        49.5         49.3   --again --select --no-inline
+nest            51.6        52.1         51.6   as it comes
+tail            52.6        52.4         52.2   --select --no-lift --no-inline
+tiny           210.2       211.1        209.6   --again
+one for all: --again --select; mean against as it comes: 0.95; one for each: 0.90
+making one variant of a program: 0.14 ms, starting the compiler and reading the text included
+
+== compiling, ms, the least of 9: as it is, with the two options, and built by gcc with a profile of the OTHER file
+k32,1 profile                        faces   1.45  bodies  48.52  all  52.34
+k32,1 shuttle --again --select       faces   1.64  bodies  63.28  all  67.19
+k32,1 shuttle                        faces   1.67  bodies  62.85  all  67.23
+k32,4 profile                        faces   1.44  bodies  13.43  all  16.97
+k32,4 shuttle --again --select       faces   1.68  bodies  16.40  all  20.45
+k32,4 shuttle                        faces   1.65  bodies  16.55  all  20.67
+reached,1 profile                    faces   7.76  bodies  49.80  all  62.04
+reached,1 shuttle --again --select   faces  10.77  bodies  63.78  all  78.94
+reached,1 shuttle                    faces  10.64  bodies  63.97  all  78.86
+reached,4 profile                    faces   8.03  bodies  15.91  all  28.97
+reached,4 shuttle --again --select   faces  10.85  bodies  18.61  all  33.68
+reached,4 shuttle                    faces  11.08  bodies  17.47  all  34.26
+
+== options
+the whole process, ms on the wall, the least of 9; mean: of six, less `hello`, as it comes = 1
+                  hello      fib     nest    calls     tiny     coll    array     mean
+as it comes         0.8    175.6     52.8    183.9    211.6     96.3      9.3     1.00
+both options        0.6    176.4     52.8    184.4    212.0     43.4     13.3     0.94
+best of each        0.6    175.6     52.8    183.9    211.6     43.4      9.3     0.88
+gcc -O2             0.5     74.3     54.9    210.6    210.1     51.3      5.3     0.73
+clang -O2           0.5    134.3     45.1    206.8     79.4     39.9      5.0     0.62

@@ -1,0 +1,21 @@
+print := import("std").io.print
+
+-- what a copied function gives has the type it says, not the type of what went in
+wide(a: i16): u64 { return u64(a) }
+cut(a: u32, b: i16): u32 {
+    u64 t = 2
+    t = t - u64(b)
+    if b == 3 { return 5 }
+    return u32(t)
+}
+byte(a: u8): u64 { return u64(a) }
+
+main(): u8 {
+    i16 q = 0 - 1
+    u8 b = 200
+    x := wide(q)
+    y := byte(b)
+    u64 s = 248
+    print(wide(q), x / 2, y + y, s + wide(3), cut(0, q + 5))
+    return 0
+}

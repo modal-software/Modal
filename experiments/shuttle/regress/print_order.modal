@@ -1,0 +1,13 @@
+print := import("std").io.print
+u64 zero = 0
+
+loud(): u64 {
+    print("in\t\"it\"")
+    return 1
+}
+
+main(): u8 {
+    print("a", 1 + loud())
+    print(1, 5 / zero)
+    return 0
+}

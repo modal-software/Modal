@@ -1,0 +1,11 @@
+print := import("std").io.print
+f(u16 p0, p2: u16, p3: u16): u16 {
+    u16 v1 = p0
+    if v1 < p3 { v1 = (p2 + p0) / 2 }
+    return (v1 - 65535) / 3
+}
+main(): u8 {
+    print(f(21846, 65535, 65535))
+    print(f(43000, 65535, 65535))
+    return 0
+}

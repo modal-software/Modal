@@ -6,7 +6,7 @@
 //
 // status: the process exit status when this is the first error (65 = data error, 66 = no input).
 DIAG(NO_INPUT, 66, "cannot read '{0}'")
-DIAG(USAGE, 64, "usage: modal3 [--tokens|--ast|--resolve] [--warn] <file.modal>")
+DIAG(USAGE, 64, "usage: modal3 [--tokens|--ast|--resolve|--check|--run [--keep FILE]|--out FILE] [--warn] <file.modal>")
 // status 1 (the process's, as v2's) is a mistake in the program's text.
 DIAG(UNTERMINATED_COMMENT, 1, "unterminated block comment (close it with `}-`)")
 DIAG(UNTERMINATED_STRING, 1, "unterminated string literal (close it with a `\"`)")

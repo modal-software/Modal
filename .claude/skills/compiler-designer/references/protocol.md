@@ -1,57 +1,48 @@
-# Protocolo do swarm
+# Protocolo
 
-## 1. Item (brief) que o orquestrador envia
+## 1. O item que você envia
 
 ```
-ITEM <id> — <título curto>
-Pendência: docs/issues.md <ID> · Estudo: docs/study.md §<seção>
-Objetivo: <uma frase, verificável>
-Arquivos/funções: <lista exata; só estes>
-Fora do escopo: <o que não tocar, inclusive arquivos de outros agentes nesta rodada>
-Reprodução: <programas .modal e comando>
-Linha de base: make test FAIL=<n> · make study <ok/total> · bench <números se couber>
+ITEM <id>: <título curto>
+Pedido por: docs/<arquivo> §<seção>   Decisão do dono: <qual, ou «nenhuma precisa»>
+Objetivo: <uma frase que se pode conferir>
+Peça: faces | forward | backward | closing | holes | motor | edição | fora das peças
+Base: branch <v3 ou outra>, commit <sha>. Confira com `git log -1` antes de tudo.
+Arquivos: <só estes>
+Fora do escopo: <inclusive os arquivos dos outros agentes desta rodada>
+Reproduz: <programa e comando>
+Linha de base: <testes e números, com o comando de cada um>
 Passos:
   1. ...
-  2. ...
-Validação por passo: make && make test (FAIL não sobe) [+ make backends F=<prog>] [+ asan]
-Parada: depois de 2 abordagens sem progresso, commitar o WIP na branch e relatar.
-Relatório: formato §2.
+Prova de cada passo: <comandos, com teto de memória, e ORACLE_DIR próprio>
+Commit: <por passo, na branch do worktree | não commitar>
+Parada: duas abordagens sem progresso, guardar o que vale e relatar.
 ```
 
-## 2. Relatório que todo agente devolve
+## 2. O relatório que volta
 
 ```
-RELATÓRIO <id> — <agente>
+RELATÓRIO <id>: <agente>
 Estado: concluído | parcial | bloqueado
-Branch/commits: <branch> <sha curto: mensagem> ...
-O que mudou: <2-5 linhas, por arquivo>
-Evidência:
-  - make test: FAIL antes → depois
-  - make study: antes → depois
-  - medições (melhor de N, host, comando): antes → depois
-  - artefatos: MIR/asm/readelf antes/depois (caminhos)
-Riscos e dúvidas: ...
-Achados para outros agentes: <agente>: <achado com programa que reproduz>
-Decisões tomadas sem o dono: ...
+Branch e commits, ou lista de arquivos
+O que mudou: <2 a 5 linhas>
+Provas: <comando → resultado, e o que ficou de fora>
+Medidas: <antes → depois, N, comando, máquina>
+Dúvidas e riscos
+Achados para outros agentes: <agente>: <achado, com programa>
+Decisões tomadas sem o dono
+Para a memória: <o que custou caro descobrir, uma linha cada>
 ```
 
-## 3. Handoff entre agentes
-
-Agentes não conversam direto: o achado vai no relatório, seção «Achados para outros agentes»,
-e o orquestrador decide se vira item. Assim nenhum agente começa trabalho fora da rodada.
-
-O analisador (`static-dynamic-analyser`) devolve achados neste formato:
+## 3. O achado do analista
 
 ```
-ACHADO <n> — etapa: <frontend|mir|backend|objeto|runtime> — dono: <agente>
-Fato: <o que foi provado>
-Reproduz: <programa + comando + saída relevante>
-Ganho estimado: <tempo/tamanho/memória, com base>
-Confiança: alta | média | baixa — <por quê>
+ACHADO <n>: a resposta está em <forward | backward | laço | closing | fora>: dono <agente>
+Fato provado, com programa, comando e saída
+Quantas vezes aparece: <em que conjunto de programas>
+Teto do ganho: <escrito à mão em C ou Modal, medido>
+Quando o fato não vale
+Confiança: alta | média | baixa, e por quê
 ```
 
-## 4. Commits
-
-- Um commit por passo validado, mensagem no estilo do repositório (`fix:`, `feat:`, `perf:` ...).
-- Sem linha `Co-Authored-By`. Sem push.
-- WIP commitado antes de parar por qualquer motivo.
+Agentes não conversam direto. Achado vira item só se quem comanda decidir.

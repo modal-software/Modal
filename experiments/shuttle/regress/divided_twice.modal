@@ -1,0 +1,11 @@
+print := import("std").io.print
+i64 low = -9223372036854775807
+
+-- the smallest number by -1 is what stops the processor; a division by 1 after it is no division at all
+f(x: i64, d: i64): i64 { return (x / -1) / d }
+
+main(): u8 {
+    i64 x = low - 1
+    print((x / -1) / 1, f(low - 1, 1))
+    return 0
+}

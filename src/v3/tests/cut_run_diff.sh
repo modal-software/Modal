@@ -3,11 +3,14 @@
 # does when a C compiler makes it (--run --backend c, the reference): the same output, the same error output, the
 # same status. The cut is made with 1 worker, with 4, and with 4 in a drawn order (TEAR_JITTER).
 # (from the root, after `make v3`; a program that the lowering does not cover is counted apart)
-export V3=${V3:-./modal3} MODAL_STD=${MODAL_STD:-$PWD/std}
+export V3=${V3:-./modal3} V2=${V2:-./modal} MODAL_STD=${MODAL_STD:-$PWD/std}
 [ -x "$V3" ] || { echo "no compiler at $V3"; exit 2; }
 one() {
     f=$1 t=$(mktemp -d)
-    timeout 60 "$V3" --backend c --run "$f" >"$t/c.out" 2>"$t/c.err" </dev/null; c=$?
+    ref=$V3 by=c
+    # (the C has the stack of the process, whatever build.modal says: v2's machine code is asked about these)
+    grep -q '^stack *:=' "$(dirname "$f")/build.modal" 2>/dev/null && ref=$V2 by=native
+    timeout 60 "$ref" --backend $by --run "$f" >"$t/c.out" 2>"$t/c.err" </dev/null; c=$?
     if grep -a -q '^modal3: unsupported\|^error \[' "$t/c.err"; then
         echo "not run (refused by the compiler)"; rm -rf "$t"; return
     fi

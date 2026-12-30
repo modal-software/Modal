@@ -1,0 +1,22 @@
+print := import("std").io.print
+u32 wide = 640
+u32 high = 480
+u32 many = 300
+
+paint(u32 turn): u32 {
+    u32 sum = 0
+    for y: 0..high {
+        for x: 0..wide {
+            u32 p = (turn * wide / 7 + y * wide / 3) * 2 + x
+            sum = sum + p * p
+        }
+    }
+    return sum
+}
+
+main(): u8 {
+    u32 s = 0
+    for t: 0..many { s = s + paint(t) }
+    print(s)
+    return 0
+}

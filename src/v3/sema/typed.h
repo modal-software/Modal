@@ -69,6 +69,10 @@ int typed_default_side(const Typed *t, const Node *v, TypeId type); // the same 
 int typed_fn_fails(Sym *fn);           // the result says `, error`
 int typed_fn_nil(Sym *fn);             // the result says `, nil`
 int typed_fn_returns(const Typed *t, const Sym *fn); // nothing it reaches stops, or fills the stack
+uint64_t typed_comptime_steps(const Typed *t);       // what the compiler may run (build.modal)
+uint64_t typed_comptime_depth(const Typed *t);
+const uint8_t *typed_said(const Typed *t, size_t *n); // what the programs it ran wrote
+uint64_t typed_stack(const Typed *t); // how many bytes a recursion may take (`stack`, build.modal)
 uint64_t typed_fork_message(const Typed *t); // how much of a failed branch's message a fork keeps (UINT64_MAX: all)
 uint32_t typed_error_id(const Typed *t, const Sym *s); // the number of an error's name (module.h)
 int typed_named_type(const Typed *t, const Mod *home, const Node *n, TypeId *type);

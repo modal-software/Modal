@@ -1,0 +1,16 @@
+print := import("std").io.print
+u64 seed = 400000000
+
+inc(x: u64): u64 { return x + 3 }
+twice(x: u64): u64 { return x * 2 }
+
+work(n: u64): u64 {
+    u64 t = 0
+    for i: 1..n { t = twice(t) + inc(i) }
+    return t
+}
+
+main(): u8 {
+    print(work(seed))
+    return 0
+}

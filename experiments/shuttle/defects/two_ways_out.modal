@@ -1,0 +1,12 @@
+-- v2, native only: the value of a copied function that has two ways out is lost when it is added to what it was given. It prints 7; v2 by C, v3 and the prototype print 28.
+print := import("std").io.print
+f0(p0: u32): u32 {
+    if p0 == 1 { return p0 }
+    return u32(p0)
+}
+main(): u8 {
+    u32 m = 7
+    for i: 1..2 { m = f0(m) + m }
+    print(m)
+    return 0
+}

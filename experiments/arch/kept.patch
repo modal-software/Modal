@@ -1,0 +1,302 @@
+diff --color -ru a/src/v3/main.c b/src/v3/main.c
+--- a/src/v3/main.c	2026-12-24 18:56:05.703760907 -0300
++++ b/src/v3/main.c	2026-12-24 18:56:05.738384666 -0300
+@@ -252,6 +252,12 @@
+ 
+ int main(int argc, char **argv)
+ {
++    if (argc == 3 && !strcmp(argv[1], "--snap"))
++    {
++        int status = 70;
++        return mir_snap_run(argv[2], &status) ? 75 : status & 255;
++    }
++
+     ptime_init();
+     enum
+     {
+diff --color -ru a/src/v3/mir/cut.c b/src/v3/mir/cut.c
+--- a/src/v3/mir/cut.c	2026-12-24 18:56:05.703791658 -0300
++++ b/src/v3/mir/cut.c	2026-12-24 18:56:05.738419557 -0300
+@@ -258,6 +258,8 @@
+     return turn;
+ }
+ 
++static const uint32_t *snap_stack; // of a kept program: 1 + the message of each function's check
++
+ // The stack is full. The function named is the one of the recursion (docs/issues.md, PERF-13), not a
+ // leaf below it where the stack ended: the nearest one on the stack that recurs.
+ static int64_t help_stack(Run *r, int64_t a, int64_t b, int64_t k, int64_t *next)
+@@ -284,6 +286,14 @@
+             continue;
+         }
+         last = lo;
++        if (!p->funcs) // (a kept program)
++        {
++            if (snap_stack[lo])
++            {
++                return help_trap(r, a, b, snap_stack[lo] - 1, next);
++            }
++            continue;
++        }
+         if (recurs(p, lo))
+         {
+             const MirFunc *f = &p->funcs[lo];
+@@ -623,13 +633,23 @@
+ 
+ // ---- the program --------------------------------------------------------------------------------
+ 
++// A program that is to be kept in a file is made at places that are always the same (they are above
++// 4 GB, so the code has the bytes' lengths it has anywhere). 0: wherever the system says.
++static uintptr_t snap_next;
++
+ static uint8_t *pages(size_t n)
+ {
+     int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+ #ifdef MAP_NORESERVE
+     flags |= MAP_NORESERVE; // (the stacks: a page is given when touched)
+ #endif
+-    uint8_t *p = mmap(NULL, n, PROT_READ | PROT_WRITE, flags, -1, 0);
++    void *want = (void *)snap_next;
++    if (snap_next)
++    {
++        flags |= MAP_FIXED_NOREPLACE;
++        snap_next += (uintptr_t)1 << 36;
++    }
++    uint8_t *p = mmap(want, n, PROT_READ | PROT_WRITE, flags, -1, 0);
+     if (p == MAP_FAILED)
+     {
+         no_memory();
+@@ -819,13 +839,194 @@
+     return 0;
+ }
+ 
++// ---- a program kept in a file --------------------------------------------------------------------
++
++enum
++{
++    SNAP_AT = 1,       // * 2^36: the first place (bss, data, frames, calls, text, tables, in this order)
++    SNAP_PAGE = 4096,
++};
++
++typedef struct
++{
++    uint64_t magic, run, help; // of the binary that made it: where its Run and a help are
++    uint64_t text, text_len, data, data_len, data_init, bss_len, tables, tables_len;
++    uint64_t once, once_most;
++    uint32_t nfuncs, init, entry, nmsgs, nerrors, has_kinds;
++    uint64_t at, stack, msgs, kinds, errors; // addresses, in the tables
++} Snap;
++
++static uintptr_t snap_place(int k)
++{
++    return (uintptr_t)(SNAP_AT + k) << 36;
++}
++
++typedef struct { uint8_t *p; size_t len, cap; } Bytes;
++
++static uint64_t snap_put(Bytes *b, const void *p, size_t n)
++{
++    size_t at = (b->len + 15) & ~(size_t)15;
++    if (at + n > b->cap)
++    {
++        b->cap = 2 * (at + n) + 4096;
++        b->p = realloc(b->p, b->cap);
++    }
++    memset(b->p + b->len, 0, at - b->len);
++    memcpy(b->p + at, p, n);
++    b->len = at + n;
++    return snap_place(5) + at;
++}
++
++static int snap_write(const Cut *c, const char *path)
++{
++    const MirProgram *p = c->prog;
++    Bytes b = {0};
++    uint32_t *stack = calloc(p->nfuncs, sizeof(uint32_t));
++    for (uint32_t i = 0; i < p->nfuncs; i++)
++    {
++        for (uint32_t pc = 0; pc < p->funcs[i].len && !stack[i]; pc++)
++        {
++            stack[i] = p->funcs[i].code[pc].op == MIR_stack ? 1 + (uint32_t)p->funcs[i].code[pc].k : 0;
++        }
++    }
++    MirMsg *msgs = calloc(p->nmsgs + 1, sizeof(MirMsg));
++    for (uint32_t i = 0; i < p->nmsgs; i++)
++    {
++        char *t = mir_msg_text(p, i);
++        msgs[i] = (MirMsg){(const char *)(uintptr_t)snap_put(&b, t, strlen(t) + 1), MIR_NO_PLACE, 0};
++        free(t);
++    }
++    MirError *errors = calloc(p->nerrors + 1, sizeof(MirError));
++    for (uint32_t i = 0; i < p->nerrors; i++)
++    {
++        errors[i] = p->errors[i];
++        errors[i].name = (const uint8_t *)(uintptr_t)snap_put(&b, p->errors[i].name, p->errors[i].len);
++    }
++    Snap s = {.magic = 0x31504e534c444f4d, .run = address(c->run), .help = (uint64_t)(uintptr_t)help_trap,
++              .text = address(c->text), .text_len = c->len, .data = address(c->run->data),
++              .data_len = p->data_len, .data_init = p->data_init, .bss_len = p->bss_len,
++              .tables = snap_place(5), .once = c->once, .once_most = c->once_most, .nfuncs = p->nfuncs,
++              .init = p->init, .entry = p->entry, .nmsgs = p->nmsgs, .nerrors = p->nerrors,
++              .has_kinds = p->kinds != NULL};
++    s.at = snap_put(&b, c->run->at, p->nfuncs * sizeof(void *));
++    s.stack = snap_put(&b, stack, p->nfuncs * sizeof(uint32_t));
++    s.msgs = snap_put(&b, msgs, p->nmsgs * sizeof(MirMsg));
++    s.errors = snap_put(&b, errors, p->nerrors * sizeof(MirError));
++    s.kinds = snap_put(&b, p->kinds ? p->kinds : (const uint8_t *)"", p->kinds ? p->nmsgs : 1);
++    s.tables_len = b.len;
++    FILE *f = fopen(path, "wb");
++    if (!f)
++    {
++        return 1;
++    }
++    static const uint8_t zero[SNAP_PAGE];
++#define PADDED(ptr, n) (fwrite(ptr, 1, n, f), fwrite(zero, 1, -(size_t)(n) & (SNAP_PAGE - 1), f))
++    PADDED(&s, sizeof s);
++    PADDED(c->text, c->len);
++    PADDED(c->run->data, p->data_init);
++    PADDED(b.p, b.len);
++    return fclose(f);
++}
++
++static void *snap_map(uint64_t at, size_t n, int prot, int fd, size_t from, int extra)
++{
++    void *p = mmap((void *)(uintptr_t)at, n, prot, MAP_PRIVATE | extra, fd, (off_t)from);
++    if (p != (void *)(uintptr_t)at)
++    {
++        perror("modal3: the program's place is taken");
++        exit(70);
++    }
++    return p;
++}
++
++int mir_snap_run(const char *path, int *status)
++{
++    int fd = open(path, O_RDONLY);
++    Snap s;
++    if (fd < 0 || read(fd, &s, sizeof s) != sizeof s || s.magic != 0x31504e534c444f4d ||
++        s.help != (uint64_t)(uintptr_t)help_trap)
++    {
++        return 1;
++    }
++    Run *run = (Run *)(uintptr_t)s.run; // (the same binary: the static of cut_make)
++    size_t at = SNAP_PAGE;
++#define UP(n) (((size_t)(n) + SNAP_PAGE - 1) & ~(size_t)(SNAP_PAGE - 1))
++    uint8_t *text = snap_map(s.text, UP(s.text_len), PROT_READ | PROT_EXEC, fd, at, MAP_FIXED_NOREPLACE);
++    at += UP(s.text_len);
++    snap_next = snap_place(0);
++    static MirProgram prog;
++    *run = (Run){.prog = &prog, .bss = pages(whole_pages(s.bss_len))};
++    run->data = pages(whole_pages(s.data_len));
++    if (s.data_init)
++    {
++        snap_map(s.data, UP(s.data_init), PROT_READ | PROT_WRITE, fd, at, MAP_FIXED);
++    }
++    at += UP(s.data_init);
++    snap_map(s.tables, UP(s.tables_len), PROT_READ, fd, at, MAP_FIXED_NOREPLACE);
++    close(fd);
++    const size_t frames = whole_pages((size_t)DEEP + s.once_most + (1 << 16));
++    const size_t once = whole_pages(4 * s.once_most) + LOW, returns = 4 * (size_t)DEEP + once;
++    int64_t *stack = (int64_t *)(void *)pages(frames);
++    uint8_t *calls = pages(returns);
++    prog = (MirProgram){.nfuncs = s.nfuncs, .init = s.init, .entry = s.entry, .nmsgs = s.nmsgs,
++                        .nerrors = s.nerrors, .msgs = (const MirMsg *)(uintptr_t)s.msgs,
++                        .errors = (const MirError *)(uintptr_t)s.errors,
++                        .kinds = s.has_kinds ? (const uint8_t *)(uintptr_t)s.kinds : NULL};
++    snap_stack = (const uint32_t *)(uintptr_t)s.stack;
++    run->at = (void **)(uintptr_t)s.at;
++    run->text = text, run->text_end = text + s.text_len;
++    run->calls_end = (void **)(void *)(calls + returns), run->calls_low = (uintptr_t)calls + once;
++    run->limit = stack + DEEP / sizeof(*stack);
++    signals();
++    if (s.init != UINT32_MAX)
++    {
++        cut_enter(run->at[s.init], stack, run->calls_end);
++    }
++    cut_enter(run->at[s.entry], stack, run->calls_end);
++    *status = (int)stack[0];
++    flush(run);
++    return 0;
++}
++
++extern uint8_t *mir_ran;
++static uint32_t ran_of;
++static const Cut *ran_cut;
++
++static void ran_say(void)
++{
++    uint32_t n = 0;
++    size_t bytes = 0;
++    for (uint32_t i = 0; i < ran_of; i++)
++    {
++        n += mir_ran[i];
++        const uint8_t *end = i + 1 < ran_of ? ran_cut->run->at[i + 1] : ran_cut->text + ran_cut->len;
++        bytes += mir_ran[i] ? (size_t)(end - (const uint8_t *)ran_cut->run->at[i]) : 0;
++    }
++    fprintf(stderr, "ran %u of %u functions, %zu of %zu bytes\n", n, ran_of, bytes, ran_cut->len);
++}
++
+ int mir_cut_run(const MirProgram *p, Tear *tear, int *status, MirCutStats *stats)
+ {
++    if (getenv("MODAL3_RAN"))
++    {
++        static uint8_t ran[1 << 20];
++        mir_ran = ran, ran_of = p->nfuncs;
++        atexit(ran_say);
++    }
++    const char *snap = getenv("MODAL3_SNAP");
++    snap_next = snap ? snap_place(0) : 0;
+     const Cut *c = cut_make(p, tear, 0, stats);
+     if (!c)
+     {
+         return 1;
+     }
++    ran_cut = c;
++    if (snap)
++    {
++        ptime_mark("before the file");
++        snap_write(c, snap);
++        ptime_mark("the file");
++    }
+     const char *dump = getenv("MODAL3_CUT_DUMP"); // (for objdump -D -b binary -m i386:x86-64)
+     FILE *f = dump ? fopen(dump, "wb") : NULL;
+     if (f)
+diff --color -ru a/src/v3/mir/mir.h b/src/v3/mir/mir.h
+--- a/src/v3/mir/mir.h	2026-12-24 18:56:05.705015120 -0300
++++ b/src/v3/mir/mir.h	2026-12-24 18:56:05.739610949 -0300
+@@ -237,6 +237,7 @@
+ 
+ // The same, of a program that is kept open (serve.c) and changes: p is the same one, as it is each
+ // time.
++int mir_snap_run(const char *path, int *status); // a program kept in a file
+ typedef struct MirCut MirCut;
+ MirCut *mir_cut_open(const MirProgram *p, Tear *tear); // NULL: this machine is not covered
+ // The functions `fns` are others, or new. *patched: how many calls were filled in again, as whom
+diff --color -ru a/src/v3/mir/x64.c b/src/v3/mir/x64.c
+--- a/src/v3/mir/x64.c	2026-12-24 18:56:05.705486819 -0300
++++ b/src/v3/mir/x64.c	2026-12-24 18:56:05.740089888 -0300
+@@ -1246,6 +1246,7 @@
+     *m = (X64){0};
+ }
+ 
++uint8_t *mir_ran;
+ int x64_make(X64 *m, const X64Program *p, const MirFunc *given, uint32_t fn)
+ {
+     make_room(m, given);
+@@ -1266,6 +1267,16 @@
+     memset(m->in, REG_NONE, f->nregs);
+     memset(m->active, 0xff, sizeof(m->active));
+     poison(m);
++    if (mir_ran) // (a measure: this function was called)
++    {
++        const uint8_t mark[] = {0xc6, 0x04, 0x25};
++        for (int i = 0; i < 3; i++)
++        {
++            m->code[m->len++] = mark[i];
++        }
++        put32(m, (int32_t)(uintptr_t)&mir_ran[fn]);
++        m->code[m->len++] = 1;
++    }
+     if (!r->result) // the result, if none is given
+     {
+         ins(m, WIDE, 0xc7, 0, slot(0));

@@ -1,0 +1,22 @@
+print := import("std").io.print
+g(x: u64): u64 {
+    u64 t = x
+    for i: 0..3 { t = t + i }
+    return t
+}
+f(n: u64, a: u64, b: u64, c: u64, d: u64, acc: u64): u64 {
+    x1 := g(a)
+    x2 := g(b)
+    x3 := g(c)
+    x4 := g(d)
+    x5 := g(acc)
+    x6 := g(n)
+    if n > 0 { return f(n - 1, b, a, d, c, acc * 31 + x1 + x2 * 3 + x3 * 5 + x4 * 7) }
+    return x1 + x2 * 3 + x3 * 5 + x4 * 7 + x5 * 11 + x6 * 13
+}
+main(): u8 {
+    print(f(1, 1, 2, 3, 4, 5))
+    print(f(2, 1, 2, 3, 4, 5))
+    print(f(3, 1, 2, 3, 4, 5))
+    return 0
+}

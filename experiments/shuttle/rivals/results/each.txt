@@ -1,0 +1,15 @@
+
+a function in a file of 1,000 of them, us of processor, less the time of the file without them
+
+|  | 1 line, us | 34 lines, us |
+|---|---|---|
+| vaivém | 1.0 | 16.1 |
+| v3 | 6.8 | 81.6 |
+| gcc -O0 | 304.3 | 2594.5 |
+| gcc -O1 | 773.2 | 5200.2 |
+| gcc -O2 | 840.1 | 5531.4 |
+| clang -O0 | 63.1 | 450.2 |
+| clang -O1 | 259.0 | 1964.7 |
+| clang -O2 | 293.4 | 2142.6 |
+| Go | 267.1 | 1699.9 |
+| Zig debug | 56.1 | 655.1 |
