@@ -238,7 +238,7 @@ static Takes pattern(Match *m, uint32_t i, uint32_t no)
     const Type *of = read_expr_type(v);
     if (of && of->kind == TYPE_REF && of->of->kind == TYPE_UNION)
     {
-        read_wrong(r, m->at,
+        read_wrong(r, v->at,
                    "this is a reference to a union: open what it refers to, `if *v { ... }`");
     }
     if (!ty)

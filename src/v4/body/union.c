@@ -3,6 +3,7 @@
 // give the side a name of its own there and nothing is copied. An error is a number: 0 is none.
 #include "v4/body/number.h"
 
+#include <stdio.h>
 #include <string.h>
 
 int read_word_is(const Scan *s, const char *word)
@@ -16,10 +17,11 @@ static _Noreturn void side_twice(Reader *r, const Type *t, uint32_t at)
     {
         read_wrong(r, at, "a union has one `nil`");
     }
+    const Item *it = &r->p->item[r->self];
     read_wrong(r, at,
-               "this union has two sides of one type, %s: a side is told by its type. Give one of "
-               "them a struct of its own",
-               read_type_says(r, t));
+               "'%.*s' has two sides of one type, %s: a side is told by its type. Give one of them "
+               "a struct of its own",
+               (int)it->len, r->p->text + it->name, read_type_says(r, t));
 }
 
 const Type *read_sides(Reader *r, const Type *first, int *fails)
@@ -69,23 +71,46 @@ const Type *read_sides(Reader *r, const Type *first, int *fails)
                     : NULL;
 }
 
-const char *read_sides_say(Reader *r, const Type *t)
+// The side by the name it has where the union is declared.
+const char *read_side_name(Reader *r, const Type *t, uint32_t which, int *len)
+{
+    if (t->item == NO_ITEM)
+    {
+        const char *is =
+            t->arg[which]->kind == TYPE_NOTHING ? "nil" : read_type_says(r, t->arg[which]);
+        *len = (int)strlen(is);
+        return is;
+    }
+    Scan s = r->s;
+    scan_from(&s, r->p->item[t->item].open);
+    for (; which; which -= s.kind == ',', scan_next(&s))
+    {
+    }
+    const uint32_t at = s.at;
+    uint32_t end = at;
+    while (s.kind != T_END && s.kind != ',' && (!s.line || s.at == at))
+    {
+        end = s.at + s.len;
+        scan_next(&s);
+    }
+    *len = (int)(end - at);
+    return s.text + at;
+}
+
+const char *read_sides_say(Reader *r, const Type *t) // `u64, text or nil`
 {
     char *b = TEAR_TEMP(r->at, char, 300);
-    size_t n = 0;
-    for (uint32_t i = 0; i < t->narg && n < 200; i++)
+    b[0] = 0;
+    for (uint32_t i = 0, n = 0; i < t->narg && n < 299; i++)
     {
-        const char *one = t->arg[i]->kind == TYPE_NOTHING ? "nil" : read_type_says(r, t->arg[i]);
-        const char *sign = !i ? "" : i + 1 == t->narg ? " or " : ", ";
-        const size_t len = strlen(one), its = strlen(sign);
-        if (n + len + its < 299)
-        {
-            memcpy(b + n, sign, its);
-            memcpy(b + n + its, one, len);
-            n += len + its;
-        }
+        int len;
+        const char *one = read_side_name(r, t, i, &len);
+        n += (uint32_t)snprintf(b + n, 300 - n, "%s%.*s",
+                                !i                 ? ""
+                                : i + 1 == t->narg ? " or "
+                                                   : ", ",
+                                len, one);
     }
-    b[n] = 0;
     return b;
 }
 

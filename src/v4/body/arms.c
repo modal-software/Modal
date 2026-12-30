@@ -247,10 +247,10 @@ static int side_left(Match *m)
         {
             left = (int)i;
             nil |= t->arg[i]->kind == TYPE_NOTHING;
-            const char *name =
-                t->arg[i]->kind == TYPE_NOTHING ? "nil" : read_type_says(r, t->arg[i]);
+            int len;
+            const char *name = read_side_name(r, t, i, &len);
             const size_t was = strlen(says);
-            snprintf(says + was, sizeof says - was, "%s%s", n++ ? ", " : "", name);
+            snprintf(says + was, sizeof says - was, "%s%.*s", n++ ? ", " : "", len, name);
         }
     }
     if (n != 1 || nil || !m->stage)

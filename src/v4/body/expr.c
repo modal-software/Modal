@@ -776,9 +776,10 @@ int read_is_operator(uint32_t kind)
     return signs[kind].binds || kind == T_AND || kind == T_OR;
 }
 
-// Most of what is written is the name of one value, with nothing after it. It is made where it
-// goes: to copy what was just written, field by field, makes the processor wait.
-static int plain(Reader *r, Expr *to)
+// Most of what is written is the name of one value, with nothing after it. Each of these is made
+// where it goes (`return f()`, `Expr e = f()`): to copy what was just written, field by field,
+// makes the processor wait.
+static Expr first(Reader *r)
 {
     Scan *s = &r->s;
     const Name *n = s->kind == T_NAME ? read_name(r, s->hash) : NULL;
@@ -786,37 +787,27 @@ static int plain(Reader *r, Expr *to)
     if (!n || n->held || n->t || n->kind > IS_VARIABLE ||
         (next != ' ' && next != ')' && next != '\n'))
     {
-        return 0;
+        return primary(r);
     }
     const Scan name = *s;
     scan_next(s);
     if (s->kind == '.' || s->kind == '(' || s->kind == '[')
     {
         *s = name;
-        return 0;
+        return primary(r);
     }
-    *to = (Expr){.kind = EXPR_VALUE, .at = name.at, .len = name.len, .sees = n->sees};
-    to->v = n->kind == IS_VARIABLE ? gate_get(r->g, n->var) : n->v;
     r->last = r->target = 0;
-    return 1;
-}
-
-static void expr_to(Reader *r, int above, const Type *want, Expr *to)
-{
-    const Type *was = r->want;
-    r->want = want;
-    if (!plain(r, to))
-    {
-        *to = primary(r);
-    }
-    read_operators(r, to, above);
-    r->want = was;
+    const GateVal v = n->kind == IS_VARIABLE ? gate_get(r->g, n->var) : n->v;
+    return (Expr){.kind = EXPR_VALUE, .at = name.at, .len = name.len, .sees = n->sees, .v = v};
 }
 
 Expr read_expr_for(Reader *r, int above, const Type *want)
 {
-    Expr e;
-    expr_to(r, above, want, &e);
+    const Type *was = r->want;
+    r->want = want;
+    Expr e = first(r);
+    read_operators(r, &e, above);
+    r->want = was;
     return e;
 }
 
@@ -846,8 +837,8 @@ void read_operators(Reader *r, Expr *a, int above)
         }
         scan_next(s);
         read_made(r, a);
-        Expr b;
-        expr_to(r, binds, a->kind == EXPR_VALUE && op < OP_EQ ? read_expr_type(a) : want, &b);
+        const Type *goes = a->kind == EXPR_VALUE && op < OP_EQ ? read_expr_type(a) : want;
+        Expr b = read_expr_for(r, binds, goes);
         read_made(r, &b);
         read_operation(r, a, op, at, len, &b);
     }

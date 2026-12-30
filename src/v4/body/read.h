@@ -258,6 +258,7 @@ int read_word_is(const Scan *s, const char *word);
 // After the first type of a list, its others: `, text, nil`. fails: where to say that `error` is
 // one of them (NULL: then it is a side).
 const Type *read_sides(Reader *r, const Type *first, int *fails);
+const char *read_side_name(Reader *r, const Type *t, uint32_t which, int *len);
 const char *read_sides_say(Reader *r, const Type *t);
 int read_side_of(const Expr *e, const Type *t); // the side of t that e is (< 0: none, or many)
 const GateVal *read_as_side(Reader *r, Expr e, const Type *t, uint32_t at);

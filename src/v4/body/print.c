@@ -25,7 +25,10 @@ static void add(Reader *r, Text *t, const char *bytes, uint32_t n)
         }
         t->at = more;
     }
-    memcpy(t->at + t->n, bytes, n);
+    if (n)
+    {
+        memcpy(t->at + t->n, bytes, n);
+    }
     t->n += n;
 }
 
