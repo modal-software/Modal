@@ -1,0 +1,15 @@
+-- A branch of a fork writes a module variable through a reference that a function gave back. Accepted; the other branch reads 50, not 1.
+print := import("std").io.print
+par: struct { u64 a, b }
+u64 g = 1
+*u64 pick() { return &g }
+u64 poke(v: u64) { p := pick()
+    *p = 50
+    return v }
+u64 read(v: u64) { return g }
+main(): u8 {
+    u64 k = 3
+    o := k.par{ a: poke, b: read }
+    print(o.a, o.b, g)
+    return 0
+}

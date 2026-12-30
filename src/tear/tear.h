@@ -92,6 +92,9 @@ void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n);
 // single one. The engine would leave that one to this worker, as it does not know how long this job
 // is.
 void tear_help(TearGrow *g, uint32_t worker);
+// From a job: one more job is to come back, by a tear_let from any thread, so it is not over before it.
+void tear_hold(TearGrow *g);
+void tear_let(TearGrow *g, void *job);
 
 // ---- green tasks (green.c): work that waits -----------------------------------------------------
 //

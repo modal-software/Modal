@@ -1,0 +1,21 @@
+print := import("std").io.print
+map := import("std").map
+fold := import("std").fold
+u32 g = 1
+
+-- the first value of a fold changes what the array was made of: the array was made before
+bump(): u32 {
+    g = 100
+    return 0
+}
+
+main(): u8 {
+    [8]u32 xs
+    ys := map(xs, x: x + g)
+    print(fold(ys, bump(), (s, z): s + z))
+    g = 1
+    zs := map(xs, x: x + g)
+    vs := map(zs, z: z * 2)
+    print(fold(vs, bump(), (s, z): s + z))
+    return 0
+}

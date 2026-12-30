@@ -1,0 +1,15 @@
+print := import("std").io.print
+
+-- a u8 made by a sum is whole when it takes the place of a parameter or of a variable of the copied function
+less(a: u8, b: u8): i32 {
+    u8 t = a - b
+    return i32(t)
+}
+more(a: u8): i32 { return i32(a) }
+
+main(): u8 {
+    u8 x = 4
+    u8 y = 7
+    print(less(x, y), more(x - y))
+    return 0
+}

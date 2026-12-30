@@ -1,0 +1,113 @@
+-- More values than there are registers to give, hold or keep them in: given to a function past the fifth, to one
+-- that ends by calling itself or another, through a boundary, alive across calls, loops and stops.
+print := import("std").io.print
+u64 seed = 3
+i64 least = -9223372036854775807
+
+eight(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64): u64 {
+  return a + b * 2 + c * 3 + d * 5 + e * 7 + f * 11 + g * 13 + h * 17
+}
+-- it calls itself with its values in other places
+round(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64): u64 {
+  if n == 0 { return eight(a, b, c, d, e, f, g, n) }
+  return round(n - 1, b, c, d, e, f, g, a + n)
+}
+-- two that go on in each other, with as many values
+there(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64): u64 {
+  if n < 2 { return a * 2 + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + n }
+  return back(n - 1, f, e, d, c, b, a)
+}
+back(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64): u64 {
+  if n < 2 { return a + b + c + d + e + f + n }
+  return there(n - 1, b, a, d, c, f, e)
+}
+divide(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, by: u64): u64 {
+  return (a + b + c + d + e + f) / by
+}
+-- fourteen values alive across every call and every stop
+alive(n: u64): u64 {
+  u64 a = n + 1
+  u64 b = n + 2
+  u64 c = n * 3
+  u64 d = n * n + 4
+  u64 e = n + 5
+  u64 f = n * 6
+  u64 g = n + 7
+  u64 h = n * 8
+  u64 stops = 0
+  for i: 0..n * 4 {
+    r, err := divide(a, b, c, d, e, f, i - i / 3 * 3)
+    stops = stops + err.(nil: 0, _: 1)
+    a = b + r
+    b = c + i
+    c = d + eight(h, g, f, e, d, c, b, a)
+    d = e + stops
+    e = f + a / 3
+    f = g + d
+    g = h + e
+    h = a + n
+  }
+  return a + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + g * 17 + h * 19 + stops
+}
+-- by a number that is known only while it runs: zero is asked before, and the least of all by -1 has no answer
+signed(a: i64, b: i64): i64 {
+  if b == 0 { return 0 }
+  return a / b
+}
+-- a loop in a loop in a loop, each with what it needs from outside
+deep(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64): u64 {
+  [16]u64 t = {}
+  u64 sum = 0
+  for i: 0..n {
+    u64 p = i * a
+    for j: 0..n {
+      u64 q = p + j * b
+      for k: 0..15 {
+        t[k] = t[15 - k] + q * c + k
+        if t[k] / 7 * 7 == t[k] { sum = sum + d * i } else { sum = sum + e * j + p }
+      }
+      q = q + t[j - j / 16 * 16]
+      sum = sum + q
+    }
+    sum = sum + p
+  }
+  return sum + t[3] + t[15]
+}
+-- it recurs, and what it holds is there when it comes back
+tree(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64): u64 {
+  if n == 0 { return a + b + c + d + e + f }
+  u64 l = tree(n - 1, b, c, d, e, f, a + n)
+  u64 r = tree(n - 1, f, e, d, c, b, a)
+  return l * 3 + r + a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + n
+}
+
+-- a place told by a value that is another by the time it is read
+moved(n: u64): u64 {
+  [32]u64 t = {}
+  u64 i = 0
+  u64 sum = 0
+  for k: 0..n {
+    u64 j = i + 1
+    u64 twice = i * 2
+    i = i + 3
+    if i > 14 { i = i - 13 }
+    t[j] = t[j] + i
+    t[twice] = t[twice] + j
+    u64 next = i + twice
+    i = i + 1
+    sum = sum * 3 + next + t[i]
+  }
+  return sum
+}
+
+main(): u8 {
+  print(eight(seed, 1, 2, seed, 4, 5, seed, 7))
+  print(round(seed * 5, 1, 2, 3, 4, 5, 6, 7))
+  print(there(seed * 7, 1, 2, 3, 4, 5, 6), back(seed * 7 + 1, 1, 2, 3, 4, 5, 6))
+  print(alive(seed), alive(seed + 9))
+  print(signed(least, -1), signed(least - 1, 3), signed(-7, i64(seed)), signed(7, 0), signed(-100, -7))
+  print(deep(seed + 4, 3, 5, 7, 11, 13))
+  print(moved(seed * 9))
+  print(tree(seed + 5, 1, 2, 3, 4, 5, 6))
+  return 0
+}

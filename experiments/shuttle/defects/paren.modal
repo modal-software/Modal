@@ -1,0 +1,7 @@
+-- `(a - 1) {` is taken for the head of a function literal. Both compilers refuse it.
+print := import("std").io.print
+main(): u8 {
+    u64 a = 3
+    if a >= (a - 1) { print("yes") }
+    return 0
+}

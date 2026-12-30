@@ -3,6 +3,8 @@
 #include "v3/base/diag.h"
 #include "v3/base/ptime.h"
 #include "v3/base/region.h"
+#include "v3/keep.h"
+#include "v3/mir/deliver.h"
 #include "v3/mir/lower.h"
 #include "v3/sema/audit.h"
 #include "v3/sema/check.h"
@@ -18,7 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const char *read_file(const char *path, size_t *len)
@@ -139,6 +143,7 @@ static int audit_run(Ck *checked, int fold)
 typedef enum
 {
     MAKE_C,     // --emit-c: its C, to the standard output
+    MAKE_MIR,   // --mir: its functions as they go to the machine code
     RUN_NATIVE, // --run: machine code in memory (cut.c), or the C compiler where that is not covered
     RUN_C,      // --run --backend c: by the C compiler, for a program that runs for long
     RUN_VM,     // --vm: by the interpreter
@@ -166,6 +171,14 @@ static int emit_and_run(Ck *checked, Make how, int fold, int stats)
     if (how == RUN_VM)
     {
         return run_in_vm(&prog);
+    }
+    for (uint32_t i = 0; how == MAKE_MIR && i < prog.nfuncs; i++)
+    {
+        mir_print(stdout, &prog.funcs[i], i);
+    }
+    if (how == MAKE_MIR)
+    {
+        return 0;
     }
     MirCutStats cs = {0};
     int result = 0;
@@ -219,6 +232,71 @@ static int emit_and_run(Ck *checked, Make how, int fold, int stats)
     return code;
 }
 
+// --out and --keep: the program as a file (mir/deliver.h). keep NULL: it goes to `path`, as small
+// as it can be; or it is made as fast as it can be, and run.
+static int deliver(Ck *checked, const ModuleSet *ms, int fold, int stats, const char *path,
+                   const Keep *keep)
+{
+    struct stat to;
+    const FileId is = path && !stat(path, &to) ? file_id(&to) : (FileId){0};
+    for (uint32_t i = 0; path && is.ino && i < ms->seen.len; i++)
+    {
+        if (ms->seen.data[i].id.dev == is.dev && ms->seen.data[i].id.ino == is.ino)
+        {
+            fprintf(stderr, "modal3: '%s' is a file of the program: it is not written over\n",
+                    path);
+            return 70;
+        }
+    }
+    MirProgram prog;
+    const char *why = NULL;
+    Tear *tear = tear_start();
+    Typed *typed = typed_open(checked);
+    if (!typed || lower_program(typed, fold, tear, &prog, NULL, &why))
+    {
+        fprintf(stderr, "modal3: unsupported: %s\n",
+                why ? why : "a program the check did not keep");
+        return 78;
+    }
+    ptime_mark("lower");
+    const DeliverHow how = {keep ? 0 : typed_comptime_steps(typed),
+                            (uint32_t)typed_comptime_depth(typed), !keep};
+    DeliverStats s;
+    size_t len, nsaid;
+    uint8_t *file = deliver_make(&prog, &how, tear, &len, &s, &why);
+    if (!file)
+    {
+        fprintf(stderr, "modal3: unsupported: %s\n", why);
+        return 78;
+    }
+    const uint8_t *said = typed_said(typed, &nsaid);
+    const int good = keep ? keep_write(keep, ms, file, len, said, nsaid, &why)
+                          : deliver_write(path, file, len, &why);
+    free(file);
+    if (!good)
+    {
+        fprintf(stderr, "modal3: cannot write '%s': %s\n", keep ? keep->file : path, why);
+        return 70;
+    }
+    ptime_mark("deliver: the file");
+    if (stats)
+    {
+        fprintf(stderr,
+                "%u bytes: %u of headers, %u of data, %u of house, %u of code in %u functions of "
+                "%u, %u of tables for %u messages%s\n",
+                s.bytes, s.headers, s.data, s.house, s.code, s.funcs, s.of, s.tables, s.msgs,
+                s.ran ? "; it ran already" : "");
+    }
+    if (keep)
+    {
+        fflush(stdout);
+        keep_run(keep, 0);
+        perror("modal3: cannot run the program");
+        return 70;
+    }
+    return 0;
+}
+
 // A program kept open that the machine code does not cover (serve.c).
 static int run_by_c(Ck *checked, int fold)
 {
@@ -264,10 +342,11 @@ int main(int argc, char **argv)
         AUDIT,
         EMITC,
         RUN,
-        VMRUN
+        VMRUN,
+        OUT
     } mode = CHECK;
-    int classify = 0, fold = 3, stats = 0, by_c = 0, kept_open = 0;
-    const char *path = NULL;
+    int classify = 0, fold = LOWER_ALL, stats = 0, mir = 0, by_c = 0, kept_open = 0;
+    const char *path = NULL, *out_to = NULL, *keep_to = NULL;
     for (int i = 1; i < argc; i++)
     {
         if (strcmp(argv[i], "--tokens") == 0)
@@ -294,6 +373,11 @@ int main(int argc, char **argv)
         {
             mode = AUDIT;
         }
+        else if (strcmp(argv[i], "--mir") == 0)
+        {
+            mode = EMITC;
+            mir = 1;
+        }
         else if (strcmp(argv[i], "--emit-c") == 0)
         {
             mode = EMITC;
@@ -311,6 +395,15 @@ int main(int argc, char **argv)
         {
             by_c = argv[++i][0] == 'c';
         }
+        else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)
+        {
+            mode = OUT;
+            out_to = argv[++i];
+        }
+        else if (strcmp(argv[i], "--keep") == 0 && i + 1 < argc) // (of --run)
+        {
+            keep_to = argv[++i];
+        }
         else if (strcmp(argv[i], "--open") == 0) // (with --check or --run)
         {
             kept_open = 1;
@@ -319,13 +412,9 @@ int main(int argc, char **argv)
         {
             fold = 0;
         }
-        else if (strcmp(argv[i], "--post-fold") == 0)
+        else if (strcmp(argv[i], "--no-copy") == 0)
         {
-            fold = 2; // only the passes of fold.c, on the finished functions
-        }
-        else if (strcmp(argv[i], "--build-fold") == 0)
-        {
-            fold = 1; // only the fold while building
+            fold = LOWER_ALL & ~LOWER_COPY; // no function is read in the place of a call of it
         }
         else if (strcmp(argv[i], "--stats") == 0)
         {
@@ -349,19 +438,40 @@ int main(int argc, char **argv)
             path = argv[i];
         }
     }
-    if (!path)
+    if (!path || (keep_to && (mode != RUN || by_c || kept_open)))
     {
         diag_report(&(Diag){.code = DIAG_USAGE});
         return diag_status();
     }
-    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC || mode == RUN || mode == VMRUN)
+    if (mode == RESOLVE || mode == CHECKBODIES || mode == SIG || mode == AUDIT || mode == EMITC ||
+        mode == RUN || mode == VMRUN || mode == OUT)
     { // (also after a parse error, as v2 does: the tree is what parsed)
         ModuleSet ms;
         ptime_mark("start");
         const char *sf = std_folder(argv[0]);
         ptime_mark("std_folder");
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        const Keep keep = {keep_to, path, sf, fold,
+                           (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec};
+        if (keep_to)
+        {
+            const KeepState is = keep_state(&keep);
+            if (is == KEEP_OTHER)
+            {
+                fprintf(stderr,
+                        "modal3: '%s' is not a program that --keep wrote: it is not written over\n",
+                        keep_to);
+                return 70;
+            }
+            ptime_mark("keep: does it serve");
+            if (is == KEEP_SERVES && !diag_warnings)
+            {
+                keep_run(&keep, 1); // (when it cannot, it is made again)
+            }
+        }
         modules_init(&ms, sf);
-        ms.kept = (uint8_t)kept_open;
+        ms.kept = kept_open || keep_to || out_to;
         ptime_mark("init");
         ms.audit = mode == AUDIT;
         if (!modules_read(&ms, path, tear_start()))
@@ -390,11 +500,18 @@ int main(int argc, char **argv)
         }
         if (mode == AUDIT && !diag_status())
         {
-            return audit_run(checked, fold);
+            return audit_run(checked, LOWER_GATE); // (each function by itself, as it is written)
+        }
+        if ((mode == OUT || keep_to) && !diag_status())
+        {
+            return deliver(checked, &ms, fold, stats, out_to, keep_to ? &keep : NULL);
         }
         if ((mode == EMITC || mode == RUN || mode == VMRUN) && !diag_status())
         {
-            Make how = mode == EMITC ? MAKE_C : mode == VMRUN ? RUN_VM : by_c ? RUN_C : RUN_NATIVE;
+            Make how = mode == EMITC   ? (mir ? MAKE_MIR : MAKE_C)
+                       : mode == VMRUN ? RUN_VM
+                       : by_c          ? RUN_C
+                                       : RUN_NATIVE;
             return emit_and_run(checked, how, fold, stats);
         }
         return diag_status();

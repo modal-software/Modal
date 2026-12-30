@@ -1,0 +1,26 @@
+print := import("std").io.print
+u64 g0 = 1
+u64 g1 = 2
+u64 g2 = 3
+u64 g3 = 4
+u64 g4 = 5
+u64 g5 = 6
+u64 g6 = 7
+side(x: u64) {
+    for i: 0..0 { print(x) }
+}
+f(n: u64, a: u64): u64 {
+    if n == 0 { return (g0 * 3 + (g1 * 3 + (g2 * 3 + (g3 * 3 + (g4 * 3 + (g5 * 3 + g6)))))) + a }
+    side(n)
+    return f(n - 1, a) + n + a
+}
+main(): u8 {
+    u64 k = g0
+    u64 q = g1 * 1000
+    u64 r = g2 * 77
+    u64 s = g3 * 5
+    u64 t = g4 * 9
+    u64 v = g5 * 11
+    print(f(k, q), k, q, r, s, t, v)
+    return 0
+}

@@ -94,21 +94,23 @@ typedef struct
     // pair for each jump or branch (its pc) that takes an edge into the block the phi starts.
     int32_t *phi_ops;
     uint32_t nphi_ops;
+    uint8_t brief; // it can be read in the place of a call of it (gate.h): 1, or 2 + the line where
+                   // it first calls another
+    uint8_t alone; // it works on what it is given and on its own memory (known.h)
     uint8_t ssa; // 1: SSA form: every register but r0 (the result) is written once, before it is read
 } MirFunc;
+
+void mir_print(FILE *out, const MirFunc *f, uint32_t number); // --mir
 
 // Interpreter: `regs` is the frame (nregs values) with the arguments in place.
 int64_t mir_interp(const MirFunc *f, int64_t *regs);
 
-// The value of a foldable VAL instruction, and whether a foldable CTL jumps, for known operands
-// (the same expressions the interpreter runs). Returns 0 when the instruction does not fold.
+// The value of a foldable VAL instruction for known operands (the same expressions the interpreter
+// runs). Returns 0 when the instruction does not fold.
 int mir_fold_value(MirOp op, int64_t a, int64_t b, int64_t k, int64_t *out);
-int mir_fold_taken(MirOp op, int64_t a, int64_t b, int64_t k, int *taken);
 
-// Fold constants and delete dead code, in place (fold.c). Returns the new length. In an SSA
-// function (f->ssa) the facts hold everywhere, a phi of one value is that value, and a deleted
-// jump or branch takes its operands out of the phis.
-uint32_t mir_fold(MirFunc *f);
+// Delete the values that nobody reads, in place, of a function that is out of the SSA form
+// (fold.c). Returns the new length.
 uint32_t mir_dce(MirFunc *f);
 // Delete the instructions marked in `dead` (length f->len); branch targets move to the next
 // instruction that stays, and the edges of the phis follow (fold.c). Returns the new length.
@@ -117,7 +119,8 @@ uint32_t mir_compact(MirFunc *f, const uint8_t *dead);
 // Takes the SSA form out (ssa.c): each phi becomes copies at the end of the predecessors that
 // bring its operands (the value a def can be written into is renamed there instead, when nothing
 // else reads it), an edge that leaves a branch gets a block of its own, and a jump to the next
-// instruction is deleted. `alloc` gives the memory of the new code (the caller owns it).
+// instruction is deleted. `alloc` gives the memory of the new code (the caller owns it;
+// NULL, when there is no phi: it stays where it is).
 // Returns the new length.
 typedef void *(*MirAlloc)(void *ctx, size_t n);
 uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx);
@@ -155,6 +158,12 @@ typedef struct
     uint64_t len;
 } MirError;
 
+// A text of the data.
+typedef struct
+{
+    uint32_t off, len;
+} MirText;
+
 typedef struct
 {
     const MirFunc *funcs;
@@ -174,7 +183,11 @@ typedef struct
     // 0: it has no err_name)
     const MirError *errors;
     uint32_t nerrors;
+    uint64_t stack;       // bytes a recursion may take before the stack is full
+    const MirText *texts; // every text a `data` names, in no order (len 0: none is there)
+    uint32_t ntexts;
 } MirProgram;
+#define MIR_STACK ((uint64_t)64 << 20) // ... when the project does not say (`stack`, build.modal)
 const MirError *mir_error(const MirError *all, uint32_t n, uint64_t number); // that of `number`
 char *mir_msg_text(const MirProgram *p, uint64_t k); // message k as it is written; to be freed
 void mir_emit_c_program(FILE *out, const MirProgram *p, Tear *tear); // its functions are jobs of `tear`

@@ -1,0 +1,49 @@
+OPTS=",--no-inline,--no-lanes" EACH=1 size/size.py ../../modal shuttle ../../examples/run/*.modal ../../examples/*.modal ../../examples/budget/*.modal claims/*.modal programs/*.modal regress/*.modal, 28/12/2026
+the two executables do not say the same: regress/big_numbers.modal 0 0
+the two executables do not say the same: regress/deep.modal 0 1
+the two executables do not say the same: regress/print_order.modal 1 1
+34 of 180 files
+array_bounds.modal                151      151      151      151      151      151      241      256      962     1154
+divide.modal                      240      191      297      297      240      191      274      287      966     1094
+same.modal                        343      219      303      303      343      219      209      215      699     1094
+chain.modal                       369      369      369      369      223      223      343      387     1136     3906
+known_argument.modal              105       66      128      128      105       66       70       76      546     1010
+plain.modal                       339      339      339      339      217      217      343      387     1106     1342
+array.modal                       181      181      181      181      169      169      217      276      665     1030
+calls.modal                       180      160      214      214      180      160      132      184      637      942
+coll.modal                        156      156      156      156      156      156      127      187      635      910
+fib.modal                          84       84       84       84       84       84      131      860      894     1038
+hello.modal                        20       20       20       20       20       20       46       52      346      234
+lift.modal                        220      220      220      220      220      220      180      247      722     1082
+nest.modal                        215      190      216      216      215      190      154      178      670      982
+tail.modal                         68       68       68       68       68       68       70       76      548      806
+tiny.modal                         92       82      121      121       92       82       87       94      562      758
+below_zero.modal                   45       37       46       46       45       37       67       73      497      234
+big_numbers.modal                 142      142      142      142      142      142      220      237      605      286
+bool_copied.modal                 199      167      189      189      199      167      209      225      647     1006
+copied_narrow.modal               105       89      118      118      105       89      113      119      550      238
+copied_stops.modal                153      124      160      160      153      124      169      182      876     1122
+copied_type.modal                 235      204      260      260      235      204      264      270      668      290
+deep.modal                         79       79       79       79       79       79       94      100      878     1062
+divided_twice.modal               186      131      173      173      186      131      121      129      616     1182
+fold_first.modal                  333      320      325      325      248      235      273      289      798     2138
+lanes_counter.modal               262      262      262      262      262      262      343      385      726     1338
+lanes_sign.modal                  272      272      272      272      178      178      228      379      753      990
+many_sums.modal                  1358     1358     1358     1358     1358     1358      753      917     1835     2422
+narrow_shift.modal                198      143      152      152      198      143      113      119      604      238
+print_order.modal                 166      166      166      166      166      166      227      240      919     1150
+range_below_zero.modal            102      102      102      102      102      102      140      144      563      934
+swap_in_frame.modal               478      478      478      478      478      478      340      374      940      250
+way_out_frame.modal               460      460      460      460      460      460      209      215     1497     1870
+way_out_saved.modal               480      480      480      480      480      480      401      407     1417     2106
+wide_then_cut.modal               341      334      383      383      341      334      400      426      799     1954
+as it is                                  8357
+as it is, what main reaches               7844
+--no-inline                               8472
+--no-inline, what main reaches            8472
+--no-lanes                                7898
+--no-lanes, what main reaches             7385
+gcc -Os                                   7308
+gcc -O2                                   8992
+executable of the prototype (--out)      27282
+executable of v2 (native)                38192

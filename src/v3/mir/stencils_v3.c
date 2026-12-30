@@ -252,6 +252,29 @@ void st_zext(char *f)
 #undef K
 }
 
+void st_mulh(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+    SLOT(H_D) = ((int64_t)(((unsigned __int128)(uint64_t)A * (uint64_t)B) >> 64));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
+void st_shru(char *f)
+{
+#define A SLOT(H_A)
+#define B SLOT(H_B)
+#define K ((int64_t)((uint64_t)(uintptr_t)H_K | ((uint64_t)(uintptr_t)H_KH << 32)))
+    SLOT(H_D) = ((int64_t)((uint64_t)A >> ((B >> K) & 63)));
+    NEXT;
+#undef A
+#undef B
+#undef K
+}
+
 void st_br_ifz(char *f)
 {
 #define A SLOT(H_A)

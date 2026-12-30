@@ -316,6 +316,9 @@ static int exec(MirVm *vm, uint32_t fn, const int64_t *args, uint32_t nargs, int
         case MIR_bss:
             R[i->d] = (int64_t)(uintptr_t)(vm->bss + i->k);
             break;
+        case MIR_inv:
+            mir_fold_value(MIR_inv, A, 0, K, &R[i->d]);
+            break;
         case MIR_err_name:
             R[i->d] = (int64_t)(uintptr_t)&mir_error(vm->errors, p->nerrors, (uint64_t)A)->name;
             break;

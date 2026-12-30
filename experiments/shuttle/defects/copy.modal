@@ -1,0 +1,12 @@
+-- A plain copy keeps the value of the moment. v2 prints `8 9` and `8`, and so does v3 since 28/12/2026: before, `old` followed the parameter (`9 9` and `9`).
+print := import("std").io.print
+f(u64 x): u64 {
+    old: u64 = x
+    x = x + 1
+    print(old, x)
+    return old
+}
+main(): u8 {
+    print(f(8))
+    return 0
+}

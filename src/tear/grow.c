@@ -49,10 +49,10 @@ struct TearGrow
     // written when a list ends
     _Alignas(TEAR_LINE) _Atomic uint32_t hungry;
     _Atomic uint32_t over;
-    uint32_t came; // (under the lock)
+    uint32_t came, held; // (under the lock)
     pthread_mutex_t lock;
     pthread_cond_t change;
-    List w[TEAR_MAX_WORKERS];
+    List w[TEAR_MAX_WORKERS + 1]; // (the last is nobody's: jobs that tear_let brought back)
 };
 
 static _Noreturn void no_memory(void)
@@ -162,6 +162,41 @@ void tear_found(TearGrow *g, uint32_t worker, void *const *jobs, uint32_t n)
     tell(g, l);
 }
 
+// Is it over? Asked, with the lock held, by who changes one of the three: all are hungry, no job is
+// held, and none that was held is waiting to be taken.
+static void end(TearGrow *g)
+{
+    if (atomic_load(&g->hungry) == g->came && !g->held &&
+        !atomic_load(&g->w[TEAR_MAX_WORKERS].left))
+    {
+        atomic_store(&g->over, 1);
+        pthread_cond_broadcast(&g->change);
+    }
+}
+
+void tear_hold(TearGrow *g)
+{
+    pthread_mutex_lock(&g->lock);
+    g->held++;
+    pthread_mutex_unlock(&g->lock);
+}
+
+void tear_let(TearGrow *g, void *job)
+{
+    List *l = &g->w[TEAR_MAX_WORKERS];
+    pthread_mutex_lock(&l->lock);
+    room(l, 1);
+    l->job[l->end++] = job;
+    atomic_store(&l->left, l->end - l->at);
+    pthread_mutex_unlock(&l->lock);
+    // (It is in the list before it is held no more: the end is not seen between.)
+    pthread_mutex_lock(&g->lock);
+    g->held--;
+    end(g); // (it may have been taken and run already, and all be hungry again)
+    pthread_cond_broadcast(&g->change);
+    pthread_mutex_unlock(&g->lock);
+}
+
 // The next jobs of the worker's list, into `job`: `grain` of them, or half of what is left when
 // that is less, for the others may have nothing to do. Returns how many.
 static uint32_t take(TearGrow *g, List *l, void **job)
@@ -192,13 +227,13 @@ static uint32_t take(TearGrow *g, List *l, void **job)
 static uint32_t longest(TearGrow *g, uint32_t *from)
 {
     uint32_t best = 0;
-    for (uint32_t i = 0; i < g->workers; i++)
+    for (uint32_t i = 0; i <= g->workers; i++)
     {
-        uint32_t n = atomic_load(&g->w[i].left);
+        uint32_t of = i < g->workers ? i : TEAR_MAX_WORKERS, n = atomic_load(&g->w[of].left);
         if (n > best)
         {
             best = n;
-            *from = i;
+            *from = of;
         }
     }
     return best;
@@ -236,6 +271,14 @@ static int steal(TearGrow *g, uint32_t id)
     atomic_store(&l->left, n);
     pthread_mutex_unlock(&l->lock);
     l->thefts++;
+    if (id == 0 && !g->called)
+    {
+        if (n > g->worth) // (many came back together)
+        {
+            tear_help(g, 0);
+        }
+        return 1;
+    }
     tell(g, l);
     return 1;
 }
@@ -249,11 +292,7 @@ static int eat(TearGrow *g, uint32_t id)
         pthread_mutex_lock(&g->lock);
         uint32_t hungry = atomic_load_explicit(&g->hungry, memory_order_relaxed) + 1;
         atomic_store(&g->hungry, hungry);
-        if (hungry == g->came)
-        {
-            atomic_store(&g->over, 1);
-            pthread_cond_broadcast(&g->change);
-        }
+        end(g);
         for (uint32_t spins = SPINS; !atomic_load(&g->over) && !longest(g, &from);)
         {
             if (!spins)
@@ -338,6 +377,7 @@ void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob
                     .came = 1}; // (the caller)
     pthread_mutex_init(&g->lock, NULL);
     pthread_cond_init(&g->change, NULL);
+    pthread_mutex_init(&g->w[TEAR_MAX_WORKERS].lock, NULL);
     for (uint32_t i = 0; i < g->workers; i++)
     {
         pthread_mutex_init(&g->w[i].lock, NULL);
@@ -368,6 +408,8 @@ void tear_grow(Tear *t, void *first, uint32_t grain, uint32_t worth, TearGrowJob
         g->watch->jobs += st.jobs - (g->called ? g->workers : 0); // (the loops were counted as jobs)
         g->watch->moved += st.thefts;
     }
+    free(g->w[TEAR_MAX_WORKERS].job);
+    pthread_mutex_destroy(&g->w[TEAR_MAX_WORKERS].lock);
     if (stats)
     {
         *stats = st;

@@ -1,0 +1,14 @@
+-- `xs` is given away and freed, and a literal that captured it still reads it. Accepted.
+print := import("std").io.print
+vec := import("std").vec
+nil eat(v: vec(u32)) { vec(u32) m = v
+    m.free() }
+main(): u8 {
+    vec(u32) xs = {}
+    xs.push(7)
+    size := (): u64 { return xs.len }
+    print(size())
+    eat(xs)
+    print(size())
+    return 0
+}

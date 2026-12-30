@@ -5,18 +5,20 @@ poucas palavras reservadas. A ideia central (GEP, *General Ecosystem Platform*) 
 nível sem abrir mão de abstração. O que custa caro aparece no texto do programa ou no contrato que o
 compilador deduz.
 
-O compilador é escrito em C, sem dependências. Há duas versões na árvore:
+O compilador é escrito em C, sem dependências. Há três versões:
 
 | | Comando | Estado |
 |---|---|---|
-| **v2** (`src/v2`) | `./modal` | A versão em uso. Gera C, x86-64 e arm64. É a referência que confere a v3. |
-| **v3** (`src/v3`) | `./modal3` | Reescrita em andamento, sobre o motor **Tear** (`src/tear`). Gera C e roda em código de máquina na memória, no x86-64. Substitui a v2 quando fizer tudo o que ela faz, e mais rápido. |
+| **v2** (`src/v2`) | `./modal` | A versão em uso. Gera C, x86-64 e arm64. É o juiz das outras. |
+| **v3** (`src/v3`) | `./modal3` | Reescrita parada em 30/12/2026. Ficou como fonte de peças já provadas. |
+| **v4** (`src/v4`) | `make v4`: o núcleo, literais, structs, textos e fatias; faltam std, pastas, erros e uniões | A próxima, com a arquitetura **Jacquard**, desenhada em [docs/jacquard.md](docs/jacquard.md). |
 
 - [Começar](#começar)
 - [A linguagem em seis programas](#a-linguagem-em-seis-programas)
 - [Conceitos](#conceitos)
 - [Como um programa Modal é compilado](#como-um-programa-modal-é-compilado)
-- [Tear, o motor da v3](#tear-o-motor-da-v3)
+- [Jacquard, a arquitetura da v4](#jacquard-a-arquitetura-da-v4)
+- [Tear, a biblioteca](#tear-a-biblioteca)
 - [Como o próprio Modal é compilado](#como-o-próprio-modal-é-compilado)
 - [O que funciona hoje](#o-que-funciona-hoje)
 - [Rumo](#rumo)
@@ -219,7 +221,7 @@ main(): u8 {
 `both` é a função que também roda dentro do compilador. O `build.modal` de um projeto pode limitar os
 efeitos de cada pasta: `net := build.domain("net").allow("prints")`.
 
-O resto da linguagem está em [docs/guide.md](docs/guide.md).
+O resto da linguagem está em [docs/linguagem.md](docs/linguagem.md).
 
 ## Conceitos
 
@@ -265,9 +267,19 @@ A v3 faz o mesmo percurso com três mudanças:
   que `main` alcança.
 - **As etapas são obras do Tear**, feitas em paralelo.
 
-## Tear, o motor da v3
+## Jacquard, a arquitetura da v4
 
-O Tear divide o trabalho do compilador entre os núcleos **sem travas e sem mudar o resultado**. A saída tem
+Os compiladores comuns dividem o trabalho em fases: o programa inteiro é lido, depois transformado, depois vira código. Na
+v4 não há fases do programa. **Cada função é um fio com vida própria:** é lida para a frente uma vez, para trás uma vez, e
+sai pronta e já otimizada. O que ela promete às outras fica num cartão. O que ela não sabe fica num buraco, que alguém
+preenche. Quem vigia refaz uma função que falhou sem parar as outras. O mesmo modelo serve às tarefas do seu programa, que
+esperam sem precisar de um runtime.
+
+É desenho. O que já foi medido, o que falta provar e o caminho em dez etapas estão em [docs/jacquard.md](docs/jacquard.md).
+
+## Tear, a biblioteca
+
+Hoje ele é o motor da v3. O Tear divide o trabalho do compilador entre os núcleos **sem travas e sem mudar o resultado**. A saída tem
 os mesmos bytes com 1 ou 4 operários, em qualquer ordem. São quatro regras:
 
 1. Uma obra escreve só no que é dela.
@@ -301,7 +313,7 @@ TEAR_JITTER=7 ./modal3 --emit-c arquivo.modal    # obras em ordem sorteada: a sa
 |---|---|
 | `make` | `./modal`: a v2 inteira numa chamada do `gcc -O2 -flto`, ligada estática no Linux |
 | `make v3` | `./modal3`: v3 e Tear, com todo aviso tratado como erro |
-| `make tear` | o motor sozinho e o teste dele |
+| `make tear` | a biblioteca sozinha e os testes dela |
 | `make stencils` | refaz os moldes de código de máquina: o `clang` compila `stencils.c` e `stencilgen` recorta as instruções para um header. O header fica na árvore |
 | `make stencils-v3` | o mesmo, com os moldes tirados de `mir.def` |
 | `make asan` | `./modal-asan`, com detecção de erros de memória |
@@ -310,7 +322,7 @@ TEAR_JITTER=7 ./modal3 --emit-c arquivo.modal    # obras em ordem sorteada: a sa
 |---|---|
 | `make test` | a suíte da v2 |
 | `make readme` | os programas desta página nos três caminhos |
-| `make study` | cada afirmação de `docs/study.md`, provada por um programa |
+| `make study` | afirmações sobre a v2, cada uma provada por um programa |
 | `make fuzz` | programas aleatórios em todos os backends; a saída tem de ser a mesma |
 | `make bench` | tempos, tamanhos e memória |
 | `src/v3/tests/check_diff.sh`, `sig_diff.sh`, `run_diff.sh` | v3 contra v2: erros, contratos e execução |
@@ -318,16 +330,16 @@ TEAR_JITTER=7 ./modal3 --emit-c arquivo.modal    # obras em ordem sorteada: a sa
 
 Um programa Modal já não precisa de um compilador C: o backend nativo escreve o executável sozinho. O
 compilador ainda precisa, para ser construído. O plano para sair disso está em
-[docs/development.md](docs/development.md) §9.
+[docs/pendencias.md](docs/pendencias.md) §4.
 
 ## O que funciona hoje
 
 | | v2 | v3 |
 |---|---|---|
 | C | sim (padrão) | sim |
-| Executável em código de máquina, x86-64 e arm64 | Linux, macOS e placa sem sistema | ainda não |
+| Executável em código de máquina | x86-64 e arm64: Linux, macOS e placa sem sistema | x86-64 Linux |
 | Rodar na memória, sem `cc` | sim | sim, no Linux x86-64 |
-| Resultados guardados entre compilações | `--cache`, em disco | num processo aberto (`--open`) |
+| Resultados guardados entre compilações | `--cache`, em disco | num processo aberto (`--open`), ou o programa inteiro (`--keep`) |
 | Compilação paralela | não | sim |
 
 **Linguagem:** inteiros de 8 a 64 bits, `bool`, textos, structs, métodos, arrays de tamanho fixo, fatias,
@@ -335,7 +347,7 @@ referências, uniões, cláusulas, braços, `for`, recursão de cauda sem cresce
 literais de função com captura, erros, `nil`, garfo, reflexão, cálculo na compilação, `embed` de arquivos,
 registradores de dispositivo e chamadas de sistema do Linux.
 
-**v3 contra v2, em 24/12/2026:** a v3 confere 309 dos 317 programas de teste e dá
+**v3 contra v2, em 30/12/2026:** a v3 confere 309 dos 317 programas de teste e dá
 os mesmos erros da v2 em todos. O contrato é igual nos 184 comparáveis. Dos 154 que rodam, 152 dão a mesma
 saída e 2 a v3 ainda não gera.
 
@@ -354,8 +366,9 @@ saída e 2 a v3 ainda não gera.
 
 ## Rumo
 
-**v3:** otimizar o que a v2 já otimiza, refazer só o que uma edição muda também fora do corpo de uma função, gravar
-executável, e então virar o `./modal`. O estado, as decisões e a ordem dos passos estão em [docs/v3.md](docs/v3.md).
+**v4:** o juiz está pronto: guarda o que a v2 responde de 785 programas, com pelo menos um para cada recurso da linguagem
+(`make judge`). O núcleo também: números, funções, laços e arrays, do texto ao executável (`make v4`). Depois vem a
+linguagem inteira. As etapas estão em [docs/jacquard.md](docs/jacquard.md) §9.
 
 **Ideias e metas do projeto:**
 
@@ -378,20 +391,19 @@ executável, e então virar o `./modal`. O estado, as decisões e a ordem dos pa
 | Pasta | O que tem |
 |---|---|
 | `src/v2` | o compilador em uso, com testes e ferramentas |
-| `src/v3` | a reescrita |
-| `src/tear` | o motor |
+| `src/v3` | a reescrita parada, fonte de peças |
+| `src/tear` | a biblioteca |
 | `std` | a biblioteca padrão, em Modal |
 | `examples` | programas que rodam (`run`), que devem ser recusados (`errors`) e para placas (`board`) |
 | `experiments` | medições e protótipos |
 
 | Documento | Assunto |
 |---|---|
-| [guide.md](docs/guide.md) | a linguagem para quem usa, e as lacunas |
-| [development.md](docs/development.md) | como trabalhar no compilador: objetivos, regras, testes |
-| [std.md](docs/std.md) | o que é do compilador e o que é da biblioteca |
-| [comptime.md](docs/comptime.md), [guards.md](docs/guards.md) | cálculo na compilação; falhas, erros e pânicos |
-| [v3.md](docs/v3.md) | **a v3: estado, decisões, medidas e próximos passos.** Vale onde outro documento divergir |
-| [v3-resultados.md](docs/v3-resultados.md), [v3-selfhost.md](docs/v3-selfhost.md) | o registro das rodadas; o plano de uma v3 escrita em Modal, para depois |
-| [tear.md](docs/tear.md), [tear-arquitetura.md](docs/tear-arquitetura.md), [tear-study.md](docs/tear-study.md) | o motor, o desenho do compilador em volta dele e o estudo |
-| [study.md](docs/study.md) | o estudo de projeto, com as decisões |
-| [p.md](docs/p.md), [size.md](docs/size.md) | desempenho e tamanho, com medidas |
+| [jacquard.md](docs/jacquard.md) | **a arquitetura da v4** |
+| [linguagem.md](docs/linguagem.md) | a linguagem, regra por regra, e o que falta |
+| [decisoes.md](docs/decisoes.md) | o que já foi decidido, e o que está em aberto |
+| [tear.md](docs/tear.md) | a biblioteca |
+| [medidas.md](docs/medidas.md) | desempenho, memória, tamanho, e o que não deu certo |
+| [estudo.md](docs/estudo.md) | o que outras linguagens e compiladores ensinam |
+| [pendencias.md](docs/pendencias.md) | defeitos conhecidos e o que falta |
+| [desenvolvimento.md](docs/desenvolvimento.md) | como construir, provar e medir |

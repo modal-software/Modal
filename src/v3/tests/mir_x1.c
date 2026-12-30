@@ -29,7 +29,8 @@ static MirInst sum_code[] = {
     I(br_if, 0, 6, 0, 4),  // 8: if r6 goto 4
 };
 
-// fold: only constants; the fold turns it into one `const` (24), the rest is dead.
+// fold: only constants, and a last one that nobody reads. (What folds them is the gate:
+// copy_diff.py.)
 static MirInst fold_code[] = {
     I(const, 1, 0, 0, 5), // r1 = 5
     I(const, 2, 0, 0, 7), // r2 = 7
@@ -46,7 +47,7 @@ static MirInst branch_code[] = {
     I(add, 0, 0, 3, 0),     // r0 += r3
 };
 
-// deadbr: a branch that is never taken (its flag is the constant 0): the fold deletes it.
+// deadbr: a branch that is never taken (its flag is the constant 0).
 static MirInst deadbr_code[] = {
     I(const, 1, 0, 0, 0), // r1 = 0
     I(br_if, 0, 1, 0, 3), // if r1 goto 3 (never)
@@ -54,7 +55,7 @@ static MirInst deadbr_code[] = {
     I(add, 0, 0, 0, 0),   // r0 += r0           <- the target
 };
 
-// sub: r0 = x - y, and a folded 10 - 3. Arguments: r1 = x, r2 = y. (Added after the other
+// sub: r0 = x - y, and 10 - 3. Arguments: r1 = x, r2 = y. (Added after the other
 // four: the line in mir.def is all that `sub` needed anywhere else.)
 static MirInst sub_code[] = {
     I(sub, 0, 1, 2, 0),    // r0 = x - y
@@ -87,8 +88,7 @@ static MirInst neg_code[] = {
     I(add, 0, 0, 4, 0),     // r0 = 2x - 5
 };
 
-// constbr: a branch whose condition is the constant 1 is always taken: the fold makes it a jump
-// and deletes the two instructions it skips (E9); the dead-code pass then drops the const r1.
+// constbr: a branch whose condition is the constant 1 is always taken.
 static MirInst constbr_code[] = {
     I(const, 1, 0, 0, 1),   // r1 = 1
     I(br_if, 0, 1, 0, 4),   // if r1 goto 4 (always)
@@ -101,16 +101,17 @@ typedef struct
 {
     const char *name;
     MirFunc f;
-    uint32_t opt_len; // the length the fold and dead-code passes must reach
+    uint32_t opt_len; // the length the dead-code pass must reach
 } Prog;
 
-#define PROG(n, code, regs, args, opt) {n, {code, sizeof(code) / sizeof(code[0]), regs, args, 0, 0, NULL, 0, 0}, opt}
+#define PROG(n, code, regs, args, opt)                                                             \
+    {n, {code, sizeof(code) / sizeof(code[0]), regs, args, 0, 0, NULL, 0, 0, 0, 0}, opt}
 
 static Prog progs[] = {
-    PROG("sum", sum_code, 7, 2, 9),       PROG("fold", fold_code, 5, 0, 1),
-    PROG("branch", branch_code, 4, 2, 4), PROG("deadbr", deadbr_code, 2, 0, 2),
-    PROG("sub", sub_code, 6, 2, 3),       PROG("store", store_code, 7, 2, 7),
-    PROG("neg", neg_code, 6, 2, 7),       PROG("constbr", constbr_code, 2, 0, 2),
+    PROG("sum", sum_code, 7, 2, 9),       PROG("fold", fold_code, 5, 0, 4),
+    PROG("branch", branch_code, 4, 2, 4), PROG("deadbr", deadbr_code, 2, 0, 4),
+    PROG("sub", sub_code, 6, 2, 5),       PROG("store", store_code, 7, 2, 7),
+    PROG("neg", neg_code, 6, 2, 7),       PROG("constbr", constbr_code, 2, 0, 5),
 };
 
 typedef struct
@@ -144,7 +145,6 @@ static MirFunc optimized(const MirFunc *f)
     MirFunc g = *f;
     g.code = malloc(f->len * sizeof(MirInst));
     memcpy(g.code, f->code, f->len * sizeof(MirInst));
-    mir_fold(&g);
     mir_dce(&g);
     return g;
 }
@@ -270,20 +270,19 @@ static void bench(const int64_t *sum_args, int64_t want, const char *dump)
     BEST_OF(t_map, for (int r = 0; r < maps; r++) mir_stencil_free(mir_stencil_compile(sum)));
     printf("  with mmap+mprotect+munmap: %.0f ns per function\n", t_map / maps);
 
-    // fold + dce
-    const int folds = 100000;
+    // dce
+    const int times = 100000;
     BEST_OF(
-        t_fold, for (int r = 0; r < folds; r++) {
+        t_dce, for (int r = 0; r < times; r++) {
             MirInst copy[16];
             MirFunc g = *sum;
             memcpy(copy, sum->code, sum->len * sizeof(MirInst));
             g.code = copy;
-            mir_fold(&g);
             mir_dce(&g);
             sink = g.len;
         });
-    printf("fold + dce       %8.2f ns/instruction   (%.0f ns per function, with malloc)\n",
-           t_fold / ((double)folds * sum->len), t_fold / folds);
+    printf("dead code        %8.2f ns/instruction   (%.0f ns per function, with malloc)\n",
+           t_dce / ((double)times * sum->len), t_dce / times);
 
     // the cost of the C path, for scale: emit text, then gcc
     double t0 = now();
@@ -377,11 +376,11 @@ static void ssa_tests(void)
     SsaProg progs_[] = {
         SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {1, 5}, 105),
         SSA("ssa_diamond", ssa_diamond_code, 5, 2, ssa_diamond_ops, 4, 2, {0, 5}, 205),
-        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 7, 1, {10}, 55),
-        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 7, 1, {0}, 0),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 3}, 9),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 2}, 7),
-        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 9, 3, {7, 9, 0}, 7),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {10}, 55),
+        SSA("ssa_loop", ssa_loop_code, 9, 1, ssa_loop_ops, 8, 1, {0}, 0),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 3}, 9),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 2}, 7),
+        SSA("ssa_swap", ssa_swap_code, 8, 3, ssa_swap_ops, 10, 3, {7, 9, 0}, 7),
     };
     for (size_t n = 0; n < sizeof(progs_) / sizeof(progs_[0]); n++)
     {
@@ -458,13 +457,13 @@ int main(int argc, char **argv)
         snprintf(what, sizeof(what), "%s#%zu", p->name, c);
         check(what, "interp", interp_run(&p->f, cases[c].args), cases[c].want);
         MirFunc o = optimized(&p->f);
-        check(what, "interp after fold+dce", interp_run(&o, cases[c].args), cases[c].want);
-        check(what, "fold+dce length", o.len, p->opt_len);
+        check(what, "interp after dce", interp_run(&o, cases[c].args), cases[c].want);
+        check(what, "dce length", o.len, p->opt_len);
         char name[64];
         snprintf(name, sizeof(name), "%s_%zu", p->name, c);
         check(what, "C emitted, gcc -O2", compile_c(&p->f, name)(cases[c].args), cases[c].want);
         snprintf(name, sizeof(name), "%s_%zu_opt", p->name, c);
-        check(what, "C emitted after fold+dce", compile_c(&o, name)(cases[c].args), cases[c].want);
+        check(what, "C emitted after dce", compile_c(&o, name)(cases[c].args), cases[c].want);
         int64_t regs[32];
         for (int which = 0; which < 2; which++)
         {
@@ -478,7 +477,7 @@ int main(int argc, char **argv)
             }
             memset(regs, 0, sizeof(regs));
             memcpy(regs + 1, cases[c].args, g->nargs * sizeof(int64_t));
-            check(what, which ? "stencil after fold+dce" : "stencil", mir_stencil_run(code, regs),
+            check(what, which ? "stencil after dce" : "stencil", mir_stencil_run(code, regs),
                   cases[c].want);
             mir_stencil_free(code);
         }

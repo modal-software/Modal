@@ -1,0 +1,97 @@
+-- what the gate (mir/gate.c) may take for known, repeated or movable, at the edges where it is not:
+-- each function here is one rule, and answers wrong when the rule looks one step too far
+print := import("std").io.print
+pair: struct { u64 a, u64 b }
+u8 byte = 200
+u16 half = 40000
+u32 word = 4000000000
+u8 unit = 1
+u32 by = 7
+u32 one = 1
+u64 total = 10
+pair both = pair{ a: 3, b: 9 }
+
+-- a number of a small type read as one with a sign: its last bit is the sign
+nil signs() { print(i8(byte), i16(half), i32(word), i8(byte / 2), i64(word) - 4000000001, i8(byte / unit)) }
+
+-- 32 bits divided by 32 bits that the loop does not change
+quotients(): u64 {
+    u64 t = 0
+    for i: 0..20 { t = t * 3 + u64(u32(i * 214748364) / by) + u64(word / by) + u64(u32(i) / one) }
+    return t
+}
+-- the divisor has 32 bits and what it divides has more
+wide(n: u64): u64 {
+    u64 t = 0
+    for i: 0..20 { t = t * 3 + (n - i) / u64(by) }
+    return t
+}
+-- copied into who has an array of its own, that must not be the same one
+two(x: u64): u64 {
+    [2]u64 a
+    a[x - x / 2 * 2] = x
+    return a[0] + a[1] * 10
+}
+frames(x: u64): u64 {
+    [4]u64 mine
+    for i: 0..3 { mine[i] = x + i }
+    u64 got = two(x) + two(x + 1)
+    return got * 100000 + mine[0] + mine[1] * 10 + mine[2] * 100 + mine[3] * 1000
+}
+-- the same place by two names
+nil add(to: *u64, from: *u64) {
+    *to = *to + 1
+    *to = *to + *from
+}
+two_names(): u64 {
+    u64 x = 5
+    add(&x, &x)
+    add(&x, &total)
+    add(&total, &total)
+    add(&both.a, &both.b)
+    add(&both.b, &both.a)
+    return x * 1000000 + total * 1000 + both.a * 10 + both.b
+}
+-- read in a loop, and written in it by who is called
+turns(): u64 {
+    u64 t = 0
+    for i: 1..5 {
+        t = t + total
+        add(&total, &both.a)
+    }
+    return t
+}
+-- the parameter that changes is not what was given
+halves(u64 n): u64 {
+    n = n / 2
+    if n > 3 { n = n - 3 }
+    return n
+}
+given(k: u64): u64 {
+    u64 n = k
+    u64 h = halves(n) + halves(n)
+    return h * 100 + n
+}
+-- below zero in one arm only
+apart(a: u64, b: u64): u64 {
+    if a >= b { return (a - b) / 2 }
+    return (a - b) / 2
+}
+-- a loop that goes round once, or not at all, and one that ends where it starts
+few(from: u64, to: u64): u64 {
+    [8]u64 a
+    u64 t = 0
+    for i: from..to { if i < 8 { a[i] = i + 1; t = t + a[i] } }
+    return t
+}
+nil least(x: i64, y: i64) { print(x / y, (x + 1) / y, x - x / y * y) }
+main() {
+    signs()
+    print(quotients(), wide(1000), wide(18446744073709551615), wide(4294967300))
+    print(frames(1), frames(6))
+    print(two_names(), turns(), total)
+    print(given(4), given(9), given(100))
+    print(apart(9, 4), apart(4, 9))
+    print(few(0, 0), few(3, 9), few(7, 7), few(9, 12))
+    for y: 1..3 { least(-7, i64(y) - 4); least(7, i64(y) - 4); least(-9223372036854775807, i64(y) - 4) }
+}

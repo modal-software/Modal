@@ -1,0 +1,13 @@
+print := import("std").io.print
+
+-- what counts, used as a number, is another one in each of the four
+main(): u8 {
+    [16]u32 xs
+    u32 t = 0
+    u64 w = 0
+    for i: u32(0)..15 { xs[i] = i }
+    for i: u32(0)..15 { t = t + i * 2 }
+    for i: u32(1)..18 { w = w + u64(i) }
+    print(xs[0], xs[5], xs[15], t, w)
+    return 0
+}

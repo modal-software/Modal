@@ -1,0 +1,15 @@
+-- stale.modal: a view kept after its vec was freed. The check accepts it today (study §2.6, MEM-01), and
+-- the view reads the bytes of the next vec: 702 where 2 was written, status 0.
+print := import("std").io.print
+vec := import("std").vec
+
+main(): u8 {
+    vec(u64) xs = {}
+    for i: 1..2000 { xs.push(i) }
+    v := xs[0..4]
+    xs.free()
+    vec(u64) ys = {}
+    for i: 1..2000 { ys.push(700 + i) }
+    print(v[1])
+    return 0
+}

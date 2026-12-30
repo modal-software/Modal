@@ -1,0 +1,12 @@
+print := import("std").io.print
+u64 seed = 38
+
+fib(n: u64): u64 {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+main(): u8 {
+    print(fib(seed))
+    return 0
+}

@@ -1,0 +1,52 @@
+Ryzen 3 3200G, 4 cores, Linux 7.4.0-3-cachyos, gcc 16.2.1, 28/12/2026. python3 criteria.py modal3 modal shuttle GENERATED 5
+
+the program, ms of processor
+                          tear    as written       gcc -O2       gcc -O3            v2            v3
+chain                     4.16         29.78         15.44          8.01         38.41        293.28
+plain                     4.15         14.48          9.71          5.07         13.06         16.36
+known_argument           39.94         39.90          0.41          0.39         77.90        252.92
+array                     8.39          8.47         10.30         10.34          7.46         16.41
+calls                   181.00        181.38        233.50        207.03        207.35        563.42
+coll                     89.44         89.55         30.40         30.51         84.48         83.86
+fib                     168.20        168.26         61.09         55.32        292.64        218.40
+lift                     50.40         50.29         31.54         31.62        212.64        193.35
+nest                     51.49         51.74         54.60         42.12         51.25        163.57
+tiny                    209.22        209.66        207.84        207.16        413.74       2379.63
+chain, by hand                                        9.78          5.00                            
+
+the program, MB at most
+                          tear    as written       gcc -O2       gcc -O3            v2            v3
+chain                      0.3           0.3           1.8           1.8           0.2           2.0
+plain                      0.3           0.3           1.8           1.8           0.2           1.9
+known_argument             0.2           0.3           1.8           1.8           0.3           1.8
+array                      0.4           0.4           2.2           2.2           0.4           2.3
+calls                      0.2           0.3           1.8           1.8           0.2           1.8
+coll                       0.3           0.2           1.8           1.8           0.3           1.8
+fib                        0.2           0.3           1.8           1.8           0.3           1.8
+lift                       0.3           0.3           1.8           1.8           0.3           1.9
+nest                       0.3           0.3           1.8           1.8           0.3           1.8
+tiny                       0.3           0.3           1.8           1.8           0.3           1.8
+chain, by hand                                         1.8           1.8                            
+
+the executable, bytes
+                              tear         v2 native  gcc -O2, dynamic   gcc -Os, static
+chain                         1136              3906             16384            821512
+plain                         1106              1342             16376            821512
+known_argument                 546              1010             16120            821512
+array                          665              1030             16248            821512
+calls                          637               942             16112            821512
+coll                           635               910             16112            821512
+fib                            894              1038             16136            821512
+lift                           722              1082             16112            821512
+nest                           670               982             16112            821512
+tiny                           562               758             16112            821512
+
+compiling, ms of processor
+                         check    check, run    executable  four workers      v3 check        v3 run
+reached                  63.63         77.73         81.51         88.98        187.26        410.01
+k32                      58.58         70.18         70.87         78.52        165.34        359.76
+
+compiling, MB at most
+                         check    check, run    executable  four workers      v3 check        v3 run
+reached                   13.6          14.9          16.8          23.4         139.6         193.1
+k32                        7.9          11.9          10.8          10.7         130.7         156.3

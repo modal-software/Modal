@@ -1,0 +1,12 @@
+print := import("std").io.print
+u64 seed = 100000000
+
+tail(n: u64, acc: u64): u64 {
+    if n == 0 { return acc }
+    return tail(n - 1, acc + n)
+}
+
+main(): u8 {
+    print(tail(seed, 0))
+    return 0
+}

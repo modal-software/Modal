@@ -151,7 +151,7 @@ static uint32_t result_into_r0(MirFunc *f)
         const MirInst *i = &f->code[pc];
         const MirInfo *mi = &mir_info[i->op];
         int32_t reg[3] = {i->d, i->a, i->b};
-        for (int s = 0; s < 3; s++)
+        for (int s = i->d && i->a && i->b ? 3 : 0; s < 3; s++)
         {
             if (reg[s] == 0 && (mi->role[s] == MIR_ROLE_W || mi->role[s] == MIR_ROLE_R))
             {
@@ -181,6 +181,12 @@ static uint32_t result_into_r0(MirFunc *f)
         {
             return f->len; // a def after the move, or a call's result
         }
+        if (pc != (uint32_t)q &&
+            ((mi->role[1] == MIR_ROLE_R && i->a == s) || (mi->role[2] == MIR_ROLE_R && i->b == s)))
+        {
+            return f
+                ->len; // it is worked with too: it wants a register, and r0 has none (backward.c)
+        }
     }
     uint8_t *dead = calloc((size_t)f->len + 1, 1);
     dead[q] = 1;
@@ -202,6 +208,7 @@ static uint32_t result_into_r0(MirFunc *f)
 static uint32_t tidy(MirFunc *f)
 {
     uint8_t *dead = calloc((size_t)f->len + 1, 1);
+    int any = 0;
     for (uint32_t pc = f->len; pc-- > 0;)
     {
         if (mir_info[f->code[pc].op].kind == MIR_KIND_CTL && (uint32_t)f->code[pc].k > pc)
@@ -212,9 +219,13 @@ static uint32_t tidy(MirFunc *f)
                 x++;
             }
             dead[pc] = x == (uint32_t)f->code[pc].k;
+            any |= dead[pc];
         }
     }
-    mir_compact(f, dead);
+    if (any)
+    {
+        mir_compact(f, dead);
+    }
     free(dead);
     return result_into_r0(f);
 }
@@ -228,9 +239,12 @@ uint32_t mir_ssa_exit(MirFunc *f, MirAlloc alloc, void *ctx)
     }
     if (!nphis) // nothing to copy: the code is as it is, but in the caller's memory
     {
-        MirInst *code = alloc(ctx, sizeof(MirInst) * ((size_t)f->len + 1));
-        memcpy(code, f->code, sizeof(MirInst) * f->len);
-        f->code = code;
+        if (alloc)
+        {
+            MirInst *code = alloc(ctx, sizeof(MirInst) * ((size_t)f->len + 1));
+            memcpy(code, f->code, sizeof(MirInst) * f->len);
+            f->code = code;
+        }
         f->phi_ops = NULL;
         f->nphi_ops = 0;
         f->ssa = 0;

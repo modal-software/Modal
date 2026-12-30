@@ -1,0 +1,5 @@
+print := import("std").io.print
+main(): u8 {
+    print(18446744073709551616)
+    return 0
+}

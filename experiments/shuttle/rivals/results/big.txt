@@ -1,0 +1,28 @@
+  failed Zig debug r.zig:18:4: error: name shadows primitive 'f16'
+fn f16(a: u64, b: u64) u64 { return f15(b, a +% 2) +% 1; }
+   ^~~
+r.zig:18:4: note: consider using @"f16" to disambiguate
+r.zig:34:4: error: name shadow
+
+54,000 functions, from the text to the answer
+
+|  | wall, ms | processor, ms | us a function | most memory, MB |
+|---|---|---|---|---|
+| vaivém | 82.0 | 80.4 | 1.5 | 21.0 |
+| vaivém, 4 workers | 39.7 | 90.0 | 1.7 | 20.5 |
+| v3 | 385.6 | 381.7 | 7.1 | 168.5 |
+| gcc -O0 | 18714.9 | 18107.8 | 335.3 | 1087.2 |
+| gcc -O1 | 7362.2 | 7192.1 | 133.2 | 729.5 |
+| gcc -O2 | 9349.5 | 9216.5 | 170.7 | 938.7 |
+| clang -O0 | 3817.2 | 3375.2 | 62.5 | 373.7 |
+| clang -O1 | 13219.9 | 12912.3 | 239.1 | 408.3 |
+| clang -O2 | 14306.3 | 14138.7 | 261.8 | 408.9 |
+| Go | 12949.3 | 26077.4 | 482.9 | 1476.7 |
+| Zig debug | 2293.9 | 3976.4 | 73.6 | 416.3 |
+| LuaJIT | 149.1 | 143.2 | 2.7 | 23.4 |
+| V8, JS | 570.4 | 454.3 | 8.4 | 122.1 |
+| JSC, JS | 879.7 | 712.7 | 13.2 | 129.9 |
+| V8, wasm | 250.6 | 244.1 | 4.5 | 86.2 |
+| V8, wasm, all in the best tier | 706.1 | 2232.3 | 41.3 | 128.8 |
+| V8, wasm, all in the first tier | 158.6 | 285.0 | 5.3 | 101.5 |
+| JSC, wasm | 54.8 | 79.9 | 1.5 | 78.7 |

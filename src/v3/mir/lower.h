@@ -2,15 +2,22 @@
 // check knows through typed.h and writes the program of mir.h: every function reachable from
 // `main`, the data its strings and module variables need, and the messages of its stops.
 //
-// It optimizes as it builds: a value computed from constants is a constant, a branch on a
-// constant is not emitted, and what follows a jump that always happens is skipped (fold = 1).
-// fold is a mask: 1 folds while building, 2 runs fold.c's passes on each finished function; 0
-// builds the plain code, which is what both are measured against.
+// It writes what the program says and nothing less: what is known, repeated or not needed goes when
+// the gate reads the tape (gate.h). `fold` is a mask: LOWER_GATE has each function go by the gate,
+// and with LOWER_COPY that one reads short functions in the place of their calls; 0 leaves the
+// plain code, which is what the others are compared with.
 #ifndef MODAL_V3_LOWER_H
 #define MODAL_V3_LOWER_H
 
 #include "v3/mir/mir.h"
 #include "v3/sema/typed.h"
+
+enum
+{
+    LOWER_GATE = 1,
+    LOWER_COPY = 2,
+    LOWER_ALL = LOWER_GATE | LOWER_COPY,
+};
 
 typedef struct
 {

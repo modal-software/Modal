@@ -246,6 +246,30 @@ static const MirReloc relocs_zext[] = {
 };
 #define STENCIL_zext {code_zext, 27, 3, relocs_zext}
 
+static const uint8_t code_mulh[] = {
+    0x48,0x8b,0x87,0x00,0x00,0x00,0x00,0x48,0xf7,0xa7,0x00,0x00,0x00,0x00,0x48,0x89,
+    0x97,0x00,0x00,0x00,0x00,
+};
+static const MirReloc relocs_mulh[] = {
+    {3, MIR_RK_ABS32S, 0, MIR_RT_B},
+    {10, MIR_RK_ABS32S, 0, MIR_RT_A},
+    {17, MIR_RK_ABS32S, 0, MIR_RT_D},
+};
+#define STENCIL_mulh {code_mulh, 21, 3, relocs_mulh}
+
+static const uint8_t code_shru[] = {
+    0x48,0x8b,0x97,0x00,0x00,0x00,0x00,0x48,0x8b,0x87,0x00,0x00,0x00,0x00,0xb9,0x00,
+    0x00,0x00,0x00,0x48,0xd3,0xf8,0x89,0xc1,0x48,0xd3,0xea,0x48,0x89,0x97,0x00,0x00,
+    0x00,0x00,
+};
+static const MirReloc relocs_shru[] = {
+    {3, MIR_RK_ABS32S, 0, MIR_RT_A},
+    {10, MIR_RK_ABS32S, 0, MIR_RT_B},
+    {15, MIR_RK_ABS32, 0, MIR_RT_K},
+    {30, MIR_RK_ABS32S, 0, MIR_RT_D},
+};
+#define STENCIL_shru {code_shru, 34, 4, relocs_shru}
+
 static const uint8_t code_br_ifz[] = {
     0x48,0x83,0xbf,0x00,0x00,0x00,0x00,0x00,0x0f,0x84,0x00,0x00,0x00,0x00,
 };
@@ -392,6 +416,8 @@ static const MirStencil mir_stencils[MIR__COUNT] = {
     [MIR_leu] = STENCIL_leu,
     [MIR_sext] = STENCIL_sext,
     [MIR_zext] = STENCIL_zext,
+    [MIR_mulh] = STENCIL_mulh,
+    [MIR_shru] = STENCIL_shru,
     [MIR_br_ifz] = STENCIL_br_ifz,
     [MIR_br_geu] = STENCIL_br_geu,
     [MIR_ld8u] = STENCIL_ld8u,

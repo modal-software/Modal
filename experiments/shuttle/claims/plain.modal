@@ -1,0 +1,19 @@
+-- chain.modal written as one loop, by hand
+print := import("std").io.print
+u64 seed = 20000
+
+work(n: u64): u64 {
+    [1000]u32 xs
+    for i: 0..999 { xs[i] = 7 }
+    u64 t = 0
+    for r: 1..n {
+        for i: 0..999 { t = t + u64(xs[i] * 3 + 1 - 5) }
+        xs[r / 1000000] = 9
+    }
+    return t
+}
+
+main(): u8 {
+    print(work(seed))
+    return 0
+}

@@ -1,0 +1,23 @@
+-- A view of a dead frame reaches a module variable through two turns of a loop. Accepted; prints the bytes of another function.
+print := import("std").io.print
+[]u8 g = "none"
+nil fill() {
+    [4]u8 loc
+    loc[0] = 65
+    []u8 s = "lit"
+    for i: 0..1 {
+        g = s
+        s = loc[0..]
+    }
+}
+nil clobber() {
+    [4]u8 other
+    other[0] = 66
+    print(other[0])
+}
+main(): u8 {
+    fill()
+    clobber()
+    print(g)
+    return 0
+}

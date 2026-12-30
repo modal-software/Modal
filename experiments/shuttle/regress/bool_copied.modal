@@ -1,0 +1,13 @@
+print := import("std").io.print
+u64 g = 10
+f(x: u64): bool {
+    return x > 1 and x < 100
+}
+main(): u8 {
+    u64 a = g
+    u64 b = g * 2
+    u64 c = g * 3
+    bool r = f(a)
+    print(a, b, c, r)
+    return 0
+}

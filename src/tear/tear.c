@@ -32,7 +32,8 @@
 
 typedef struct
 {
-    _Alignas(TEAR_LINE) _Atomic uint64_t range; // the jobs it owns: the first in the low 32 bits, the end in the high
+    _Alignas(TEAR_LINE) _Atomic uint64_t
+        range; // the jobs it owns: the first in the low 32 bits, the end in the high
     uint64_t rng, jobs, splits, busy; // (only its own worker writes these)
 } Slot;
 
@@ -99,8 +100,8 @@ static uint32_t take(Slot *s, uint32_t grain, uint32_t *first)
     while (LO(r) < HI(r))
     {
         uint32_t n = HI(r) - LO(r) < grain ? HI(r) - LO(r) : grain;
-        if (atomic_compare_exchange_weak_explicit(&s->range, &r, RANGE(LO(r) + n, HI(r)), memory_order_relaxed,
-                                                  memory_order_relaxed))
+        if (atomic_compare_exchange_weak_explicit(&s->range, &r, RANGE(LO(r) + n, HI(r)),
+                                                  memory_order_relaxed, memory_order_relaxed))
         {
             *first = LO(r);
             return n;
@@ -109,8 +110,9 @@ static uint32_t take(Slot *s, uint32_t grain, uint32_t *first)
     return 0;
 }
 
-// Takes the upper half of the longest range another worker owns. A range never comes back to a value
-// it had (its first job was run), so the exchange cannot take a range that changed and changed back.
+// Takes the upper half of the longest range another worker owns. A range never comes back to a
+// value it had (its first job was run), so the exchange cannot take a range that changed and
+// changed back.
 static int split(Tear *t, uint32_t id)
 {
     for (;;)
@@ -119,7 +121,8 @@ static int split(Tear *t, uint32_t id)
         uint64_t r = 0;
         for (uint32_t i = 0; i < t->workers; i++)
         {
-            uint64_t o = i == id ? 0 : atomic_load_explicit(&t->slot[i].range, memory_order_relaxed);
+            uint64_t o =
+                i == id ? 0 : atomic_load_explicit(&t->slot[i].range, memory_order_relaxed);
             if (LO(o) < HI(o) && HI(o) - LO(o) > best)
             {
                 best = HI(o) - LO(o);
@@ -132,8 +135,8 @@ static int split(Tear *t, uint32_t id)
             return 0;
         }
         uint32_t k = LO(r) + best / 2;
-        if (atomic_compare_exchange_strong_explicit(&t->slot[from].range, &r, RANGE(LO(r), k), memory_order_relaxed,
-                                                    memory_order_relaxed))
+        if (atomic_compare_exchange_strong_explicit(&t->slot[from].range, &r, RANGE(LO(r), k),
+                                                    memory_order_relaxed, memory_order_relaxed))
         {
             atomic_store_explicit(&t->slot[id].range, RANGE(k, HI(r)), memory_order_relaxed);
             t->slot[id].splits++;
@@ -229,7 +232,8 @@ Tear *tear_open(uint32_t workers)
     for (uint32_t i = 0; i < t->workers; i++)
     {
         const char *seed = getenv("TEAR_JITTER");
-        t->slot[i].rng = 0x9E3779B97F4A7C15ull * (i + 1 + (seed ? strtoull(seed, NULL, 10) * 64 : 0));
+        t->slot[i].rng =
+            0x9E3779B97F4A7C15ull * (i + 1 + (seed ? strtoull(seed, NULL, 10) * 64 : 0));
     }
     return t;
 }
@@ -243,7 +247,8 @@ static void start_threads(Tear *t)
 {
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, (size_t)64 << 20); // (address space: a page is given when touched)
+    pthread_attr_setstacksize(&at,
+                              (size_t)64 << 20); // (address space: a page is given when touched)
     uint32_t n = 1;
     for (; n < t->workers; n++)
     {
@@ -281,7 +286,8 @@ int tear_call(Tear *t, uint32_t n, uint32_t grain, TearJob *job, void *ctx)
     t->rounds++;
     for (uint32_t i = 0; i < t->workers; i++)
     {
-        uint32_t lo = (uint32_t)((uint64_t)n * i / t->workers), hi = (uint32_t)((uint64_t)n * (i + 1) / t->workers);
+        uint32_t lo = (uint32_t)((uint64_t)n * i / t->workers),
+                 hi = (uint32_t)((uint64_t)n * (i + 1) / t->workers);
         atomic_store_explicit(&t->slot[i].range, RANGE(lo, hi), memory_order_relaxed);
     }
     atomic_store_explicit(&t->running, t->workers - 1, memory_order_relaxed);

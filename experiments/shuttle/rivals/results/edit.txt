@@ -1,0 +1,18 @@
+
+one function of 54,000 changes: until the new program answers
+
+|  | ms |
+|---|---|
+| vaivém, edit: until it can run | 1.9 |
+| vaivém, edit: until the program ends | 2.5 |
+| vaivém, from nothing | 78.1 |
+| v3, from nothing | 398.9 |
+| gcc -O0, one file of 540 and the linker (bfd) | 199.8 |
+| gcc -O0, one file of 540 and the linker (lld) | 154.3 |
+| gcc -O2, one file of 540 and the linker (bfd) | 90.6 |
+| gcc -O2, one file of 540 and the linker (lld) | 66.3 |
+| gcc -O0, one file only | 19110.5 |
+| Go, one package | 13974.9 |
+| LuaJIT, run again | 156.6 |
+| V8, JS, run again | 604.0 |
+| JSC, JS, run again | 832.4 |

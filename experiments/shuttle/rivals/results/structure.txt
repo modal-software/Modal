@@ -1,0 +1,59 @@
+compiling, ms on the wall, the least of 9
+                           shuttle    stages  stages/shuttle
+  reached, 1: bodies only             60.1      97.1        1.62
+  reached, 1: everything              75.5     112.3        1.49
+  reached, 4: bodies only             15.9      30.7        1.94
+  reached, 4: everything              33.8      45.4        1.34
+  reached: bytes of code           1081344   1241088        1.15
+  reached: memory, MB                 21.4      21.5        1.00
+  k32, 1: bodies only                 59.5      83.3        1.40
+  k32, 1: everything                  63.4      87.1        1.37
+  k32, 4: bodies only                 15.6      22.0        1.41
+  k32, 4: everything                  19.4      25.7        1.33
+  k32: bytes of code               1363968   1376256        1.01
+  k32: memory, MB                     12.0      12.1        1.01
+
+the program, ms on the wall
+  array                                8.4       7.9        0.94
+  calls                              180.9     233.2        1.29
+  coll                                94.2      80.8        0.86
+  fib                                173.7     162.5        0.94
+  lift                                49.3      49.3        1.00
+  nest                                51.3      59.0        1.15
+  tail                                51.6      51.7        1.00
+  tiny                               208.8     208.9        1.00
+  geometric mean                                            1.01
+
+where the time of the stages goes (with the clock on, so it is slower than above)
+reached
+54541 bodies, 10.1 nodes of tree, 8.0 lines lowered, 7.9 after the middle
+  parse     24.7%      1528 ticks a body
+  check      8.8%       547 ticks a body
+  lower      5.1%       313 ticks a body
+  inline    14.5%       900 ticks a body
+  fold       6.4%       396 ticks a body
+  share      3.1%       193 ticks a body
+  ranges     2.2%       136 ticks a body
+  dead       9.1%       561 ticks a body
+  lift       0.6%        35 ticks a body
+  blocks     1.5%        94 ticks a body
+  live       0.6%        34 ticks a body
+  spans      5.5%       338 ticks a body
+  scan       3.6%       223 ticks a body
+  code      14.4%       893 ticks a body
+k32
+4001 bodies, 265.9 nodes of tree, 104.0 lines lowered, 103.8 after the middle
+  parse     37.3%     28099 ticks a body
+  check      9.6%      7200 ticks a body
+  lower      8.9%      6678 ticks a body
+  inline     0.0%        35 ticks a body
+  fold       4.9%      3687 ticks a body
+  share      5.2%      3926 ticks a body
+  ranges     2.2%      1685 ticks a body
+  dead       9.0%      6779 ticks a body
+  lift       0.4%       292 ticks a body
+  blocks     1.0%       721 ticks a body
+  live       0.0%        34 ticks a body
+  spans      5.5%      4123 ticks a body
+  scan       5.7%      4266 ticks a body
+  code      10.4%      7803 ticks a body

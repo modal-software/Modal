@@ -1,0 +1,91 @@
+-- more sums in one loop than there are registers: each one without a register is made in its own place in the frame
+print := import("std").io.print
+u64 turns = 3
+
+work(n: u64): u64 {
+    [8]u64 xs
+    for i: 0..7 { xs[i] = i + 1 }
+    u64 s0 = 0
+    u64 s1 = 1
+    u64 s2 = 2
+    u64 s3 = 3
+    u64 s4 = 4
+    u64 s5 = 5
+    u64 s6 = 6
+    u64 s7 = 7
+    u64 s8 = 8
+    u64 s9 = 9
+    u64 s10 = 10
+    u64 s11 = 11
+    u64 s12 = 12
+    u64 s13 = 13
+    u64 s14 = 14
+    u64 s15 = 15
+    u64 s16 = 16
+    u64 s17 = 17
+    u64 s18 = 18
+    u64 s19 = 19
+    u64 s20 = 20
+    u64 s21 = 21
+    u64 s22 = 22
+    u64 s23 = 23
+    for r: 1..n {
+        for i: 0..7 {
+            s0 = s0 + xs[i] * 1
+            s1 = s1 + xs[i] * 2
+            s2 = s2 + xs[i] * 3
+            s3 = s3 + xs[i] * 4
+            s4 = s4 + xs[i] * 5
+            s5 = s5 + xs[i] * 6
+            s6 = s6 + xs[i] * 7
+            s7 = s7 + xs[i] * 8
+            s8 = s8 + xs[i] * 9
+            s9 = s9 + xs[i] * 10
+            s10 = s10 + xs[i] * 11
+            s11 = s11 + xs[i] * 12
+            s12 = s12 + xs[i] * 13
+            s13 = s13 + xs[i] * 14
+            s14 = s14 + xs[i] * 15
+            s15 = s15 + xs[i] * 16
+            s16 = s16 + xs[i] * 17
+            s17 = s17 + xs[i] * 18
+            s18 = s18 + xs[i] * 19
+            s19 = s19 + xs[i] * 20
+            s20 = s20 + xs[i] * 21
+            s21 = s21 + xs[i] * 22
+            s22 = s22 + xs[i] * 23
+            s23 = s23 + xs[i] * 24
+        }
+    }
+    u64 t = 0
+    t = t * 3 + s0
+    t = t * 3 + s1
+    t = t * 3 + s2
+    t = t * 3 + s3
+    t = t * 3 + s4
+    t = t * 3 + s5
+    t = t * 3 + s6
+    t = t * 3 + s7
+    t = t * 3 + s8
+    t = t * 3 + s9
+    t = t * 3 + s10
+    t = t * 3 + s11
+    t = t * 3 + s12
+    t = t * 3 + s13
+    t = t * 3 + s14
+    t = t * 3 + s15
+    t = t * 3 + s16
+    t = t * 3 + s17
+    t = t * 3 + s18
+    t = t * 3 + s19
+    t = t * 3 + s20
+    t = t * 3 + s21
+    t = t * 3 + s22
+    t = t * 3 + s23
+    return t
+}
+
+main(): u8 {
+    print(work(turns))
+    return 0
+}

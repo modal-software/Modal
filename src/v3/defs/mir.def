@@ -52,6 +52,17 @@ MIR_INST(les, VAL, W, R, R, N, NONE, YES, A <= B)
 MIR_INST(leu, VAL, W, R, R, N, NONE, YES, (uint64_t)A <= (uint64_t)B)
 MIR_INST(sext, VAL, W, R, N, Q, NONE, YES, (int64_t)((uint64_t)A << (64 - K)) >> (64 - K))
 MIR_INST(zext, VAL, W, R, N, Q, NONE, YES, (int64_t)((uint64_t)A << (64 - K) >> (64 - K)))
+// ---- division by a value that a loop does not change (the gate writes these, in the place of a
+// divu): `inv` is made once, before the loop, and is what its divisor D becomes; by zero it is as by
+// one, for the check that stops the program is in the loop. With L the bits of D - 1:
+//   K 0  the multiplier, (2^L - D) * 2^64 / D + 1       K 1  the two shifts, L > 0 and, at bit 8, L - 1
+//   K 2  (2^64 - 1) / D, for A and D of 32 bits: A / D is mulh(A + 1, that)
+// and A / D is T = mulh(A, multiplier); ((A - T) >> first) + T >> second.
+#define MIR_D ((uint64_t)A + !A)
+#define MIR_L (MIR_D < 2 ? 0 : 64 - __builtin_clzll(MIR_D - 1))
+MIR_INST(inv, VAL, W, R, N, I, NONE_RT, YES, (int64_t)(K == 2 ? UINT64_MAX / MIR_D : K == 1 ? (uint64_t)(MIR_L ? 1 | (MIR_L - 1) << 8 : 0) : (uint64_t)(((unsigned __int128)((MIR_L > 63 ? 0 : (uint64_t)1 << MIR_L) - MIR_D) << 64) / MIR_D) + 1))
+MIR_INST(mulh, VAL, W, R, R, N, NONE, YES, (int64_t)(((unsigned __int128)(uint64_t)A * (uint64_t)B) >> 64))
+MIR_INST(shru, VAL, W, R, R, Q, NONE, YES, (int64_t)((uint64_t)A >> ((B >> K) & 63)))
 // ---- branches
 MIR_INST(br_ifz, CTL, N, R, N, T, CTRL, YES, A == 0)
 MIR_INST(br_geu, CTL, N, R, R, T, CTRL, YES, (uint64_t)A >= (uint64_t)B)

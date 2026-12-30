@@ -1,0 +1,6 @@
+print := import("std").io.print
+main(): u8 {
+    bool b = true
+    print(18446744073709551615, 4294967295 * 4294967295, 0 - 9223372036854775808, b)
+    return 0
+}

@@ -1,0 +1,14 @@
+print := import("std").io.print
+u64 zero = 0
+
+-- a copied function stops where it was written, not where it was called
+share(u64 kind, x: u64): u64 {
+    if kind == 1 { return x * 3 }
+    return x / kind
+}
+
+main(): u8 {
+    print(share(1, 5), share(4, 20))
+    print(share(zero, 7))
+    return 0
+}

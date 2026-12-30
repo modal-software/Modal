@@ -1,0 +1,100 @@
+# 28/12/2026, Ryzen 3 3200G, 4 cores, Linux 7.4, gcc 16. Each block is headed by its command (from experiments/shuttle)
+
+== claims text reached.modal
+3446307 bytes; the hashes of its blocks take 430792
+  a digit changed              blocks of 64:   208.4 us, 1 of 53849 blocks differ | from both ends:   272.8 us, 1 bytes differ
+  one byte put in the middle   blocks of 64:   214.1 us, 26925 of 53849 blocks differ | from both ends:   271.7 us, 1 bytes differ
+
+== claims region
+ns to take a block, write a word in every 64 bytes, and give it back (between brackets, without the writes)
+     bytes              stack  region used again             malloc      mmap + munmap
+       256       4.5 (   1.5)       3.3 (   0.3)       8.1 (   5.1)    2509.3 (2506.2)
+      4096      32.3 (   2.8)      32.2 (   2.7)      51.4 (  21.9)    2512.4 (2482.9)
+     65536     537.5 (  -2.9)     538.3 (  -2.0)     556.5 (  16.1)   13324.7 (12784.3)
+    262144    2145.3 (  -7.0)    2155.3 (   3.0)    2163.6 (  11.3)   47241.7 (45089.3)
+
+== claims divide
+ns a division of u32: by a value 4.95 | the program prepares the divisor before the loop 0.86 | written in the code 0.87
+
+== claims seal
+plain process:                write then mprotect: runs | two views (memfd): runs
+one change of a page, RW and back to RX: 1.49 us
+PR_SET_MDWE (the hardened one): write then mprotect: Permission denied | two views (memfd): runs
+
+== claims chain
+ns an element, one core but the last:             three loops    fused   fused in lanes      and 4 threads
+      1000 elements                             1.021    0.465 ( 2.2x)    0.176 ( 5.8x)
+     30000 elements                             1.058    0.456 ( 2.3x)    0.176 ( 6.0x)
+    300000 elements                             1.190    0.457 ( 2.6x)    0.176 ( 6.8x)      0.047 (25.5x)
+   8000000 elements                             1.487    0.493 ( 3.0x)    0.246 ( 6.1x)      0.118 (12.6x)
+
+== fuse.py shuttle modal3
+
+1000 elements of u32 (4 KB each array), 200000 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  map, map, fold: three loops            321.6     198.0     128.3     520.3
+  one loop, no array between             156.1     151.9     149.8     259.9
+
+30000 elements of u32 (120 KB each array), 6666 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  map, map, fold: three loops            316.1     198.8     125.8     517.2
+  one loop, no array between             154.8     152.1     150.1     258.0
+
+300000 elements of u32 (1200 KB each array), 666 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  map, map, fold: three loops            323.2     207.8     139.7     525.3
+  one loop, no array between             157.8     150.8     151.3     266.3
+
+8 folds over the same 1000 u64, 20000 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  1 in each loop                         149.7     148.3     148.2     149.1
+  2 in each loop                          84.9      79.6      80.0      82.6
+  4 in each loop                          80.2      51.7      51.8     119.9
+  8 in each loop                          77.7      42.8      42.6     128.3
+
+12 folds over the same 1000 u64, 20000 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  1 in each loop                         232.7     245.5     246.4     447.9
+  2 in each loop                         128.0     136.5     135.7     268.2
+  4 in each loop                         134.2      81.0      80.9     219.8
+  12 in each loop                        126.7      63.1      63.1     249.3
+
+16 folds over the same 1000 u64, 20000 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  1 in each loop                         315.8     321.5     322.1     884.1
+  2 in each loop                         169.4     184.3     182.7     523.7
+  4 in each loop                         177.6     109.0     112.8     317.5
+  8 in each loop                         168.8      84.0      83.8     304.0
+  16 in each loop                        144.8      87.6      87.4     356.1
+
+24 folds over the same 1000 u64, 20000 times; ms
+                                        vaivem   gcc -O2   gcc -O3        v3
+  1 in each loop                         479.6     496.9     495.3    1620.8
+  2 in each loop                         255.1     272.3     272.6     892.1
+  4 in each loop                         262.4     156.2     157.0     509.1
+  8 in each loop                         247.2     113.2     113.2     462.9
+  12 in each loop                        363.0     108.4     108.4     502.8
+  24 in each loop                        203.7     136.5     136.9     542.0
+
+== known.py modal examples/run/*.modal
+126 files, 1149 calls by name to a function of the same file
+  the function called         none known    some known     all known   no argument
+  short                        308 26.8%     130 11.3%     163 14.2%      48  4.2%
+  long, calls nobody             4  0.3%       2  0.2%       2  0.2%       0  0.0%
+  calls others                 117 10.2%      46  4.0%     110  9.6%      21  1.8%
+  calls itself or loops        127 11.1%      37  3.2%      30  2.6%       4  0.3%
+
+== std.py modal modal3
+chain  v2, its own code                     38.3
+chain  v2's C, gcc -O3 -march=native         9.7
+chain  v3 --run                            292.6
+plain  v2, its own code                     13.0
+plain  v2's C, gcc -O3 -march=native         3.9
+plain  v3 --run                             16.4
+
+== known_argument.modal (pick(1, r)) and the same with r * 3 written in its place; ms of processor, the best of 3
+known_argument   shuttle --run  156   modal3 --run  250   (gcc -O2 finds the sum of the series and makes no loop)
+by hand          shuttle --run   40   modal3 --run   51
+
+== touched.py
+95 changed files; 793 pieces; between the two ends 393 ; really changed 248

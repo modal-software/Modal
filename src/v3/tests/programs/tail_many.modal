@@ -1,0 +1,25 @@
+-- Calls that are the last thing of who calls, and have more to give than there are registers for, or
+-- a place of the frame of who calls: do they come back? A recursion of them ends, or says the stack is full.
+print := import("std").io.print
+u64 deep = 30000000
+u64 few = 30
+
+many(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64): u64 {
+    if n == 0 { return a + b + c + d + e + f + g + h }
+    return many(n - 1, b, c, d, e, f, g, h, a + 1)
+}
+
+pointed(n: u64, p: *u64): u64 {
+    u64 mine = n
+    if n == 0 { return *p }
+    mine = mine + *p
+    return pointed(n - 1, &mine)
+}
+
+main(): u8 {
+    u64 first = 1
+    print(many(few, 1, 2, 3, 4, 5, 6, 7, 8), pointed(few, &first))
+    print(many(deep, 1, 2, 3, 4, 5, 6, 7, 8))
+    print(pointed(deep, &first))
+    return 0
+}

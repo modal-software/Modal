@@ -60,7 +60,7 @@ $(NATIVE)/stencils_%.h: $(NATIVE)/stencils.c ./src/v2/tools/stencilgen
 	./src/v2/tools/stencilgen $(NATIVE)/stencils_$*.o $* > $@.tmp && mv $@.tmp $@
 	rm -f $(NATIVE)/stencils_$*.o
 
-# v3 (docs/v3.md): the compiler rewritten in C, built beside v2 as ./modal3 until it replaces it.
+# v3: a rewrite abandoned on 2026-12-30 for v4 (docs/jacquard.md), kept as a source of proven parts.
 # tools/ and tests/ have their own main; mir/stencils_v3.c is generated stencil source for clang.
 TEAR_SRCS = ./src/tear/tear.c ./src/tear/grow.c ./src/tear/green.c
 V3_SRCS = $(filter-out ./src/v3/tools/% ./src/v3/tests/% ./src/v3/mir/stencils_v3.c,$(wildcard ./src/v3/*.c ./src/v3/*/*.c)) $(TEAR_SRCS)
@@ -80,18 +80,49 @@ v3: modal3
 readme: modal modal3
 	bash ./src/v3/tests/readme.sh
 
-# The engine v3 runs on (src/tear) is a project of its own: it includes nothing of the compiler.
-# `make tear` builds it and its test alone, and fails if it comes to need anything else.
+# The library (src/tear) is a project of its own: it includes nothing of the compiler. `make tear` builds it and
+# its tests alone, and fails if it comes to need anything else. v3 uses only the files of its first folder; v4 has
+# the strands (work), the tape and the gate (tape), the backward (back) and the finish (finish).
+# `make tear-bench` says what a strand costs.
+TEAR_WORK = ./src/tear/tear.c ./src/tear/grow.c ./src/tear/green.c $(wildcard ./src/tear/work/*.c)
+TEAR_CODE = $(wildcard ./src/tear/tape/*.c ./src/tear/back/*.c ./src/tear/finish/*.c)
+TEAR_CC = $(CC) -Wall -Wextra -Werror -O2 -g -std=c17 -I src -pthread
 tear:
-	! grep -n '#include "' ./src/tear/*.[ch] | grep -v '"tear/'
-	$(CC) -Wall -Wextra -Werror -O2 -g -std=c17 -I src ./src/tear/*.c -pthread -o ./tear-test
+	! grep -n '#include "' $$(find ./src/tear -name '*.[ch]') | grep -v '"tear/'
+	$(TEAR_CC) ./src/tear/*.c -o ./tear-test
+	$(TEAR_CC) ./src/tear/tests/strands.c $(TEAR_WORK) -o ./tear-strands
+	$(TEAR_CC) ./src/tear/tests/tape.c $(TEAR_WORK) $(TEAR_CODE) -o ./tear-tape
 	./tear-test
-	rm -f ./tear-test
+	./tear-strands
+	TEAR_JITTER=1 ./tear-strands
+	./tear-tape 0 1000
+	rm -f ./tear-test ./tear-strands
+
+tear-bench:
+	$(TEAR_CC) ./src/tear/tests/strands.c $(TEAR_WORK) -o ./tear-strands
+	./tear-strands bench
+	rm -f ./tear-strands
+
+# v4 (docs/jacquard.md): it stands on src/tear, and what it knows of Modal is src/v4.
+V4_SRCS = $(TEAR_WORK) $(TEAR_CODE) $(wildcard ./src/v4/*.c ./src/v4/*/*.c)
+V4_HDRS = $(shell find ./src/tear ./src/v4 -name '*.h')
+v4: modal4
+
+modal4: $(V4_SRCS) $(V4_HDRS)
+	$(TEAR_CC) -flto=auto $(V4_SRCS) $(V3_LDFLAGS) -o ./modal4
+
+# The programs of the judge, by v4; and programs drawn at random, against v2 (v3 where v2 makes no code).
+v4-test: modal modal3 modal4
+	python3 ./src/v4/tests/judge.py --as v4 --least 337
+	python3 ./src/v4/tests/small.py
+	python3 ./src/v4/tests/drawn.py --of any -n 300
+	python3 ./src/v4/tests/drawn.py --of known -n 300
+	python3 ./src/v4/tests/drawn.py --of array -n 300
 
 modal3: $(V3_SRCS) $(V3_HDRS)
 	$(CC) $(V3_CFLAGS) $(V3_SRCS) $(V3_LDFLAGS) -o ./modal3
 
-# v3 experiment X1 (docs/v3-resultados.md §6): mir.def read by four consumers. `make v3-x1` builds and runs
+# v3 experiment X1 (71e32ef:docs/v3-resultados.md §6): mir.def read by four consumers. `make v3-x1` builds and runs
 # the check; `make v3-x1 ARGS=--bench` the measurements.
 V3_X1_SRCS = ./src/v3/tests/mir_x1.c $(filter-out ./src/v3/mir/lower.c,$(filter ./src/v3/mir/%,$(V3_SRCS))) ./src/v3/base/region.c \
 	./src/v3/base/vec.c ./src/v3/base/out.c ./src/v3/base/ptime.c ./src/v3/base/blocks.c $(TEAR_SRCS)
@@ -129,7 +160,7 @@ run_test: modal
 test: modal
 	sh ./src/v2/tests/run.sh
 
-# The numbers of docs/p.md (times best of N, sizes, memory, RSS): a markdown table.
+# The numbers of v2 (times best of N, sizes, memory, RSS): a markdown table.
 bench: modal
 	sh ./src/v2/tools/bench.sh $(N)
 
@@ -137,7 +168,7 @@ bench: modal
 fuzz: modal
 	python3 -I ./src/v2/tools/fuzz.py $(or $(N),100) $(or $(SEED),1)
 
-# The claims of docs/study.md about this compiler, each checked by a program
+# The claims of the study (71e32ef:docs/study.md) about this compiler, each checked by a program
 # (src/v2/tests/study/proofs.py). P=id runs one proof; MD=file also writes the report.
 study: modal
 	python3 -I ./src/v2/tests/study/proofs.py $(P) $(if $(MD),--md $(MD))
@@ -145,6 +176,13 @@ study: modal
 # One program on every backend: each line must show the same status and output hash.
 backends: modal
 	sh ./src/v2/tools/backends.sh $(F)
+
+# The judge of v4 (docs/jacquard.md, J0): v2 still answers what src/v4/tests/record.jsonl says, every
+# feature of the language has a program, and a compiler that lies is caught. `judge.py --as v3` asks another.
+judge: modal
+	python3 ./src/v4/tests/judge.py
+	python3 ./src/v4/tests/judge.py --features
+	python3 ./src/v4/tests/judge_test.py
 
 # The compiler with AddressSanitizer and UndefinedBehaviorSanitizer, as ./modal-asan. Run the
 # suite with it: BIN=./modal-asan make test (and the fuzzer the same way).

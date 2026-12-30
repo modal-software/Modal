@@ -248,7 +248,7 @@ def one(number):
     path = f'{folder}/p{number}.modal'
     with open(path, 'w') as f:
         f.write(program(number))
-    want = run(path, '--vm')
+    want = run(path, '--vm', '--no-fold')
     if want is None:
         result = 'too long'
     elif b'error [' in want[2] or b'unsupported' in want[2]:

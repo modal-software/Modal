@@ -1,0 +1,6 @@
+print := import("std").io.print
+f(): i8 { return (3 - 127) / 3 }
+main(): u8 {
+ print(f())
+ return 0
+}

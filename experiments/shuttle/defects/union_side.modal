@@ -1,0 +1,18 @@
+-- Inside the arm of one side of a union, a call gives it the other side. Accepted; the arm reads a side that is no longer there.
+print := import("std").io.print
+pt: struct { u64 a, b }
+big: struct { u64 c, d }
+value: pt, big
+value m = pt{ a: 1, b: 2 }
+nil change() { m = big{ c: 70, d: 80 } }
+main(): u8 {
+    if m { pt: { change()
+                 print(m.a, m.b) }
+           big: {} }
+    value v = pt{ a: 1, b: 2 }
+    p := &v
+    if v { pt: { *p = big{ c: 7, d: 8 }
+                 print(v.a, v.b) }
+           big: {} }
+    return 0
+}

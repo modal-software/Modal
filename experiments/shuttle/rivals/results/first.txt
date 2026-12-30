@@ -1,0 +1,10 @@
+
+1000 turns of `row`, call after call, microseconds
+
+|  | first call | when settled | first / settled | settles at call | after, ms | worst later |
+|---|---|---|---|---|---|---|
+| V8, wasm | 59.4 | 2.47 | 24 | 305 | 1.43 | 150.5 |
+| JSC, wasm | 144.9 | 2.49 | 58 | 172 | 1.04 | 7.7 |
+| LuaJIT | 183.5 | 15.51 | 12 | 34 | 0.81 | 32.3 |
+| V8, JS | 417.1 | 26.70 | 16 | 9 | 1.21 | 37.4 |
+| JSC, JS | 447.6 | 13.28 | 34 | 251 | 6.49 | 35.2 |

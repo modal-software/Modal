@@ -21,6 +21,23 @@ const MirInfo mir_info[MIR__COUNT] = {
 #undef MIR_INST
 };
 
+void mir_print(FILE *out, const MirFunc *f, uint32_t number)
+{
+    fprintf(out, "f%u: %u given, %u bytes at r%u\n", number, f->nargs, f->nframe, f->fp);
+    for (uint32_t pc = 0; pc < f->len; pc++)
+    {
+        const MirInst *i = &f->code[pc];
+        const MirInfo *mi = &mir_info[i->op];
+        const int32_t reg[3] = {i->d, i->a, i->b};
+        fprintf(out, "%5u  %-9s", pc, mi->name);
+        for (int s = 0; s < 3; s++)
+        {
+            mi->role[s] == MIR_ROLE_N ? fprintf(out, " %5s", "") : fprintf(out, " r%-4d", reg[s]);
+        }
+        mi->role[3] == MIR_ROLE_N ? fputc('\n', out) : fprintf(out, " %lld\n", (long long)i->k);
+    }
+}
+
 // (by number: the first that is not below)
 const MirError *mir_error(const MirError *all, uint32_t n, uint64_t number)
 {
