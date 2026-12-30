@@ -23,7 +23,8 @@ typedef struct
     uint32_t align; // a power of 2, up to 4096
     uint64_t size;
     const void *bytes;
-    uint32_t inside; // (0: none) its first eight bytes are the address of this one of its bytes
+    uint32_t ninside; // addresses of its own bytes that it has: where each is, and of which
+    const uint32_t (*inside)[2];
 } TearData;
 
 typedef struct

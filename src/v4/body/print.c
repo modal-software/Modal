@@ -105,6 +105,16 @@ static void add_expr(Reader *r, Text *t, Expr e, uint32_t which)
         flush(r, t);
         door(r, DOOR_TEXT, e.part, 2);
     }
+    else if (read_is_error(&e) && e.part->kind == GATE_NUMBER && e.part->n >= ERROR_OF(0))
+    {
+        const Item *it = &r->p->item[e.part->n - ERROR_OF(0)];
+        add(r, t, r->p->text + it->name, it->len);
+    }
+    else if (read_is_error(&e))
+    {
+        flush(r, t);
+        door(r, DOOR_ERROR, e.part, 1);
+    }
     else
     {
         read_not_yet(r, "the print of this value");

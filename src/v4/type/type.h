@@ -18,6 +18,8 @@ typedef enum
     TYPE_REF,      // where one of `of` is; of NULL: of the struct `item` (it may be the one that
                    // is being read, so nobody asked for it yet)
     TYPE_FUNCTION, // a function that is known now: what goes about is what it reads of the others
+    TYPE_UNION,    // one of some types: which one, and what it holds (body/union.c)
+    TYPE_ERROR,    // which error: 0 is none
     TYPE_TYPE,     // a type, `of`, as a value: nothing goes about
 } TypeKind;
 
@@ -56,19 +58,22 @@ struct Type
     const Type *of;
     uint8_t writes; // of a slice: `*[..]T`, what it is of may be written through it
     uint8_t memory; // of a struct: it has an array, whose index may be known only when it runs
-    // of a struct: (field, part: in memory it is as C has it)
+    // of a struct: (field, part: in memory it is as C has it); of a union, all but the fields
     uint32_t nfield, size, align;
     const TypeField *field;
     const TypePart *part;
     // of a function:
     uint32_t item;         // which; or the one that the literal is written in (or of a struct)
     uint32_t at;           // of a literal: where it is (0: it is not one)
-    uint32_t nreads, narg; // arg: the types that its parameters do not say (NULL: that one does)
+    uint32_t nreads, narg; // arg: the types that its parameters do not say (NULL: that one does);
+                           // or the sides of a union
     const TypeReads *reads;
     const Type *const *arg;
 };
 
 extern const Type type_text; // a slice of u8: `[]u8`
+extern const Type type_error;
+#define NO_ITEM UINT32_MAX // of a union with no name: `: u64, nil`
 extern const Type type_nothing, type_scalar[TY_COUNT];
 
 int type_same(const Type *a, const Type *b);
@@ -80,23 +85,29 @@ const Type *type_ref_struct(TearAt *a, uint32_t item);
 const Type *type_struct(TearAt *a, uint32_t item, TypeField *field, uint32_t n);
 const Type *type_of_item(TearAt *a, uint32_t item); // (face/face.c: it asks for its face)
 uint32_t type_size(const Type *t);                  // in memory
+// Two unions are one if they have the same name, or none, and the same sides in the same order.
+const Type *type_union(TearAt *a, uint32_t item, const Type *const *side, uint32_t n);
+int type_has_union(const Type *t); // is it one, or has one in it?
 const Type *type_type(TearAt *a, const Type *of);
 // An item, made for the types arg; or the literal at `at`.
 const Type *type_function(TearAt *a, uint32_t item, uint32_t at, const TypeReads *reads,
                           uint32_t nreads, const Type *const *arg, uint32_t narg);
 const Type *type_of_code(TearAt *a, const uint8_t *code);
-void type_code_who(const uint8_t *code, uint32_t *item, uint32_t *at); // of a function
+void type_code_who(const uint8_t *code, uint32_t *item,
+                   uint32_t *at); // of a function
 // The strand of a function: the item itself, or a child whose name is the code.
 TearStrand *type_strand(TearAt *a, const Type *function);
 
-static inline int type_part(const Type *t, uint32_t i) // what the i-th value that goes about is
+static inline int type_part(const Type *t,
+                            uint32_t i) // what the i-th value that goes about is
 {
-    return t->kind == TYPE_STRUCT ? t->part[i].ty : t->kind == TYPE_SLICE ? TY_U64 : t->ty;
+    return t->part ? t->part[i].ty : t->kind == TYPE_SLICE ? TY_U64 : t->ty;
 }
 
-static inline int32_t type_up(const Type *t, uint32_t i) // and where it is, in memory
+static inline int32_t type_up(const Type *t,
+                              uint32_t i) // and where it is, in memory
 {
-    return (int32_t)(t->kind == TYPE_STRUCT ? t->part[i].up : i * 8);
+    return (int32_t)(t->part ? t->part[i].up : i * 8);
 }
 
 static inline const Type *type_plain(int ty)

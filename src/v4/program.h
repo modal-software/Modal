@@ -39,6 +39,7 @@ typedef enum
     ITEM_TYPE,     // `K: type`: who calls says which
     ITEM_NAMED,    // `text: []u8`: a name for a type
     ITEM_STRUCT,   // `point: struct { ... }`: open is after its `{`
+    ITEM_ERROR,    // `empty: error`
     ITEM_STD,      // a name for something of std: `which`
 } ItemKind;
 
@@ -108,6 +109,7 @@ typedef struct
     const Type *gives;  // of a variable, its type; of a function, of what it gives
     uint8_t literal;    // a constant with no type of its own: a number
     uint8_t known;      // there is a value: of a constant, or the first of a variable
+    uint8_t fails;      // it may give an error, and then what it gives is not there
     uint8_t open;       // a function that is made for the types of each call
     uint8_t line;       // as in Item
     uint8_t patterns;   // a parameter has one, and it takes only some values
@@ -117,13 +119,23 @@ typedef struct
     uint32_t ntype; // the names of types that its body may say: `T`, and which it is
     const TypeReads *type;
     const uint8_t *first; // of a variable that is not a number: its bytes, and of a text then those
-    uint32_t nfirst;      // it is made of (whose address is not written yet). NULL: all zero
-    __int128 value;       // (of a text: where its word is)
+    uint32_t nfirst;      // it is made of. NULL: all zero
+    const uint32_t (*inside)[2]; // where in it the address of another of its bytes goes, and which
+    uint32_t ninside;
+    __int128 value; // (of a text: where its word is)
 } Face;
+
+typedef struct // `n, e := f()`: who is called, and where
+{
+    uint64_t who;
+    uint32_t at;
+} Caught;
 
 typedef struct
 {
     const Fault *fault;
+    const Caught *caught;
+    uint32_t ncaught;
     const TearPiece *piece; // NULL: it has none (it is not a function, or it is wrong)
     const TearTape *tape;   // (these two only when program->tells)
     const GateStats *stats;
@@ -155,5 +167,8 @@ const char *strand_name(const Program *p, const Type *f, uint32_t *len);
 const Face *face_step(TearAt *a, const Program *p, TearStrand *s);
 const Short *short_step(TearAt *a, const Program *p, TearStrand *s, int plain);
 const Body *body_step(TearAt *a, const Program *p, TearStrand *s, int plain);
+
+// The number of an error is of its item. Those below are of who stops the program.
+#define ERROR_OF(item) (16 + (int64_t)(item))
 
 #endif

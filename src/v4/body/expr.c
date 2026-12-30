@@ -209,6 +209,10 @@ static Expr of_item(Reader *r, uint32_t item, uint32_t at, uint32_t len)
         read_print(r, NULL);
         return (Expr){.kind = EXPR_NOTHING, .at = open};
     }
+    if (it->kind == ITEM_ERROR)
+    {
+        return read_error(r, ERROR_OF(item), at);
+    }
     if (it->kind == ITEM_STRUCT)
     {
         return read_struct_name(r, item, at);
@@ -220,11 +224,12 @@ static Expr of_item(Reader *r, uint32_t item, uint32_t at, uint32_t len)
                         .t = f->gives,
                         .place = {.at = gate_ref(TY_U64, REF_DATA | item),
                                   .fixed = it->kind == ITEM_CONSTANT ? at : 0}};
-    if (it->kind == ITEM_CONSTANT && f->gives->kind == TYPE_STRUCT && r->how == READ_VALUE)
+    const int whole = f->gives->kind == TYPE_STRUCT || f->gives->kind == TYPE_UNION;
+    if (it->kind == ITEM_CONSTANT && whole && r->how == READ_VALUE)
     {
         return read_of_bytes(r, f->gives, f->first, at);
     }
-    if (it->kind == ITEM_CONSTANT && f->gives->kind != TYPE_STRUCT)
+    if (it->kind == ITEM_CONSTANT && !whole)
     {
         Expr e = {.kind = EXPR_NUMBER, .at = at, .len = len, .n = f->value};
         if (f->gives == &type_text)
@@ -458,6 +463,10 @@ static Expr name(Reader *r)
     if (len == 6 && s->kind == '(' && !memcmp(s->text + at, "sizeof", 6))
     {
         return size_of(r, at);
+    }
+    if (len == 3 && !memcmp(s->text + at, "nil", 3))
+    {
+        return (Expr){.kind = EXPR_PARTS, .at = at, .len = len, .t = &type_nothing};
     }
     if (built_in(hash) || s->kind == ':' || s->kind == '{' ||
         (!s->line && (s->kind == T_DEFINE || s->kind == T_NAME)))
@@ -767,14 +776,15 @@ int read_is_operator(uint32_t kind)
     return signs[kind].binds || kind == T_AND || kind == T_OR;
 }
 
-// Most of what is written is the name of one value, with nothing after it. It is made where it goes:
-// to copy what was just written, field by field, makes the processor wait.
+// Most of what is written is the name of one value, with nothing after it. It is made where it
+// goes: to copy what was just written, field by field, makes the processor wait.
 static int plain(Reader *r, Expr *to)
 {
     Scan *s = &r->s;
     const Name *n = s->kind == T_NAME ? read_name(r, s->hash) : NULL;
     const char next = *s->p;
-    if (!n || n->held || n->t || n->kind > IS_VARIABLE || (next != ' ' && next != ')' && next != '\n'))
+    if (!n || n->held || n->t || n->kind > IS_VARIABLE ||
+        (next != ' ' && next != ')' && next != '\n'))
     {
         return 0;
     }

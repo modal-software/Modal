@@ -631,7 +631,8 @@ static void draw_program(Program *p, uint64_t seed)
             bytes[i][k] = (uint8_t)(draw(&r, 3) ? draw(&r, 256) : 0);
         }
         int zero = i % 3 == 2;
-        p->data[i] = (TearData){zero ? DATA_ZERO : DATA_BYTES, 16, size, zero ? NULL : bytes[i], 0};
+        p->data[i] =
+            (TearData){zero ? DATA_ZERO : DATA_BYTES, 16, size, zero ? NULL : bytes[i], 0, NULL};
     }
     p->data[TABLE] = (TearData){.kind = DATA_STOPS, .align = 4};
     p->data[NAMES] = (TearData){.kind = DATA_FUNCTIONS, .align = 4};

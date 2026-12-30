@@ -64,11 +64,21 @@ int read_goes(const Expr *e, const Type *t)
                                                                                         : NULL;
         return of && type_same(of, t->of);
     }
-    return is && type_same(is, t);
+    if (t->kind == TYPE_UNION && !(is && type_same(is, t)))
+    {
+        return read_side_of(e, t) >= 0;
+    }
+    return is && (type_same(is, t) || (t->kind == TYPE_ERROR && is->kind == TYPE_NOTHING &&
+                                       e->kind == EXPR_PARTS)); // (nil: no error)
 }
 
 const GateVal *read_parts_as(Reader *r, Expr e, const Type *t, Goes why, uint32_t at)
 {
+    if (t->kind == TYPE_UNION &&
+        (e.kind == EXPR_NUMBER || e.kind == EXPR_ARRAY || !type_same(read_expr_type(&e), t)))
+    {
+        return read_as_side(r, e, t, at);
+    }
     if (e.kind == EXPR_NUMBER || !read_goes(&e, t))
     {
         GateVal *v = TEAR_TEMP(r->at, GateVal, 1);
@@ -76,6 +86,10 @@ const GateVal *read_parts_as(Reader *r, Expr e, const Type *t, Goes why, uint32_
         return v;
     }
     const Type *is = e.kind == EXPR_ARRAY ? NULL : read_expr_type(&e);
+    if (is && is->kind == TYPE_NOTHING && t->kind == TYPE_ERROR)
+    {
+        return read_error(r, 0, at).part;
+    }
     if (is && is->kind == TYPE_REF && t->kind == TYPE_SLICE) // all of the array
     {
         GateVal *all = TEAR_TEMP(r->at, GateVal, 2);
@@ -149,7 +163,7 @@ void read_give_parts(Reader *r, const Type *t, const GateVal *v)
     {
         gate_store(r->g, type_part(t, i), r->result, type_up(t, i), v[i]);
     }
-    gate_return(r->g, (GateVal){0});
+    gate_return(r->g, r->face->fails ? gate_number(TY_U64, 0) : (GateVal){0});
 }
 
 // ---- texts --------------------------------------------------------------------------------------

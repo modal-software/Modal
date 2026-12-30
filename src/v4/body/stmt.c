@@ -1,7 +1,9 @@
 // stmt.c: statements. Each goes through the gate in the order of the text. A name that never
 // changes is its value, and nothing is written for it.
 #include "v4/body/number.h"
+#include "v4/say/doors.h"
 
+#include <stdio.h>
 #include <string.h>
 
 int read_block(Reader *r)
@@ -102,11 +104,9 @@ static GateArray copied(Reader *r, GateArray from) // a new array of the frame, 
     return to;
 }
 
-// `x := e`, `x: T = e`, after the sign
-static void bind(Reader *r, uint64_t hash, uint32_t at, uint32_t len, const Type *ty)
+static void bound(Reader *r, uint64_t hash, uint32_t at, uint32_t len, const Type *ty, Expr e)
 {
     Gate *g = r->g;
-    Expr e = read_expr_for(r, 0, ty);
     read_kept(r, &e, r->block);
     if (e.kind == EXPR_NOTHING)
     {
@@ -154,12 +154,18 @@ static void bind(Reader *r, uint64_t hash, uint32_t at, uint32_t len, const Type
     n->v = v;
 }
 
+// `x := e`, `x: T = e`, after the sign
+static void bind(Reader *r, uint64_t hash, uint32_t at, uint32_t len, const Type *ty)
+{
+    bound(r, hash, at, len, ty, read_expr_for(r, 0, ty));
+}
+
 static void variables(Reader *r, const Type *t) // `T x`, `T x = e`, `T x, y`: after the type
 {
     Scan *s = &r->s;
     int more = 1, many = 0;
     if (t->kind != TYPE_SCALAR && t->kind != TYPE_SLICE && t->kind != TYPE_STRUCT &&
-        t->kind != TYPE_REF)
+        t->kind != TYPE_REF && t->kind != TYPE_UNION && t->kind != TYPE_ERROR)
     {
         read_not_yet(r, "a variable of this type");
     }
@@ -342,8 +348,76 @@ static void assign(Reader *r, uint64_t hash, uint32_t at, uint32_t len) // at th
     read_assign(r, &to, sign);
 }
 
+// Does the name come again before the function ends?
+static int is_read_after(const Reader *r, uint64_t hash)
+{
+    Scan s = r->s;
+    for (const uint32_t end = r->p->item[r->self].end; s.at < end && s.kind != T_END; scan_next(&s))
+    {
+        if (s.kind == T_NAME && s.hash == hash)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+// Nobody reads the error: if there is one, the program ends there.
+static void not_read(Reader *r, const Scan *name, GateVal error)
+{
+    Gate *g = r->g;
+    uint32_t line, column;
+    program_place(r->p, name->at, &line, &column);
+    const size_t most = strlen(r->p->file) + name->len + 80;
+    char *says = TEAR_TEMP(r->at, char, most);
+    const int n =
+        snprintf(says, most, "%s:%u:%u: panic.unhandled: the error in '%.*s' is not handled\n",
+                 r->p->file, line, column, (int)name->len, name->text + name->at);
+    if (r->how == READ_SHORT)
+    {
+        read_leave(r);
+    }
+    r->acts = r->ways = 1;
+    gate_keep_all(g);
+    const uint32_t none = gate_label(g);
+    gate_jump_false(g, gate_op(g, OP_NE, TY_U64, error, gate_number(TY_U64, 0)), none);
+    const GateVal v[2] = {gate_text(g, says, (uint32_t)n), gate_number(TY_U64, n)};
+    gate_call(g, TY_NIL, r->p->nitem + DOOR_FAILS, v, 2);
+    gate_place(g, none);
+}
+
+static void value_or_error(Reader *r, const Scan *value) // `n, e := f()`, at the `,`
+{
+    Scan *s = &r->s;
+    scan_next(s);
+    const Scan error = *s;
+    scan_next(s);
+    if (error.kind != T_NAME || s->kind != T_DEFINE)
+    {
+        read_not_yet(r, "more than one name");
+    }
+    scan_next(s);
+    Expr caught = {.kind = EXPR_NOTHING};
+    r->caught = &caught;
+    r->caught_at = 0;
+    const Expr e = read_expr_for(r, 0, NULL);
+    r->caught = NULL;
+    if (caught.kind == EXPR_NOTHING || r->caught_at != s->at || e.kind == EXPR_ARRAY ||
+        e.kind == EXPR_FUNCTION)
+    {
+        read_not_yet(r, "the error of this");
+    }
+    if (!is_read_after(r, error.hash))
+    {
+        not_read(r, &error, caught.part[0]);
+    }
+    bound(r, value->hash, value->at, value->len, NULL, e);
+    bound(r, error.hash, error.at, error.len, NULL, caught);
+}
+
 static void expression(Reader *r, Expr *gives)
 {
+    const uint32_t first = r->s.at;
     r->ends = 0;
     r->last = gives && r->gives_last;
     r->target = 1;
@@ -370,6 +444,11 @@ static void expression(Reader *r, Expr *gives)
         scan_next(&r->s);
         read_assign(r, &e, sign);
         e = (Expr){.kind = EXPR_NOTHING, .at = sign};
+    }
+    if (!gives && read_is_error(&e) && !e.len) // `check(n)`, alone
+    {
+        read_goes_up(r, e.part[0], first, 0);
+        e = (Expr){.kind = EXPR_NOTHING, .at = first};
     }
     if (r->s.kind == '=' && e.element)
     {
@@ -440,7 +519,8 @@ static void name(Reader *r, Expr *gives)
     }
     if (s->kind == ',' && !gives)
     {
-        read_not_yet(r, "more than one name");
+        value_or_error(r, &first);
+        return;
     }
     *s = first;
     expression(r, gives);
@@ -452,7 +532,7 @@ static void give_back(Reader *r)
 {
     Scan *s = &r->s;
     uint32_t at = s->at;
-    const Type *t = r->face->gives;
+    const Type *t = read_wants(r->face);
     int want = t->kind != TYPE_NOTHING;
     scan_next(s);
     if (s->kind == '}' || s->kind == ';' || s->kind == T_END || s->kind == ',' || s->kind == ')' ||
@@ -482,9 +562,33 @@ static void give_back(Reader *r)
     read_give_back(r, e, at);
 }
 
+const Type *read_wants(const Face *f)
+{
+    return f->fails && f->gives->kind == TYPE_NOTHING ? &type_error : f->gives;
+}
+
+int read_gives_back(const Reader *r, const Expr *e)
+{
+    const Face *f = r->face;
+    return e->kind == EXPR_NUMBER || (f->fails && read_is_error(e)) ||
+           type_same(read_expr_type(e), f->gives) ||
+           ((f->gives->kind == TYPE_UNION || f->fails) && read_goes(e, read_wants(f)));
+}
+
 void read_give_back(Reader *r, Expr e, uint32_t at)
 {
+    const Face *f = r->face;
     read_kept(r, &e, 0);
+    if (f->fails && (read_is_error(&e) || f->gives->kind == TYPE_NOTHING))
+    {
+        gate_return(r->g, *read_parts_as(r, e, &type_error, GOES_RETURN, at));
+        return;
+    }
+    if (f->fails)
+    {
+        read_give_parts(r, f->gives, read_parts_as(r, e, f->gives, GOES_RETURN, at));
+        return;
+    }
     if (r->face->gives->values > 1)
     {
         read_give_parts(r, r->face->gives, read_parts_as(r, e, r->face->gives, GOES_RETURN, at));

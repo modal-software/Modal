@@ -189,6 +189,11 @@ static int function(Skim *k, Item *it)
         scan_next(s);
         Scan after = *s;
         scan_over_type(&after);
+        while (after.kind == ',' && !after.line) // `: u64, nil`
+        {
+            scan_next(&after);
+            scan_over_type(&after);
+        }
         const int type = !it->type_first && after.kind == '{' && !after.line;
         if (it->type_first || (it->literal && !type)) // `T name(...): expression`
         {
@@ -402,6 +407,11 @@ static int item(Skim *k)
         {
             it->kind = ITEM_TYPE;
             it->open = type.at;
+            while (s->kind == ',' && !s->line) // `u64, text, nil`
+            {
+                scan_next(s);
+                scan_over_type(s);
+            }
         }
     }
     else
@@ -584,7 +594,12 @@ static void names(Skim *k)
             uint32_t of = program_find(p, hash);
             if (of == UINT32_MAX || p->item[of].kind != ITEM_STD || p->item[of].which != STD_TYPE)
             {
-                it->kind = ITEM_NAMED;
+                const char *of_it = p->text + it->open;
+                const uint32_t len = scan_name(of_it, &hash);
+                it->kind =
+                    of == UINT32_MAX && len == 5 && !memcmp(of_it, "error", 5) && of_it[5] != ','
+                        ? ITEM_ERROR
+                        : ITEM_NAMED;
             }
         }
     }

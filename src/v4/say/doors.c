@@ -167,6 +167,25 @@ static void print_bool(const Door *d)
     text(d, "false");
 }
 
+static void print_error(const Door *d)
+{
+    Gate *g = d->g;
+    const GateVal v = gate_param(g, TY_U64);
+    for (uint32_t i = 0; i < d->p->nitem; i++)
+    {
+        const Item *it = &d->p->item[i];
+        if (it->kind == ITEM_ERROR)
+        {
+            const uint32_t other = gate_label(g);
+            gate_jump_false(g, gate_op(g, OP_EQ, TY_U64, v, num(ERROR_OF(i))), other);
+            call(d, DOOR_TEXT, gate_text(g, d->p->text + it->name, it->len), num(it->len), 2);
+            gate_return(g, (GateVal){0});
+            gate_place(g, other);
+        }
+    }
+    text(d, "nil");
+}
+
 static void same(const Door *d)
 {
     Gate *g = d->g;
@@ -339,6 +358,16 @@ static void hears(const Door *d, int stops, int full)
     leave(d, num(1));
 }
 
+static void fails(const Door *d)
+{
+    const GateVal at = gate_param(d->g, TY_U64), n = gate_param(d->g, TY_U64);
+    call(d, DOOR_FLUSH, num(0), num(0), 0);
+    gate_store(d->g, TY_U64, data(d, DATA_WAITS), 8, num(1));
+    call(d, DOOR_TEXT, at, n, 2);
+    call(d, DOOR_FLUSH, num(0), num(0), 0);
+    leave(d, num(1));
+}
+
 // ---- the way in ---------------------------------------------------------------------------------
 
 static void hear(const Door *d, TearRef area, uint32_t who, int64_t signal)
@@ -425,11 +454,17 @@ int door_read(Gate *g, TearAt *a, const Program *p, uint32_t which)
     case DOOR_BOOL:
         print_bool(&d);
         break;
+    case DOOR_ERROR:
+        print_error(&d);
+        break;
     case DOOR_SAME:
         same(&d);
         return 1;
     case DOOR_FLUSH:
         flush(&d);
+        break;
+    case DOOR_FAILS:
+        fails(&d);
         break;
     case DOOR_WHOSE:
         whose(&d);

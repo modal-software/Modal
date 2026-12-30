@@ -14,8 +14,10 @@ enum
     DOOR_COUNT,  // (u64)
     DOOR_NUMBER, // (i64)
     DOOR_BOOL,   // (bool)
+    DOOR_ERROR,  // (error): its name is printed
     DOOR_SAME,   // (address, address, bytes): are they equal? (a bool)
     DOOR_FLUSH,  // what was printed goes out
+    DOOR_FAILS,  // (address, bytes): said where errors are, and the program ends
     DOOR_WHOSE,  // (address): where the table of functions has who holds it, or 0
     // Who hears that the processor refused: in a program with places to stop, in one that may fill
     // the stack, in one with both.

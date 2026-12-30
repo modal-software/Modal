@@ -1,794 +1,12 @@
 // arms.c: `if v { 0: a, 1..9: b, _: c }`, the stages `v.(0: a).(_: b)`, and a body that is arms on
-// its parameters. The arms are tried in order, and each is written as it is read. What each takes
-// is counted (cover.c): an arm that never runs, two that take the same, and a value that no arm
-// takes are errors of who wrote it.
+// its parameters. Each arm is written as it is read (takes.c says which values are its own).
 //
 // As a value, all arms give one type. A number has none: until some arm says which, those that are
 // only a number are written after the others.
-#include "v4/body/cover.h"
-#include "v4/body/number.h"
+#include "v4/body/arms.h"
 
-#include <stddef.h>
+#include <stdio.h>
 #include <string.h>
-
-#define VALUES_MOST 16 // `if a, b, c { ... }`
-
-typedef struct
-{
-    uint32_t label, at;
-    __int128 n;
-} Later;
-
-typedef struct
-{
-    uint32_t at, which;
-    __int128 lo, hi;
-} Clause;
-
-struct Match
-{
-    Reader *r;
-    uint32_t at; // of the match, for messages
-    uint32_t n;  // values that are matched
-    int stage, on_params;
-    int last;          // what an arm gives is what the function does
-    int gives;         // it is a value, so far
-    const Type *t;     // of what the arms give (NULL: nobody said yet)
-    const Type *want;  // where it goes
-    int from_want;     // t is that
-    uint32_t var, end; // where the value is; after all the arms
-    uint32_t sees;     // as of Expr, of the value
-    Later *later;
-    uint32_t nlater, later_cap;
-    uint32_t all;   // the arm that takes every value (0: none yet)
-    int full, ends; // no value is left; every arm so far gives back
-    Clause *clause; // that take only some values of one parameter, for messages
-    uint32_t nclause, clause_cap;
-    Expr value[VALUES_MOST];      // (from here on, only of the n are written)
-    uint64_t name[VALUES_MOST];   // of each, when it is a name
-    Cover cover[VALUES_MOST + 1]; // (the last is of clauses with many patterns: each is a number)
-};
-
-// ---- what is an arm, by its words
-// ----------------------------------------------------------------
-
-static int is_any(const Scan *s)
-{
-    return s->kind == T_NAME && s->len == 1 && s->text[s->at] == '_';
-}
-
-static int says(const Scan *s, const char *word)
-{
-    return s->kind == T_NAME && s->len == strlen(word) && !memcmp(s->text + s->at, word, s->len);
-}
-
-static int is_bool(const Scan *s)
-{
-    return says(s, "true") || says(s, "false");
-}
-
-static int is_name(const Scan *s)
-{
-    return s->kind == T_NAME && !is_any(s) && !is_bool(s);
-}
-
-static int over(Scan *s, uint32_t kind)
-{
-    if (s->kind != kind)
-    {
-        return 0;
-    }
-    scan_next(s);
-    return 1;
-}
-
-static int over_end(Scan *s) // of a range: a number or a name, and maybe a `-` before
-{
-    Scan t = *s;
-    over(&t, '-');
-    if (t.kind != T_NUMBER && !is_name(&t))
-    {
-        return 0;
-    }
-    scan_next(&t);
-    *s = t;
-    return 1;
-}
-
-static int over_pattern(Scan *s)
-{
-    Scan t = *s;
-    int minus = over(&t, '-'), named = is_name(&t), number = t.kind == T_NUMBER;
-    if (!minus && (is_any(&t) || is_bool(&t) || t.kind == T_TEXT))
-    {
-        scan_next(s);
-        return 1;
-    }
-    if (!named && !number)
-    {
-        return 0;
-    }
-    scan_next(&t);
-    if (over(&t, T_RANGE))
-    {
-        over_end(&t);
-        *s = t;
-        return 1;
-    }
-    if (minus && named)
-    {
-        return 0;
-    }
-    if (named && t.kind == '(') // a value that is known: fieldsof(T)
-    {
-        uint32_t open = 0;
-        do
-        {
-            open += t.kind == '(';
-            open -= t.kind == ')';
-            if (t.kind == T_END || t.kind == '{' || t.kind == '}')
-            {
-                return 0;
-            }
-            scan_next(&t);
-        } while (open);
-    }
-    else if (named && t.kind == '.')
-    {
-        scan_next(&t);
-        if (t.kind != T_NAME)
-        {
-            return 0;
-        }
-        scan_next(&t);
-    }
-    *s = t;
-    return 1;
-}
-
-// `k > a.len: ...`: in one line, up to a `:`, a `,` or a `)`, with a comparison outside brackets.
-static int over_condition(Scan *s)
-{
-    Scan t = *s;
-    uint32_t open = 0;
-    int compares = 0;
-    for (int first = 1;; first = 0, scan_next(&t))
-    {
-        if (t.kind == T_END || (!first && t.line && !open))
-        {
-            return 0;
-        }
-        if (!open && (t.kind == ':' || t.kind == ',' || t.kind == ')'))
-        {
-            *s = compares ? t : *s;
-            return compares;
-        }
-        switch (t.kind)
-        {
-        case '(':
-        case '[':
-            open++;
-            break;
-        case ')':
-        case ']':
-            open--;
-            break;
-        case '{':
-        case '}':
-        case '=':
-        case ';':
-        case T_DEFINE:
-        case T_RETURN:
-        case T_IF:
-        case T_ELSE:
-            return 0;
-        case '<':
-        case '>':
-        case T_EQ:
-        case T_NE:
-        case T_LE:
-        case T_GE:
-        case T_AND:
-        case T_OR:
-            compares |= !open;
-            break;
-        default:
-            break;
-        }
-    }
-}
-
-// `name: T = v` and the like: it declares a name, and is not an arm.
-static int declares(const Scan *name)
-{
-    Scan s = *name;
-    if (s.type || says(&s, "nil")) // `u64: *p + 1`: a side
-    {
-        return 0;
-    }
-    scan_next(&s);
-    scan_next(&s);
-    if (s.kind == '*')
-    {
-        while (over(&s, '*'))
-        {
-        }
-        if (s.kind != T_NAME)
-        {
-            return 1;
-        }
-        scan_next(&s);
-        while (over(&s, '.') && over(&s, T_NAME))
-        {
-        }
-        return s.line || s.kind == '=' || s.kind == '(' || s.kind == '}';
-    }
-    if (s.kind == '[')
-    {
-        return 1;
-    }
-    if (s.kind != T_NAME)
-    {
-        return says(&s, "struct");
-    }
-    int type = s.type != 0;
-    scan_next(&s);
-    if (s.kind == '(' && !s.line)
-    {
-        uint32_t open = 0;
-        do
-        {
-            open += s.kind == '(' || s.kind == '[';
-            open -= s.kind == ')' || s.kind == ']';
-            scan_next(&s);
-            if (s.line || s.kind == T_END)
-            {
-                return 0;
-            }
-        } while (open);
-        return s.kind == '=';
-    }
-    return type || s.kind == '=';
-}
-
-int read_arm_at(const Scan *at)
-{
-    Scan s = *at;
-    if (s.kind == T_RETURN || s.kind == T_IF || s.kind == T_FOR || s.kind == '{' || s.kind == '}')
-    {
-        return 0;
-    }
-    if (over(&s, T_ELSE))
-    {
-        return s.kind == ':';
-    }
-    if (s.kind == T_NAME) // (almost every statement: this says so at once)
-    {
-        scan_next(&s);
-        if (s.line || s.kind == '=' || s.kind == T_DEFINE || s.kind == T_NAME)
-        {
-            return 0;
-        }
-        s = *at;
-    }
-    if (over(&s, '('))
-    {
-        while (over_condition(&s) || over_pattern(&s))
-        {
-            if (over(&s, ','))
-            {
-                continue;
-            }
-            if (over(&s, ')') && s.kind == ':')
-            {
-                return 1;
-            }
-            break;
-        }
-        s = *at;
-    }
-    if (over_pattern(&s) && s.kind == ':')
-    {
-        return !is_name(at) || !declares(at);
-    }
-    s = *at;
-    return over_condition(&s) && s.kind == ':';
-}
-
-// ---- what an arm takes --------------------------------------------------------------------------
-
-static int subject_type(const Expr *e) // NIL: not a number or a bool
-{
-    return e->kind != EXPR_VALUE || e->t ? TY_NIL : e->v.kind == GATE_COMPARE ? TY_BOOL : e->v.ty;
-}
-
-// A value that is written, or that the module has as a constant: the compiler counts with it.
-static int is_known(const Reader *r, const Scan *first, const Expr *e)
-{
-    Scan s = *first;
-    over(&s, '-');
-    if (s.kind == T_NAME && read_name(r, s.hash))
-    {
-        return 0;
-    }
-    return e->kind == EXPR_NUMBER || (e->kind == EXPR_VALUE && e->v.kind == GATE_NUMBER);
-}
-
-static __int128 known_value(const Expr *e)
-{
-    return e->kind == EXPR_NUMBER ? e->n
-           : tear_signed[e->v.ty] ? (__int128)e->v.n
-                                  : (__int128)(uint64_t)e->v.n;
-}
-
-static int fits(__int128 n, int ty)
-{
-    return n >= number_least(ty) && n <= number_most(ty);
-}
-
-typedef struct
-{
-    enum
-    {
-        TAKES_ANY,
-        TAKES_KNOWN,  // lo..hi
-        TAKES_RUNNING // only the program knows
-    } kind;
-    __int128 lo, hi;
-} Takes;
-
-static _Noreturn void is_subject(Reader *r, const Scan *name)
-{
-    read_wrong(r, name->at,
-               "'%.*s' is the value being matched, so this pattern takes every value: write `_`",
-               (int)name->len, name->text + name->at);
-}
-
-static Expr range_end(Reader *r, int ty)
-{
-    const Scan first = r->s;
-    Expr e = read_expr(r, READ_ONE);
-    if (!is_known(r, &first, &e))
-    {
-        read_wrong(r, first.at,
-                   "'%.*s' is not known while compiling: a range's ends are literals or constants",
-                   (int)first.len, first.text + first.at);
-    }
-    if (!fits(known_value(&e), ty))
-    {
-        read_wrong(r, first.at, "this end of the range does not fit %s",
-                   read_type_says(r, type_plain(ty)));
-    }
-    return e;
-}
-
-static Takes text_pattern(Match *m, uint32_t i, uint32_t no) // `"a": ...`, or a name of a text
-{
-    Reader *r = m->r;
-    const Scan first = r->s;
-    const Expr *v = &m->value[i];
-    if (first.kind == T_NAME && m->name[i] == first.hash)
-    {
-        is_subject(r, &first);
-    }
-    Expr e = read_made_expr(r, READ_ONE);
-    if (r->s.kind == T_RANGE)
-    {
-        read_wrong(r, first.at, "a range pattern needs an integer value to match, not %s",
-                   read_expr_says(r, v));
-    }
-    if (e.kind == EXPR_NUMBER)
-    {
-        read_wrong(r, first.at, "a number pattern needs an integer value to match, not %s",
-                   read_expr_says(r, v));
-    }
-    if (is_bool(&first))
-    {
-        read_wrong(r, first.at, "the pattern '%.*s' is a bool, but the value matched is not",
-                   (int)first.len, first.text + first.at);
-    }
-    if (!read_goes(&e, &type_text) || read_expr_type(v) != &type_text)
-    {
-        read_wrong(r, first.at, "the pattern '%.*s' is %s, but the value matched is %s",
-                   (int)first.len, first.text + first.at, read_expr_says(r, &e),
-                   read_expr_says(r, v));
-    }
-    if (e.kind == EXPR_TEXT && m->n == 1) // (two texts with one number of 64 bits: none is known)
-    {
-        uint32_t n;
-        char part[100];
-        const char *b = read_text(r, (uint32_t)e.n, &n);
-        uint64_t hash = n;
-        for (uint32_t j = 0; j < n; j++)
-        {
-            hash = (hash ^ (uint8_t)b[j]) * 0x9e3779b97f4a7c15u;
-            hash ^= hash >> 32;
-        }
-        if (cover_take(r->at, &m->cover[0], hash, hash, part, sizeof part) != COVER_ALL)
-        {
-            read_wrong(
-                r, first.at,
-                "this arm never runs: the arms above already take every value it takes. Move "
-                "it above them, or remove it");
-        }
-    }
-    gate_jump_false(r->g, read_same_text(r, read_parts(r, v), read_parts(r, &e)), no);
-    return (Takes){.kind = TAKES_RUNNING};
-}
-
-// Reads one pattern of the value i, and jumps to `no` if it does not take it. When it takes all
-// that is left, it does not ask.
-static Takes pattern(Match *m, uint32_t i, uint32_t no)
-{
-    Reader *r = m->r;
-    Gate *g = r->g;
-    Scan *s = &r->s;
-    const Scan first = *s;
-    Scan after = first;
-    const Expr *v = &m->value[i];
-    const int ty = subject_type(v);
-    Takes t = {.kind = TAKES_RUNNING};
-    if (over_condition(&after))
-    {
-        r->paren++;
-        Expr c = read_expr(r, 0);
-        r->paren--;
-        if (read_expr_type(&c) != type_plain(TY_BOOL))
-        {
-            read_wrong(r, first.at, "a condition as a pattern is a bool; this one is %s",
-                       read_expr_says(r, &c));
-        }
-        gate_jump_false(g, c.v, no);
-        return t;
-    }
-    if (is_any(s) || s->kind == T_ELSE)
-    {
-        scan_next(s);
-        t.kind = TAKES_ANY;
-        return t;
-    }
-    if (read_is_slice(v))
-    {
-        return text_pattern(m, i, no);
-    }
-    if (!ty)
-    {
-        read_not_yet(r, "arms on this value");
-    }
-    after = first;
-    over(&after, '-');
-    scan_next(&after);
-    if (after.kind == T_RANGE)
-    {
-        if (ty == TY_BOOL)
-        {
-            read_wrong(r, first.at, "a range pattern needs an integer value to match, not bool");
-        }
-        Expr lo = range_end(r, ty);
-        scan_next(s);
-        t.kind = TAKES_KNOWN;
-        t.lo = known_value(&lo);
-        t.hi = number_most(ty);
-        after = *s;
-        if (over_end(&after))
-        {
-            Expr hi = range_end(r, ty);
-            t.hi = known_value(&hi);
-        }
-        if (t.hi < t.lo)
-        {
-            read_wrong(r, first.at, "this range takes no value: its high end is below its low end");
-        }
-        return t;
-    }
-    if (s->kind == T_TEXT)
-    {
-        read_wrong(r, first.at, "a string pattern needs a []u8 value to match");
-    }
-    if (s->kind == T_NAME && m->name[i] == s->hash)
-    {
-        is_subject(r, &first);
-    }
-    Expr e = read_made_expr(r, READ_ONE);
-    int te = e.kind == EXPR_NUMBER ? TY_I64 : subject_type(&e);
-    if (!te || (te == TY_BOOL) != (ty == TY_BOOL))
-    {
-        if (e.kind == EXPR_NUMBER)
-        {
-            read_wrong(r, first.at, "a number pattern needs an integer value to match, not %s",
-                       read_expr_says(r, v));
-        }
-        if (is_bool(&first))
-        {
-            read_wrong(r, first.at, "the pattern '%.*s' is a bool, but the value matched is not",
-                       (int)first.len, first.text + first.at);
-        }
-        read_wrong(r, first.at, "the pattern '%.*s' is %s, but the value matched is %s",
-                   (int)first.len, first.text + first.at, read_expr_says(r, &e),
-                   read_expr_says(r, v));
-    }
-    if (is_known(r, &first, &e))
-    {
-        t.kind = TAKES_KNOWN;
-        t.lo = t.hi = known_value(&e);
-        if (ty != TY_BOOL && !fits(t.lo, ty))
-        {
-            if (first.kind == T_NAME)
-            {
-                read_wrong(r, first.at, "the pattern '%.*s' does not fit %s", (int)first.len,
-                           first.text + first.at, read_expr_says(r, v));
-            }
-            read_wrong(r, first.at, "the pattern %.*s does not fit %s", (int)(s->at - first.at),
-                       first.text + first.at, read_expr_says(r, v));
-        }
-        return t;
-    }
-    Expr is = *v;
-    read_operation(r, &is, OP_EQ, first.at, first.len, &e);
-    gate_jump_false(g, is.v, no);
-    return t;
-}
-
-// The value i is in lo..hi, or it goes to `no`.
-static void test(Match *m, uint32_t i, const Takes *t, uint32_t no)
-{
-    Gate *g = m->r->g;
-    const GateVal v = m->value[i].v;
-    const int ty = subject_type(&m->value[i]);
-    if (ty == TY_BOOL)
-    {
-        gate_jump_false(g, t->lo ? v : gate_not(g, v), no);
-        return;
-    }
-    if (t->lo == t->hi)
-    {
-        gate_jump_false(g, gate_op(g, OP_EQ, ty, v, gate_number(ty, (int64_t)t->lo)), no);
-        return;
-    }
-    if (t->lo > number_least(ty))
-    {
-        gate_jump_false(g, gate_op(g, OP_GE, ty, v, gate_number(ty, (int64_t)t->lo)), no);
-    }
-    if (t->hi < number_most(ty))
-    {
-        gate_jump_false(g, gate_op(g, OP_LE, ty, v, gate_number(ty, (int64_t)t->hi)), no);
-    }
-}
-
-static void counts(Match *m, uint32_t i, const Takes *t, uint32_t at)
-{
-    Reader *r = m->r;
-    char part[100];
-    switch (cover_take(r->at, &m->cover[i], t->lo, t->hi, part, sizeof part))
-    {
-    case COVER_NOTHING:
-        read_wrong(r, at,
-                   "this arm never runs: the arms above already take every value it takes. Move it "
-                   "above them, or remove it");
-    case COVER_PART:
-        read_wrong(r, at,
-                   "this arm overlaps an arm above on %s: arms take disjoint values, so what each "
-                   "takes is what it says. Leave %s out of this one",
-                   part, part);
-    default:
-        break;
-    }
-}
-
-// From the start of an arm to after its `:`. Goes to the label it gives if the arm is not it.
-static uint32_t patterns(Match *m)
-{
-    Reader *r = m->r;
-    Scan *s = &r->s;
-    const Scan first = *s;
-    const uint32_t no = gate_label(r->g);
-    Scan after = first;
-    int group = !(over_condition(&after) && after.kind == ':') && read_accept(r, '(');
-    uint32_t n = 0, known = 0, running = 0, which = 0;
-    Takes t, one = {0};
-    if (m->all)
-    {
-        uint32_t line, column;
-        program_place(r->p, m->all, &line, &column);
-        read_wrong(r, first.at,
-                   "this arm never runs: the arm at line %u (%s) takes every value. Move it above "
-                   "that arm, or remove it",
-                   line, first.text[m->all] == 'e' ? "`else:`" : "`_` in each place");
-    }
-    do
-    {
-        if (n >= m->n)
-        {
-            Scan t2 = *s;
-            if (!over_condition(&t2) && !over_pattern(&t2))
-            {
-                read_not_yet(r, "this pattern");
-            }
-            *s = t2;
-            n++;
-            continue;
-        }
-        t = pattern(m, n, no);
-        running += t.kind == TAKES_RUNNING;
-        if (t.kind == TAKES_KNOWN)
-        {
-            known++;
-            which = n;
-            one = t;
-            if (m->n > 1)
-            {
-                test(m, n, &t, no);
-            }
-        }
-        n++;
-    } while (group && read_accept(r, ','));
-    if (group)
-    {
-        read_expect(r, ')');
-    }
-    int alone = !group && t.kind == TAKES_ANY;
-    if (m->n > 1 && !group && !alone)
-    {
-        read_wrong(r, first.at,
-                   "this match has %u values: write one pattern for each, in parentheses (`(0, _): "
-                   "...`), or `_` alone for all of them",
-                   m->n);
-    }
-    if (n != m->n && !alone)
-    {
-        read_wrong(r, first.at, "this arm has %u pattern%s, but the match has %u value%s (%s)", n,
-                   n == 1 ? "" : "s", m->n, m->n == 1 ? "" : "s",
-                   m->on_params ? "one per parameter" : "one per value after `if`");
-    }
-    if (!running && !known)
-    {
-        if (m->n == 1 && m->full)
-        {
-            read_wrong(r, first.at,
-                       "this arm never runs: the arms above already take every value. Remove it");
-        }
-        m->all = first.at;
-        m->full = 1;
-    }
-    else if (!running && known == 1)
-    {
-        counts(m, which, &one, first.at);
-        if (m->n == 1)
-        {
-            const int ty = subject_type(&m->value[0]);
-            m->full =
-                cover_full(&m->cover[0], number_least(ty), ty == TY_BOOL ? 1 : number_most(ty));
-            if (!m->full)
-            {
-                test(m, 0, &one, no);
-            }
-        }
-    }
-    read_expect(r, ':');
-    return no;
-}
-
-static void begin(Match *m, Reader *r, uint32_t at)
-{
-    memset(m, 0, offsetof(Match, value));
-    m->r = r;
-    m->at = at;
-    m->gives = m->ends = 1;
-    gate_keep_all(r->g);
-    r->ways = 1;
-}
-
-Match *read_clauses(Reader *r, const Face *f, const GateVal *const *v)
-{
-    Match *m = TEAR_TEMP(r->at, Match, 1);
-    begin(m, r, r->s.at);
-    m->cover[VALUES_MOST] = (Cover){0};
-    for (uint32_t i = 0; i < f->np; i++)
-    {
-        const Type *t = f->param[i].t;
-        if (m->n == VALUES_MOST)
-        {
-            read_not_yet(r, "clauses with so many parameters");
-        }
-        m->cover[m->n] = (Cover){0};
-        m->value[m->n++] = t->kind == TYPE_SCALAR || t->kind == TYPE_SLICE
-                               ? read_of_parts(t, v[i], 0)
-                               : (Expr){.kind = EXPR_NOTHING, .t = t};
-    }
-    return m;
-}
-
-static uint32_t line_of(const Match *m, uint32_t at)
-{
-    uint32_t line, column;
-    program_place(m->r->p, at, &line, &column);
-    return line;
-}
-
-static void clause_counts(Match *m, uint32_t which, const Takes *t, uint32_t at)
-{
-    Reader *r = m->r;
-    char part[100];
-    if (cover_take(r->at, &m->cover[which], t->lo, t->hi, part, sizeof part) != COVER_ALL)
-    {
-        const Clause *k = m->clause;
-        while (k->which != which || k->hi < t->lo || k->lo > t->hi)
-        {
-            k++;
-        }
-        if (k->lo == t->lo && k->hi == t->hi)
-        {
-            uint64_t hash;
-            read_wrong(r, at, "'%.*s' is already declared at line %u with the same patterns",
-                       (int)scan_name(r->s.text + at, &hash), r->s.text + at, line_of(m, k->at));
-        }
-        read_wrong(
-            r, at,
-            "this clause takes values the clause at line %u takes too: clauses take disjoint "
-            "values, so what each takes is what it says",
-            line_of(m, k->at));
-    }
-    if (m->nclause == m->clause_cap)
-    {
-        m->clause_cap = m->clause_cap ? m->clause_cap * 2 : 16;
-        Clause *more = TEAR_TEMP(r->at, Clause, m->clause_cap);
-        if (m->nclause)
-        {
-            memcpy(more, m->clause, m->nclause * sizeof *more);
-        }
-        m->clause = more;
-    }
-    m->clause[m->nclause++] = (Clause){at, which, t->lo, t->hi};
-}
-
-uint32_t read_clause(Reader *r, Match *m, const Face *f, uint32_t at)
-{
-    const uint32_t no = gate_label(r->g);
-    uint32_t n = 0, which = 0;
-    uint64_t hash = 0;
-    Takes one = {0};
-    if (m->all)
-    {
-        read_wrong(
-            r, at,
-            "'%.*s' is already declared at line %u: that definition takes every value, so this "
-            "clause would never run. Clauses are tried in order: put the ones with patterns "
-            "first",
-            (int)scan_name(r->s.text + at, &hash), r->s.text + at, line_of(m, m->all));
-    }
-    for (uint32_t i = 0; i < f->np; i++)
-    {
-        if (!f->param[i].pattern)
-        {
-            continue;
-        }
-        scan_from(&r->s, f->param[i].pattern);
-        Takes t = pattern(m, i, no);
-        if (t.kind == TAKES_KNOWN)
-        {
-            test(m, i, &t, no);
-        }
-        n++;
-        which = i;
-        one = t;
-        hash = hash * 0x9e3779b97f4a7c15u + (uint64_t)t.lo * 31 + (uint64_t)t.hi + i;
-        hash ^= hash >> 31;
-    }
-    if (!n)
-    {
-        m->all = at;
-    }
-    else if (n > 1)
-    {
-        one = (Takes){TAKES_KNOWN, hash, hash};
-        clause_counts(m, VALUES_MOST, &one, at);
-    }
-    else if (n == 1 && one.kind == TAKES_KNOWN)
-    {
-        clause_counts(m, which, &one, at);
-    }
-    return no;
-}
 
 // ---- what an arm gives --------------------------------------------------------------------------
 
@@ -807,10 +25,37 @@ static void put(Match *m, Expr e, uint32_t at)
     Reader *r = m->r;
     Gate *g = r->g;
     const Type *t = read_expr_type(&e);
-    if (m->last && !m->t && (e.kind == EXPR_NUMBER || type_same(t, r->face->gives)))
+    if (m->last && !m->t && read_gives_back(r, &e))
     {
+        const int is = read_is_error(&e) ? 2 : 1;
+        if (r->face->fails && m->returns && m->returns != is)
+        {
+            read_wrong(r, at,
+                       "this arm gives %s, but the arms above give %s: every arm of a match used "
+                       "as a value gives the same type",
+                       read_expr_says(r, &e),
+                       is == 1 ? "error" : read_type_says(r, r->face->gives));
+        }
+        m->returns = is;
         read_give_back(r, e, at);
         return;
+    }
+    if (!m->t && !m->nlater && m->want &&
+        (m->want->kind == TYPE_UNION || m->want->kind == TYPE_ERROR) && read_goes(&e, m->want))
+    {
+        m->t = m->want;
+        m->var = new_vars(g, m->t);
+    }
+    if (m->t && (m->t->kind == TYPE_UNION || m->t->kind == TYPE_ERROR) && read_goes(&e, m->t))
+    {
+        m->sees = e.sees > m->sees ? e.sees : m->sees;
+        read_kept(r, &e, UINT32_MAX);
+        read_set_vars(r, m->var, m->t, read_parts_as(r, e, m->t, GOES_FIRST, at));
+        return;
+    }
+    if (t && t->kind == TYPE_NOTHING)
+    {
+        read_not_yet(r, "an arm that gives nil");
     }
     if (e.kind == EXPR_NUMBER)
     {
@@ -878,6 +123,17 @@ static void put(Match *m, Expr e, uint32_t at)
     read_set_vars(r, m->var, t, read_parts(r, &e));
 }
 
+static int is_function_alone(const Reader *r) // `double`, and then the arm ends
+{
+    Scan s = r->s;
+    if (s.kind != T_NAME || !read_is_called(r, s.hash))
+    {
+        return 0;
+    }
+    scan_next(&s);
+    return s.kind == ')' || s.kind == ',' || s.kind == '}' || s.line;
+}
+
 // After the `:` of an arm. In a stage, what goes on from its value (`.(0: a).(f)`) is of it too.
 static void result(Match *m, uint32_t at, int alone)
 {
@@ -885,9 +141,33 @@ static void result(Match *m, uint32_t at, int alone)
     Expr e = {.kind = EXPR_NOTHING};
     uint32_t names = r->nname, block = r->block, promises = r->g->npromise;
     r->block = ++r->blocks;
-    int back = m->on_params && r->face->gives->kind != TYPE_NOTHING;
-    int ends =
-        read_statement_value(r, &e, back ? r->face->gives : m->want, back || (m->last && !alone));
+    const Type *wants = read_wants(r->face);
+    int back = m->on_params && wants->kind != TYPE_NOTHING, ends = 0;
+    const Scan first = r->s;
+    Expr side = {.kind = EXPR_NOTHING};
+    for (uint32_t i = 0; i < m->n; i++)
+    {
+        if (m->side[i] >= 0 && m->name[i])
+        {
+            read_named_side(r, m->name[i], &m->value[i], (uint32_t)m->side[i], m->far[i]);
+        }
+    }
+    if (m->stage && m->side[0] != -1 && is_function_alone(r))
+    {
+        side = m->side[0] == SIDE_WHOLE ? m->value[0]
+                                        : read_side(r, &m->value[0], (uint32_t)m->side[0]);
+        side = read_loaded(r, side);
+        e = read_stage_call(r, side, 1);
+    }
+    else
+    {
+        ends = read_statement_value(r, &e, back ? wants : m->want, back || (m->last && !alone));
+    }
+    if (m->statement && read_is_error(&e) && !e.len)
+    {
+        read_goes_up(r, e.part[0], first.at, 0);
+        e = (Expr){.kind = EXPR_NOTHING, .at = first.at};
+    }
     if (alone && e.kind != EXPR_NOTHING)
     {
         read_stages_on(r, &e, m->want);
@@ -914,7 +194,7 @@ static void result(Match *m, uint32_t at, int alone)
 static void arm(Match *m, int several)
 {
     Reader *r = m->r;
-    const uint32_t at = r->s.at, no = patterns(m);
+    const uint32_t at = r->s.at, no = match_patterns(m);
     result(m, at, m->stage && !several);
     gate_jump(r->g, m->end);
     gate_place(r->g, no);
@@ -932,16 +212,61 @@ static void matched(Match *m, Expr e, uint64_t name)
         e = expr_value(number_as(r, e.n, TY_I64, e.at), e.at);
     }
     read_made(r, &e);
+    const Type *t = read_expr_type(&e);
+    if (t && t->kind == TYPE_NOTHING && e.kind == EXPR_PARTS)
+    {
+        read_not_yet(r, "a match of nil");
+    }
+    m->tag[m->n] = t && t->kind == TYPE_UNION ? read_tag(r, &e)
+                   : read_is_error(&e)        ? e.part[0]
+                                              : (GateVal){0};
+    m->side[m->n] = -1;
+    m->far[m->n] = 0;
     // (its name may change in an arm, but the others were tried before)
     m->value[m->n] = e;
     m->name[m->n] = name;
     m->cover[m->n++] = (Cover){0};
 }
 
+// Of a union: the side that no arm took, if it is the only one, and is not nil.
+static int side_left(Match *m)
+{
+    Reader *r = m->r;
+    const Type *t = match_sides(m, 0);
+    int left = -1, n = 0, nil = 0;
+    char says[200] = "";
+    for (uint32_t i = 0; i < t->narg; i++)
+    {
+        const uint32_t tag = i;
+        int taken = 0;
+        for (uint32_t k = 0; k < m->cover[0].n; k++)
+        {
+            taken |= m->cover[0].range[k].lo <= tag && m->cover[0].range[k].hi >= tag;
+        }
+        if (!taken)
+        {
+            left = (int)i;
+            nil |= t->arg[i]->kind == TYPE_NOTHING;
+            const char *name =
+                t->arg[i]->kind == TYPE_NOTHING ? "nil" : read_type_says(r, t->arg[i]);
+            const size_t was = strlen(says);
+            snprintf(says + was, sizeof says - was, "%s%s", n++ ? ", " : "", name);
+        }
+    }
+    if (n != 1 || nil || !m->stage)
+    {
+        read_wrong(r, m->at,
+                   "not every side of '%s' is taken: no arm takes %s. Add it, or end with `_: "
+                   "...`, which takes the rest",
+                   read_type_says(r, t), says);
+    }
+    return left;
+}
+
 static void not_all(Match *m)
 {
     Reader *r = m->r;
-    const int ty = m->n == 1 ? subject_type(&m->value[0]) : TY_NIL;
+    const int ty = m->n == 1 ? match_type(&m->value[0]) : TY_NIL;
     if (!ty)
     {
         read_wrong(r, m->at, "not every value is taken: end with `_: ...`, which takes the rest");
@@ -956,6 +281,67 @@ static void not_all(Match *m)
         gaps);
 }
 
+// Of a call that can fail, what no arm took: the value goes on, the error up, or to its name.
+static void goes_past(Match *m, int value)
+{
+    Reader *r = m->r;
+    Gate *g = r->g;
+    const GateVal none = gate_number(TY_U64, 0);
+    if (!m->valued)
+    {
+        const uint32_t no = gate_label(g);
+        if (!m->errored)
+        {
+            gate_jump_false(g, gate_op(g, OP_EQ, TY_U64, m->error, none), no);
+        }
+        if (value)
+        {
+            const Expr all = read_loaded(r, m->value[0]);
+            const Type *t = read_expr_type(&all);
+            if (m->t ? !read_goes(&all, m->t)
+                     : m->nlater && (t->kind != TYPE_SCALAR || t->ty == TY_BOOL))
+            {
+                read_wrong(r, m->at,
+                           "a value no arm takes goes on, but it is %s and the arms give %s: add "
+                           "`%s: ...` or `_: ...`",
+                           read_type_says(r, t), m->t ? read_type_says(r, m->t) : "int",
+                           read_type_says(r, t));
+            }
+            put(m, all, m->at);
+        }
+        gate_jump(g, m->end);
+        gate_place(g, no);
+        m->ends &= g->dead;
+    }
+    if (m->errored)
+    {
+        return;
+    }
+    if (!m->bound)
+    {
+        read_goes_up(r, m->error, m->called, 1);
+        return;
+    }
+    if (value && m->t) // (the value of what failed is all zero)
+    {
+        GateVal *v = TEAR_TEMP(r->at, GateVal, m->t->values + 1);
+        for (uint32_t i = 0; i < m->t->values; i++)
+        {
+            v[i] = gate_number(type_part(m->t, i), 0);
+        }
+        read_set_vars(r, m->var, m->t, v);
+    }
+    else if (value)
+    {
+        put(m, (Expr){.kind = EXPR_NUMBER, .at = m->at}, m->at);
+    }
+    if (!g->dead)
+    {
+        gate_jump(g, m->end);
+    }
+    m->ends = 0;
+}
+
 // After the arms: the value, if there is one.
 static Expr ended(Match *m, int statement)
 {
@@ -963,8 +349,26 @@ static Expr ended(Match *m, int statement)
     Gate *g = r->g;
     const Expr nothing = {.kind = EXPR_NOTHING, .at = m->at};
     int value = m->gives && !statement && !m->on_params;
-    if (!m->full)
+    if (!m->full && m->fails)
     {
+        goes_past(m, value);
+    }
+    else if (!m->full && m->n == 1 && match_sides(m, 0))
+    {
+        const Expr left = read_side(r, &m->value[0], (uint32_t)side_left(m));
+        if (value)
+        {
+            put(m, read_loaded(r, left), m->at);
+            gate_jump(g, m->end);
+        }
+        m->ends = 0;
+    }
+    else if (!m->full)
+    {
+        if (value && m->n == 1 && !m->stage && read_is_error(&m->value[0]))
+        {
+            read_not_yet(r, "which errors may come here");
+        }
         if (value && m->stage) // what no arm takes goes on
         {
             const Type *is = read_expr_type(&m->value[0]);
@@ -980,7 +384,8 @@ static Expr ended(Match *m, int statement)
             put(m, m->value[0], m->at);
             gate_jump(g, m->end);
         }
-        else if (!statement && !m->stage && (!m->on_params || r->face->gives->kind != TYPE_NOTHING))
+        else if (!statement && !m->stage &&
+                 (!m->on_params || read_wants(r->face)->kind != TYPE_NOTHING))
         {
             not_all(m);
         }
@@ -994,7 +399,7 @@ static Expr ended(Match *m, int statement)
         int ty = TY_I32;
         for (uint32_t i = 0; i < m->nlater; i++)
         {
-            ty = fits(m->later[i].n, TY_I32) ? ty : TY_I64;
+            ty = match_fits(m->later[i].n, TY_I32) ? ty : TY_I64;
         }
         m->t = type_plain(ty);
         m->var = gate_var(g, ty, (GateVal){0});
@@ -1074,7 +479,7 @@ static void arms_block(Match *m) // from its `{` to after its `}`
 int read_arms_of_parameters(Reader *r) // at the `{`
 {
     Match *m = TEAR_TEMP(r->at, Match, 1);
-    begin(m, r, r->s.at);
+    match_begin(m, r, r->s.at);
     m->on_params = 1;
     for (uint32_t i = 0; i < r->face->np; i++)
     {
@@ -1142,28 +547,49 @@ int read_if_is_match(const Reader *r) // after the `if`
     }
 }
 
+static int is_path(const Scan *at) // `x`, `*x`, `x.a`, and nothing more
+{
+    Scan s = *at;
+    arm_over(&s, '*');
+    while (s.kind == T_NAME)
+    {
+        scan_next(&s);
+        if (!arm_over(&s, '.'))
+        {
+            return s.kind == '{' || s.kind == ',';
+        }
+    }
+    return 0;
+}
+
 Expr read_match(Reader *r, const Type *want, int statement, int last, int *ends) // after the `if`
 {
     Match *m = TEAR_TEMP(r->at, Match, 1);
-    begin(m, r, r->s.at);
+    match_begin(m, r, r->s.at);
     m->want = want;
     m->last = last;
+    m->statement = statement;
     const uint32_t head = r->head;
     r->head = r->paren + 1;
     do
     {
         Scan s = r->s;
-        while (over(&s, '('))
+        while (arm_over(&s, '(') || arm_over(&s, '*'))
         {
         }
         const Scan first = s;
+        const int far = r->s.kind == '*';
+        r->target = is_path(&r->s) ? 2 : 0; // (an arm may write in the side it opens)
         Expr e = read_expr(r, 0);
+        r->target = 0;
+        e = e.kind == EXPR_PLACE && e.t->kind == TYPE_UNION ? e : read_loaded(r, e);
         s = first;
         scan_next(&s);
-        while (over(&s, ')'))
+        while (arm_over(&s, ')'))
         {
         }
         matched(m, e, first.kind == T_NAME && s.at == r->s.at ? first.hash : 0);
+        m->far[m->n - 1] = (uint8_t)far;
     } while (read_accept(r, ','));
     r->head = head;
     m->at = r->s.at;
@@ -1259,7 +685,7 @@ static int stage_of_arms(const Reader *r)
     Scan s = r->s;
     scan_next(&s);
     scan_next(&s);
-    if (s.kind == T_NAME && !is_any(&s)) // `xs.(find: f)` is find(xs, f)
+    if (s.kind == T_NAME && !arm_is_any(&s)) // `xs.(find: f)` is find(xs, f)
     {
         const Scan name = s;
         scan_next(&s);
@@ -1296,6 +722,11 @@ void read_stages_on(Reader *r, Expr *e, const Type *want)
     r->closed = 1;
 }
 
+int read_takes_arms(const Reader *r)
+{
+    return is_stage(r) && stage_of_arms(r);
+}
+
 static int several_arms(const Reader *r) // before the `)` of this stage
 {
     Scan s = r->s;
@@ -1326,11 +757,32 @@ Expr read_stages(Reader *r, Expr e, uint64_t name, const Type *want, int stateme
         return e;
     }
     Match *m = TEAR_TEMP(r->at, Match, 1);
-    begin(m, r, r->s.at + 1);
+    match_begin(m, r, r->s.at + 1);
     m->stage = 1;
+    m->statement = statement;
     m->last = last;
     m->want = want;
     m->end = gate_label(r->g);
+    if (r->failed && r->failed_at == r->s.at) // (the call left its error to these arms)
+    {
+        const Type *is = read_expr_type(&e);
+        if (is->kind == TYPE_UNION)
+        {
+            read_wrong(r, m->at + 1,
+                       "this call gives %s, or an error: take the error first, `v, e := f(...)`, "
+                       "and open v",
+                       read_type_says(r, is));
+        }
+        m->fails = 1;
+        m->error = r->failed->part[0];
+        m->called = r->failed->at;
+        m->bound = r->failed_to != NULL;
+        if (m->bound)
+        {
+            *r->failed_to = *r->failed;
+        }
+    }
+    r->failed = NULL;
     matched(m, e, name);
     do
     {
@@ -1366,6 +818,7 @@ Expr read_stages(Reader *r, Expr e, uint64_t name, const Type *want, int stateme
         }
     } while (is_stage(r));
     e = ended(m, statement);
-    *ends = m->ends && m->full;
+    r->caught_at = m->bound ? r->s.at : r->caught_at;
+    *ends = m->ends && (m->full || (m->fails && m->valued));
     return e;
 }

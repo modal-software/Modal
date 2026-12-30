@@ -15,7 +15,9 @@ enum // (a scalar is its number, that is below these)
     CODE_WRITES,     // of: a slice that writes
     CODE_ITEM,       // item
     CODE_MADE,       // item, narg, (0 or 1, code)...
-    CODE_LITERAL,    // item, at, nreads, (hash, at, code)..., narg, (0 or 1, code)...
+    CODE_UNION,      // item, how many, code...
+    CODE_ERROR,
+    CODE_LITERAL, // item, at, nreads, (hash, at, code)..., narg, (0 or 1, code)...
 };
 
 #define ONE(name, bits, sign) [TY_##name] = TY_##name,
@@ -25,6 +27,9 @@ static const uint8_t scalar_code[TY_COUNT] = {TEAR_TYPES(ONE)};
 static const uint8_t text_code[] = {CODE_SLICE, TY_U8};
 const Type type_text = {
     .kind = TYPE_SLICE, .values = 2, .len = 2, .code = text_code, .of = &type_scalar[TY_U8]};
+static const uint8_t error_code[] = {CODE_ERROR};
+const Type type_error = {
+    .kind = TYPE_ERROR, .ty = TY_U64, .values = 1, .len = 1, .code = error_code};
 const Type type_nothing = {.kind = TYPE_NOTHING, .len = 1, .code = &scalar_code[TY_NIL]};
 #define ONE(name, bits, sign)                                                                      \
     [TY_##name] = {.kind = TYPE_SCALAR,                                                            \
@@ -122,6 +127,7 @@ uint32_t type_size(const Type *t)
     case TYPE_ARRAY:
         return t->count * type_size(t->of);
     case TYPE_STRUCT:
+    case TYPE_UNION:
         return t->size;
     default:
         return t->values * 8;
@@ -130,7 +136,7 @@ uint32_t type_size(const Type *t)
 
 static uint32_t align_of(const Type *t)
 {
-    return t->kind == TYPE_STRUCT   ? t->align
+    return t->size                  ? t->align
            : t->kind == TYPE_ARRAY  ? align_of(t->of)
            : t->kind == TYPE_SCALAR ? type_size(t)
                                     : 8;
@@ -189,6 +195,54 @@ const Type *type_struct(TearAt *a, uint32_t item, TypeField *field, uint32_t n)
     }
     t->part = part;
     t->ty = t->values == 1 ? part[0].ty : 0;
+    return t;
+}
+
+int type_has_union(const Type *t)
+{
+    int has = t->kind == TYPE_UNION;
+    for (uint32_t i = 0; t->kind == TYPE_STRUCT && !has && i < t->nfield; i++)
+    {
+        has = type_has_union(t->field[i].t);
+    }
+    return has;
+}
+
+const Type *type_union(TearAt *a, uint32_t item, const Type *const *side, uint32_t n)
+{
+    static const uint8_t word[] = {[1] = TY_U8, [2] = TY_U16, [4] = TY_U32, [8] = TY_U64};
+    uint8_t *c;
+    uint32_t len = 9, size = 0;
+    const Type **arg = TEAR_KEEP(a, const Type *, n);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        len += side[i]->len;
+    }
+    Type *t = begun(a, TYPE_UNION, len, &c);
+    *c = CODE_UNION;
+    c = number(number(c + 1, &item, 4), &n, 4);
+    t->align = 1;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint32_t its = type_size(side[i]), align = its ? align_of(side[i]) : 1;
+        arg[i] = side[i];
+        c = type(c, side[i]);
+        t->align = align > t->align ? align : t->align;
+        size = its > size ? its : size;
+    }
+    t->item = item;
+    t->arg = arg;
+    t->narg = n;
+    t->values = 1 + (size + t->align - 1) / t->align;
+    t->size = t->values * t->align;
+    TypePart *part = TEAR_KEEP(a, TypePart, t->values + 1);
+    part[0] = (TypePart){TY_U8, 0};
+    for (uint32_t i = 1; i <= t->values; i++) // (one more, that says what a word is)
+    {
+        part[i] = (TypePart){word[t->align], i * t->align};
+    }
+    t->part = part;
+    t->ty = t->values == 1 ? TY_U8 : 0;
     return t;
 }
 
@@ -287,6 +341,20 @@ static const Type *decoded(TearAt *a, const uint8_t **c)
     if (what == CODE_STRUCT)
     {
         return type_of_item(a, taken(c));
+    }
+    if (what == CODE_ERROR)
+    {
+        return &type_error;
+    }
+    if (what == CODE_UNION)
+    {
+        const uint32_t named = taken(c), n = taken(c);
+        const Type **side = TEAR_TEMP(a, const Type *, n);
+        for (uint32_t i = 0; i < n; i++)
+        {
+            side[i] = decoded(a, c);
+        }
+        return type_union(a, named, side, n);
     }
     uint32_t item = taken(c), at = 0, nreads = 0, narg = 0;
     TypeReads *reads = NULL;

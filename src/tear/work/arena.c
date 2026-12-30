@@ -29,9 +29,8 @@ void *arena_more(Arena *a, size_t size, size_t align)
         const int large = more == CHUNK_MOST && a->now->size >= CHUNK_MOST;
         more = large ? CHUNK_LARGE - sizeof(Chunk) : more;
         Chunk *fresh = more > SIZE_MAX - sizeof(Chunk) - 16 ? NULL
-                       : large
-                           ? aligned_alloc(CHUNK_LARGE, CHUNK_LARGE)
-                           : aligned_alloc(16, (sizeof(Chunk) + more + 15) & ~(size_t)15);
+                       : large ? aligned_alloc(CHUNK_LARGE, CHUNK_LARGE)
+                               : aligned_alloc(16, (sizeof(Chunk) + more + 15) & ~(size_t)15);
         if (!fresh)
         {
             tear_no_memory();

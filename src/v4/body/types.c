@@ -28,7 +28,9 @@ const Type *read_type_word(Reader *r)
     {
         return read_face(r, of)->gives;
     }
-    return r->s.type ? type_plain(r->s.type) : NULL;
+    return r->s.type                                          ? type_plain(r->s.type)
+           : of == UINT32_MAX && read_word_is(&r->s, "error") ? &type_error
+                                                              : NULL;
 }
 
 // `T`, that std declares, or `K: type` of the program: who calls says which type it is.
@@ -153,7 +155,7 @@ const Type *read_type(Reader *r)
             return type_ref_struct(r->at, of);
         }
         const Type *t = read_type(r);
-        if (t && t->kind != TYPE_SCALAR && t->kind != TYPE_ARRAY)
+        if (t && t->kind != TYPE_SCALAR && t->kind != TYPE_ARRAY && t->kind != TYPE_UNION)
         {
             read_not_yet(r, "a reference to this");
         }
@@ -166,7 +168,7 @@ const Type *read_type(Reader *r)
         {
             read_expect(r, ']');
             const Type *of = read_type(r);
-            if (of && of->kind != TYPE_SCALAR && of->kind != TYPE_STRUCT)
+            if (of && of->kind != TYPE_SCALAR && of->kind != TYPE_STRUCT && of->kind != TYPE_UNION)
             {
                 read_not_yet(r, "a slice of this");
             }
@@ -186,7 +188,7 @@ const Type *read_type(Reader *r)
         }
         uint32_t n = length(r);
         const Type *of = read_type(r);
-        if (of && of->kind != TYPE_SCALAR && of->kind != TYPE_STRUCT)
+        if (of && of->kind != TYPE_SCALAR && of->kind != TYPE_STRUCT && of->kind != TYPE_UNION)
         {
             read_not_yet(r, "an array of this");
         }
@@ -356,6 +358,21 @@ static void type(Reader *r, Says *b, const Type *t)
         break;
     case TYPE_TYPE:
         says(b, "type", 4);
+        break;
+    case TYPE_ERROR:
+        says(b, "error", 5);
+        break;
+    case TYPE_UNION:
+        if (t->item != NO_ITEM)
+        {
+            says(b, r->p->text + r->p->item[t->item].name, r->p->item[t->item].len);
+            break;
+        }
+        for (uint32_t i = 0; i < t->narg; i++)
+        {
+            says(b, ", ", i ? 2 : 0);
+            t->arg[i]->kind == TYPE_NOTHING ? says(b, "nil", 3) : type(r, b, t->arg[i]);
+        }
         break;
     case TYPE_FUNCTION:
         name = strand_name(r->p, t, &len);

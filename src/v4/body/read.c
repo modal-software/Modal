@@ -94,8 +94,11 @@ Name *read_bind(Reader *r, uint64_t hash, uint32_t at, int kind)
         r->name = more;
     }
     Name *n = &r->name[r->nname];
-    *n = (Name){
-        .hash = hash, .at = at, .before = r->slot[hash % NAME_SLOTS], .block = r->block, .kind = kind};
+    *n = (Name){.hash = hash,
+                .at = at,
+                .before = r->slot[hash % NAME_SLOTS],
+                .block = r->block,
+                .kind = kind};
     r->slot[hash % NAME_SLOTS] = ++r->nname;
     return n;
 }

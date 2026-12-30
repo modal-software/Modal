@@ -130,6 +130,10 @@ static uint32_t by_literals(Reader *r, uint32_t item, const Args *k)
 
 static int may_take(Reader *r, const Param *p, const Expr *e)
 {
+    if (e->kind == EXPR_NUMBER && p->t && p->t->kind == TYPE_UNION)
+    {
+        return read_goes(e, p->t);
+    }
     if (e->kind == EXPR_NUMBER)
     {
         return p->t && p->t->kind == TYPE_SCALAR && p->t->ty != TY_BOOL &&
@@ -326,6 +330,10 @@ static void function(Making *k, uint32_t i)
         read_literal_made(r, e, arg);
     }
     const Face *f = read_face_of(r, e->t);
+    if (f->fails)
+    {
+        read_not_yet(r, "a function that can fail, given to another");
+    }
     if (f->open)
     {
         const Type **t = TEAR_KEEP(r->at, const Type *, n);
@@ -478,7 +486,7 @@ uint64_t read_who(const Reader *r, const Type *f)
 
 static Expr given_back(Reader *r, const Type *t, GateVal where, GateVal x, uint32_t at)
 {
-    if (t->values < 2)
+    if (t->values < 2 && where.kind == GATE_NOTHING)
     {
         GateVal *one = TEAR_TEMP(r->at, GateVal, 1);
         *one = x;
@@ -494,15 +502,64 @@ static Expr given_back(Reader *r, const Type *t, GateVal where, GateVal x, uint3
     return read_of_parts(t, v, at);
 }
 
+// The error of a call goes to who binds it, or up. What gives only an error gives it as its value.
+static Expr or_error(Reader *r, const Face *f, GateVal error, Expr e, Expr *caught, uint32_t at)
+{
+    GateVal *v = TEAR_TEMP(r->at, GateVal, 1);
+    *v = error;
+    const Expr is = read_of_parts(&type_error, v, at);
+    if (f->gives->kind == TYPE_NOTHING)
+    {
+        return is;
+    }
+    if (caught)
+    {
+        *caught = is;
+        return e;
+    }
+    read_goes_up(r, error, at, 0);
+    return e;
+}
+
+// What stops in there is an error here too. It is not read yet: who puts the program together sees
+// if it may be (main.c).
+static void catches(Reader *r, uint64_t who, const TearTape *copied, uint32_t at)
+{
+    for (uint32_t i = 0; copied && i < copied->n; i++)
+    {
+        if (copied->line[i].op == OP_SITE)
+        {
+            read_not_yet(r, "a stop that a name receives");
+        }
+    }
+    if (copied)
+    {
+        return;
+    }
+    if (r->ncatches == r->catches_cap)
+    {
+        r->catches_cap = r->catches_cap ? r->catches_cap * 2 : 8;
+        Caught *more = TEAR_TEMP(r->at, Caught, r->catches_cap);
+        if (r->ncatches)
+        {
+            memcpy(more, r->catches, r->ncatches * sizeof *more);
+        }
+        r->catches = more;
+    }
+    r->catches[r->ncatches++] = (Caught){who, at};
+}
+
 Expr read_called(Reader *r, const Type *is, const Face *f, GateVal *v, uint32_t n, uint32_t at)
 {
     Gate *g = r->g;
+    Expr *caught = r->caught;
+    r->caught = NULL;
     const TearTape *t = NULL;
-    const int ty = f->gives->ty;
+    const int ty = f->fails ? TY_U64 : f->gives->ty;
     int writes = 0;
     const GateVal nothing = ty ? gate_number(ty, 0) : (GateVal){0};
     GateVal where = {0};
-    if (r->how == READ_FACE)
+    if (r->how == READ_FACE && !f->fails)
     {
         return given_back(r, f->gives, where, nothing, at);
     }
@@ -528,22 +585,45 @@ Expr read_called(Reader *r, const Type *is, const Face *f, GateVal *v, uint32_t 
         r->acts |= op == OP_SITE;
         r->ways |= op == OP_JF;
     }
+    if (caught && !f->fails) // (it gives none, but it may stop)
+    {
+        GateVal *none = TEAR_TEMP(r->at, GateVal, 1);
+        *none = gate_number(TY_U64, 0);
+        *caught = read_of_parts(&type_error, none, at);
+    }
+    if (caught && r->caught_stops)
+    {
+        catches(r, who, t, at);
+    }
     if (!t || writes)
     {
         r->acts = 1;
         gate_keep_all(g); // it may write what they read
     }
+    const uint32_t name = is->at ? is->at : at;
     if (g->dead)
     {
-        return given_back(r, f->gives, where, nothing, at);
+        const Expr e = given_back(r, f->gives, where, nothing, at);
+        return f->fails ? or_error(r, f, nothing, e, caught, name) : e;
     }
-    if (f->gives->values > 1) // it writes them where the caller says
+    if (f->gives->values > 1 || (f->fails && f->gives->values)) // it writes them where we say
     {
-        where = gate_address(g, gate_area(g, (type_size(f->gives) + 7) & ~7u), 0);
+        const TearRef area = gate_area(g, (type_size(f->gives) + 7) & ~7u);
+        if (caught) // (if there is an error it writes nothing)
+        {
+            gate_zero(g, area);
+        }
+        where = gate_address(g, area, 0);
         v[n++] = where;
     }
     GateVal x = t ? gate_copy(g, t, v) : gate_call(g, ty, who, v, n);
-    return given_back(r, f->gives, where, x, at);
+    if (f->fails && !caught)
+    {
+        const Expr e = or_error(r, f, x, (Expr){0}, NULL, name);
+        return e.kind == EXPR_PARTS ? e : given_back(r, f->gives, where, x, at);
+    }
+    const Expr e = given_back(r, f->gives, where, x, at);
+    return f->fails ? or_error(r, f, x, e, caught, name) : e;
 }
 
 static Expr type_argument(Reader *r) // for a `T: type`
@@ -615,11 +695,12 @@ static uint32_t values(Reader *r, Expr e, const Face *face, uint32_t i, const Ty
         }
         break;
     case TYPE_STRUCT:
+    case TYPE_UNION:
         if (p->place)
         {
             if (e.kind != EXPR_PLACE || e.place.at.kind == GATE_NOTHING)
             {
-                e = read_area(r, t, read_parts(r, &e));
+                e = read_area(r, t, read_parts_as(r, e, t, GOES_FIRST, e.at));
             }
             r->acts = 1;
             *to = read_address(r, &e);
@@ -630,6 +711,7 @@ static uint32_t values(Reader *r, Expr e, const Face *face, uint32_t i, const Ty
         fixed(r, &e, face, p, f);
         // fallthrough
     case TYPE_SLICE:
+    case TYPE_ERROR:
         if (read_goes(&e, t))
         {
             memcpy(to, read_parts_as(r, e, t, GOES_FIRST, e.at), t->values * sizeof *to);
@@ -669,6 +751,9 @@ static Expr called(Reader *r, const Expr *f, uint32_t open_at, const Expr *given
     Type that;
     Args k = {0};
     uint32_t n = 0, nv = 0, sees = 0;
+    Expr *caught = r->caught;
+    const Type *want = r->want;
+    r->caught = NULL;
     int late = 0; // the value of a `self` is read after the arguments: they may change it
     GateVal few[16], *v = few;
     for (uint32_t i = 0; !open && i < np; i++)
@@ -782,7 +867,35 @@ static Expr called(Reader *r, const Expr *f, uint32_t open_at, const Expr *given
     {
         v[nv++] = is.part[i];
     }
-    Expr back = read_called(r, is.t, face, v, nv, open_at);
+    const Type *gives = face->gives;
+    if (gives->kind == TYPE_UNION && gives->item == NO_ITEM && gives->narg == 2 &&
+        !type_same(want, gives) &&
+        (gives->arg[0]->kind == TYPE_NOTHING || gives->arg[1]->kind == TYPE_NOTHING) &&
+        !(r->s.kind == '.' && r->s.p[0] == '('))
+    {
+        uint32_t len;
+        const char *name = strand_name(r->p, is.t, &len);
+        read_wrong(r, f->at,
+                   "'%.*s' gives a value or nil, and nothing here takes its nil: take it where it "
+                   "is called, `%.*s(...).(nil: ...)`, or return it from a function that says `, "
+                   "nil` too",
+                   (int)len, name, (int)len, name);
+    }
+    const int arms =
+        face->fails && face->gives->kind != TYPE_NOTHING && !alone && read_takes_arms(r);
+    Expr *failed = arms ? TEAR_TEMP(r->at, Expr, 1) : NULL;
+    r->caught = arms ? failed : caught;
+    r->caught_stops = !arms;
+    r->caught_at = r->s.at;
+    Expr back = read_called(r, is.t, face, v, nv, f->at);
+    if (arms)
+    {
+        r->failed = failed;
+        r->failed_to = caught;
+        r->failed_at = r->s.at;
+        failed->at = f->at;
+    }
+    back.at = open_at;
     sees = is.sees > sees ? is.sees : sees;
     back.sees = type_views(face->gives) ? sees : 0;
     return back;

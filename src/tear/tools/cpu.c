@@ -1,8 +1,10 @@
-// cpu.c: what the processor did while a command ran, from its own counters (Linux, no root: only the
-// command's own code is counted, not the kernel's).
+// cpu.c: what the processor did while a command ran, from its own counters (Linux, no root: only
+// the command's own code is counted, not the kernel's).
 //   cpu [-n RUNS] CMD...          the counters, per run: the median of RUNS (5)
-//   cpu -e EVENT [-t TOP] CMD...  where in the code EVENT happens: cycles, misses, branches, tlb, faults
-// The functions' names come from `nm` on CMD, which must be linked at a fixed address (-static, no PIE).
+//   cpu -e EVENT [-t TOP] CMD...  where in the code EVENT happens: cycles, misses, branches, tlb,
+//   faults
+// The functions' names come from `nm` on CMD, which must be linked at a fixed address (-static, no
+// PIE).
 #define _GNU_SOURCE
 #include <fcntl.h>
 #include <linux/perf_event.h>
@@ -18,7 +20,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define CACHE(c, op, r) (PERF_COUNT_HW_CACHE_##c | PERF_COUNT_HW_CACHE_OP_##op << 8 | PERF_COUNT_HW_CACHE_RESULT_##r << 16)
+#define CACHE(c, op, r)                                                                            \
+    (PERF_COUNT_HW_CACHE_##c | PERF_COUNT_HW_CACHE_OP_##op << 8 |                                  \
+     PERF_COUNT_HW_CACHE_RESULT_##r << 16)
 static const struct
 {
     const char *name;
@@ -41,7 +45,8 @@ static int event_open(struct perf_event_attr *a, pid_t pid, int cpu)
 
 static struct perf_event_attr attr_of(size_t e)
 {
-    struct perf_event_attr a = {.size = sizeof(a), .type = events[e].type, .config = events[e].config};
+    struct perf_event_attr a = {
+        .size = sizeof(a), .type = events[e].type, .config = events[e].config};
     a.disabled = 1;
     a.enable_on_exec = 1;
     a.inherit = 1;
@@ -117,7 +122,8 @@ static int count(char **cmd, int runs)
             uint64_t x[3] = {0, 0, 0};
             if (fd[e] >= 0 && read(fd[e], x, sizeof(x)) == sizeof(x) && x[2])
             {
-                v[e][r] = (double)x[0] * (double)x[1] / (double)x[2]; // (scaled when events took turns)
+                v[e][r] =
+                    (double)x[0] * (double)x[1] / (double)x[2]; // (scaled when events took turns)
             }
             else
             {
@@ -252,7 +258,8 @@ static int where(char **cmd, const char *event, int top)
         a.wakeup_events = 1024;
         fd[c] = (struct pollfd){event_open(&a, pid, c), POLLIN, 0};
         map[c] = fd[c].fd < 0 ? MAP_FAILED
-                              : mmap(NULL, (PAGES + 1) * 4096u, PROT_READ | PROT_WRITE, MAP_SHARED, fd[c].fd, 0);
+                              : mmap(NULL, (PAGES + 1) * 4096u, PROT_READ | PROT_WRITE, MAP_SHARED,
+                                     fd[c].fd, 0);
         if (map[c] == MAP_FAILED)
         {
             perror("cpu: the counter cannot be read");
@@ -275,7 +282,8 @@ static int where(char **cmd, const char *event, int top)
         }
     }
     qsort(fns, nfns, sizeof(Fn), by_n);
-    printf("%s: %lu samples, %.1f%% outside the program\n", event, total, 100.0 * (double)outside / (double)(total ? total : 1));
+    printf("%s: %lu samples, %.1f%% outside the program\n", event, total,
+           100.0 * (double)outside / (double)(total ? total : 1));
     for (int i = 0; i < top && (size_t)i < nfns && fns[i].n; i++)
     {
         printf("%6.1f%%  %s\n", 100.0 * (double)fns[i].n / (double)total, fns[i].name);
@@ -289,9 +297,18 @@ int main(int argc, char **argv)
     const char *event = NULL;
     for (; i + 1 < argc && argv[i][0] == '-'; i += 2)
     {
-        if (argv[i][1] == 'n') { runs = atoi(argv[i + 1]); }
-        if (argv[i][1] == 't') { top = atoi(argv[i + 1]); }
-        if (argv[i][1] == 'e') { event = argv[i + 1]; }
+        if (argv[i][1] == 'n')
+        {
+            runs = atoi(argv[i + 1]);
+        }
+        if (argv[i][1] == 't')
+        {
+            top = atoi(argv[i + 1]);
+        }
+        if (argv[i][1] == 'e')
+        {
+            event = argv[i + 1];
+        }
     }
     if (i >= argc)
     {

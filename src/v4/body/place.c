@@ -76,6 +76,13 @@ int type_views(const Type *t)
         }
         return 0;
     }
+    for (uint32_t i = 0; t->kind == TYPE_UNION && i < t->narg; i++)
+    {
+        if (type_views(t->arg[i]))
+        {
+            return 1;
+        }
+    }
     return t->kind == TYPE_SLICE || t->kind == TYPE_REF;
 }
 
@@ -105,7 +112,9 @@ static GateVal frame(Reader *r, const Type *t) // memory for it
 
 int read_hold(Reader *r, Name *n, const Type *t, const GateVal *v)
 {
-    const int memory = is_taken(r, n->hash) || t->kind == TYPE_ARRAY || t->memory;
+    // (an arm may write in the side it opened, so a union that changes is somewhere)
+    const int memory = is_taken(r, n->hash) || t->kind == TYPE_ARRAY || t->memory ||
+                       (n->kind == IS_VARIABLE && type_has_union(t));
     if (!memory && t->kind != TYPE_STRUCT)
     {
         return 0;
@@ -138,8 +147,8 @@ Expr read_held(const Reader *r, const Name *n, uint32_t at, uint32_t len)
                   .len = len,
                   .t = n->t,
                   .sees = n->sees,
-                  .place = {n->where, n->var, 0, n->far ? 0 : n->block, 1 + (uint32_t)(n - r->name),
-                            fixed && !n->far ? n->at : 0}};
+                  .place = {n->where, n->var, n->up, n->far ? 0 : n->block,
+                            1 + (uint32_t)(n - r->name), fixed && !n->far ? n->at : 0}};
 }
 
 Expr read_area(Reader *r, const Type *t, const GateVal *v)
@@ -266,7 +275,8 @@ Expr read_refer(Reader *r, Expr e, uint32_t at)
         return to;
     }
     if (e.kind != EXPR_PLACE || e.place.at.kind == GATE_NOTHING ||
-        (e.t->kind != TYPE_STRUCT && e.t->kind != TYPE_SCALAR && e.t->kind != TYPE_ARRAY))
+        (e.t->kind != TYPE_STRUCT && e.t->kind != TYPE_SCALAR && e.t->kind != TYPE_ARRAY &&
+         e.t->kind != TYPE_UNION))
     {
         read_not_yet(r, "a reference to this");
     }
@@ -294,7 +304,7 @@ Expr read_ref(Reader *r, Expr e, uint32_t at)
 
 static uint32_t method_of(const Reader *r, const Type *t, uint64_t name)
 {
-    return t->kind == TYPE_STRUCT
+    return t->kind == TYPE_STRUCT || (t->kind == TYPE_UNION && t->item != NO_ITEM)
                ? program_find(r->p, program_method(name, r->p->item[t->item].hash))
                : UINT32_MAX;
 }
@@ -697,7 +707,8 @@ Expr read_struct(Reader *r, const Type *t, const Expr *from)
             read_wrong(r, name.at, "'%.*s' is %s, but this value is %s", (int)name.len,
                        name.text + name.at, read_type_says(r, f->t), read_expr_says(r, &x));
         }
-        if (x.kind == EXPR_NUMBER && (f->t->kind != TYPE_SCALAR || f->t->ty == TY_BOOL))
+        if (x.kind == EXPR_NUMBER && f->t->kind != TYPE_UNION &&
+            (f->t->kind != TYPE_SCALAR || f->t->ty == TY_BOOL))
         {
             read_wrong(r, name.at, "'%.*s' is %s, but this value is int", (int)name.len,
                        name.text + name.at, read_type_says(r, f->t));

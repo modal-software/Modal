@@ -5,8 +5,9 @@
 #   src/v4/tests/drawn.py [--of KIND] [--from SEED] [-n N] [-j N] [--bin PATH]
 #
 # From the root, after `make modal modal4`. KIND: `any` (functions, loops, arrays, types), `known` (functions that
-# choose by an argument that is known, and may stop), `array` (map and fold). The generators are those of the
-# prototype (experiments/shuttle), where each is a file that also runs: only the part that makes programs is read.
+# choose by an argument that is known, and may stop), `array` (map and fold), `side` (unions, nil, errors:
+# sides.py). The other generators are those of the prototype (experiments/shuttle), where each is a file that also
+# runs: only the part that makes programs is read.
 #
 # v4 makes each program as it does always, by the simple route, and without some of its optimizations, drawn; and the
 # file it makes with three workers, in an order that is drawn, has the same bytes as with one. When v4 differs from
@@ -21,13 +22,18 @@ import sys
 import tempfile
 import threading
 
+import sides  # (beside this file)
+
 FROM = "experiments/shuttle/"
 MOST = 1 << 24  # bytes of an output: a random program may print for as long as it runs
-KINDS = {"any": ("fuzz.py", "\nMORE = "), "known": ("known.py", "\ndef run("), "array": ("promise.py", "\ndef run(")}
+KINDS = {"any": ("fuzz.py", "\nMORE = "), "known": ("known.py", "\ndef run("), "array": ("promise.py", "\ndef run("),
+         "side": None}
 
 
 def generator(kind):
     """seed -> the text of a program."""
+    if kind == "side":
+        return lambda seed: sides.Made(random.Random(seed)).program()
     file, end = KINDS[kind]
     with open(FROM + file) as f:
         source = f.read().partition(end)[0]

@@ -93,6 +93,7 @@ typedef struct
     int held;            // it has a place, whatever it is: t, and `where` or var
     int far;             // (that is not of this function)
     GateVal where;       // (GATE_NOTHING: it is not in memory)
+    int32_t up;          // ... how far above `where`
     uint32_t sees;       // as of Expr
     int told;            // a literal reads it
     GateVal v;
@@ -157,9 +158,17 @@ typedef struct Reader
                        // is of that `if`
     GateVal result;    // where to write what the function gives, if it has more than one part
     int closed;        // the `)` of a stage was read with what goes on in its arm
-    int acts;          // what was read may stop the program or change something
-    int reads;         // (READ_VALUE) ... or needs a variable of the module
-    int ways;          // ... or has a jump
+    Expr *caught;      // the next call gives its error here: `n, e := f()` (NULL: it goes up)
+    Caught *catches;   // those that did
+    uint32_t ncatches, catches_cap;
+    int caught_stops;   // ... and what stops in it too
+    uint32_t caught_at; // ... and what is after that call
+    Expr *failed;       // the error of the call that was just read, for the arms at failed_at
+    Expr *failed_to;    // ... that is of this name, if they do not take it (NULL: it goes up)
+    uint32_t failed_at;
+    int acts;             // what was read may stop the program or change something
+    int reads;            // (READ_VALUE) ... or needs a variable of the module
+    int ways;             // ... or has a jump
     const TearTape *same; // this function itself, to be opened where it calls itself (or NULL)
     int calls_itself;
     Name *name;
@@ -243,6 +252,24 @@ int read_is_slice(const Expr *e);
 Expr read_of_slice(Reader *r, Expr e); // e[i], e[a..b], e.len: from the sign
 Expr read_array_slice(Reader *r, const GateArray *a, const Expr *lo, uint32_t at); // at the `..`
 
+// ---- union.c ------------------------------------------------------------------------------------
+#define SIDES_MOST 32
+int read_word_is(const Scan *s, const char *word);
+// After the first type of a list, its others: `, text, nil`. fails: where to say that `error` is
+// one of them (NULL: then it is a side).
+const Type *read_sides(Reader *r, const Type *first, int *fails);
+const char *read_sides_say(Reader *r, const Type *t);
+int read_side_of(const Expr *e, const Type *t); // the side of t that e is (< 0: none, or many)
+const GateVal *read_as_side(Reader *r, Expr e, const Type *t, uint32_t at);
+GateVal read_tag(Reader *r, const Expr *e);               // which side it is now
+Expr read_side(Reader *r, const Expr *e, uint32_t which); // what e is, if it is that side
+// ... as the name; far: what was matched is `*name`, and the name is a reference to that side
+void read_named_side(Reader *r, uint64_t hash, const Expr *e, uint32_t which, int far);
+Expr read_error(Reader *r, int64_t number, uint32_t at);
+int read_is_error(const Expr *e);
+// If there is an error, the function gives it back. at: the name of who gave it.
+void read_goes_up(Reader *r, GateVal error, uint32_t at, int sure); // sure: there is one
+
 // ---- place.c ------------------------------------------------------------------------------------
 void read_look(Reader *r, uint32_t body, uint32_t end); // for r->taken
 // The name is t, and begins with v (NULL: with zero): it has a place if it is a struct, or if
@@ -299,8 +326,11 @@ void read_block_end(Reader *r); // at its `}`
 // What an arm gives: a statement, or an expression, whose value is e.
 int read_statement_value(Reader *r, Expr *e, const Type *want, int last);
 void read_give_back(Reader *r, Expr e, uint32_t at); // return e
+int read_gives_back(const Reader *r, const Expr *e); // may it, as it is?
+const Type *read_wants(const Face *f);               // what a `return` gives: a value, or an error
 
 // ---- arms.c -------------------------------------------------------------------------------------
+int read_takes_arms(const Reader *r);  // is a stage of arms what is in hand?
 int read_arm_at(const Scan *s);        // does an arm begin here?
 int read_if_is_match(const Reader *r); // after an `if`: has it arms?
 // `if v { arms }`, from after the `if`. `statement`: nobody takes a value of it. ends: as

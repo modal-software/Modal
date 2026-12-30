@@ -402,7 +402,13 @@ static void rest(Reader *r, int literal, Face *f)
         f->body = s->at;
         return;
     }
-    f->gives = s->kind == '{' ? &type_nothing : given(r);
+    f->gives = &type_nothing;
+    if (s->kind != '{')
+    {
+        int fails = 0;
+        f->gives = read_sides(r, given(r), &fails);
+        f->fails = (uint8_t)fails;
+    }
     if (s->kind != '{')
     {
         read_not_yet(r, "a function like this");
@@ -447,7 +453,7 @@ static void of_function(Reader *r, const Type *is, Face *f)
     if (it->of && !is->at)
     {
         const Type *t = k.param[0].t;
-        if (!t || t->kind != TYPE_STRUCT)
+        if (!t || (t->kind != TYPE_STRUCT && t->kind != TYPE_UNION))
         {
             read_wrong(
                 r, it->name,
@@ -597,7 +603,11 @@ const Face *face_step(TearAt *a, const Program *p, TearStrand *s)
     else if (it->kind == ITEM_NAMED)
     {
         scan_from(&r.s, it->open);
-        f->gives = read_type(&r);
+        f->gives = read_sides(&r, read_type(&r), NULL);
+        if (f->gives && f->gives->kind == TYPE_UNION && f->gives->item == NO_ITEM)
+        {
+            f->gives = type_union(a, is->item, f->gives->arg, f->gives->narg); // it has a name
+        }
         if (!f->gives || (r.s.kind != T_END && r.s.kind != ';' && !r.s.line))
         {
             read_not_yet(&r, "this type");

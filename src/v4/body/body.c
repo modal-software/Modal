@@ -151,7 +151,7 @@ const GateVal *const *read_names(Reader *r, const Type *is, const Face *f)
         }
         of += k->t->values;
     }
-    if (f->gives && f->gives->values > 1 && r->how != READ_FACE)
+    if (f->gives && f->gives->values > !f->fails && r->how != READ_FACE)
     {
         r->result = parameter(r, TY_U64);
     }
@@ -191,7 +191,7 @@ const Type *read_line_type(Reader *r, uint32_t body)
 static void clause(Reader *r, const Type *is, const Face *f)
 {
     const Program *p = r->p;
-    int ends = 1, some = f->gives->kind != TYPE_NOTHING;
+    int ends = 1, some = f->gives->kind != TYPE_NOTHING || f->fails;
     r->face = f;
     if (f->line)
     {
@@ -205,7 +205,7 @@ static void clause(Reader *r, const Type *is, const Face *f)
         else
         {
             r->last = some;
-            Expr e = read_expr_for(r, 0, some ? f->gives : &type_nothing);
+            Expr e = read_expr_for(r, 0, some ? read_wants(f) : &type_nothing);
             r->last = 0;
             if (some)
             {
@@ -284,6 +284,11 @@ static void read_whole(Reader *r, const Program *p, const TearStrand *s, const T
     r->self = is->item;
     r->who = s->number != TEAR_CHILD ? s->number : (uint64_t)(uintptr_t)s;
     r->face = f;
+    if (is->item == p->main && !is->at && f->fails)
+    {
+        r->s.at = f->body;
+        read_not_yet(r, "a main that can fail");
+    }
     if (f->gives->kind == TYPE_ARRAY)
     {
         r->s.at = f->body;
@@ -473,6 +478,10 @@ const Body *body_step(TearAt *a, const Program *p, TearStrand *s, int plain)
         open = tear_tape_keep(a, &g.t);
     }
     b->stats = told(a, p, &g);
+    b->ncaught = r.ncatches;
+    b->caught = r.ncatches ? memcpy(TEAR_KEEP(a, Caught, r.ncatches), r.catches,
+                                    r.ncatches * sizeof *r.catches)
+                           : NULL;
     to_code(a, p, b, &g.t, plain);
     return b;
 }
@@ -562,6 +571,28 @@ static int64_t computed(Reader *r, const Item *it, GateVal v)
     read_not_yet(r, "a value that cannot be computed now");
 }
 
+static const TearLine *text_line(const Reader *r, GateVal v) // NULL: it is not where a text is
+{
+    const int is = v.kind == GATE_REF && !ref_is_var(v.a) && !ref_is_place(v.a) &&
+                   r->g->t.line[v.a].op == OP_TEXT;
+    return is ? &r->g->t.line[v.a] : NULL;
+}
+
+static void inside(Reader *r, Face *f, uint32_t where, uint32_t which) // (0: none)
+{
+    if (which)
+    {
+        uint32_t (*more)[2] = tear_keep_bytes(r->at, (f->ninside + 1) * sizeof *more, 4);
+        if (f->ninside)
+        {
+            memcpy(more, f->inside, f->ninside * sizeof *more);
+        }
+        more[f->ninside][0] = where;
+        more[f->ninside++][1] = which;
+        f->inside = more;
+    }
+}
+
 void read_module_value(Reader *r, const Item *it, Face *f)
 {
     gate_open(r->g, r->at, GATE_NO_COPY, r);
@@ -595,21 +626,37 @@ void read_module_value(Reader *r, const Item *it, Face *f)
         memcpy(all + sizeof part, b, n);
         f->first = all;
         f->nfirst = (uint32_t)sizeof part + n;
+        inside(r, f, 0, n ? sizeof part : 0);
         return;
     }
-    if (e.kind == EXPR_PARTS && e.t->kind == TYPE_STRUCT)
+    if ((f->gives && f->gives->kind == TYPE_UNION) ||
+        (e.kind == EXPR_PARTS && (e.t->kind == TYPE_STRUCT || e.t->kind == TYPE_UNION)))
     {
         const GateVal *v = f->gives ? read_parts_as(r, e, f->gives, GOES_FIRST, e.at) : e.part;
-        f->gives = e.t;
-        f->nfirst = e.t->size;
-        uint8_t *all = memset(TEAR_KEEP(r->at, uint8_t, e.t->size), 0, e.t->size);
-        for (uint32_t i = 0; i < e.t->values; i++)
+        const Type *t = f->gives = f->gives ? f->gives : e.t;
+        uint32_t size = t->size, texts = size;
+        for (uint32_t i = 0; i < t->values; i++)
         {
+            const TearLine *k = text_line(r, v[i]);
+            size += k ? (uint32_t)k->b : 0;
+        }
+        f->nfirst = size;
+        uint8_t *all = memset(TEAR_KEEP(r->at, uint8_t, size), 0, size);
+        for (uint32_t i = 0; i < t->values; i++)
+        {
+            const TearLine *k = text_line(r, v[i]);
+            if (k)
+            {
+                memcpy(all + texts, r->g->t.text + k->a, (size_t)k->b);
+                inside(r, f, (uint32_t)type_up(t, i), texts);
+                texts += (uint32_t)k->b;
+                continue;
+            }
             if (v[i].kind != GATE_NUMBER || r->reads)
             {
                 read_not_yet(r, "a value that cannot be computed now");
             }
-            memcpy(all + type_up(e.t, i), &v[i].n, tear_bits[type_part(e.t, i)] / 8);
+            memcpy(all + type_up(t, i), &v[i].n, tear_bits[type_part(t, i)] / 8);
         }
         f->first = all;
         return;

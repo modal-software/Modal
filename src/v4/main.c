@@ -36,6 +36,7 @@ typedef struct
     TearData *data;
     uint64_t *first; // of each variable: its first value
     double at[6];    // when each part ended, in ms
+    int receives;    // a name would receive a stop, and that is not written yet
 } Compile;
 
 static double now(void)
@@ -247,22 +248,26 @@ static void data(Compile *c)
         const Face *f = tear_made(tear_strand(c->run, i), STEP_FACE, NULL);
         const int kind = p->item[i].kind;
         if (kind != ITEM_VARIABLE &&
-            (kind != ITEM_CONSTANT || !f->gives || f->gives->kind != TYPE_STRUCT))
+            (kind != ITEM_CONSTANT || !f->gives ||
+             (f->gives->kind != TYPE_STRUCT && f->gives->kind != TYPE_UNION)))
         {
             continue;
         }
         if (f->gives->kind != TYPE_SCALAR &&
             (f->gives->kind != TYPE_ARRAY || f->gives->of->kind != TYPE_SCALAR))
         {
-            c->data[i] = (TearData){f->first ? DATA_BYTES : DATA_ZERO, 8,
-                                    f->first ? f->nfirst : type_size(f->gives), f->first,
-                                    f->gives == &type_text && f->nfirst > 16 ? 16 : 0};
+            c->data[i] = (TearData){f->first ? DATA_BYTES : DATA_ZERO,
+                                    8,
+                                    f->first ? f->nfirst : type_size(f->gives),
+                                    f->first,
+                                    f->ninside,
+                                    f->inside};
             continue;
         }
         const Type *t = f->gives->kind == TYPE_ARRAY ? f->gives->of : f->gives;
         uint32_t size = tear_bits[t->ty] / 8, count = f->gives->count;
         TearData *d = &c->data[i];
-        *d = (TearData){DATA_ZERO, size, (count ? count : 1ul) * size, NULL, 0};
+        *d = (TearData){DATA_ZERO, size, (count ? count : 1ul) * size, NULL, 0, NULL};
         if (count)
         {
             d->align = 16;
@@ -275,11 +280,59 @@ static void data(Compile *c)
         }
     }
     TearData *d = &c->data[p->nitem];
-    d[DATA_WAITS] = (TearData){DATA_ZERO, 8, 16, NULL, 0};
-    d[DATA_WAITING] = (TearData){DATA_ZERO, 16, WAITING_SIZE, NULL, 0};
-    d[DATA_PLACES] = (TearData){DATA_STOPS, 4, 0, NULL, 0};
-    d[DATA_WHO] = (TearData){DATA_FUNCTIONS, 4, 0, NULL, 0};
-    d[DATA_ALTERNATE] = (TearData){DATA_ZERO, 16, ALTERNATE_SIZE, NULL, 0};
+    d[DATA_WAITS] = (TearData){DATA_ZERO, 8, 16, NULL, 0, NULL};
+    d[DATA_WAITING] = (TearData){DATA_ZERO, 16, WAITING_SIZE, NULL, 0, NULL};
+    d[DATA_PLACES] = (TearData){DATA_STOPS, 4, 0, NULL, 0, NULL};
+    d[DATA_WHO] = (TearData){DATA_FUNCTIONS, 4, 0, NULL, 0, NULL};
+    d[DATA_ALTERNATE] = (TearData){DATA_ZERO, 16, ALTERNATE_SIZE, NULL, 0, NULL};
+}
+
+// Is there a place to stop in who, or in whom it calls? seen: a byte for each of the reached.
+static int may_stop(const Compile *c, TearReach *r, uint8_t *seen, uint64_t who)
+{
+    uint32_t at = 0;
+    while (at < r->n && r->fn[at].who != who)
+    {
+        at++;
+    }
+    if (at == r->n || seen[at])
+    {
+        return 0;
+    }
+    seen[at] = 1;
+    const TearPiece *k = r->fn[at].piece;
+    int stops = k->nstop != 0;
+    for (uint32_t i = 0; i < k->nhole && !stops; i++)
+    {
+        stops = k->hole[i].kind <= HOLE_FUNC && may_stop(c, r, seen, k->hole[i].who);
+    }
+    return stops;
+}
+
+// `n, e := f()` receives the stops of f too, and that is not written yet: does it need it?
+static int catches_stop(const Compile *c, TearReach *r)
+{
+    const Program *p = &c->p;
+    int stops = 0;
+    for (uint32_t i = 0; r->stops && i < r->n && !stops; i++)
+    {
+        const uint64_t who = r->fn[i].who;
+        const Body *b = who >= p->nitem && who < p->nitem + DOORS ? NULL : body_of(c, who);
+        for (uint32_t k = 0; b && k < b->ncaught && !stops; k++)
+        {
+            uint8_t *seen = zeroed(r->n, 1);
+            stops = may_stop(c, r, seen, b->caught[k].who);
+            free(seen);
+            if (stops)
+            {
+                uint32_t line, column;
+                program_place(p, b->caught[k].at, &line, &column);
+                fprintf(stderr, "%s: unsupported: a stop that a name receives (%s:%u:%u)\n",
+                        p->file, p->file, line, column);
+            }
+        }
+    }
+    return stops;
 }
 
 static TearImage *image(Compile *c, TearReach *r)
@@ -306,6 +359,11 @@ static TearImage *image(Compile *c, TearReach *r)
     }
     uint64_t deepest = tear_reach(r, &parts, p->main);
     int full = deepest > STACK_GIVEN, stops = r->stops != 0;
+    if (deepest && catches_stop(c, r))
+    {
+        c->receives = 1;
+        return NULL;
+    }
     if (full || stops) // who hears that it stopped has the places in a table
     {
         program_lines(&c->p);
@@ -419,7 +477,7 @@ static int compile(const Ask *q)
     {
         data(&c);
         m = image(&c, &r);
-        status = !m;
+        status = m ? 0 : c.receives ? 2 : 1;
         if (m && q->what == DO_FILE)
         {
             if (same_file(q->file, q->out))

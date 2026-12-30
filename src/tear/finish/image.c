@@ -253,10 +253,10 @@ TearImage *tear_image(Tear *t, const TearParts *p, TearReach *r, uint64_t entry)
             {
                 uint64_t to = l.data[i] - (d->kind == DATA_BYTES ? m->data - m->text : 0);
                 memcpy(m->file + to, d->bytes, d->size);
-                if (d->inside)
+                for (uint32_t k = 0; k < d->ninside; k++)
                 {
-                    const uint64_t place = m->base + l.data[i] + d->inside;
-                    memcpy(m->file + to, &place, sizeof place);
+                    const uint64_t place = m->base + l.data[i] + d->inside[k][1];
+                    memcpy(m->file + to + d->inside[k][0], &place, sizeof place);
                 }
             }
             else if (r->data[i] && d->kind == DATA_FUNCTIONS)
