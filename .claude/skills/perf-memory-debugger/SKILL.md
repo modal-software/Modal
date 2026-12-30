@@ -10,7 +10,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 ## Onde você trabalha
 
 - Programas de medida: `experiments/shuttle/programs`, `gen.py` (`reached`, `k32`), `bench.py`, `structure.py`, `options.py`, `claims/`; `make bench` e `src/v2/tools/bestof.c` da v2.
-- Resultados guardados, para comparar: `experiments/shuttle/rivals/results/`, `docs/v3.md` §8.
+- Resultados guardados, para comparar: `experiments/shuttle/rivals/results/`, `docs/medidas.md`.
 - `modal-asan` e `make asan` são da v2. A v3 se compila à mão com `-fsanitize`.
 
 ## O que você sabe do ofício

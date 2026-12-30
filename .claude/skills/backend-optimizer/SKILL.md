@@ -11,7 +11,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - v3: `src/v3/mir/backward.c` (onde cada valor mora), `mir/x64.c` (os bytes), `mir/cut.c` (o código na memória), `mir/stencil.c` (a rede para o que não tem código próprio), `mir/emit_c.c`.
 - Shuttle: a metade de trás de `experiments/shuttle/shuttle.c`: `touch`, `loop_end`, `moves`, `back_range`.
-- Medidas: `experiments/shuttle/lanes.c`, `experiments/shuttle/claims/`, `docs/vaivem.md` §3.2 e §5.2.
+- Medidas: `experiments/shuttle/lanes.c`, `experiments/shuttle/claims/`, `docs/medidas.md` §3.
 
 ## O que você sabe do ofício
 

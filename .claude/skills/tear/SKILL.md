@@ -1,37 +1,40 @@
 ---
 name: tear
-description: O que todo agente do compilador Modal precisa saber antes de tocar em src/v3, src/tear ou experiments/shuttle - a arquitetura do Tear, as regras do dono, os testes e como medir. Use antes de qualquer trabalho na v3, no motor Tear ou no shuttle.
+description: O que todo agente do compilador Modal precisa saber antes de tocar em src/v4, src/tear ou experiments - a arquitetura Jacquard, as regras do dono, os testes e como medir. Use antes de qualquer trabalho na v4 ou na biblioteca tear.
 ---
 
 # Tear: o que vale para todo mundo
 
-O Tear é o «nosso LLVM»: o motor e a biblioteca com que o Modal é compilado. **Quem manda, em ordem:** o que o dono
-escreveu por último; `docs/v3.md` (estado e decisões); `docs/nova-arquitetura.md` (para onde vamos); o resto. Se dois
-documentos discordam, siga essa ordem e relate a diferença.
+**A v3 foi abandonada em 30/12/2026. O trabalho é na v4**, branch `v4`, com a arquitetura **Jacquard**: `docs/jacquard.md`.
+O tear é a biblioteca em que ela se apoia. **Quem manda, em ordem:** o que o dono escreveu por último; `docs/decisoes.md`;
+`docs/jacquard.md`; o resto. Se dois discordam, siga essa ordem e relate a diferença. Os documentos antigos estão só no git:
+`git show 71e32ef:docs/NOME.md`.
 
-## 1. Duas coisas com nomes parecidos
+## 1. O que é cada coisa
 
 | | Onde | Estado |
 |---|---|---|
-| **a v3 de hoje** | `src/v3`, motor em `src/tear`, `make v3` → `./modal3` | roda. Checagem → MIR em SSA → registradores → x86-64 |
-| **o shuttle** | `experiments/shuttle/shuttle.c` | protótipo, só o núcleo da linguagem. Entra em `src/` pelos passos V0 a V6, e cada passo só começa com o sim do dono |
+| **a v4** | `src/v4`, sobre `src/tear` | existem o juiz (J0), strands e keeper em `src/tear/work` (J1), e o núcleo: `make v4` → `./modal4`, provado por `make v4-test` (J2). J3, a linguagem inteira, está começada: o que falta está em `docs/jacquard.md` §9. Etapas J4 a J9 em `docs/jacquard.md` §9; cada uma só começa com o sim do dono |
+| **a v3** | `src/v3`, `make v3` → `./modal3` | parada. Fonte de peças: só entra na v4 o que passa nas provas. Não a mude |
+| **a v2** | `src/v2`, `make` → `./modal` | o juiz. Só recebe correção pedida |
+| **o shuttle** | `experiments/shuttle/shuttle.c` | protótipo do caminho de uma função, só o núcleo da linguagem. Não entra em `src/` |
 
-`src/v2` (`make` → `./modal`) é o juiz da v3 e só recebe correção. Não ponha recurso novo lá.
+As skills de cada papel citam arquivos da v3: é de lá que se tira a peça, e não onde se escreve.
 
-## 2. A arquitetura em cinco peças
+## 2. A arquitetura em sete peças
 
 | Peça | O que faz |
 |---|---|
-| **faces** | nome, parâmetros, tipo do resultado. É o que os outros podem ler de uma função. Respondidas quando alguém pergunta |
-| **forward** | lê o corpo uma vez e escreve a **tape** (linhas de 16 bytes). Toda linha entra pelo mesmo **gate**, que dobra contas, acha repetidas, prova índices, copia funções curtas (com argumento conhecido, a cópia já é a especializada) e guarda `map` como promise, sem escrever o array |
-| **backward** | lê a tape de trás para a frente e escreve o código. O último uso é o primeiro que ela vê: daí saem os registradores |
-| **closing** | junta um **card** por função e responde o que depende do programa inteiro (erros, efeitos, posse, garfos) |
-| **hole** | um lugar no código cuja resposta é de outro: chamada, endereço, constante. Quem sabe preenche |
+| **strand** | a vida de uma função no compilador, com um dono só. Não há fases do programa |
+| **faces** | nome, parâmetros, tipo do resultado. É o que os outros podem ler de uma função |
+| **forward** | lê o corpo uma vez e escreve a **tape** (linhas de 16 bytes). Toda linha entra pelo **gate**, que dobra contas, acha repetidas, prova índices, copia funções curtas e guarda `map` como promise |
+| **backward** | lê a tape de trás para a frente e escreve o código. O último uso é o primeiro que ela vê: daí saem os registradores e os quadros de quem espera |
+| **closing** | lê um **card** por função e responde o que depende do programa inteiro (erros, efeitos, posse, garfos, pilha) |
+| **hole** e **finish** | o lugar no código cuja resposta é de outro, e quem o preenche |
+| **keeper** e **witness** | o keeper refaz pela rota simples o strand que falhou, e avisa; o witness confere o que cada etapa afirma |
 
+Um **signal** é um estado escrito uma vez, que acorda quem parou. O closing não usa signals: uma leitura só é mais rápida.
 O laço é a exceção que pede os dois lados: ao fechar, a forward escreve `KEEP x` para cada valor de fora que ele usa.
-
-**Por cima disso, o motor:** *fatos* (o que se sabe), *obras* (o cálculo de um fato) e *cortes* (o que foi pedido:
-erros, C, código). Uma obra só lê o que está congelado, anota o que leu e escreve só no que é dela.
 
 **Pergunta a fazer antes de criar um passe:** a resposta está no passado (forward), no futuro (backward), no laço (ao fechar)
 ou no programa inteiro (closing)? Se está num desses quatro, não é um passe novo.
@@ -51,7 +54,7 @@ ou no programa inteiro (closing)? Se está num desses quatro, não é um passe n
 
 ## 4. Provar
 
-`make v3`, e então, da raiz (cada um tem o uso no cabeçalho):
+**O juiz da v4 é `make judge`** (`src/v4/tests`; `judge.py --as v4` compara): nada que a linguagem já faz se perde. Os testes da v3 servem para as peças dela. `make v3`, e então, da raiz (cada um tem o uso no cabeçalho):
 
 | Mexeu em | Rode |
 |---|---|
@@ -91,4 +94,4 @@ Use um `ORACLE_DIR` só seu.
 | cortar um laço junto pelo número de registradores | no shuttle, juntar tudo ganhou de todo corte com 16 e 24 somas. No gcc, com 24 somas, laços de 12 ganharam 21%; na v3 de hoje, com 8, laços de 2 ganharam 36%. Uma soma por laço custa de 1,9 a 4 vezes mais |
 | hash de blocos de 64 bytes para achar o que mudou no texto | um byte inserido muda metade dos blocos; comparar pelas duas pontas leva 0,27 ms em 3,4 MB |
 | página escrita que vira executável por `mprotect` | recusada em sistema endurecido; duas vistas (`memfd`) funcionam |
-| escolher versão medindo a chamada inteira; endereço estável por conteúdo; numerar em obras | `docs/v3.md` §9 |
+| escolher versão medindo a chamada inteira; endereço estável por conteúdo; numerar em obras | `docs/medidas.md` §5 |

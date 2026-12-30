@@ -9,9 +9,9 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## Onde você trabalha
 
-- O motor: `src/tear/tear.c` (rodadas), `grow.c` (obras que acham obras), `green.c` (tarefas que esperam), `tear.h`. Regras e provas em `docs/tear.md`.
+- O motor: `src/tear/tear.c` (rodadas), `grow.c` (obras que acham obras), `green.c` (tarefas que esperam), `tear.h`. Para a v4, `work/`: `strand.c`, `load.c`, `keeper.c`. Regras e provas em `docs/tear.md`.
 - O programa: `sema/forks.c`, as ajudas em `mir/cut.c` e `mir/emit_c.c`; `std/` por `std.sys.call`.
-- Docs: `docs/study.md` §1.6 e G1 a G7, `docs/guards.md`, `docs/arquitetura.md` §5.4, `experiments/arch/ESTUDO.md` §6.
+- Docs: `docs/jacquard.md` §4 (strands, signals, keeper) e §6 (quadros, executor, canais), `docs/decisoes.md` §2, `experiments/arch/ESTUDO.md` §6.
 
 ## O que você sabe do ofício
 

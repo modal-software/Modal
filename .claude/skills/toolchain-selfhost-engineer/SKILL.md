@@ -10,7 +10,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 ## Onde você trabalha
 
 - `makefile`; `src/v3/mir/stencil.c` e `src/v3/tools/mirgen.c` (o clang só entra para regerar stencils); `experiments/arch/lang.c` (outra linguagem sobre a metade de máquina da v3, 113 linhas).
-- Docs: `docs/v3-selfhost.md`, `docs/development.md` §9, `docs/v3.md` §10 e §11 (passos 10 e 11), `docs/arquitetura.md` §5.1.
+- Docs: `docs/jacquard.md` §7 e §8, `docs/pendencias.md` §4.
 
 ## O que você sabe do ofício
 
@@ -29,7 +29,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - O protótipo tem as duas metades num arquivo só: a separação ainda não foi provada.
 - O backend C continua: é a referência do código de máquina.
-- A v3 em Modal só começa depois da troca (`docs/v3.md` §10).
+- O compilador em Modal só começa depois da troca, J9 (`docs/pendencias.md` §4).
 
 ## Está pronto quando você entrega
 

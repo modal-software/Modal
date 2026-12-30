@@ -9,10 +9,10 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## Onde você trabalha
 
-- v3: `src/v3/mir/pieces.c` (o código de cada função, para todos), `cut.c` (na memória), `deliver.c` e `house.c` (o executável ELF, `--out`) e `src/v3/keep.c` (o programa guardado, `--run --keep`). Mach-O e arm64 não existem na v3 (passo 10 de `docs/v3.md` §11). Prova: `src/v3/tests/deliver_diff.py`.
+- v3: `src/v3/mir/pieces.c` (o código de cada função, para todos), `cut.c` (na memória), `deliver.c` e `house.c` (o executável ELF, `--out`) e `src/v3/keep.c` (o programa guardado, `--run --keep`). Mach-O e arm64 não existem na v3 (J7 de `docs/jacquard.md` §9). Prova: `src/v3/tests/deliver_diff.py`.
 - Shuttle: `holes`, `segs`, `--keep` e `--kept` em `shuttle.c`; peça de fora em `experiments/arch/foreign.c`.
 - Modelo que já funciona: `src/v2/compiler/backend/native/elf.c`, `macho.c`, `run.c`, e `src/v2/tools/elfrun.c`.
-- Docs: `docs/v3.md` §15 (código na memória), `docs/arquitetura.md` §4.5, `docs/size.md`.
+- Docs: `docs/jacquard.md` §7 (finish, alvos), `docs/medidas.md`.
 
 ## O que você sabe do ofício
 
@@ -31,7 +31,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## Armadilhas já pagas
 
-- Com `PR_SET_MDWE` ligado, `modal3 --open --run` responde 70 sem dizer por quê (`docs/v3.md` §12). É o item C1.
+- Com `PR_SET_MDWE` ligado, `modal3 --open --run` responde 70 sem dizer por quê (`docs/pendencias.md` §1). É para J8.
 - Processador com pilha de retorno protegida (CET) não aceita mudar o endereço de volta.
 - Um pulo de cauda não deixa endereço de retorno: o caminho lento não sabe quem chamou.
 

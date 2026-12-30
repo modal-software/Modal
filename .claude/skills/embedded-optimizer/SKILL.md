@@ -11,7 +11,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - v3: `sema/layout.c` (`MachineTarget`), `sema/placement.c` (blocos de registradores e dispositivos). Alvo sem sistema ainda não existe na v3: o modelo é a v2 (`backend/stack_plan.c`, `src/v2/tools/elfrun.c`).
 - Exemplos: `examples/board`, `examples/budget`, `examples/stack_small`.
-- Docs: `docs/size.md`, `docs/p.md`, `docs/guide.md` §5.
+- Docs: `docs/jacquard.md` §6.3 e §7, `docs/linguagem.md` §11, `docs/medidas.md`.
 
 ## O que você sabe do ofício
 

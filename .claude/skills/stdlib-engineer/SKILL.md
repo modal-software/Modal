@@ -10,7 +10,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 ## Onde você trabalha
 
 - `std/array.modal` (`map`, `fold`, `each`, `find`, `walk`), `std/vec.modal`, `std/file.modal`, `std/bytes.modal`, `std/io.modal`, `std/panic.modal`.
-- Docs: `docs/std.md`, `docs/guide.md`, `docs/v3.md` §11 («A fazer: `view` e `pages`»), `docs/study.md` («À espera do dono: o tipo array da std»).
+- Docs: `docs/linguagem.md` §12, `docs/decisoes.md`, `docs/jacquard.md` §6.1.
 
 ## O que você sabe do ofício
 

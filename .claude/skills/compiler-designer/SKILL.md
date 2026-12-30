@@ -13,7 +13,7 @@ Agentes só são despachados quando o dono pede um swarm, uma rodada ou agentes.
 
 ## 1. Antes de despachar
 
-1. Ler o item em `docs/v3.md` (§11 fila, §12 defeitos abertos) ou `docs/nova-arquitetura.md` (passos V0 a V6), e o que
+1. Ler o item em `docs/jacquard.md` §9 (etapas J0 a J9) ou `docs/pendencias.md` (defeitos abertos), e o que
    ele cita. O item é feito **como o estudo desenha**. Divergiu, pare e fale com o dono.
 2. Conferir se depende de decisão do dono. «À espera do dono» não se despacha.
 3. Fazer a linha de base uma vez, e dar os números a todos: `make v3`, os testes do item, `reached` e `k32`.
@@ -23,7 +23,7 @@ Agentes só são despachados quando o dono pede um swarm, uma rodada ou agentes.
 
 Não há frente, meio e fundo. A pergunta é **onde está a resposta que falta**:
 
-| A resposta está | Peça | Dono | Na v3 de hoje |
+| A resposta está | Peça | Dono | Na v3, de onde vêm as peças |
 |---|---|---|---|
 | no texto e na declaração | faces | `semantics-type-engineer` | `syntax/`, `sema/` |
 | no passado do corpo | forward e o gate | `frontend-optimizer` | `mir/lower.c`, `gate.c`, `known.c`, `sema/comptime.c` |
@@ -46,8 +46,8 @@ Fora das peças: `static-dynamic-analyser` (acha), `perf-memory-debugger` (mede)
 4. **Medir.** O medidor refaz os números do autor, na mesma máquina, com ela parada.
 5. **Derrubar.** O verificador refaz as provas e escreve programas dirigidos ao que mudou.
 6. **Gates** (`references/gates.md`). Reprovou, volta ao mesmo agente com os achados (`SendMessage`).
-7. **Juntar e registrar.** Na branch `v3`. O registrador escreve a rodada em `docs/v3-resultados.md` e as tabelas de
-   `docs/v3.md`.
+7. **Juntar e registrar.** Na branch `v4`. O registrador troca as linhas de `docs/medidas.md`, `docs/decisoes.md` e
+   `docs/pendencias.md`, sem escrever diário.
 8. **Guardar o que se aprendeu.** O que veio em «Para a memória» vai para `.claude/agent-memory/<agente>/MEMORY.md` da
    árvore principal: a do worktree some com ele.
 

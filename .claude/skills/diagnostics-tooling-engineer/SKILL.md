@@ -11,7 +11,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - v3: `defs/diag.def` (toda mensagem é uma linha), `base/diag.c`, `main.c`, `serve.c`, `sema/sig.c`, `sema/audit.c`, `ast/print.c`, `src/v3/tools/control.py`.
 - Exemplos de erro: `examples/errors/`.
-- Docs: `docs/contribuindo.md` §6, `docs/tear-arquitetura.md` §7.
+- Docs: `docs/jacquard.md` §4.2 e §5, `docs/desenvolvimento.md`.
 
 ## O que você sabe do ofício
 

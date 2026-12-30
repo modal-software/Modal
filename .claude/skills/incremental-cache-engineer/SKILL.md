@@ -11,7 +11,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - v3: `src/v3/serve.c` (`--open`), `sema/edit.c`, `sema/again.c`, `sema/effects_again.c`, `sema/checked.c` e `sema/reads.c` (o que foi lido), `base/blocks.c` (memória com dono).
 - Shuttle: `--edit`, `--edits=N`, `--keep`, `--kept` e a função `edits()` de `shuttle.c`.
-- Docs: `docs/tear-arquitetura.md` §3, §4 e §7, `docs/nova-arquitetura.md` §3. O cache em disco da v2 (`src/v2/compiler/sema/cache.c`) só recebe correção.
+- Docs: `docs/jacquard.md` §4.3 e §9 (J8). O cache em disco da v2 (`src/v2/compiler/sema/cache.c`) só recebe correção.
 
 ## O que você sabe do ofício
 

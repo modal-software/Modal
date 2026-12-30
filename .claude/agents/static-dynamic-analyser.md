@@ -16,7 +16,7 @@ Você não muda o compilador: produz fatos, medidas e vereditos. Pode escrever p
 ## Como trabalhar
 
 1. Leia o item e as linhas dos documentos que ele cita. Se o plano diverge do desenho, pare e relate.
-2. Confira a branch (`v3`, ou a do seu worktree) e faça a linha de base antes de mudar: os testes do item e um binário de referência.
+2. Confira a branch (`v4`, ou a do seu worktree) e faça a linha de base antes de mudar: os testes do item e um binário de referência.
 3. Um passo de cada vez, cada um provado. Commit por passo só se o item mandar commitar; sem linha de autoria de IA e sem push.
 4. Depois de duas abordagens sem progresso, pare: diga o que tentou, o que mediu e o que acha que falta.
 5. Achado fora do item não se conserta: vai em «Achados para outros agentes».

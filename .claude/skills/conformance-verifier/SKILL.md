@@ -9,7 +9,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## Onde você trabalha
 
-- Os testes de `src/v3/tests` (tabela na skill `tear` §4) e o que cada um deixa de fora (`docs/v3.md` §13).
+- Os testes de `src/v3/tests` (tabela na skill `tear` §4) e o que cada um deixa de fora (`docs/desenvolvimento.md` §4).
 - Shuttle: `fuzz.py`, `regress/`, `--prove`, o gêmeo `stages.c`.
 - v2, quando ela muda: `make test`, `make study`, `make fuzz`, `make backends`, `make asan`.
 
@@ -22,7 +22,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## O seu papel no Tear
 
-- Para V1 a V6, o critério de cada passo está em `docs/arquitetura.md` §11. Passo que não bate a meta não fecha.
+- O critério de cada etapa, de J0 a J9, está em `docs/jacquard.md` §9. Etapa que não bate a meta não fecha.
 - Confira as leis: mesmos bytes com 1 a N operários; edição igual ao zero; cada melhora desligada dá a mesma saída; nada em pasta ou memória que ninguém pediu.
 
 ## Armadilhas já pagas

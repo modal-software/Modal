@@ -11,11 +11,14 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 | Documento | O que vai nele |
 |---|---|
-| `docs/v3.md` | estado, decisões do dono, fila, defeitos abertos. Só as tabelas mudam |
-| `docs/v3-resultados.md` | o registro de cada rodada, no fim |
-| `docs/nova-arquitetura.md` | a arquitetura: peças, o que entrou e o que caiu, ordem |
-| `docs/arquitetura.md`, `docs/vaivem.md`, `docs/vaivem-100x.md` | os estudos que a sustentam |
-| `docs/study.md`, `docs/issues.md` | o estudo da linguagem e as pendências da v2 |
+| `docs/jacquard.md` | a arquitetura, as etapas J0 a J9 e o critério de cada uma |
+| `docs/decisoes.md` | o que o dono decidiu, com a data, e o que espera por ele |
+| `docs/medidas.md` | números, e o que foi medido e abandonado |
+| `docs/pendencias.md` | defeitos abertos e o que falta |
+| `docs/linguagem.md` | a linguagem. Todo programa com saída ao lado tem de rodar como está escrito |
+| `docs/tear.md`, `docs/estudo.md`, `docs/desenvolvimento.md` | a biblioteca; o que os outros ensinam; como construir, provar e medir |
+
+São nove arquivos com o índice, `docs/README.md`. **Não crie um décimo, e não faça diário:** troque a linha velha.
 
 ## O que você sabe do ofício
 
@@ -26,7 +29,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 ## O seu papel no Tear
 
-- Decisão do dono entra em `docs/v3.md` §5 com a data e, se houver, as palavras dele. Decisão nossa vai em «à espera do dono».
+- Decisão do dono entra em `docs/decisoes.md` com a data e, se houver, as palavras dele. Decisão nossa vai em «à espera do dono».
 - Quando uma medida muda um texto, corrija o texto, e não acrescente uma nota embaixo.
 - O que caiu fica registrado com o motivo e com «reabre se».
 
@@ -39,4 +42,4 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 ## Está pronto quando você entrega
 
 - `git diff --check` limpo, links relativos abrem, e cada número novo tem de onde veio;
-- nenhum documento contradiz `docs/v3.md`.
+- nenhum documento contradiz `docs/decisoes.md`.

@@ -11,7 +11,7 @@ Leia antes a skill `tear` (arquitetura, regras do dono, provas, como medir). Aqu
 
 - v3: `src/v3/mir/lower.c` (árvore → MIR em SSA, 7 mil linhas, a etapa mais cara: 3,4 µs por função), `mir/gate.c` (o gate, V2 de 28/12/2026: lê a MIR em SSA uma vez e escreve a que vai rodar), `mir/known.c` (roda na compilação a chamada em que tudo é conhecido), `mir/fold.c` (só a conta de cada instrução), `mir/ssa.c`, `mir/vm.c`, `sema/comptime.c`, `sema/constant.c`, `sema/generic.c`, `defs/mir.def`.
 - Shuttle: a metade da frente de `experiments/shuttle/shuttle.c`: `op2`, `load_*`, `loop_close`, `lift`, a cópia da tape de outra função.
-- Docs: `docs/nova-arquitetura.md` §4, `docs/vaivem.md` §3.1 e §3.3, `docs/comptime.md`, `docs/v3.md` §11 (passo 2).
+- Docs: `docs/jacquard.md` §3 (forward, gate), `docs/linguagem.md` §10, `docs/medidas.md`.
 
 ## O que você sabe do ofício
 
