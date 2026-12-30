@@ -1,6 +1,6 @@
 # O shuttle: um compilador com uma tape e duas passadas
 
-A prova de [docs/arquitetura.md](../../docs/arquitetura.md). `shuttle.c` compila uma parte pequena do Modal, do texto ao
+A prova de `71e32ef:docs/arquitetura.md`. `shuttle.c` compila uma parte pequena do Modal, do texto ao
 código de máquina, sem árvore e sem segunda forma. x86-64, Linux. Nada aqui muda `src/`.
 
 **O que ele aceita:** números, `bool`, variáveis do módulo, arrays de tamanho fixo, funções, `if`, `for`, constantes
@@ -25,15 +25,15 @@ texto de mais de 400 letras, mais de 16 MB de arrays numa função.
 | `stages.c` | **o gêmeo**: o mesmo compilador, com as mesmas otimizações, cortado em frente, meio e fundo. Não conhece `map` e `fold`. Inclui `shuttle.c` e aceita as mesmas opções. Com `-DPHASES` e `--stats`, diz onde o tempo vai |
 | `floor.c` | quanto leva um programa que lê o texto, acha as palavras e escreve os bytes, sem entender nada |
 | `lanes.c` | os mesmos laços com uma conta por vez, como o `gcc -O3` os faz, em lanes escritas à mão (AVX2) e em quatro núcleos: o que a máquina dá, e não o que o protótipo faz |
-| `options.py`, `tune.py` | os programas com as opções novas, ao lado do gcc e do clang; e a escolha das opções medindo. O que saiu está em `rivals/results/hundred.txt`, e a leitura em [docs/vaivem-100x.md](../../docs/vaivem-100x.md) |
+| `options.py`, `tune.py` | os programas com as opções novas, ao lado do gcc e do clang; e a escolha das opções medindo. O que saiu está em `rivals/results/hundred.txt`, e a leitura em `71e32ef:docs/vaivem-100x.md` |
 | `regress/` | um programa pequeno para cada conta errada que já se achou aqui; a v3 dá a resposta certa em todos, menos em `module_array`, que ela recusa |
 | `structure.py` | mede os dois lado a lado. O que saiu está em `rivals/results/structure.txt` |
-| `claims/` | as cinco ideias de 28/12 medidas uma a uma: `claims.c` (`text`, `region`, `divide`, `seal`, `chain`), `fuse.py` (juntar laços), `known.py` (chamadas com número conhecido), `std.py` (`map` e `fold` da std contra um laço à mão), `touched.py` (quanto uma mudança de commit toca de verdade). O que saiu está em `rivals/results/claims.txt`, e a leitura em [docs/nova-arquitetura.md](../../docs/nova-arquitetura.md) |
+| `claims/` | as cinco ideias de 28/12 medidas uma a uma: `claims.c` (`text`, `region`, `divide`, `seal`, `chain`), `fuse.py` (juntar laços), `known.py` (chamadas com número conhecido), `std.py` (`map` e `fold` da std contra um laço à mão), `touched.py` (quanto uma mudança de commit toca de verdade). O que saiu está em `rivals/results/claims.txt`, e a leitura em `71e32ef:docs/nova-arquitetura.md` |
 | `criteria.py` | **os três critérios lado a lado**: velocidade, memória e tamanho, contra a v3, a v2 e o gcc. O que saiu está em `rivals/results/criteria.txt` |
 | `size/` | `size.py` compara bytes de código e de executável com o gcc e a v2 (`rivals/results/size.txt`); `deliver.sh` confere que o executável diz o mesmo que o programa rodado da memória |
 | `promise.py` | programas aleatórios cheios de `map` e `fold`, contra a v3, em todos os modos e como executável |
 | `known.py` | funções que escolhem por um argumento e podem parar, copiadas com números conhecidos, contra a v3. Com `V2=../../modal`, a v2 (pelo C dela) decide quando a v3 fica sozinha: é o defeito de `defects/copy.modal` |
-| `rivals/` | os mesmos programas em C, Rust, Go, Zig, JavaScript, Lua e wasm, e `rivals.py`, que os mede ao lado do shuttle. Os resultados estão em [docs/vaivem.md](../../docs/vaivem.md) |
+| `rivals/` | os mesmos programas em C, Rust, Go, Zig, JavaScript, Lua e wasm, e `rivals.py`, que os mede ao lado do shuttle. Os resultados estão em `71e32ef:docs/vaivem.md` |
 
 Da raiz, depois de `make v3`:
 
@@ -174,7 +174,7 @@ how much of examples/run fits in the place of the call: leaf functions, code of 
 
 - Com `MORE=1`, `fuzz.py` testa `--again` e `--select` em todos os modos, com funções que chamam a si mesmas no fim, e 40
   edições num programa aberto. Mesmo assim, duas revisões acharam onze erros em formas que ele nunca escrevia. Corrigidos: há
-  um programa para cada um em `regress/`, e a lista em [docs/vaivem-100x.md](../../docs/vaivem-100x.md) §6.1. O teste agora escreve
+  um programa para cada um em `regress/`, e a lista em `71e32ef:docs/vaivem-100x.md` §6.1. O teste agora escreve
   essas formas. Depois: 699 programas, 4.170 edições e 468 textos editados, iguais à v3; o gêmeo, 198 e 1.172.
 
 - **A segunda versão de 28/12** (promise, lanes, cópia com argumento conhecido, `--out`) teve dois turnos de revisão independente. Eles

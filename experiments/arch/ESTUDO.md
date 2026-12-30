@@ -1,13 +1,13 @@
 # A arquitetura do Tear e do Modal
 
-> **Substituído em 25/12/2026 por [docs/arquitetura.md](../../docs/arquitetura.md).** Fica aqui pelos detalhes que
+> **Substituído em 25/12/2026 por `71e32ef:docs/arquitetura.md`.** Fica aqui pelos detalhes que
 > continuam valendo: quando um programa guardado ainda serve (§4.2), melhora de outro processo (§4.4), peça estrangeira
 > (§5.3) e regiões (§6). Os vereditos de §7 sobre os itens 1 a 4 do plano mudaram.
 
 Status: 24/12/2026. **Proposta.** Ela junta os estudos da v3 com o plano do dono de 24/12 (seis fases, da arena às
 traps) numa arquitetura só. Nada aqui mudou `src/`: os números são de protótipos, em
 [experiments/arch](README.md), e se repetem com os comandos de lá. O estado da v3 e as decisões do
-dono estão em [v3.md](../../docs/v3.md); onde os dois disserem coisas diferentes, vale [v3.md](../../docs/v3.md).
+dono estão em `71e32ef:docs/v3.md`; onde os dois disserem coisas diferentes, vale `71e32ef:docs/v3.md`.
 
 As medidas são de um Ryzen 3 3200G, 4 núcleos. `reached` é um arquivo gerado de 3,4 MB e 54 mil funções de uma linha.
 `K32` tem 9 mil funções de 32 variáveis.
@@ -44,7 +44,7 @@ Do plano, essa ideia absorve o cache, o remendo de chamadas, os stencils e o map
 
 ### 2.1 Três partes
 
-Os nomes e o desenho são do estudo da travessia ([v3.md](../../docs/v3.md) §16, e mais completo em `docs/v3.md` §3 da branch
+Os nomes e o desenho são do estudo da travessia (`71e32ef:docs/v3.md` §16, e mais completo em `docs/v3.md` §3 da branch
 `claude/v3-travessia`). O compilador clássico corta o programa pela forma (fonte, meio, máquina), e em cada corte todas
 as funções esperam por todas. Aqui o corte é pelo **alcance do saber**:
 
@@ -64,7 +64,7 @@ as funções esperam por todas. Aqui o corte é pelo **alcance do saber**:
 | **Arremate** (`finish`) | o que só o conjunto sabe: números, lugares, lacunas | um passo curto, no fim | o destino |
 
 **O dono respondeu em 24/12 que a travessia (checar, rebaixar e gerar num fôlego só) ainda não entra no código.** A
-resposta está escrita na branch `claude/v3-travessia`; o [v3.md](../../docs/v3.md) desta ainda mostra a pergunta em aberto. Esta
+resposta está escrita na branch `claude/v3-travessia`; o `71e32ef:docs/v3.md` desta ainda mostra a pergunta em aberto. Esta
 arquitetura não depende da travessia. Precisa só de que o código saia em peças com lacunas, e a v3 já faz isso para as
 chamadas. Se a travessia voltar, ela muda a ordem em que as peças ficam prontas, e nada do que está em §3 a §6.
 
@@ -126,7 +126,7 @@ máquina:
 | **forma** | a MIR: 60 instruções, uma linha cada | `mir/mir.c`, `fold.c`, `ssa.c`, `defs/mir.def` | separar as instruções da máquina das do Modal (§3.2) |
 | **peça** | registradores e código | `mir/regs.c`, `x64.c` | a convenção de chamada (§5.1); arm64 |
 | **arremate** | números, lugares, lacunas, destinos | `mir/cut.c`, e o fim de `mir/lower.c` | a tabela de lacunas; destino em arquivo |
-| **reservas** | interpretador, C, stencil | `mir/vm.c`, `emit_c.c`, `stencil.c` | o stencil como rede e o interpretador em cauda ([v3.md](../../docs/v3.md) §15.6) |
+| **reservas** | interpretador, C, stencil | `mir/vm.c`, `emit_c.c`, `stencil.c` | o stencil como rede e o interpretador em cauda (`71e32ef:docs/v3.md` §15.6) |
 
 O Modal fica como hóspede: `syntax/`, `sema/` e `mir/lower.c`, que transforma a árvore em MIR.
 
@@ -174,7 +174,7 @@ esboço ainda não cobre as três ajudas de argumentos variáveis (`trap_str`, `
 
 ### 4.1 Memória selada
 
-Hoje `--run` escreve o código e muda a página para executável. O estudo de 24/12 ([v3.md](../../docs/v3.md) §15) já propôs o que o
+Hoje `--run` escreve o código e muda a página para executável. O estudo de 24/12 (`71e32ef:docs/v3.md` §15) já propôs o que o
 plano pede na fase 1, e um passo mais forte: **o mapa duplo entre dois processos**. O código mora num `memfd`; o
 compilador tem a vista de escrita; o programa, em outro processo, só tem a de leitura e execução; o arquivo é selado.
 
@@ -363,7 +363,7 @@ Três usos, todos sem ligador:
 1. **As ajudas do hóspede**, escritas em C, entram no executável entregue como peças, e só as que o programa usa.
 2. **Núcleos com AVX2.** Com `--run`, o arremate acontece na máquina que vai rodar: ele escolhe a peça pelo processador,
    sem teste no código. No entregue, o despacho continua ao rodar, como o `AGENTS.md` manda.
-3. **O stencil como rede** (proposta de [v3.md](../../docs/v3.md) §15.6, C5), para a instrução nova que ainda não tem código
+3. **O stencil como rede** (proposta de `71e32ef:docs/v3.md` §15.6, C5), para a instrução nova que ainda não tem código
    próprio.
 
 **Provado em [foreign.c](foreign.c).** Uma função em C chama `sum`, que não está no arquivo dela. A
@@ -380,7 +380,7 @@ biblioteca dele ao rodar, e fica para quando houver macOS.
 ### 5.4 `@reg`
 
 O controle escrito do registrador contradiz a regra de 17/12 de que a linguagem é a mesma: «Nenhuma proposta deste plano
-pode pedir anotação, palavra ou regra nova» ([v3-selfhost.md](../../docs/v3-selfhost.md), decisão 1). Com §5.1, o motivo de
+pode pedir anotação, palavra ou regra nova» (`71e32ef:docs/v3-selfhost.md`, decisão 1). Com §5.1, o motivo de
 velocidade quase some. Sobram dois usos reais: chamar o sistema e escrever em dispositivo. O que proponho no lugar é
 **ver**: uma opção que mostra, ao lado de cada linha, em que registrador está cada valor e por que algum foi para a
 memória. Se o dono quiser o controle, é uma mudança da linguagem, e não desta arquitetura.
@@ -400,13 +400,13 @@ guardado e às amostras de §4.4.
 É a fase 6 do plano: um modo por permissão de página, `PROT_NONE` para manual, `region_id` para empréstimo, `PROT_READ`
 para coleta. As medidas mudam o desenho em dois pontos.
 
-**Quem escolhe é a região, não o programa.** [p.md](../../docs/p.md) §5.1 já dizia: o alocador é o modelo de memória que se troca.
+**Quem escolhe é a região, não o programa.** `71e32ef:docs/p.md` §5.1 já dizia: o alocador é o modelo de memória que se troca.
 Num mesmo programa, um servidor pode ter uma arena por pedido e um grafo coletado. A linguagem não muda.
 
 | Disciplina | O que o programa escreve | O que a garante | O que custa |
 |---|---|---|---|
 | **manual** | a linha que solta a região | **o endereço solto fica morto** | cerca de 1 µs a mais por região solta |
-| **emprestada** | nada a mais | a checagem, quando a regra existir ([study.md](../../docs/study.md) §2.6, à espera do dono em MEM-01) | nada ao rodar |
+| **emprestada** | nada a mais | a checagem, quando a regra existir (`71e32ef:docs/study.md` §2.6, à espera do dono em MEM-01) | nada ao rodar |
 | **coletada** | a linha que coleta (`heap.collect()`) | o coletador anda por essa região, e só quando a linha manda | uma marca por escrita na região |
 
 ### 6.1 Manual: o endereço morto
@@ -446,7 +446,7 @@ não precisa procurar ponteiros na pilha (é o que faz o `gc-arena`, em Rust). U
 a região enche?** Go e D coletam escondido. A resposta que segue a regra é falhar como qualquer alocação, e o programa
 decide.
 
-Isto é biblioteca sobre `pages(n)` ([v3.md](../../docs/v3.md) §11, passo 6), mais uma instrução de marca. Se entra, quem decide é o
+Isto é biblioteca sobre `pages(n)` (`71e32ef:docs/v3.md` §11, passo 6), mais uma instrução de marca. Se entra, quem decide é o
 dono (§9).
 
 ## 7. O plano, item a item
@@ -491,7 +491,7 @@ dono (§9).
 ## 8. O caminho
 
 Cada passo fecha com uma medida, e nenhum precisa da travessia. **Mas T3 e T5 são os passos W7 e W8 da lista dela**, que
-o dono adiou junto: fazê-los fora dela pede um sim. A coluna do meio diz que passo da fila de [v3.md](../../docs/v3.md) §11 cada um
+o dono adiou junto: fazê-los fora dela pede um sim. A coluna do meio diz que passo da fila de `71e32ef:docs/v3.md` §11 cada um
 é ou ajuda; C1 a C4 são de §15.6.
 
 | | Passo | Fila | Fecha quando |
@@ -519,12 +519,12 @@ que as peças estrangeiras, o ELF e o arm64 vão herdar: depois custa mais.
 | | Pergunta | O que proponho |
 |---|---|---|
 | 1 | **A metade de máquina muda para o Tear?** O estudo da travessia dizia que nenhuma pasta precisa mudar de nome | sim, em T1: é o que faz dele o nosso LLVM |
-| 2 | **Melhora ao vivo.** Três regras de hoje dizem outra coisa: um nível só de código; no processo aberto, os bytes de cada função iguais aos do zero; e a proposta de remendar só entre uma execução e outra ([v3.md](../../docs/v3.md) §2, §12 e §15.1) | sim, só com um pedido (`--open --live`), e por último |
+| 2 | **Melhora ao vivo.** Três regras de hoje dizem outra coisa: um nível só de código; no processo aberto, os bytes de cada função iguais aos do zero; e a proposta de remendar só entre uma execução e outra (`71e32ef:docs/v3.md` §2, §12 e §15.1) | sim, só com um pedido (`--open --live`), e por último |
 | 3 | **Programa guardado:** nome da opção, e se algum dia pode ser automático | `--keep`, nunca automático |
 | 4 | **Endereço fixo** no executável entregue | não: fixo só no guardado; no entregue, relativo |
 | 5 | **Região coletada** com a linha `collect()` | não agora. Cabe na regra se nada começar sozinho |
 | 6 | **`@reg`**, contra a decisão de 17/12 | não; mostrar os registradores |
-| 7 | **Tipo pelo nome** (já em [v3.md](../../docs/v3.md) §12) | sim, com 64 bits e a chave conferida |
+| 7 | **Tipo pelo nome** (já em `71e32ef:docs/v3.md` §12) | sim, com 64 bits e a chave conferida |
 | 8 | **T3 e T5 sem a travessia:** a tabela de lacunas e a segunda volta | sim: valem sozinhas |
 | 9 | **Vista usada depois de `free`** (MEM-01): a regra na checagem, o endereço morto, ou os dois | os dois. O segundo pega o que a checagem não vê |
 | 10 | **O que é ZISS?** | |
@@ -572,11 +572,11 @@ memória e a melhora por amostras. A busca não esgota o assunto, então **não 
 
 | Assunto | Documento |
 |---|---|
-| estado, decisões, fila | [v3.md](../../docs/v3.md) |
-| o motor | [tear.md](../../docs/tear.md), [tear-study.md](../../docs/tear-study.md) |
-| fatos, obras, processo aberto | [tear-arquitetura.md](../../docs/tear-arquitetura.md) |
-| código na memória, mapa duplo, stencil | [v3.md](../../docs/v3.md) §15, [experiments/codegen](../codegen/README.md) |
-| posse, empréstimo, linearidade | [study.md](../../docs/study.md) §2.6 |
+| estado, decisões, fila | `71e32ef:docs/v3.md` |
+| o motor | [tear.md](../../docs/tear.md), `71e32ef:docs/tear-study.md` |
+| fatos, obras, processo aberto | `71e32ef:docs/tear-arquitetura.md` |
+| código na memória, mapa duplo, stencil | `71e32ef:docs/v3.md` §15, [experiments/codegen](../codegen/README.md) |
+| posse, empréstimo, linearidade | `71e32ef:docs/study.md` §2.6 |
 | o desenho da urdidura, da trama e do arremate | [Urdidura, trama e arremate](https://claude.ai/artifact/T8W1vLVogZ5Gj71Adu7rmn), e a [revisão dele](https://claude.ai/artifact/UHMf6WBHSwP4XeVncFBnyP) |
 | aprender com a execução (Maré) | [Estratégias de compilação](https://claude.ai/artifact/T3sNHgiwqionKrpYzcrix4) |
 | as provas deste documento | [experiments/arch](README.md) |
